@@ -42,7 +42,7 @@ namespace TABCoopMod.Sync
     /// 3. Periodic 60-Tick StateHash verification & Auto-Resync trigger
     /// 4. 20Hz Unreliable Ally Cursor & Minimap Camera Viewport broadcast
     /// </summary>
-    public static class CoopSessionManager
+    public static partial class CoopSessionManager
     {
         public const int ChunkSizeBytes = 32768; // 32 KB per reliable packet
         public const int SyncSeed = 20261109;
@@ -906,6 +906,7 @@ namespace TABCoopMod.Sync
 
         private static void ResetSyncTrackingState()
         {
+            DiagnosticResetSession();
             _asyncGeneration++;
             lock (_posSyncBuildInFlightPeers) _posSyncBuildInFlightPeers.Clear();
             _lastSentCursorWorldPos = new PointF(-9999f, -9999f);
@@ -2566,6 +2567,7 @@ namespace TABCoopMod.Sync
 
         private static void OnLocalCommandCaptured(NetCommand cmd)
         {
+            DiagnosticRecordCommand("local", cmd, DXGame.Current?.IAIterationInt ?? 0);
             if (IsGameplayInputLocked)
             {
                 ModLogger.Warn($"[CoopSessionManager] Dropped local command {cmd?.Type} during sync barrier.");
@@ -2781,6 +2783,7 @@ namespace TABCoopMod.Sync
                         }
                     }
                     RecordDeterministicCommandOwnership(cmd, nextSimTick);
+                    DiagnosticRecordCommand("apply", cmd, nextSimTick);
                     CommandExecutor.Execute(cmd);
                 }
             }
@@ -3559,6 +3562,7 @@ namespace TABCoopMod.Sync
         /// </summary>
         public static void PumpNetworkBeforeLogic()
         {
+            DiagnosticFlushPendingDump();
             if (!IsSessionActive || !IsInSyncedLevel || Transport == null) return;
             if (!Transport.IsHost)
                 FlushOutgoingClientCommands();
@@ -3595,6 +3599,7 @@ namespace TABCoopMod.Sync
                     WonderCrowdfundManager.TickResearchProgress();
                 RunEpochHashAndChecksum(completedTick);
             }
+            DiagnosticOnTickCompleted(completedTick);
         }
 
         private static void FlushOutgoingClientCommands()
@@ -4271,6 +4276,7 @@ namespace TABCoopMod.Sync
             CacheTickPositions(digest.SimTick, dynamicPositions, in digest, prodQueues);
 
             long idCounter = LockstepClock.CurrentSyncedEntityIdCounter;
+            DiagnosticRecordDigest(in digest, idCounter);
             if (Transport.IsHost)
             {
                 _hostTickDigests[digest.SimTick] = new TickDigestRecord { Digest = digest, Summary = null, SyncedIdCounter = idCounter, HasFullDetail = true };
@@ -4749,6 +4755,15 @@ namespace TABCoopMod.Sync
                     if (!Transport.IsHost) break;
                     MergeStage2DetailResponse(r, out int mergedTick, senderId);
                     VerifyTickChecksum(mergedTick);
+                    break;
+                }
+
+                case PacketType.DiagnosticDumpRequest:
+                {
+                    if (Transport.IsHost) break;
+                    int diagTick = r.ReadInt32();
+                    string diagReason = r.BaseStream.Position < r.BaseStream.Length ? r.ReadString() : "requested";
+                    DiagnosticOnDumpRequested(diagTick, diagReason);
                     break;
                 }
 
@@ -5680,6 +5695,7 @@ namespace TABCoopMod.Sync
                         _desyncDumped = true;
                         DumpHostEntitiesOnDesync(tick);
                     }
+                    DiagnosticBeginHostDump(tick, reason, senderId);
                     TrySendPosDriftSync(senderId, tick, applyLifeCorrection: false, applyPosCorrection: false, bucketMask: ComputeDiffBucketMask(in host, in client), includeStatic: false);
                     GameBridge.ShowTopBanner("State Drift Detected (see log)", Color.Orange, 2500);
 
@@ -6016,6 +6032,7 @@ namespace TABCoopMod.Sync
                     {
                         GameBridge.RefreshCommandPanel();
                         ModLogger.Info($"[AsyncProdAlign] Tick={item.Tick} aligned {prodFixed}/{item.ProdQueueFixes.Count} production queues.");
+                        DiagnosticRecordAsync("prod", item.Tick, prodFixed, 0f, $"queues={item.ProdQueueFixes.Count}");
                     }
                 }
 
@@ -6064,6 +6081,7 @@ namespace TABCoopMod.Sync
                     }
                     if (dynSpawned > 0)
                         ModLogger.Info($"[AsyncSpawnAlign] Tick={item.Tick} spawned={dynSpawned}/{item.DynamicSpawns.Count} dynamic entities.");
+                    DiagnosticRecordAsync("spawn", item.Tick, dynSpawned, 0f, $"requested={item.DynamicSpawns.Count}");
                 }
 
                 if (anyResvApplied || prodFixed > 0 || structBuilt > 0 || structDestroyed > 0 || dynSpawned > 0)
@@ -6273,6 +6291,8 @@ namespace TABCoopMod.Sync
                         $"Drifted(>0.001={item.Drifted001}, >0.01={item.Drifted01}, >0.1={item.Drifted1}, >0.5={item.Drifted5}) " +
                         $"MaxDelta={item.MaxDelta:F4} Rms={item.RmsDelta:F4} MaxType={maxType} Exceeded={item.ExceededThreshold} " +
                         $"LifeDiff={item.LifeDiffCount} LifeFix={lifeApplied} Kills={killsApplied} FavorKills={favorKillCount} MissingOnHost={item.MissingOnHost} MissingOnClient={item.MissingOnClient}");
+                    DiagnosticRecordAsync("pos", item.Tick, appliedCount, item.MaxDelta,
+                        $"apply={item.ApplyCorrection} pos={item.ApplyPosCorrection} tgt={targetAligned} life={lifeApplied} kills={killsApplied} missingH={item.MissingOnHost} missingC={item.MissingOnClient} type={maxType}");
                 }
 
                 Transport.SendToPeer(1, SendChannel.ReliableOrdered, PacketType.PosDriftStatsReport, w =>
@@ -6462,6 +6482,7 @@ namespace TABCoopMod.Sync
 
                 if (applied > 0)
                     ModLogger.Info($"[AsyncReverseAlign] Client({rev.SenderPlayerId}) Tick={rev.Tick} applied={applied}/{rev.Units.Count}");
+                DiagnosticRecordAsync("reverse", rev.Tick, applied, 0f, $"client={rev.SenderPlayerId} units={rev.Units.Count}");
             }
         }
 

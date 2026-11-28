@@ -53,7 +53,8 @@ namespace TABCoopMod.Networking
         AllyCursorAndCamera = 0x40,
         TacticalPing = 0x41,
         RttPing = 0x42,
-        RttPong = 0x43
+        RttPong = 0x43,
+        DiagnosticDumpRequest = 0x50
     }
 
     public struct PeerConnectionDiag
