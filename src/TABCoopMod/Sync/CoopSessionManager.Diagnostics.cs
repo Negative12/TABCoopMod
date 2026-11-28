@@ -71,6 +71,7 @@ namespace TABCoopMod.Sync
         private static int _diagReadyClientDumpPeer;
         private static double _lastDiagDumpMs = -100000.0;
         private static int _diagDumpCount;
+        private static bool _diagFirstMismatchDumped;
 
         private static void DiagnosticResetSession()
         {
@@ -90,7 +91,19 @@ namespace TABCoopMod.Sync
                 _diagReadyClientDumpPeer = 0;
                 _lastDiagDumpMs = -100000.0;
                 _diagDumpCount = 0;
+                _diagFirstMismatchDumped = false;
             }
+        }
+
+        private static void DiagnosticOnFirstChecksumMismatch(int tick, byte peerId)
+        {
+            lock (_diagGate)
+            {
+                if (_diagFirstMismatchDumped) return;
+                _diagFirstMismatchDumped = true;
+            }
+            DiagnosticBeginHostDump(tick, $"first-hash-mismatch peer=P{peerId}", peerId);
+            ModLogger.Info($"[Diag] First checksum mismatch at tick={tick} with P{peerId}; diagnostic dump requested.");
         }
 
         private static void DiagnosticRecordCommand(string phase, NetCommand cmd, int localTick)
@@ -395,8 +408,12 @@ namespace TABCoopMod.Sync
                     foreach (var e in game.Entities)
                     {
                         if (e == null || e.Disposed) continue;
-                        // Local/UI-only IDs are process-local and intentionally differ between peers.
+                        // Local/UI-only IDs and ambient entities intentionally differ between peers.
                         if ((e.ID & 0x8000000000000000UL) != 0) continue;
+                        Type et = e.GetType();
+                        if (et == typeof(DXEntity) || string.Equals(et.Name, "Raven", StringComparison.Ordinal)
+                            || GameBridge.IsColonistType(et))
+                            continue;
                         entities.Add(e);
                     }
                 }

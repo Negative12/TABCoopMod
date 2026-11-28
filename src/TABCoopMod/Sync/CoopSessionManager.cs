@@ -5615,6 +5615,8 @@ namespace TABCoopMod.Sync
                     continue;
                 }
 
+                DiagnosticOnFirstChecksumMismatch(tick, senderId);
+
                 // Stage 2 pull: if compact Stage 1 detected a hash difference and buckets/res detail
                 // have not yet arrived, request full diagnostic + bucket payload before running triage.
                 if (!kv.Value.HasFullDetail)
