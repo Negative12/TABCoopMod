@@ -2153,6 +2153,45 @@ namespace TABCoopMod.Sync
         }
 
         /// <summary>
+        /// Requests a deterministic ShowFullMap transition. In co-op this is a lockstep command
+        /// (target tick), so every peer changes fog/watch state on the same simulation tick.
+        /// Single-player/no-session applies immediately.
+        /// </summary>
+        public static void RequestShowFullMap(bool show)
+        {
+            bool localBefore = GameBridge.GetLevelStateShowFullMap();
+            if (!IsSessionActive || !IsInSyncedLevel || Transport == null)
+            {
+                ApplyShowFullMap(show, CommandInterceptor.LocalPlayerId);
+                return;
+            }
+
+            int currentTick = DXGame.Current?.IAIterationInt ?? 0;
+            int targetTick = currentTick + Math.Max(1, InputDelayTicks);
+            ModLogger.Info($"[FogSync] RequestShowFullMap({show}) role={(Transport.IsHost ? "Host" : "Client")} currentTick={currentTick} targetTick={targetTick} localBefore={localBefore}.");
+            CommandInterceptor.Dispatch(new NetCommand
+            {
+                Type = NetCommandType.SetShowFullMap,
+                PlayerId = CommandInterceptor.LocalPlayerId,
+                TargetSimTick = targetTick,
+                TargetPausedState = show
+            });
+        }
+
+        public static void ApplyShowFullMap(bool show, byte sourcePlayerId)
+        {
+            bool before = GameBridge.GetLevelStateShowFullMap();
+            GameBridge.SetLevelStateShowFullMap(show);
+            if (show)
+            {
+                // Keep the deterministic zombie-watch path and the local visual fog in agreement.
+                GameBridge.SetFogEnabled(false);
+                GameBridge.SetShadowEnabled(false);
+            }
+            ModLogger.Info($"[FogSync] ApplyShowFullMap({show}) role={(Transport != null && Transport.IsHost ? "Host" : "Client")} tick={DXGame.Current?.IAIterationInt ?? 0} source=P{sourcePlayerId} before={before} after={GameBridge.GetLevelStateShowFullMap()}.");
+        }
+
+        /// <summary>
         /// Host exports the current level and broadcasts a fresh snapshot. Reused by
         /// manual/auto resync and by late join; existing clients reload for determinism.
         /// </summary>

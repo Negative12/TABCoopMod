@@ -25,7 +25,8 @@ namespace TABCoopMod.Commands
         WonderContribute = 10,     // Functional Wonder 2-phase crowdfunding contribution
         WonderWithdraw = 11,       // Functional Wonder 2-phase crowdfunding withdrawal (while funding phase open)
         TestTriggerFinalSwarm = 12,// Test-harness synced FinalSwarm wave trigger for multiplayer benchmarks
-        TestForcePlaceBuilding = 13// Test-harness synced instant building placement bypassing tech/upkeep gates
+        TestForcePlaceBuilding = 13,// Test-harness synced instant building placement bypassing tech/upkeep gates
+        SetShowFullMap = 14       // Deterministic full-map visibility (The Silent Beholder / FinalSwarm)
     }
 
     /// <summary>
@@ -512,6 +513,10 @@ namespace TABCoopMod.Commands
                                     Color.Gold, netCmd.TargetPausedState ? 0 : 1500);
                             }
                         }
+                        break;
+
+                    case NetCommandType.SetShowFullMap:
+                        TABCoopMod.Sync.CoopSessionManager.ApplyShowFullMap(netCmd.TargetPausedState, netCmd.PlayerId);
                         break;
 
                     case NetCommandType.SetGameSpeed:

@@ -1261,9 +1261,7 @@ namespace TABCoopMod.Patches
                 // The modal is only a notification; do not lose its map effect when suppressing it.
                 if (fKind == FunctionalWonderType.Telescope)
                 {
-                    GameBridge.SetLevelStateShowFullMap(true);
-                    GameBridge.SetFogEnabled(false);
-                    GameBridge.SetShadowEnabled(false);
+                    CoopSessionManager.RequestShowFullMap(true);
                 }
                 ModLogger.Info($"[WonderModal] Suppressed local completion modal for {fKind} (entity={ent.ID}, tick={DXGame.Current?.IAIterationInt ?? 0}, showFullMap={GameBridge.GetLevelStateShowFullMap()}).");
                 GameBridge.ShowTopBanner($"{label} Completed!{extra}", Color.LimeGreen, 4500);
