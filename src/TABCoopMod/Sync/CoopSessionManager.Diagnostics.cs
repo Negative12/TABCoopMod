@@ -391,6 +391,8 @@ namespace TABCoopMod.Sync
                     foreach (var e in game.Entities)
                     {
                         if (e == null || e.Disposed) continue;
+                        // Local/UI-only IDs are process-local and intentionally differ between peers.
+                        if ((e.ID & 0x8000000000000000UL) != 0) continue;
                         entities.Add(e);
                     }
                 }
@@ -411,7 +413,7 @@ namespace TABCoopMod.Sync
                         ulong targetId = 0UL;
                         float moveX = float.NaN;
                         float moveY = float.NaN;
-                        if (body != null)
+                        if (body != null && e.PhysicalType == DXBodyType.Dynamic)
                             GameBridge.GetEntityCombatAndMoveTargets(e, out targetId, out moveX, out moveY);
                         bool alerted = false;
                         long aggro = GameBridge.GetZombieAggroSignature(e, out alerted);
