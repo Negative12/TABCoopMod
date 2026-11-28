@@ -1258,7 +1258,14 @@ namespace TABCoopMod.Patches
                 string extra = fKind == FunctionalWonderType.Spire
                     ? $" (+{WonderCrowdfundManager.GetScaledSpireEnergy(800)} Shared Energy Grid)"
                     : (fKind == FunctionalWonderType.Academy ? " (Global Veteran Rank)" : " (Global Full Map)");
-                ModLogger.Info($"[WonderModal] Suppressed local completion modal for {fKind} (entity={ent.ID}, tick={DXGame.Current?.IAIterationInt ?? 0}).");
+                // The modal is only a notification; do not lose its map effect when suppressing it.
+                if (fKind == FunctionalWonderType.Telescope)
+                {
+                    GameBridge.SetLevelStateShowFullMap(true);
+                    GameBridge.SetFogEnabled(false);
+                    GameBridge.SetShadowEnabled(false);
+                }
+                ModLogger.Info($"[WonderModal] Suppressed local completion modal for {fKind} (entity={ent.ID}, tick={DXGame.Current?.IAIterationInt ?? 0}, showFullMap={GameBridge.GetLevelStateShowFullMap()}).");
                 GameBridge.ShowTopBanner($"{label} Completed!{extra}", Color.LimeGreen, 4500);
                 return false;
             }
