@@ -366,6 +366,7 @@ namespace TABCoopMod.Sync
         private static long _deferredSessionStartIdCounter;
         private static byte _deferredSessionStartHostDelay;
         private static byte _deferredSessionStartProtoFlags;
+        private static byte _deferredSessionStartParallelWorkers;
         private static bool _hasEnteredSyncedLevelInMatch;
         private static ulong[][] _pendingResyncSelectionGroups;
         private static bool _lateJoinInProgress;
@@ -2545,19 +2546,22 @@ namespace TABCoopMod.Sync
                 w.Write(idCounter);
                 w.Write((byte)InputDelayTicks);
                 w.Write(protoFlags);
+                w.Write((byte)TestHarnessConfig.ParallelWorkers);
             });
-            ModLogger.InfoImmediate($"[CoopSessionManager] Host+Client barrier satisfied; entered synced level and sent SessionStart at tick={startTick}, seed={CurrentSessionSeed}, inputDelay={InputDelayTicks}!");
+            ModLogger.InfoImmediate($"[CoopSessionManager] Host+Client barrier satisfied; entered synced level and sent SessionStart at tick={startTick}, seed={CurrentSessionSeed}, inputDelay={InputDelayTicks}, workers={TestHarnessConfig.ParallelWorkers}!");
         }
 
-        private static void ApplySessionStart(int startTick, int seed, long idCounter, byte hostDelay, byte protoFlags)
+        private static void ApplySessionStart(int startTick, int seed, long idCounter, byte hostDelay, byte protoFlags, byte parallelWorkers)
         {
             ResetSyncTrackingState();
             _useCompactWireProtocol = (protoFlags & SessionStartProtoFlag_CompactBinary) != 0;
             SyncedAdaptivePhysicsIterations = (protoFlags & SessionStartProtoFlag_AdaptivePhysIter) != 0;
             bool startPaused = (protoFlags & SessionStartProtoFlag_StartPaused) != 0;
             InputDelayTicks = Math.Max(MinInputDelayTicks, Math.Min(MaxInputDelayTicks, (int)hostDelay));
+            if (parallelWorkers >= 1)
+                TestHarnessConfig.SetParallelWorkersFromNetwork(parallelWorkers);
             EnterSyncedLevel(startPaused);
-            ModLogger.InfoImmediate($"[CoopSessionManager] Received SessionStart from Host (tick={startTick}, localTick={DXGame.Current?.IAIterationInt ?? 0}, seed={seed}, idCounter={idCounter}, inputDelay={InputDelayTicks}, compact={_useCompactWireProtocol}, mode={EffectiveResyncMode}). Unpausing in lockstep!");
+            ModLogger.InfoImmediate($"[CoopSessionManager] Received SessionStart from Host (tick={startTick}, localTick={DXGame.Current?.IAIterationInt ?? 0}, seed={seed}, idCounter={idCounter}, inputDelay={InputDelayTicks}, workers={TestHarnessConfig.ParallelWorkers}, compact={_useCompactWireProtocol}, mode={EffectiveResyncMode}). Unpausing in lockstep!");
         }
 
         private static void OnLocalCommandCaptured(NetCommand cmd)
@@ -3153,7 +3157,8 @@ namespace TABCoopMod.Sync
                     _deferredSessionStartSeed,
                     _deferredSessionStartIdCounter,
                     _deferredSessionStartHostDelay,
-                    _deferredSessionStartProtoFlags);
+                    _deferredSessionStartProtoFlags,
+                    _deferredSessionStartParallelWorkers);
             }
         }
 
@@ -4575,6 +4580,7 @@ namespace TABCoopMod.Sync
                     long idCounter = r.ReadInt64();
                     byte hostDelay = r.BaseStream.Position < r.BaseStream.Length ? r.ReadByte() : (byte)MinInputDelayTicks;
                     byte protoFlags = r.BaseStream.Position < r.BaseStream.Length ? r.ReadByte() : (byte)0;
+                    byte parallelWorkers = r.BaseStream.Position < r.BaseStream.Length ? r.ReadByte() : (byte)0;
                     if (_awaitingSnapshotLoad || LockstepClock.LoadingLevel || !string.IsNullOrEmpty(_pendingClientSnapshotLoadPath))
                     {
                         _deferredSessionStartPending = true;
@@ -4583,10 +4589,11 @@ namespace TABCoopMod.Sync
                         _deferredSessionStartIdCounter = idCounter;
                         _deferredSessionStartHostDelay = hostDelay;
                         _deferredSessionStartProtoFlags = protoFlags;
+                        _deferredSessionStartParallelWorkers = parallelWorkers;
                         ModLogger.InfoImmediate($"[CoopSessionManager] Deferred SessionStart from Host (tick={startTick}, localTick={DXGame.Current?.IAIterationInt ?? 0}) while local snapshot load completes.");
                         break;
                     }
-                    ApplySessionStart(startTick, seed, idCounter, hostDelay, protoFlags);
+                    ApplySessionStart(startTick, seed, idCounter, hostDelay, protoFlags, parallelWorkers);
                     break;
                 }
 
