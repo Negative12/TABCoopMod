@@ -127,11 +127,132 @@ namespace TABCoopMod.Networking
 
         private TcpListener _listener;
         private readonly List<(TcpClient Client, NetworkStream Stream, long AcceptedAtTicks)> _pendingAccepts = new List<(TcpClient, NetworkStream, long)>();
-        private readonly List<(byte PlayerId, TcpClient Client, NetworkStream Stream)> _clients = new List<(byte, TcpClient, NetworkStream)>();
+        private readonly List<PeerSendState> _clients = new List<PeerSendState>();
         private TcpClient _clientToHost;
         private NetworkStream _streamToHost;
+        private PeerSendState _clientToHostState;
         private readonly List<PeerInfo> _peers = new List<PeerInfo>();
         private int _maxPlayers = 3;
+
+        /// <summary>
+        /// Per-peer TCP writer. All reliable frames share one ordered stream, so commands can
+        /// otherwise be stuck behind a large snapshot/position correction. The writer thread
+        /// keeps socket writes off the game thread and sends queued ReliableCommand frames
+        /// before bulk frames; a single large frame still cannot be preempted.
+        /// </summary>
+        private sealed class PeerSendState
+        {
+            public readonly byte PlayerId;
+            public readonly TcpClient Client;
+            public readonly NetworkStream Stream;
+            private readonly object _gate = new object();
+            private readonly Queue<byte[]> _ordered = new Queue<byte[]>();
+            private readonly Queue<byte[]> _commands = new Queue<byte[]>();
+            private readonly Queue<byte[]> _transient = new Queue<byte[]>();
+            private readonly Queue<byte[]> _bulk = new Queue<byte[]>();
+            private Thread _writer;
+            private volatile bool _stopping;
+            public volatile bool WriteFailed;
+
+            public PeerSendState(byte playerId, TcpClient client, NetworkStream stream)
+            {
+                PlayerId = playerId;
+                Client = client;
+                Stream = stream;
+            }
+
+            public void StartWriter()
+            {
+                if (_writer != null) return;
+                _writer = new Thread(WriterLoop)
+                {
+                    IsBackground = true,
+                    Name = $"TABCoop.TcpSend.P{PlayerId}"
+                };
+                _writer.Start();
+            }
+
+            public void Enqueue(SendChannel channel, PacketType type, byte[] frame)
+            {
+                if (frame == null || _stopping) return;
+                lock (_gate)
+                {
+                    if (_stopping) return;
+                    // Setup/snapshot packets must stay ahead of gameplay commands and in order:
+                    // e.g. snapshot chunks -> SessionStart -> turn inputs. They are not large
+                    // enough to matter during normal play, and blocking here only happens while
+                    // joining/resyncing, when no live turns should be flowing.
+                    if (IsOrderedControlPacket(type)) _ordered.Enqueue(frame);
+                    else if (channel == SendChannel.ReliableCommand) _commands.Enqueue(frame);
+                    else if (channel == SendChannel.UnreliableSequenced) _transient.Enqueue(frame);
+                    else _bulk.Enqueue(frame);
+                    Monitor.Pulse(_gate);
+                }
+            }
+
+            public void StopWriter()
+            {
+                _stopping = true;
+                lock (_gate) Monitor.PulseAll(_gate);
+            }
+
+            private void WriterLoop()
+            {
+                while (!_stopping)
+                {
+                    byte[] frame = null;
+                    lock (_gate)
+                    {
+                        while (!_stopping && _ordered.Count == 0 && _commands.Count == 0
+                            && _transient.Count == 0 && _bulk.Count == 0)
+                            Monitor.Wait(_gate, 250);
+                        if (_stopping) return;
+                        if (_ordered.Count > 0) frame = _ordered.Dequeue();
+                        else if (_commands.Count > 0) frame = _commands.Dequeue();
+                        else if (_transient.Count > 0) frame = _transient.Dequeue();
+                        else frame = _bulk.Dequeue();
+                    }
+
+                    try
+                    {
+                        Stream.Write(frame, 0, frame.Length);
+                        Stream.Flush();
+                    }
+                    catch
+                    {
+                        if (!_stopping) WriteFailed = true;
+                        return;
+                    }
+                }
+            }
+
+            private static bool IsOrderedControlPacket(PacketType type)
+            {
+                switch (type)
+                {
+                    case PacketType.HandshakeRequest:
+                    case PacketType.HandshakeAccept:
+                    case PacketType.LobbyProbeAck:
+                    case PacketType.LobbyRosterSync:
+                    case PacketType.ClientReadyState:
+                    case PacketType.LobbyHostNotice:
+                    case PacketType.LobbySeatSwapRequest:
+                    case PacketType.PeerDisconnectNotice:
+                    case PacketType.DirectEndpointExchange:
+                    case PacketType.DirectCutoverSync:
+                    case PacketType.DirectFallbackBatch:
+                    case PacketType.SnapshotBegin:
+                    case PacketType.SnapshotChunk:
+                    case PacketType.SnapshotLoadedAck:
+                    case PacketType.SessionStart:
+                    case PacketType.JoinRejected:
+                    case PacketType.SnapshotChunkRequest:
+                        return true;
+                    default:
+                        return false;
+                }
+            }
+        }
 
         /// <summary>
         /// When true, this transport is used as a plain LAN TCP transport (bind 0.0.0.0 / join IP:port)
@@ -348,6 +469,8 @@ namespace TABCoopMod.Networking
             }
 
             _streamToHost = _clientToHost.GetStream();
+            _clientToHostState = new PeerSendState(1, _clientToHost, _streamToHost);
+            _clientToHostState.StartWriter();
             IsActive = true;
 
             ModLogger.Info($"[LocalTcpLoopbackTransport] Connected to Host at {host}:{port} ({ConnectedRemoteAddress}), sending HandshakeRequest...");
@@ -370,14 +493,14 @@ namespace TABCoopMod.Networking
                 {
                     if (c.PlayerId == targetPlayerId)
                     {
-                        TryWriteFrame(c.Stream, frame);
+                        c.Enqueue(channel, type, frame);
                         break;
                     }
                 }
             }
-            else if (_streamToHost != null)
+            else if (_clientToHostState != null)
             {
-                TryWriteFrame(_streamToHost, frame);
+                _clientToHostState.Enqueue(channel, type, frame);
             }
         }
 
@@ -390,12 +513,12 @@ namespace TABCoopMod.Networking
             {
                 foreach (var c in _clients)
                 {
-                    TryWriteFrame(c.Stream, frame);
+                    c.Enqueue(channel, type, frame);
                 }
             }
-            else if (_streamToHost != null)
+            else if (_clientToHostState != null)
             {
-                TryWriteFrame(_streamToHost, frame);
+                _clientToHostState.Enqueue(channel, type, frame);
             }
         }
 
@@ -467,7 +590,9 @@ namespace TABCoopMod.Networking
                             }
 
                             _pendingAccepts.RemoveAt(i);
-                            _clients.Add((assignedId, pending.Client, pending.Stream));
+                            var sendState = new PeerSendState(assignedId, pending.Client, pending.Stream);
+                            sendState.StartWriter();
+                            _clients.Add(sendState);
                             ModLogger.Info($"[LocalTcpLoopbackTransport] Accepted client connection -> Assigned PlayerId={assignedId}");
 
                             using (var ms = new MemoryStream(payload, false))
@@ -500,9 +625,10 @@ namespace TABCoopMod.Networking
                     for (int i = _clients.Count - 1; i >= 0; i--)
                     {
                         var entry = _clients[i];
-                        if (!ReadAvailableFrames(entry.Stream, entry.PlayerId) || IsSocketDisconnected(entry.Client))
+                        if (entry.WriteFailed || !ReadAvailableFrames(entry.Stream, entry.PlayerId) || IsSocketDisconnected(entry.Client))
                         {
                             byte deadId = entry.PlayerId;
+                            entry.StopWriter();
                             try { entry.Stream?.Close(); entry.Client?.Close(); } catch { }
                             _clients.RemoveAt(i);
                             _peers.RemoveAll(p => p.PlayerId == deadId);
@@ -564,6 +690,7 @@ namespace TABCoopMod.Networking
                 if (_clients[i].PlayerId == playerId)
                 {
                     var entry = _clients[i];
+                    entry.StopWriter();
                     try { entry.Stream?.Close(); entry.Client?.Close(); } catch { }
                     _clients.RemoveAt(i);
                 }
@@ -578,6 +705,7 @@ namespace TABCoopMod.Networking
                 if (_clients[i].PlayerId == playerId)
                 {
                     var entry = _clients[i];
+                    entry.StopWriter();
                     try { entry.Stream?.Close(); entry.Client?.Close(); } catch { }
                     _clients.RemoveAt(i);
                 }
@@ -1120,10 +1248,13 @@ namespace TABCoopMod.Networking
 
             foreach (var c in _clients)
             {
+                c.StopWriter();
                 try { c.Stream?.Close(); c.Client?.Close(); } catch { }
             }
             _clients.Clear();
 
+            _clientToHostState?.StopWriter();
+            _clientToHostState = null;
             try { _streamToHost?.Close(); _clientToHost?.Close(); } catch { }
             _streamToHost = null;
             _clientToHost = null;

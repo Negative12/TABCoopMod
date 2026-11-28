@@ -113,7 +113,8 @@ namespace TABCoopMod.Sync
                     // Mixed rooms (e.g. LAN + frp WAN) raise InputDelayTicks above 1t, and
                     // Client-to-Host frp tunnels still appear as 127.0.0.1 despite WAN RTT.
                     return InputDelayTicks <= MinInputDelayTicks
-                        && (LocalRttToHostMs < 0.0 || LocalRttToHostMs <= 15.0);
+                        && LocalRttToHostMs >= 0.0
+                        && LocalRttToHostMs <= 15.0;
                 }
 
                 var peers = Transport.ConnectedPeers;
@@ -121,6 +122,7 @@ namespace TABCoopMod.Sync
 
                 double now = DXHelper_Environment.Ticks;
                 bool hasClient = false;
+                bool hasRecentRtt = false;
                 for (int i = 0; i < peers.Count; i++)
                 {
                     var p = peers[i];
@@ -129,13 +131,14 @@ namespace TABCoopMod.Sync
                     if (!p.IsLocalOrPrivateLan) return false;
                     if (_peerSmoothedRttMs.TryGetValue(p.PlayerId, out double peerRtt)
                         && _peerRttSampleTicks.TryGetValue(p.PlayerId, out double sampleTs)
-                        && (now - sampleTs <= RttStalePeerMs || now < sampleTs)
-                        && peerRtt > 15.0)
+                        && (now - sampleTs <= RttStalePeerMs || now < sampleTs))
                     {
-                        return false;
+                        hasRecentRtt = true;
+                        if (peerRtt > 15.0)
+                            return false;
                     }
                 }
-                return hasClient;
+                return hasClient && hasRecentRtt;
             }
         }
 
@@ -293,6 +296,10 @@ namespace TABCoopMod.Sync
         // between 1..4 ticks based on smoothed peer RTT.
         public const int MinInputDelayTicks = 1;
         public const int MaxInputDelayTicks = 4;
+        // FRP/WAN paths need enough lead time that a command normally reaches every peer
+        // before its target tick. Two ticks (67ms) is too tight for a 70~130ms RTT tunnel.
+        private const int WanMinInputDelayTicks = 3;
+        private const int WanHighInputDelayTicks = 4;
         public static int InputDelayTicks { get; private set; } = 1;
         public static double CurrentSmoothedRttMs { get; private set; }
         public static double LocalRttToHostMs { get; private set; } = -1.0;
@@ -316,6 +323,8 @@ namespace TABCoopMod.Sync
         private static uint _rttPingSeq;
         private static double _lastRttProbeTicks = -100000.0;
         private static double _lastDelayAdjustTicks = -100000.0;
+        private static double _lastAdaptiveDelayRttMs = -1.0;
+        private static double _adaptiveDelayJitterMs = 0.0;
         private static readonly Dictionary<byte, double> _peerSmoothedRttMs = new Dictionary<byte, double>();
         private static readonly Dictionary<byte, double> _peerRttSampleTicks = new Dictionary<byte, double>();
         private static readonly Dictionary<byte, int> _peerLastSimTick = new Dictionary<byte, int>();
@@ -4007,12 +4016,36 @@ namespace TABCoopMod.Sync
 
             int cur = InputDelayTicks;
             int desired = cur;
-            if (fastLocal) desired = MinInputDelayTicks;
-            else if (effectiveDelayRtt > 145.0) desired = 4;
-            else if (effectiveDelayRtt > 100.0) desired = (cur == 4 && effectiveDelayRtt >= 122.0) ? 4 : 3;
-            else if (effectiveDelayRtt > 64.0) desired = (cur >= 3 && effectiveDelayRtt >= 82.0) ? 3 : 2;
-            else if (cur == 2 && effectiveDelayRtt >= 50.0) desired = 2;
-            else desired = 1;
+            double jitterMs = 0.0;
+            if (_lastAdaptiveDelayRttMs >= 0.0 && effectiveDelayRtt >= 0.0)
+            {
+                double delta = Math.Abs(effectiveDelayRtt - _lastAdaptiveDelayRttMs);
+                _adaptiveDelayJitterMs = _adaptiveDelayJitterMs <= 0.0
+                    ? delta
+                    : _adaptiveDelayJitterMs * 0.8 + delta * 0.2;
+                jitterMs = _adaptiveDelayJitterMs;
+            }
+            if (effectiveDelayRtt >= 0.0)
+                _lastAdaptiveDelayRttMs = effectiveDelayRtt;
+
+            if (fastLocal)
+            {
+                desired = MinInputDelayTicks;
+            }
+            else
+            {
+                // Never drop a tunneled/WAN session to 1-2 ticks: that repeatedly misses the
+                // target tick and turns ordinary RTT variation into visible input stalls.
+                // Keep 3 ticks as the floor, and only step up to 4 when latency or jitter
+                // is genuinely high. The 3->4 and 4->3 thresholds differ to avoid oscillation.
+                bool highLatency = effectiveDelayRtt >= 135.0 || jitterMs >= 25.0;
+                if (cur >= WanHighInputDelayTicks)
+                    desired = (effectiveDelayRtt <= 105.0 && jitterMs < 15.0)
+                        ? WanMinInputDelayTicks
+                        : WanHighInputDelayTicks;
+                else
+                    desired = highLatency ? WanHighInputDelayTicks : WanMinInputDelayTicks;
+            }
 
             desired = Math.Max(MinInputDelayTicks, Math.Min(MaxInputDelayTicks, desired));
             if (desired == cur) return;
@@ -4021,7 +4054,7 @@ namespace TABCoopMod.Sync
 
             _lastDelayAdjustTicks = now;
             InputDelayTicks = desired;
-            ModLogger.Info($"[AdaptiveDelay] InputDelayTicks {cur} -> {desired} (delayRtt={effectiveDelayRtt:F1}ms, mainRtt={CurrentSmoothedRttMs:F1}ms)");
+            ModLogger.Info($"[AdaptiveDelay] InputDelayTicks {cur} -> {desired} (delayRtt={effectiveDelayRtt:F1}ms, jitter={jitterMs:F1}ms, mainRtt={CurrentSmoothedRttMs:F1}ms)");
         }
 
         private static void UpdatePeerSimTick(byte peerId, int simTick)
