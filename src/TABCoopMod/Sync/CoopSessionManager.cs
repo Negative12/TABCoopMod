@@ -4966,6 +4966,11 @@ namespace TABCoopMod.Sync
                         {
                             _lastAutoResyncTicks = now;
                             ResetTieredResyncState();
+                            DiagnosticBeginHostDump(pTick,
+                                triggerMissingResync
+                                    ? $"missingOnClient={missingOnClient}"
+                                    : $"posDrift max={maxDelta:F4} rms={rmsDelta:F4} d5={drifted5}",
+                                senderId);
                             if (triggerMissingResync)
                                 ModLogger.WarnImmediate($"[CoopSessionManager] Auto-resync triggered after MissingOnClient({senderId}) at Tick {pTick} (MissingOnClient={missingOnClient}, MissingOnHost={missingOnHost}).");
                             else
@@ -5834,6 +5839,7 @@ namespace TABCoopMod.Sync
                     if (EnableAutoResync && !_awaitingClientSnapshotAck && !_pendingHostSnapshotExport && (now - _lastAutoResyncTicks >= AutoResyncCooldownMs))
                     {
                         _lastAutoResyncTicks = now;
+                        DiagnosticBeginHostDump(tick, "strict posDrift", senderId);
                         ModLogger.WarnImmediate($"[CoopSessionManager] Auto-resync triggered after DESYNC (strict pos, Client({senderId})) at Tick {tick}.");
                         RequestSnapshotBroadcast();
                     }
