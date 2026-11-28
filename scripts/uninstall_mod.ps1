@@ -12,12 +12,27 @@ $ErrorActionPreference = "Stop"
 $GameDir = Resolve-TabGameDir $GameDir
 
 $configPath = "$GameDir\TheyAreBillions.exe.config"
-$backupPath = "$GameDir\TheyAreBillions.exe.config.bak"
+$backupDir = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'TABCoopMod_Config_Backup'
+$backupPath = Join-Path $backupDir 'TheyAreBillions.exe.config.original'
+$legacyBackupPath = "$GameDir\TheyAreBillions.exe.config.bak"
 
 if (Test-Path $backupPath) {
     Copy-Item $backupPath $configPath -Force
     Remove-Item $backupPath -Force
-    Write-Host "Restored original TheyAreBillions.exe.config."
+    Write-Host "Restored original TheyAreBillions.exe.config from $backupDir."
+}
+elseif (Test-Path $legacyBackupPath) {
+    Copy-Item $legacyBackupPath $configPath -Force
+    Remove-Item $legacyBackupPath -Force
+    Write-Host "Restored original TheyAreBillions.exe.config from legacy .bak; removed it from game root."
+}
+else {
+    Write-Host "No external config backup found; use Steam 'Verify integrity of game files' if the config needs restoring."
+}
+
+# Never leave a .bak in the game directory; it can trigger the retail anti-piracy check.
+if (Test-Path $legacyBackupPath) {
+    Remove-Item $legacyBackupPath -Force
 }
 
 foreach ($f in @("TABCoopMod.dll", "TABCoopMod.pdb", "0Harmony.dll", "TABCoopMod.log")) {

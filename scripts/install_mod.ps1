@@ -38,10 +38,25 @@ Copy-Item "$binDir\0Harmony.dll" "$GameDir\0Harmony.dll" -Force -ErrorAction Sil
 [System.IO.File]::WriteAllText("$GameDir\steam_appid.txt", "644930")
 
 $configPath = "$GameDir\TheyAreBillions.exe.config"
-$backupPath = "$GameDir\TheyAreBillions.exe.config.bak"
+$backupDir = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'TABCoopMod_Config_Backup'
+$backupPath = Join-Path $backupDir 'TheyAreBillions.exe.config.original'
+$legacyBackupPath = "$GameDir\TheyAreBillions.exe.config.bak"
+
+# Do not leave .bak files in the game directory: the retail game treats that as
+# a modified/backed-up config and may trigger anti-piracy checks. Migrate any
+# legacy .bak to a backup outside the game directory and remove it from root.
+if (Test-Path $legacyBackupPath) {
+    New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
+    if (-not (Test-Path $backupPath)) {
+        Copy-Item $legacyBackupPath $backupPath -Force
+    }
+    Remove-Item $legacyBackupPath -Force
+    Write-Host "[3/3] Migrated legacy game-root config backup to $backupPath."
+}
 
 if (-not (Test-Path $backupPath)) {
-    Write-Host "[3/3] Backing up original TheyAreBillions.exe.config to TheyAreBillions.exe.config.bak..."
+    New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
+    Write-Host "[3/3] Backing up original TheyAreBillions.exe.config outside the game directory..."
     Copy-Item $configPath $backupPath -Force
 }
 
