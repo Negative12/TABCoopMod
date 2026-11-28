@@ -163,6 +163,14 @@ namespace TABCoopMod.Sync
         public const double AsyncSoftPosAlignCooldownMs = 8000.0;
         public const int EntityPosRealignCooldownTicks = 180;
 
+        // 0.2.14 player-favorable zombie alignment: disabled by default. It let client
+        // reports move/kill host zombies, which fed position/aggro divergence back into
+        // the authoritative state. Opt-in only for future experiments.
+        private static readonly bool EnableZombieFavorAlign = string.Equals(
+            Environment.GetEnvironmentVariable("TABCOOP_ENABLE_ZOMBIE_FAVOR"),
+            "1",
+            StringComparison.OrdinalIgnoreCase);
+
         // Per-owner differential alignment (docs/11 Section 1)
         public const int OwnershipLeaseTicks = 300;               // 10s max lease
         public const int OwnershipIdleGraceTicks = 90;            // 3s idle grace after last order
@@ -4839,7 +4847,8 @@ namespace TABCoopMod.Sync
                             }
                         }
                     }
-                    if ((favorKillIds != null && favorKillIds.Count > 0) || (favorKeepFar != null && favorKeepFar.Count > 0))
+                    if (EnableZombieFavorAlign
+                        && ((favorKillIds != null && favorKillIds.Count > 0) || (favorKeepFar != null && favorKeepFar.Count > 0)))
                     {
                         _incomingZombieFavorAlignQueue.Enqueue(new PendingZombieFavorAlign
                         {
@@ -6088,7 +6097,7 @@ namespace TABCoopMod.Sync
 
                         // Player-favorable micro-snap: for small zombie nudges near any player unit/building,
                         // keep the position farther from players and tell Host to converge to that safe spot.
-                        if (isZombie && dist <= MaxAsyncNudgeCells)
+                        if (EnableZombieFavorAlign && isZombie && dist <= MaxAsyncNudgeCells)
                         {
                             if (defenseGrid == null)
                                 defenseGrid = new PlayerDefenseCoarseGrid(game, nCells);
@@ -6265,6 +6274,7 @@ namespace TABCoopMod.Sync
             PlayerDefenseCoarseGrid hostDefenseGrid = null;
             while (_incomingZombieFavorAlignQueue.TryDequeue(out var favor))
             {
+                if (!EnableZombieFavorAlign) continue;
                 if (favor.Generation != curGen || Transport == null || !Transport.IsHost) continue;
                 if (!EnableAsyncPosAlign) continue;
                 var game = DXGame.Current;
@@ -7427,7 +7437,7 @@ namespace TABCoopMod.Sync
                                 && ht == 0;
                             // Zombie alive on Client in previous epoch and now gone locally => killed by players on Client.
                             // Keep it dead locally and forward to Host rather than respawning it via DynamicSpawns.
-                            if (effectiveApplyLife && !isTeamCollision && hs.Life > 0
+                            if (EnableZombieFavorAlign && effectiveApplyLife && !isTeamCollision && hs.Life > 0
                                 && prevAliveZombies != null && prevAliveZombies.Contains(hs.Id)
                                 && (favorKillZombiesForHost == null || favorKillZombiesForHost.Count < 32))
                             {
@@ -7455,7 +7465,7 @@ namespace TABCoopMod.Sync
                             lifeDiffCount++;
                             if (effectiveApplyLife)
                             {
-                                if (cs.IsZombie && cs.Life <= 0 && hs.Life > 0
+                                if (EnableZombieFavorAlign && cs.IsZombie && cs.Life <= 0 && hs.Life > 0
                                     && (favorKillZombiesForHost == null || favorKillZombiesForHost.Count < 32))
                                 {
                                     (favorKillZombiesForHost ?? (favorKillZombiesForHost = new List<ulong>(8))).Add(hs.Id);
