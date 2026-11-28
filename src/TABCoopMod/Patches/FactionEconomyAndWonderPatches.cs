@@ -1239,22 +1239,33 @@ namespace TABCoopMod.Patches
         [HarmonyPrefix]
         public static bool Prefix(object __0)
         {
-            if (!CoopSessionManager.IsMultiFactionActive || !WonderCrowdfundManager.IsInitialized)
+            // The vanilla wonder-completed screen is a local modal: opening it pauses only the
+            // local peer, and closing it does not go through PauseSyncController. In co-op that
+            // creates an unsynchronized pause window (host closes instantly, clients stay paused).
+            // Suppress the blocking modal in every co-op mode and leave a non-blocking banner.
+            if (!CoopSessionManager.IsSessionActive || !CoopSessionManager.IsInSyncedLevel)
                 return true;
 
             if (__0 is DXEntity ent && WonderCrowdfundManager.TryClassifyEntityType(ent.GetType(), out var fKind))
             {
-                var st = WonderCrowdfundManager.GetState(fKind);
-                if (st != null && st.Phase == WonderPhase.Building)
-                    WonderCrowdfundManager.HandleConstructionCompleted(fKind, ent);
+                if (CoopSessionManager.IsMultiFactionActive && WonderCrowdfundManager.IsInitialized)
+                {
+                    var st = WonderCrowdfundManager.GetState(fKind);
+                    if (st != null && st.Phase == WonderPhase.Building)
+                        WonderCrowdfundManager.HandleConstructionCompleted(fKind, ent);
+                }
                 string label = WonderCrowdfundManager.GetDisplayName(fKind);
                 string extra = fKind == FunctionalWonderType.Spire
                     ? $" (+{WonderCrowdfundManager.GetScaledSpireEnergy(800)} Shared Energy Grid)"
                     : (fKind == FunctionalWonderType.Academy ? " (Global Veteran Rank)" : " (Global Full Map)");
+                ModLogger.Info($"[WonderModal] Suppressed local completion modal for {fKind} (entity={ent.ID}, tick={DXGame.Current?.IAIterationInt ?? 0}).");
                 GameBridge.ShowTopBanner($"{label} Completed!{extra}", Color.LimeGreen, 4500);
                 return false;
             }
-            return true;
+
+            ModLogger.Info($"[WonderModal] Suppressed local completion modal (non-functional wonder, tick={DXGame.Current?.IAIterationInt ?? 0}).");
+            GameBridge.ShowTopBanner("Wonder Completed!", Color.LimeGreen, 3500);
+            return false;
         }
     }
 

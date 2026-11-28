@@ -318,6 +318,10 @@ namespace TABCoopMod.Sync
                 sb.Append("disableAsyncTick=").Append(TestHarnessConfig.DisableAsyncTick).Append('\n');
                 sb.Append("gameSpeed=").Append(game.GameSpeed.ToString(CultureInfo.InvariantCulture)).Append('\n');
                 sb.Append("gameTime=").Append(game.GameTime.ToString("F6", CultureInfo.InvariantCulture)).Append('\n');
+                sb.Append("paused=").Append(game.Paused).Append('\n');
+                sb.Append("pausedBySession=").Append(LockstepClock.PausedBySession).Append('\n');
+                sb.Append("inModal=").Append(DXVision.GUI.DXModalScreen.IsInModal).Append('\n');
+                sb.Append("showFullMap=").Append(GameBridge.GetLevelStateShowFullMap()).Append('\n');
                 sb.Append("idCounter=").Append(LockstepClock.CurrentSyncedEntityIdCounter).Append('\n');
                 sb.Append("modVersion=").Append(ModInfo.Version ?? string.Empty).Append('\n');
                 sb.Append("os=").Append(Environment.OSVersion).Append('\n');
