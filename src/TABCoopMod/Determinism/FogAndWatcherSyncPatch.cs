@@ -331,9 +331,10 @@ namespace TABCoopMod.Determinism
                 return true;
 
             bool watched;
-            if (GameBridge.GetLevelStateShowFullMap())
-                watched = true;
-            else if (!ZombieWatcherCoarseGrid.IsReadyForCurrentTick())
+            // Full map is visual-only. Do not force every zombie to the 1x watch cadence:
+            // watch cost still follows proximity to player units/buildings, exactly like the
+            // non-full-map case. This keeps late-game hordes affordable without changing combat.
+            if (!ZombieWatcherCoarseGrid.IsReadyForCurrentTick())
                 watched = true;
             else
                 watched = !ZombieWatcherCoarseGrid.IsAreaEmptyAroundZombie(cell.X, cell.Y, 15.0f);
@@ -357,10 +358,10 @@ namespace TABCoopMod.Determinism
             if (!LockstepClock.IsDeterministicModeActive)
                 return _origIsNearExplored == null || mapLayers == null || _origIsNearExplored(mapLayers, cell, radius);
 
-            if (GameBridge.GetLevelStateShowFullMap())
-                return true;
-
-            if (mapLayers != null && _getFogEnabled != null && _getFogEnabled(mapLayers))
+            // Full map remains visual-only here too: use proximity rather than treating the
+            // whole map as watched. This avoids forcing every far zombie into the active path.
+            bool showFullMap = GameBridge.GetLevelStateShowFullMap();
+            if (!showFullMap && mapLayers != null && _getFogEnabled != null && _getFogEnabled(mapLayers))
                 return _origIsNearExplored != null ? _origIsNearExplored(mapLayers, cell, radius) : true;
 
             // If a local trainer/cheat turned off FogEnabled, fall back to deterministic proximity.
