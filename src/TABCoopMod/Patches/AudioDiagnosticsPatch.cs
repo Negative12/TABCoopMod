@@ -29,6 +29,7 @@ namespace TABCoopMod.Patches
             {
                 ObfuscatedSymbols.Method_Audio_PickFromList,
                 ObfuscatedSymbols.Method_Audio_PickWeightedVoice,
+                ObfuscatedSymbols.Method_Audio_StartAmbient,
                 ObfuscatedSymbols.Method_Audio_PlayUnique,
                 ObfuscatedSymbols.Method_Audio_PlayEntitySound,
                 ObfuscatedSymbols.Method_Audio_PlayPosSound,
@@ -120,6 +121,7 @@ namespace TABCoopMod.Patches
         {
             if (name == ObfuscatedSymbols.Method_Audio_PickFromList) return "PickFromList";
             if (name == ObfuscatedSymbols.Method_Audio_PickWeightedVoice) return "PickWeightedVoice";
+            if (name == ObfuscatedSymbols.Method_Audio_StartAmbient) return "StartAmbient";
             if (name == ObfuscatedSymbols.Method_Audio_PlayUnique) return "PlayUnique";
             if (name == ObfuscatedSymbols.Method_Audio_PlayEntitySound) return "PlayEntitySound";
             if (name == ObfuscatedSymbols.Method_Audio_PlayPosSound) return "PlayPosSound";
