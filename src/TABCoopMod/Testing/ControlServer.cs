@@ -255,6 +255,8 @@ namespace TABCoopMod.Testing
                     return InvokeInnSlot(args);
                 case "force_place_building":
                     return ForcePlaceBuilding(args);
+                case "probe_wonder_build":
+                    return ProbeWonderBuildTool(args);
                 default: throw new InvalidOperationException($"unknown tool '{tool}'");
             }
         }
@@ -1311,6 +1313,25 @@ namespace TABCoopMod.Testing
                 ["wonderHash"] = $"0x{WonderCrowdfundManager.ComputeHash():X16}",
                 ["wonders"] = wonders
             };
+        }
+
+        private static object ProbeWonderBuildTool(Dictionary<string, object> args)
+        {
+            string typeName = GetStr(args, "buildingType") ?? "ZX.Entities.TheSpire";
+            int cellX = GetInt(args, "x", 0);
+            int cellY = GetInt(args, "y", 0);
+            ulong ccId = GetULong(args, "executorId", 0UL);
+            DXEntity cc = ccId != 0UL ? DXGame.Current?.GetEntityByID(ccId) : null;
+            if (cc == null)
+            {
+                byte pid = (byte)GetInt(args, "playerId", Sync.FactionOwnershipTracker.IsInitialized ? Sync.FactionOwnershipTracker.LocalPlayerId : 1);
+                cc = Sync.FactionOwnershipTracker.IsInitialized
+                    ? Sync.FactionOwnershipTracker.GetPrimaryCommandCenterForPlayer(pid)
+                    : GameBridge.GetCommandCenterEntity();
+            }
+            Type bt = GameBridge.GameAssembly?.GetType(typeName);
+            GameBridge.ProbeWonderBuildAtCell(bt, cc, cellX, cellY, out var res);
+            return res;
         }
 
         private static Dictionary<string, object> BundleToDict(WonderCrowdfundManager.CostBundle b)

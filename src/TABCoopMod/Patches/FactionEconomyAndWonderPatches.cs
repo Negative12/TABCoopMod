@@ -490,6 +490,7 @@ namespace TABCoopMod.Patches
         private static Func<object, object, bool> _callCheckPerTickProd;
         private static MethodInfo _mErrAllBuilt;
         private static MethodInfo _mErrMinColonists;
+        private static MethodInfo _mErrNotEnoughRes;
 
         private static void EnsureHelpers()
         {
@@ -523,6 +524,7 @@ namespace TABCoopMod.Patches
 
                 _mErrAllBuilt = AccessTools.DeclaredMethod(tCmd, "#=zQOgERcimkg66hyHMjQ==", Type.EmptyTypes);
                 _mErrMinColonists = AccessTools.DeclaredMethod(tCmd, "#=zDQX8VmKT1e9ju0gYxgEDh81ZJmej", Type.EmptyTypes);
+                _mErrNotEnoughRes = AccessTools.DeclaredMethod(tCmd, ObfuscatedSymbols.Method_ZXCommand_NotEnoughResourcesMsg, Type.EmptyTypes);
             }
             catch (Exception ex)
             {
@@ -642,6 +644,42 @@ namespace TABCoopMod.Patches
             catch { }
             return $"Requires {requiredColonists} colonists";
         }
+
+        public static string GetNotEnoughResourcesError(object cmd)
+        {
+            EnsureHelpers();
+            try
+            {
+                if (_mErrNotEnoughRes != null && cmd != null)
+                {
+                    string msg = _mErrNotEnoughRes.Invoke(cmd, null) as string;
+                    if (!string.IsNullOrWhiteSpace(msg))
+                        return msg.TrimEnd('.', '。', ' ', ':');
+                }
+            }
+            catch { }
+            return "Not enough resources";
+        }
+
+        public static string FormatWonderVoucherRequiredError(FunctionalWonderType kind)
+        {
+            var st = WonderCrowdfundManager.GetState(kind);
+            if (st != null && st.Phase == WonderPhase.Researching)
+                return "Wonder research in progress (F7)";
+            if (st != null && st.Phase == WonderPhase.ResearchFunding)
+                return "Requires Wonder research in F7";
+            return "Requires Wonder build crowdfunding (F7)";
+        }
+
+        public static string FormatWonderUpkeepError(object cmd, int workReq, int workAvail, int foodReq, int foodAvail, int engReq, int engAvail)
+        {
+            var parts = new List<string>(3);
+            if (workReq > 0 && workAvail < workReq) parts.Add($"Workers {workAvail}/{workReq}");
+            if (foodReq > 0 && foodAvail < foodReq) parts.Add($"Food {foodAvail}/{foodReq}");
+            if (engReq > 0 && engAvail < engReq) parts.Add($"Energy {engAvail}/{engReq}");
+            string baseMsg = GetNotEnoughResourcesError(cmd);
+            return parts.Count > 0 ? $"{baseMsg} ({string.Join(", ", parts)})" : baseMsg;
+        }
     }
 
     /// <summary>
@@ -693,6 +731,84 @@ namespace TABCoopMod.Patches
     }
 
     /// <summary>
+    /// Shared helper to temporarily zero Gold/Wood/Stone/Iron/Oil on a Functional Wonder entity
+    /// default params under VoucherCostSwapLock while ReadyVoucher is active (keeping ValueType
+    /// signatures untouched for Desktop CLR 4.6 Harmony compatibility).
+    /// </summary>
+    public static class WonderVoucherCostHelper
+    {
+        public struct CostSwapState
+        {
+            public bool LockTaken;
+            public bool Swapped;
+            public object Dp;
+            public int G, W, S, I, O;
+        }
+
+        public static void EnterZeroCost(Type entType, DXEntity candidateEntity, bool requireTemplateRef, out CostSwapState state)
+        {
+            state = default;
+            if (!CoopSessionManager.IsMultiFactionActive || !WonderCrowdfundManager.IsInitialized || entType == null)
+                return;
+            if (!WonderCrowdfundManager.TryClassifyEntityType(entType, out var fKind)
+                || !WonderCrowdfundManager.CanPlaceBuildVoucher(fKind))
+                return;
+
+            var tmpl = DXGame.Current?.GetEntityFromType(entType) as DXEntity;
+            if (tmpl == null)
+                return;
+            if (requireTemplateRef && !ReferenceEquals(candidateEntity, tmpl))
+                return;
+
+            object dp = GameBridge.GetEntityDefaultParamsBoxed(tmpl);
+            if (dp == null)
+                return;
+
+            System.Threading.Monitor.Enter(GameBridge.VoucherCostSwapLock, ref state.LockTaken);
+            try
+            {
+                if (GameBridge.PushZeroCostOnDefaultParams(dp, out int g, out int w, out int s, out int i, out int o))
+                {
+                    state.Swapped = true;
+                    state.Dp = dp;
+                    state.G = g;
+                    state.W = w;
+                    state.S = s;
+                    state.I = i;
+                    state.O = o;
+                }
+                else if (state.LockTaken)
+                {
+                    System.Threading.Monitor.Exit(GameBridge.VoucherCostSwapLock);
+                    state.LockTaken = false;
+                }
+            }
+            catch
+            {
+                if (state.LockTaken)
+                {
+                    System.Threading.Monitor.Exit(GameBridge.VoucherCostSwapLock);
+                    state.LockTaken = false;
+                }
+            }
+        }
+
+        public static void ExitZeroCost(CostSwapState state)
+        {
+            try
+            {
+                if (state.Swapped)
+                    GameBridge.PopZeroCostOnDefaultParams(state.Dp, state.G, state.W, state.S, state.I, state.O);
+            }
+            finally
+            {
+                if (state.LockTaken)
+                    System.Threading.Monitor.Exit(GameBridge.VoucherCostSwapLock);
+            }
+        }
+    }
+
+    /// <summary>
     /// Temporarily zeroes Gold/Wood/Stone/Iron/Oil on the Functional Wonder entity template while
     /// Build.#=zcPu1$70ruiRE(ZXEntity) evaluates a ReadyVoucher, keeping ValueType return untouched in CLR 4.6.
     /// </summary>
@@ -700,13 +816,6 @@ namespace TABCoopMod.Patches
     public static class Patch_Build_VoucherCost
     {
         private static PropertyInfo _pEntityTypeProp;
-
-        public struct CostSwapState
-        {
-            public bool Swapped;
-            public object Dp;
-            public int G, W, S, I, O;
-        }
 
         public static MethodBase TargetMethod()
         {
@@ -716,32 +825,49 @@ namespace TABCoopMod.Patches
         }
 
         [HarmonyPrefix]
-        public static void Prefix(object __instance, out CostSwapState __state)
+        public static void Prefix(object __instance, out WonderVoucherCostHelper.CostSwapState __state)
         {
             __state = default;
-            if (!CoopSessionManager.IsMultiFactionActive || !WonderCrowdfundManager.IsInitialized || __instance == null)
-                return;
-
+            if (__instance == null) return;
             if (_pEntityTypeProp == null)
                 _pEntityTypeProp = __instance.GetType().GetProperty("EntityType", BindingFlags.Public | BindingFlags.Instance);
             Type entType = _pEntityTypeProp?.GetValue(__instance) as Type;
-            if (!WonderCrowdfundManager.TryClassifyEntityType(entType, out var fKind)
-                || !WonderCrowdfundManager.CanPlaceBuildVoucher(fKind))
-                return;
-
-            var tmpl = DXGame.Current?.GetEntityFromType(entType) as DXEntity;
-            object dp = tmpl != null ? GameBridge.GetEntityDefaultParamsBoxed(tmpl) : null;
-            if (dp != null && GameBridge.PushZeroCostOnDefaultParams(dp, out int g, out int w, out int s, out int i, out int o))
-            {
-                __state = new CostSwapState { Swapped = true, Dp = dp, G = g, W = w, S = s, I = i, O = o };
-            }
+            WonderVoucherCostHelper.EnterZeroCost(entType, null, requireTemplateRef: false, out __state);
         }
 
         [HarmonyFinalizer]
-        public static void Finalizer(CostSwapState __state)
+        public static void Finalizer(WonderVoucherCostHelper.CostSwapState __state)
         {
-            if (__state.Swapped)
-                GameBridge.PopZeroCostOnDefaultParams(__state.Dp, __state.G, __state.W, __state.S, __state.I, __state.O);
+            WonderVoucherCostHelper.ExitZeroCost(__state);
+        }
+    }
+
+    /// <summary>
+    /// Mirrors Patch_Build_VoucherCost for ZXResourcesCost.#=zoL958Hc=(ZXEntity) so OCellAreaCursor's
+    /// map placement check (ZXEntity.#=zHioNf2xvLKIpURojtg==) sees 0 Gold/Wood/Stone/Iron/Oil while a
+    /// Functional Wonder ReadyVoucher is active instead of demanding a second 1.0x vanilla stockpile.
+    /// </summary>
+    [HarmonyPatch]
+    public static class Patch_ZXResourcesCost_VoucherForEntity
+    {
+        public static MethodBase TargetMethod()
+        {
+            if (GameBridge.TypeZXResourcesCost == null || GameBridge.TypeZXEntity == null) return null;
+            return AccessTools.Method(GameBridge.TypeZXResourcesCost, ObfuscatedSymbols.Method_ZXResourcesCost_ForEntity, new[] { GameBridge.TypeZXEntity });
+        }
+
+        [HarmonyPrefix]
+        public static void Prefix(object __0, out WonderVoucherCostHelper.CostSwapState __state)
+        {
+            __state = default;
+            if (__0 is DXEntity ent)
+                WonderVoucherCostHelper.EnterZeroCost(ent.GetType(), ent, requireTemplateRef: true, out __state);
+        }
+
+        [HarmonyFinalizer]
+        public static void Finalizer(WonderVoucherCostHelper.CostSwapState __state)
+        {
+            WonderVoucherCostHelper.ExitZeroCost(__state);
         }
     }
 
@@ -851,13 +977,15 @@ namespace TABCoopMod.Patches
 
             if (WonderCrowdfundManager.IsInitialized && WonderCrowdfundManager.TryClassifyEntityType(entType, out var fKind))
             {
-                if (!WonderCrowdfundManager.CanPlaceBuildVoucher(fKind))
+                if (WonderCrowdfundManager.IsWonderBlockedGlobally(fKind))
                 {
+                    GameBridge.SetCommandErrorMessage(__instance, MultiFactionTechAndLimitHelpers.GetAllInstancesBuiltError(__instance));
                     __result = false;
                     return false;
                 }
-                if (WonderCrowdfundManager.IsWonderBlockedGlobally(fKind))
+                if (!WonderCrowdfundManager.CanPlaceBuildVoucher(fKind))
                 {
+                    GameBridge.SetCommandErrorMessage(__instance, MultiFactionTechAndLimitHelpers.FormatWonderVoucherRequiredError(fKind));
                     __result = false;
                     return false;
                 }
@@ -876,7 +1004,11 @@ namespace TABCoopMod.Patches
                         bool engOk = engReq <= 0 || freeEng >= engReq;
                         __result = workersOk && foodOk && engOk;
                         if (!__result)
+                        {
+                            GameBridge.SetCommandErrorMessage(__instance,
+                                MultiFactionTechAndLimitHelpers.FormatWonderUpkeepError(__instance, workReq, freeWorkers, foodReq, freeFood, engReq, freeEng));
                             ModLogger.Info($"[WonderCrowdfund] CanExecute({fKind}, P{owner}) false: need(W={workReq},F={foodReq},E={engReq}), avail(W={freeWorkers},F={freeFood},E={freeEng})");
+                        }
                         return false;
                     }
                 }
@@ -1404,6 +1536,114 @@ namespace TABCoopMod.Patches
             {
                 FactionOwnershipTracker.SaveToLevelScriptVariables();
             }
+        }
+    }
+
+    // ========================================================================
+    // 5. Multi-Faction Deterministic CurrentCommandCenter Scoping
+    //    (Resource overflow PickableItem spawns & Building placement path check)
+    // ========================================================================
+
+    public static class MultiFactionCurrentCcScopeHelper
+    {
+        public struct SwapState
+        {
+            public bool Swapped;
+            public DXEntity PrevCc;
+        }
+
+        public static void EnterForOwner(byte ownerPid, out SwapState state)
+        {
+            state = default;
+            if (!CoopSessionManager.IsMultiFactionActive || !FactionOwnershipTracker.IsInitialized)
+                return;
+            if (ownerPid < 1 || ownerPid > 3)
+                return;
+
+            DXEntity targetCc = FactionOwnershipTracker.GetPrimaryCommandCenterForPlayer(ownerPid)
+                ?? FactionOwnershipTracker.GetPrimaryCommandCenterForPlayer(1);
+            if (targetCc == null)
+                return;
+
+            DXEntity prevCc = GameBridge.GetLevelSysCurrentCommandCenter();
+            if (ReferenceEquals(prevCc, targetCc))
+                return;
+
+            GameBridge.SetLevelSysCurrentCommandCenter(targetCc);
+            state = new SwapState { Swapped = true, PrevCc = prevCc };
+        }
+
+        internal static void Exit(in SwapState state)
+        {
+            if (state.Swapped)
+                GameBridge.SetLevelSysCurrentCommandCenter(state.PrevCc);
+        }
+    }
+
+    /// <summary>
+    /// Ensures resource storage overflow PickableItem drops (ZXLevelState.#=z1IJD3jdQHb0_U6q0SvO_li0=)
+    /// spawn around the overflowing faction's CommandCenter on ALL peers instead of each peer's local
+    /// CurrentCommandCenter (which diverged pickable positions and DXGuid counts between Host and Client).
+    /// </summary>
+    [HarmonyPatch]
+    public static class Patch_LevelState_SpawnOverflowPickable_MultiFaction
+    {
+        public static MethodBase TargetMethod()
+        {
+            if (GameBridge.LevelStateType == null) return null;
+            return AccessTools.Method(GameBridge.LevelStateType, ObfuscatedSymbols.Method_LevelState_SpawnOverflowPickable);
+        }
+
+        [HarmonyPrefix]
+        public static void Prefix(out MultiFactionCurrentCcScopeHelper.SwapState __state)
+        {
+            __state = default;
+            if (!CoopSessionManager.IsMultiFactionActive || !FactionContextManager.IsInitialized)
+                return;
+            byte owner = CommandExecutor.ActiveCommandPlayerId > 0
+                ? CommandExecutor.ActiveCommandPlayerId
+                : FactionContextManager.CurrentActiveOwner;
+            MultiFactionCurrentCcScopeHelper.EnterForOwner(owner, out __state);
+        }
+
+        [HarmonyFinalizer]
+        public static void Finalizer(MultiFactionCurrentCcScopeHelper.SwapState __state)
+        {
+            MultiFactionCurrentCcScopeHelper.Exit(in __state);
+        }
+    }
+
+    /// <summary>
+    /// Ensures ZXEntity.#=zHioNf2xvLKIpURojtg== (building placement reachability check to CurrentCommandCenter)
+    /// validates pathability to the acting player's own CommandCenter during command replay / faction context
+    /// rather than each peer's local CurrentCommandCenter.
+    /// </summary>
+    [HarmonyPatch]
+    public static class Patch_ZXEntity_CanPlaceAtCenter_MultiFaction
+    {
+        public static MethodBase TargetMethod()
+        {
+            if (GameBridge.TypeZXEntity == null) return null;
+            return AccessTools.Method(GameBridge.TypeZXEntity, ObfuscatedSymbols.Method_ZXEntity_CanPlaceAtCenter, new[] { typeof(int), typeof(int) });
+        }
+
+        [HarmonyPrefix]
+        public static void Prefix(out MultiFactionCurrentCcScopeHelper.SwapState __state)
+        {
+            __state = default;
+            if (!CoopSessionManager.IsMultiFactionActive || !FactionContextManager.IsInitialized)
+                return;
+            byte owner = CommandExecutor.ActiveCommandPlayerId > 0
+                ? CommandExecutor.ActiveCommandPlayerId
+                : (FactionContextManager.ContextDepth > 0 ? FactionContextManager.CurrentActiveOwner : (byte)0);
+            if (owner > 0)
+                MultiFactionCurrentCcScopeHelper.EnterForOwner(owner, out __state);
+        }
+
+        [HarmonyFinalizer]
+        public static void Finalizer(MultiFactionCurrentCcScopeHelper.SwapState __state)
+        {
+            MultiFactionCurrentCcScopeHelper.Exit(in __state);
         }
     }
 }

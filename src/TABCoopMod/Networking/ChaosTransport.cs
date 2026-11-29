@@ -211,6 +211,29 @@ namespace TABCoopMod.Networking
             return IsActive;
         }
 
+        public bool TryGetPeerOutboundBulkPendingBytes(byte peerPlayerId, out long pendingBytes)
+        {
+            pendingBytes = 0;
+            if (!IsActive) return false;
+
+            for (int i = 0; i < _queue.Count; i++)
+            {
+                var p = _queue[i];
+                if (!p.Incoming && p.Channel == SendChannel.ReliableOrdered
+                    && (p.Broadcast || p.Target == peerPlayerId) && p.Payload != null)
+                {
+                    pendingBytes += p.Payload.Length;
+                }
+            }
+
+            if (_inner is ITransportDiagnostics innerDiag && innerDiag.TryGetPeerOutboundBulkPendingBytes(peerPlayerId, out long innerPending))
+            {
+                pendingBytes += Math.Max(0L, innerPending);
+                return true;
+            }
+            return true;
+        }
+
         public event Action<byte, PacketType, BinaryReader> OnPacketReceived;
         public event Action<PeerInfo> OnPeerConnected;
         public event Action<byte> OnPeerDisconnected;

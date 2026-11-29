@@ -343,7 +343,8 @@ namespace TABCoopMod.UI
                     else
                     {
                         double nowLobby = DXHelper_Environment.Ticks;
-                        if (nowLobby - _lastLobbyStatusRefreshTicks >= 700.0 || nowLobby < _lastLobbyStatusRefreshTicks)
+                        double refreshIntervalMs = CoopSessionManager.IsClientReceivingSnapshot ? 250.0 : 700.0;
+                        if (nowLobby - _lastLobbyStatusRefreshTicks >= refreshIntervalMs || nowLobby < _lastLobbyStatusRefreshTicks)
                         {
                             _lastLobbyStatusRefreshTicks = nowLobby;
                             _needsRefresh = true;
@@ -1456,6 +1457,14 @@ namespace TABCoopMod.UI
                 return;
             }
 
+            if (CoopSessionManager.TryGetSnapshotProgressUiState(out var snapUi) && snapUi.Active)
+            {
+                SetDynamicText(_roomStatusBanner,
+                    $"{snapUi.Title} — {snapUi.Detail}",
+                    textColor: Color.Cyan, borderColor: Color.DeepSkyBlue);
+                return;
+            }
+
             if (CoopSessionManager.RoomPhase == LobbyRoomPhase.HostLoadingLevel)
             {
                 SetDynamicText(_roomStatusBanner,
@@ -1553,7 +1562,20 @@ namespace TABCoopMod.UI
                     ? Color.SpringGreen
                     : (snap.EstimatedActualDelayMs <= 210.0 ? Color.Gold : Color.OrangeRed));
 
-            string text = $"  P{snap.PlayerId} ({snap.PlayerName}) ↔ 房主: {pathZh}  |  {delayText}";
+            string bulkTag = string.Empty;
+            if (snap.BulkKbps > 0)
+            {
+                string speedStr = snap.BulkKbps >= 1024
+                    ? $"{snap.BulkKbps / 1024.0:F1}MB/s"
+                    : $"{snap.BulkKbps}KB/s";
+                bool splitPath = !string.IsNullOrEmpty(snap.BulkPathSummary)
+                    && !string.Equals(snap.BulkPathSummary, snap.PathSummary, StringComparison.Ordinal);
+                bulkTag = splitPath
+                    ? $"  |  存档通道: {TranslatePathSummary(snap.BulkPathSummary)} ({speedStr})"
+                    : $"  |  存档测速: {speedStr}";
+            }
+
+            string text = $"  P{snap.PlayerId} ({snap.PlayerName}) ↔ 房主: {pathZh}  |  {delayText}{bulkTag}";
             SetDynamicText(target, text, textColor: color);
         }
 

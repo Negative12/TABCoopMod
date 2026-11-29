@@ -1081,6 +1081,13 @@ namespace TABCoopMod.Sync
                 h = Mix(h, (uint)e.WorkersNeeded);
                 h = Mix(h, (uint)e.EnergySupply);
                 h = Mix(h, (uint)e.EnergyNeeded);
+                h = Mix(h, (uint)e.FoodReserved);
+                h = Mix(h, (uint)e.WorkersReserved);
+                h = Mix(h, (uint)e.EnergyReserved);
+                h = Mix(h, (uint)e.WoodProdRes);
+                h = Mix(h, (uint)e.StoneProdRes);
+                h = Mix(h, (uint)e.IronProdRes);
+                h = Mix(h, (uint)e.OilProdRes);
                 h = Mix(h, (uint)e.NMarkets);
                 h = Mix(h, (uint)l.OnlyOneExecutedCommands.Count);
                 h = Mix(h, (uint)l.BonusEntityTemplates.Count);

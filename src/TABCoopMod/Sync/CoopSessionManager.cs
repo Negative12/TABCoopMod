@@ -20,6 +20,14 @@ using ZX.GUI;
 
 namespace TABCoopMod.Sync
 {
+    public struct SnapshotProgressUiState
+    {
+        public bool Active;
+        public float Progress01;
+        public string Title;
+        public string Detail;
+    }
+
     public enum LobbyRoomPhase : byte
     {
         Idle = 0,
@@ -164,17 +172,23 @@ namespace TABCoopMod.Sync
         public const float MinAsyncPosSnapCells = 0.50f;
         public const float MaxAsyncNudgeCells = 8.0f;
         public const float MaxAsyncTeleportCells = 8.0f;
+        public const float MaxAsyncZombieSnapCells = 16.0f;
+        public const float MaxIdCollisionDistCells = 24.0f;
         public const double AsyncPosAlignCooldownMs = 2000.0;
         public const double AsyncSoftPosAlignCooldownMs = 8000.0;
         public const int EntityPosRealignCooldownTicks = 180;
 
-        // 0.2.14 player-favorable zombie alignment: disabled by default. It let client
-        // reports move/kill host zombies, which fed position/aggro divergence back into
-        // the authoritative state. Opt-in only for future experiments.
-        private static readonly bool EnableZombieFavorAlign = string.Equals(
-            Environment.GetEnvironmentVariable("TABCOOP_ENABLE_ZOMBIE_FAVOR"),
-            "1",
-            StringComparison.OrdinalIgnoreCase);
+        private const byte SampleKindOtherStatic = 0;
+        private const byte SampleKindStructure = 1;
+        private const byte SampleKindDynamicNonZombie = 2;
+        private const byte SampleKindDynamicZombie = 3;
+
+        private static byte EncodeSampleKind(in StateHasher.EntityPosSample s)
+        {
+            if (s.IsDynamic)
+                return s.IsZombie ? SampleKindDynamicZombie : SampleKindDynamicNonZombie;
+            return s.IsStructure ? SampleKindStructure : SampleKindOtherStatic;
+        }
 
         // Per-owner differential alignment (docs/11 Section 1)
         public const int OwnershipLeaseTicks = 300;               // 10s max lease
@@ -197,6 +211,8 @@ namespace TABCoopMod.Sync
         private const int AsyncEconFallbackStreak = 6;       // ~12s fallback if async econ/prod/resv fails to converge
         private const int StructuralReloadStreak = 6;        // ~12s entity-count delta beyond tolerance
         private const int MissingOnClientReloadStreak = 6;   // ~12s sustained unspawned/missing Host entities on Client
+        private const int IdCollisionReloadStreak = 2;       // ~4s confirmed cross-type / severe ID-shift collisions
+        private const int IdDriftReloadStreak = 8;           // ~16s unbroken SyncedIdCounter drift with hard divergence
         private const int WidePosReloadStreak = 10;          // ~15-20s wide residual drift after corrections
         private const double StructuralResyncCooldownMs = 90000.0;
         private const double LongPeriodRealignMs = 300000.0; // 5 min continuous residual divergence
@@ -210,6 +226,8 @@ namespace TABCoopMod.Sync
             public int ConsecutiveAsyncEconMismatch;
             public int ConsecutiveStructuralMismatch;
             public int ConsecutiveMissingOnClient;
+            public int ConsecutiveIdCounterDrift;
+            public int ConsecutiveIdCollisions;
             public int ConsecutiveSubCoarsePosDrift;
             public int LastClientMissingOnClient;
             public int LastClientMissingOnHost;
@@ -224,6 +242,8 @@ namespace TABCoopMod.Sync
                 ConsecutiveAsyncEconMismatch = 0;
                 ConsecutiveStructuralMismatch = 0;
                 ConsecutiveMissingOnClient = 0;
+                ConsecutiveIdCounterDrift = 0;
+                ConsecutiveIdCollisions = 0;
                 ConsecutiveSubCoarsePosDrift = 0;
                 LastClientMissingOnClient = 0;
                 LastClientMissingOnHost = 0;
@@ -311,6 +331,8 @@ namespace TABCoopMod.Sync
             public byte PlayerId;
             public string PlayerName;
             public string PathSummary;
+            public string BulkPathSummary;
+            public uint BulkKbps;
             public double RawRttMs;
             public double EstimatedActualDelayMs;
         }
@@ -369,6 +391,8 @@ namespace TABCoopMod.Sync
         private static byte _deferredSessionStartHostDelay;
         private static byte _deferredSessionStartProtoFlags;
         private static byte _deferredSessionStartParallelWorkers;
+        private static ushort _deferredSessionStartPosQuant;
+        private static ushort _deferredSessionStartVelQuant;
         private static bool _hasEnteredSyncedLevelInMatch;
         private static ulong[][] _pendingResyncSelectionGroups;
         private static bool _lateJoinInProgress;
@@ -402,6 +426,21 @@ namespace TABCoopMod.Sync
         private static long _incomingEntityIdCounter;
         private static double _lastSnapshotRxTicks = -1.0;
         private static double _lastSnapshotChunkRequestTicks = -1.0;
+        private static int _clientReceivedSnapshotBytes;
+        private static int _clientRxLastSampleBytes;
+        private static double _clientRxLastSampleTicks = -1.0;
+        private static double _clientSmoothedRxBps;
+        private static bool _clientWaitingSessionStartAfterAck;
+
+        private const double SnapshotAckPostTransferTimeoutMs = 90000.0;
+        private static int _snapshotTxTotalBytes;
+        private static readonly Dictionary<byte, long> _hostPeerLastPendingBytes = new Dictionary<byte, long>();
+        private static readonly Dictionary<byte, double> _hostPeerTxRateBps = new Dictionary<byte, double>();
+        private static readonly Dictionary<byte, double> _hostPeerLastRateSampleTicks = new Dictionary<byte, double>();
+
+        public static bool IsClientReceivingSnapshot =>
+            IsSessionActive && Transport != null && !Transport.IsHost && (_expectedChunks > 0 || _incomingChunks.Count > 0);
+
         private static byte[] _activeSnapshotSavBytes;
         private static int _activeSnapshotTotalChunks;
         private static string _activeSnapshotCheckContent = string.Empty;
@@ -471,7 +510,7 @@ namespace TABCoopMod.Sync
             public ulong Id;
             public int Delta;
             public bool Kill;
-            public byte ExpectedTeamFilter; // 0 = any, 1 = player (teamRaw==0), 2 = non-player/zombie (teamRaw!=0)
+            public byte ExpectedTeamFilter; // 0 = any, 1 = dynamic non-zombie, 2 = dynamic zombie, 3 = structure, 4 = other static
         }
 
         private sealed class OutgoingPosSyncBatch
@@ -716,6 +755,9 @@ namespace TABCoopMod.Sync
             public HashSet<ulong> DriftedPosIds15;
             public List<DynamicSpawnSample> DynamicSpawns;
             public List<ulong> FavorKillZombiesForHost;
+            public int IdTypeCollisions;
+            public int SuspectedIdShiftCount;
+            public HashSet<ulong> CollidedIds;
             public int BaselineAckSeq;
             public bool SkipApplyBaselineOnly;
         }
@@ -778,6 +820,8 @@ namespace TABCoopMod.Sync
         private const byte SessionStartProtoFlag_StartPaused = 1 << 2;
         private static bool _useCompactWireProtocol;
         public static bool SyncedAdaptivePhysicsIterations { get; private set; }
+        public static int SyncedPhysicsPosQuantScale { get; private set; } = TestHarnessConfig.DefaultPhysicsQuantScale;
+        public static int SyncedPhysicsVelQuantScale { get; private set; } = TestHarnessConfig.DefaultPhysicsVelQuantScale;
         private static PointF _lastSentCursorWorldPos = new PointF(-9999f, -9999f);
         private static RectangleF _lastSentCamArea = RectangleF.Empty;
         private static double _lastCursorCamPacketMs = -100000.0;
@@ -793,6 +837,7 @@ namespace TABCoopMod.Sync
             public float X;
             public float Y;
             public int Life;
+            public byte Kind;
         }
 
         private sealed class HostPendingBaseline
@@ -1608,6 +1653,7 @@ namespace TABCoopMod.Sync
             UI.MultiFactionPanel.Reset();
             UI.ManualSyncButton.Reset();
             UI.PerfOverlayRenderer.Reset();
+            UI.SnapshotProgressOverlay.Reset();
             ClearDisconnectAlertAndReservations();
             _pendingOpenGameMenuAfterPause = false;
             _pendingOpenGameMenuRequestedAtTicks = -1.0;
@@ -1656,6 +1702,12 @@ namespace TABCoopMod.Sync
             _loadFadeKickStartTicks = -1.0;
             _incomingChunks.Clear();
             _expectedChunks = 0;
+            _expectedSaveBytes = 0;
+            _clientReceivedSnapshotBytes = 0;
+            _clientRxLastSampleBytes = 0;
+            _clientRxLastSampleTicks = -1.0;
+            _clientSmoothedRxBps = 0.0;
+            _clientWaitingSessionStartAfterAck = false;
             _lastSnapshotRxTicks = -1.0;
             _lastSnapshotChunkRequestTicks = -1.0;
             ClearActiveSnapshotCache();
@@ -1710,6 +1762,7 @@ namespace TABCoopMod.Sync
             UI.MultiFactionPanel.Reset();
             UI.ManualSyncButton.Reset();
             UI.PerfOverlayRenderer.Reset();
+            UI.SnapshotProgressOverlay.Reset();
             ClearDisconnectAlertAndReservations();
             _pendingOpenGameMenuAfterPause = false;
             _pendingOpenGameMenuRequestedAtTicks = -1.0;
@@ -1755,6 +1808,12 @@ namespace TABCoopMod.Sync
             _loadFadeKickStartTicks = -1.0;
             _incomingChunks.Clear();
             _expectedChunks = 0;
+            _expectedSaveBytes = 0;
+            _clientReceivedSnapshotBytes = 0;
+            _clientRxLastSampleBytes = 0;
+            _clientRxLastSampleTicks = -1.0;
+            _clientSmoothedRxBps = 0.0;
+            _clientWaitingSessionStartAfterAck = false;
             _lastSnapshotRxTicks = -1.0;
             _lastSnapshotChunkRequestTicks = -1.0;
             ClearActiveSnapshotCache();
@@ -2495,12 +2554,13 @@ namespace TABCoopMod.Sync
 
                 if (!IsLocalLoopbackSession)
                 {
-                    // Steam P2P (distinct machines / disks): broadcast the snapshot chunks immediately BEFORE
-                    // Host starts its own symmetric reload so Host and Client load in parallel (~2x faster resync).
+                    // Distinct machines / disks (Steam P2P or LAN TCP): enqueue snapshot chunks immediately BEFORE
+                    // Host starts its own symmetric reload so network streaming and Host reload run in parallel.
                     _pendingBroadcastSavBytes = null;
                     _pendingBroadcastChkText = null;
                     BroadcastSnapshotChunksToClients(savBytes, chkText, syncSeed, idCounter);
-                    ModLogger.InfoImmediate($"[CoopSessionManager] Parallel Steam P2P reload: broadcasted snapshot ({savBytes.Length:N0} bytes) before starting Host reload of {savPath}...");
+                    string modeTag = IsLanSession ? "LAN TCP" : "Steam P2P";
+                    ModLogger.InfoImmediate($"[CoopSessionManager] Parallel {modeTag} reload: queued snapshot ({savBytes.Length:N0} bytes) before starting Host reload of {savPath}...");
                 }
                 else
                 {
@@ -2559,6 +2619,10 @@ namespace TABCoopMod.Sync
             _activeSnapshotCheckContent = string.Empty;
             _activeSnapshotSeed = 0;
             _activeSnapshotIdCounter = 0;
+            _snapshotTxTotalBytes = 0;
+            _hostPeerLastPendingBytes.Clear();
+            _hostPeerTxRateBps.Clear();
+            _hostPeerLastRateSampleTicks.Clear();
         }
 
         private static void BroadcastSnapshotChunksToClients(byte[] savBytes, string chkText, int syncSeed, long idCounter)
@@ -2570,10 +2634,15 @@ namespace TABCoopMod.Sync
             _activeSnapshotCheckContent = chkText ?? string.Empty;
             _activeSnapshotSeed = syncSeed;
             _activeSnapshotIdCounter = idCounter;
+            _snapshotTxTotalBytes = savBytes.Length;
+            _hostPeerLastPendingBytes.Clear();
+            _hostPeerTxRateBps.Clear();
+            _hostPeerLastRateSampleTicks.Clear();
             _clientSnapshotAckReceived = false;
             _clientSnapshotAckPeers.Clear();
             _awaitingClientSnapshotAck = true;
-            _awaitingClientAckStartTicks = DXHelper_Environment.Ticks;
+            double startTicks = DXHelper_Environment.Ticks;
+            _awaitingClientAckStartTicks = startTicks;
             ModLogger.InfoImmediate($"[CoopSessionManager] Broadcasting Snapshot ({savBytes.Length:N0} bytes in {totalChunks} chunks, seed={syncSeed}, idCounter={idCounter})...");
             GameBridge.ShowTopBanner("Waiting for Client to finish loading...", Color.Cyan, 4000);
             Transport.Broadcast(SendChannel.ReliableOrdered, PacketType.SnapshotBegin, w =>
@@ -2595,6 +2664,239 @@ namespace TABCoopMod.Sync
                     w.Write(len);
                     w.Write(savBytes, offset, len);
                 });
+            }
+
+            double postEnqueueTicks = DXHelper_Environment.Ticks;
+            if (Transport is ITransportDiagnostics diag)
+            {
+                foreach (var p in GetEffectivePeers())
+                {
+                    if (p.PlayerId == 1) continue;
+                    if (diag.TryGetPeerOutboundBulkPendingBytes(p.PlayerId, out long initPending))
+                    {
+                        _hostPeerLastPendingBytes[p.PlayerId] = Math.Max(0L, initPending);
+                        _hostPeerLastRateSampleTicks[p.PlayerId] = postEnqueueTicks;
+                    }
+                }
+            }
+        }
+
+        private static void UpdateHostSnapshotBarrierProgress(double now)
+        {
+            if (Transport == null || !Transport.IsHost || !_awaitingClientSnapshotAck) return;
+            var diag = Transport as ITransportDiagnostics;
+            if (diag == null) return;
+
+            foreach (var p in GetEffectivePeers())
+            {
+                byte pid = p.PlayerId;
+                if (pid == 1) continue;
+                if (!diag.TryGetPeerOutboundBulkPendingBytes(pid, out long rawPending))
+                    continue;
+
+                long pending = Math.Max(0L, rawPending);
+                if (!_hostPeerLastPendingBytes.TryGetValue(pid, out long prevPending))
+                {
+                    _hostPeerLastPendingBytes[pid] = pending;
+                    _hostPeerLastRateSampleTicks[pid] = now;
+                    continue;
+                }
+
+                // Renew the post-transfer ack timeout while outbound bytes are actively draining.
+                if (!_clientSnapshotAckPeers.Contains(pid) && pending < prevPending)
+                {
+                    _awaitingClientAckStartTicks = now;
+                }
+
+                double lastSampleTicks = _hostPeerLastRateSampleTicks.TryGetValue(pid, out double st) ? st : now;
+                double dtMs = now - lastSampleTicks;
+                if (dtMs >= 200.0)
+                {
+                    long drained = Math.Max(0L, prevPending - pending);
+                    double instBps = drained * 1000.0 / dtMs;
+                    double prevRate = _hostPeerTxRateBps.TryGetValue(pid, out double r) ? r : 0.0;
+                    _hostPeerTxRateBps[pid] = prevRate <= 1.0 ? instBps : (prevRate * 0.65 + instBps * 0.35);
+                    _hostPeerLastPendingBytes[pid] = pending;
+                    _hostPeerLastRateSampleTicks[pid] = now;
+                }
+                else if (pending > prevPending)
+                {
+                    // Retransmit or SnapshotChunkRequest added bytes; re-anchor sample baseline cleanly.
+                    _hostPeerLastPendingBytes[pid] = pending;
+                    _hostPeerLastRateSampleTicks[pid] = now;
+                }
+            }
+        }
+
+        private static string FormatTransferRate(double bytesPerSec)
+        {
+            if (bytesPerSec <= 512.0) return "-- KB/s";
+            double kbps = bytesPerSec / 1024.0;
+            if (kbps >= 1024.0)
+                return $"{kbps / 1024.0:F2} MB/s";
+            return $"{kbps:F0} KB/s";
+        }
+
+        private static string FormatShortEta(long remainingBytes, double bytesPerSec)
+        {
+            if (remainingBytes <= 0 || bytesPerSec <= 1024.0) return string.Empty;
+            int sec = (int)Math.Ceiling(remainingBytes / bytesPerSec);
+            if (sec <= 0) return string.Empty;
+            if (sec >= 60)
+                return $"预计 ~{sec / 60}分{sec % 60:D2}秒";
+            return $"预计 ~{sec}秒";
+        }
+
+        public static bool TryGetSnapshotProgressUiState(out SnapshotProgressUiState state)
+        {
+            state = default;
+            if (!IsSessionActive || Transport == null) return false;
+
+            double now = DXHelper_Environment.Ticks;
+            if (Transport.IsHost)
+            {
+                if (!_awaitingClientSnapshotAck || IsInSyncedLevel)
+                    return false;
+
+                UpdateHostSnapshotBarrierProgress(now);
+                int totalBytes = _snapshotTxTotalBytes > 0
+                    ? _snapshotTxTotalBytes
+                    : (_activeSnapshotSavBytes != null ? _activeSnapshotSavBytes.Length : 0);
+                double totalMb = totalBytes / (1024.0 * 1024.0);
+                var diag = Transport as ITransportDiagnostics;
+
+                int remoteCount = 0;
+                double sumProgress = 0.0;
+                bool anySending = false;
+                var peerParts = new List<string>(2);
+
+                foreach (var p in GetEffectivePeers())
+                {
+                    if (p.PlayerId == 1) continue;
+                    remoteCount++;
+                    byte slot = p.EffectiveFactionSlot;
+                    string shortName = p.PlayerName ?? $"P{slot}";
+                    int hashIdx = shortName.IndexOf('#');
+                    if (hashIdx > 0) shortName = shortName.Substring(0, hashIdx);
+                    if (shortName.Length > 10) shortName = shortName.Substring(0, 10);
+
+                    if (_clientSnapshotAckPeers.Contains(p.PlayerId))
+                    {
+                        sumProgress += 1.0;
+                        peerParts.Add($"P{slot} {shortName}: 已就绪 ✓");
+                        continue;
+                    }
+
+                    long pending = 0;
+                    string bulkRouteTag = string.Empty;
+                    if (diag != null)
+                    {
+                        if (diag.TryGetPeerOutboundBulkPendingBytes(p.PlayerId, out long rawP))
+                            pending = Math.Max(0L, rawP);
+                        if (diag.TryGetPeerDiagnostics(p.PlayerId, out var pDiag)
+                            && !string.IsNullOrEmpty(pDiag.BulkPathSummary)
+                            && !string.Equals(pDiag.BulkPathSummary, pDiag.PathSummary, StringComparison.Ordinal))
+                        {
+                            bulkRouteTag = $" [{pDiag.BulkPathSummary}]";
+                        }
+                    }
+
+                    if (totalBytes > 0 && pending > 0)
+                    {
+                        anySending = true;
+                        long sent = Math.Max(0L, totalBytes - Math.Min((long)totalBytes, pending));
+                        double frac = Math.Max(0.0, Math.Min(0.99, (double)sent / totalBytes));
+                        sumProgress += frac;
+                        double rate = _hostPeerTxRateBps.TryGetValue(p.PlayerId, out double bps) ? bps : 0.0;
+                        peerParts.Add($"P{slot} {shortName}{bulkRouteTag}: 发送 {(int)(frac * 100.0)}% ({FormatTransferRate(rate)})");
+                    }
+                    else
+                    {
+                        sumProgress += 0.96;
+                        peerParts.Add($"P{slot} {shortName}: 传输完毕，客机载入中...");
+                    }
+                }
+
+                if (remoteCount <= 0) return false;
+                state.Active = true;
+                state.Progress01 = (float)Math.Max(0.0, Math.Min(1.0, sumProgress / remoteCount));
+                state.Title = anySending
+                    ? $"正在向队友传输同步快照 ({totalMb:F1} MB · {(int)(state.Progress01 * 100f)}%)"
+                    : $"快照传输完成 ({totalMb:F1} MB)，等待队友载入关卡...";
+                state.Detail = string.Join("   |   ", peerParts);
+                return true;
+            }
+            else
+            {
+                if (IsInSyncedLevel) return false;
+
+                if (_expectedChunks > 0 || _incomingChunks.Count > 0)
+                {
+                    if (_clientRxLastSampleTicks < 0.0)
+                    {
+                        _clientRxLastSampleTicks = now;
+                        _clientRxLastSampleBytes = _clientReceivedSnapshotBytes;
+                    }
+                    else
+                    {
+                        double dtMs = now - _clientRxLastSampleTicks;
+                        if (dtMs >= 200.0)
+                        {
+                            int deltaBytes = Math.Max(0, _clientReceivedSnapshotBytes - _clientRxLastSampleBytes);
+                            double instBps = deltaBytes * 1000.0 / dtMs;
+                            _clientSmoothedRxBps = _clientSmoothedRxBps <= 1.0
+                                ? instBps
+                                : (_clientSmoothedRxBps * 0.65 + instBps * 0.35);
+                            _clientRxLastSampleBytes = _clientReceivedSnapshotBytes;
+                            _clientRxLastSampleTicks = now;
+                        }
+                    }
+
+                    int totalBytes = _expectedSaveBytes > 0
+                        ? _expectedSaveBytes
+                        : Math.Max(_clientReceivedSnapshotBytes, _expectedChunks * ChunkSizeBytes);
+                    float frac = totalBytes > 0
+                        ? (float)Math.Max(0.0, Math.Min(0.995, (double)_clientReceivedSnapshotBytes / totalBytes))
+                        : 0f;
+                    double rxMb = _clientReceivedSnapshotBytes / (1024.0 * 1024.0);
+                    double totMb = totalBytes / (1024.0 * 1024.0);
+                    string chunkPart = _expectedChunks > 0
+                        ? $"{_incomingChunks.Count}/{_expectedChunks} 块"
+                        : $"已收 {_incomingChunks.Count} 块";
+                    string eta = totalBytes > _clientReceivedSnapshotBytes
+                        ? FormatShortEta(totalBytes - _clientReceivedSnapshotBytes, _clientSmoothedRxBps)
+                        : string.Empty;
+
+                    state.Active = true;
+                    state.Progress01 = frac;
+                    state.Title = totalBytes > 0
+                        ? $"正在接收关卡同步快照: {(int)(frac * 100f)}% ({rxMb:F1} / {totMb:F1} MB)"
+                        : $"正在接收关卡同步快照 ({rxMb:F1} MB)";
+                    state.Detail = string.IsNullOrEmpty(eta)
+                        ? $"分片: {chunkPart}   ·   速率: {FormatTransferRate(_clientSmoothedRxBps)}"
+                        : $"分片: {chunkPart}   ·   速率: {FormatTransferRate(_clientSmoothedRxBps)}   ·   {eta}";
+                    return true;
+                }
+
+                if (_pendingClientSnapshotLoadPath != null || _awaitingSnapshotLoad)
+                {
+                    state.Active = true;
+                    state.Progress01 = 1f;
+                    state.Title = "快照接收完毕 (100%)，正在载入关卡...";
+                    state.Detail = "正在反序列化存档与初始化场景，请稍候...";
+                    return true;
+                }
+
+                if (_clientWaitingSessionStartAfterAck)
+                {
+                    state.Active = true;
+                    state.Progress01 = 1f;
+                    state.Title = "本地关卡载入完成 (100%)";
+                    state.Detail = "正在等待房主与其他队友完成同步屏障...";
+                    return true;
+                }
+
+                return false;
             }
         }
 
@@ -2646,6 +2948,8 @@ namespace TABCoopMod.Sync
             long idCounter = LockstepClock.CurrentSyncedEntityIdCounter;
             _useCompactWireProtocol = true;
             SyncedAdaptivePhysicsIterations = TestHarnessConfig.AdaptivePhysicsIterations;
+            SyncedPhysicsPosQuantScale = Math.Max(0, Math.Min(32768, TestHarnessConfig.PhysicsQuantScale));
+            SyncedPhysicsVelQuantScale = Math.Max(0, Math.Min(32768, TestHarnessConfig.PhysicsVelQuantScale));
             byte protoFlags = (byte)(SessionStartProtoFlag_CompactBinary
                 | (SyncedAdaptivePhysicsIterations ? SessionStartProtoFlag_AdaptivePhysIter : 0)
                 | (startPaused ? SessionStartProtoFlag_StartPaused : 0));
@@ -2657,21 +2961,25 @@ namespace TABCoopMod.Sync
                 w.Write((byte)InputDelayTicks);
                 w.Write(protoFlags);
                 w.Write((byte)TestHarnessConfig.ParallelWorkers);
+                w.Write((ushort)SyncedPhysicsPosQuantScale);
+                w.Write((ushort)SyncedPhysicsVelQuantScale);
             });
-            ModLogger.InfoImmediate($"[CoopSessionManager] Host+Client barrier satisfied; entered synced level and sent SessionStart at tick={startTick}, seed={CurrentSessionSeed}, inputDelay={InputDelayTicks}, workers={TestHarnessConfig.ParallelWorkers}!");
+            ModLogger.InfoImmediate($"[CoopSessionManager] Host+Client barrier satisfied; entered synced level and sent SessionStart at tick={startTick}, seed={CurrentSessionSeed}, inputDelay={InputDelayTicks}, workers={TestHarnessConfig.ParallelWorkers}, physQuant={SyncedPhysicsPosQuantScale}/{SyncedPhysicsVelQuantScale}!");
         }
 
-        private static void ApplySessionStart(int startTick, int seed, long idCounter, byte hostDelay, byte protoFlags, byte parallelWorkers)
+        private static void ApplySessionStart(int startTick, int seed, long idCounter, byte hostDelay, byte protoFlags, byte parallelWorkers, ushort posQuant, ushort velQuant)
         {
             ResetSyncTrackingState();
             _useCompactWireProtocol = (protoFlags & SessionStartProtoFlag_CompactBinary) != 0;
             SyncedAdaptivePhysicsIterations = (protoFlags & SessionStartProtoFlag_AdaptivePhysIter) != 0;
+            SyncedPhysicsPosQuantScale = posQuant;
+            SyncedPhysicsVelQuantScale = velQuant;
             bool startPaused = (protoFlags & SessionStartProtoFlag_StartPaused) != 0;
             InputDelayTicks = Math.Max(MinInputDelayTicks, Math.Min(MaxInputDelayTicks, (int)hostDelay));
             if (parallelWorkers >= 1)
                 TestHarnessConfig.SetParallelWorkersFromNetwork(parallelWorkers);
             EnterSyncedLevel(startPaused);
-            ModLogger.InfoImmediate($"[CoopSessionManager] Received SessionStart from Host (tick={startTick}, localTick={DXGame.Current?.IAIterationInt ?? 0}, seed={seed}, idCounter={idCounter}, inputDelay={InputDelayTicks}, workers={TestHarnessConfig.ParallelWorkers}, compact={_useCompactWireProtocol}, mode={EffectiveResyncMode}). Unpausing in lockstep!");
+            ModLogger.InfoImmediate($"[CoopSessionManager] Received SessionStart from Host (tick={startTick}, localTick={DXGame.Current?.IAIterationInt ?? 0}, seed={seed}, idCounter={idCounter}, inputDelay={InputDelayTicks}, workers={TestHarnessConfig.ParallelWorkers}, compact={_useCompactWireProtocol}, physQuant={SyncedPhysicsPosQuantScale}/{SyncedPhysicsVelQuantScale}, mode={EffectiveResyncMode}). Unpausing in lockstep!");
         }
 
         private static void OnLocalCommandCaptured(NetCommand cmd)
@@ -2762,6 +3070,8 @@ namespace TABCoopMod.Sync
         {
             if (!IsSessionActive) return;
 
+            _clientWaitingSessionStartAfterAck = false;
+            UI.SnapshotProgressOverlay.Reset();
             UI.CoopLobbyWindow.ClearStaleWindowOnLevelEnter();
             SyncLocalFactionSlotFromRoster();
 
@@ -2790,6 +3100,8 @@ namespace TABCoopMod.Sync
             if (Transport.IsHost)
             {
                 SyncedAdaptivePhysicsIterations = TestHarnessConfig.AdaptivePhysicsIterations;
+                SyncedPhysicsPosQuantScale = Math.Max(0, Math.Min(32768, TestHarnessConfig.PhysicsQuantScale));
+                SyncedPhysicsVelQuantScale = Math.Max(0, Math.Min(32768, TestHarnessConfig.PhysicsVelQuantScale));
                 BroadcastLobbyRoster();
             }
             LobbyStateChanged?.Invoke();
@@ -3257,6 +3569,7 @@ namespace TABCoopMod.Sync
             }
             RestoreLocalControlGroupsAfterMidGameReload();
             IsInSyncedLevel = false;
+            _clientWaitingSessionStartAfterAck = true;
             LockstepClock.SetSessionPause(true);
             if (DXGame.Current != null) DXGame.Current.InputEnabled = false;
             SnapshotStateDump.Dump("client-loaded", GameBridge.CurrentGameStateName);
@@ -3276,7 +3589,9 @@ namespace TABCoopMod.Sync
                     _deferredSessionStartIdCounter,
                     _deferredSessionStartHostDelay,
                     _deferredSessionStartProtoFlags,
-                    _deferredSessionStartParallelWorkers);
+                    _deferredSessionStartParallelWorkers,
+                    _deferredSessionStartPosQuant,
+                    _deferredSessionStartVelQuant);
             }
         }
 
@@ -3372,6 +3687,7 @@ namespace TABCoopMod.Sync
             UI.DisconnectNoticeOverlay.Tick();
             UI.AllyOverlayRenderer.UpdateUnitFactionRings();
             UI.PerfOverlayRenderer.Tick();
+            UI.SnapshotProgressOverlay.Tick();
 
             if (!string.IsNullOrEmpty(_pendingVersionMismatchAlert)
                 && !TestHarnessConfig.Enabled
@@ -3443,9 +3759,12 @@ namespace TABCoopMod.Sync
             {
                 LockstepClock.SetSessionPause(true);
                 if (DXGame.Current != null && DXGame.Current.InputEnabled) DXGame.Current.InputEnabled = false;
-                if (!_hostWaitingOwnReload && _awaitingClientAckStartTicks > 0.0 && DXHelper_Environment.Ticks - _awaitingClientAckStartTicks > 60000.0)
+                double nowBarrier = DXHelper_Environment.Ticks;
+                UpdateHostSnapshotBarrierProgress(nowBarrier);
+                if (!_hostWaitingOwnReload && _awaitingClientAckStartTicks > 0.0
+                    && nowBarrier - _awaitingClientAckStartTicks > SnapshotAckPostTransferTimeoutMs)
                 {
-                    ModLogger.Warn("[CoopSessionManager] Timed out (60s) waiting for Client SnapshotLoadedAck; resuming Host.");
+                    ModLogger.Warn($"[CoopSessionManager] Timed out ({SnapshotAckPostTransferTimeoutMs / 1000.0:F0}s without transfer/ack progress) waiting for Client SnapshotLoadedAck; resuming Host.");
                     _hostSnapshotReloadPending = false;
                     _awaitingClientSnapshotAck = false;
                     _awaitingClientAckStartTicks = -1.0;
@@ -3995,6 +4314,13 @@ namespace TABCoopMod.Sync
             {
                 var p = remotePeers[i];
                 string path = ResolveHostSidePeerPath(p.PlayerId);
+                string bulkPath = null;
+                uint bulkKbps = 0;
+                if (Transport is ITransportDiagnostics bDiag && bDiag.TryGetPeerDiagnostics(p.PlayerId, out var bpDiag))
+                {
+                    bulkPath = bpDiag.BulkPathSummary;
+                    bulkKbps = bpDiag.BulkKbps;
+                }
                 double rawRtt = IsFastLocalPath ? 0.0 : ResolveHostSidePeerRtt(p.PlayerId, now);
                 double est = ComputeEstimatedActualDelayMs(rawRtt, InputDelayTicks, clientCount);
                 var snap = new RoomPeerLinkSnapshot
@@ -4002,6 +4328,8 @@ namespace TABCoopMod.Sync
                     PlayerId = p.PlayerId,
                     PlayerName = p.PlayerName ?? $"P{p.PlayerId}",
                     PathSummary = path,
+                    BulkPathSummary = bulkPath,
+                    BulkKbps = bulkKbps,
                     RawRttMs = rawRtt,
                     EstimatedActualDelayMs = est
                 };
@@ -4055,6 +4383,8 @@ namespace TABCoopMod.Sync
                     PlayerId = p.PlayerId,
                     PlayerName = p.PlayerName ?? $"P{p.PlayerId}",
                     PathSummary = path,
+                    BulkPathSummary = cached?.BulkPathSummary,
+                    BulkKbps = cached != null ? cached.BulkKbps : 0,
                     RawRttMs = rawRtt,
                     EstimatedActualDelayMs = est
                 });
@@ -4092,6 +4422,14 @@ namespace TABCoopMod.Sync
                     w.Write(s.PlayerId);
                     w.Write(s.PathSummary ?? string.Empty);
                     w.Write((float)s.RawRttMs);
+                }
+                w.Write((byte)linkSnapshots.Count);
+                for (int i = 0; i < linkSnapshots.Count; i++)
+                {
+                    var s = linkSnapshots[i];
+                    w.Write(s.PlayerId);
+                    w.Write(s.BulkPathSummary ?? string.Empty);
+                    w.Write(s.BulkKbps);
                 }
             });
         }
@@ -4608,6 +4946,9 @@ namespace TABCoopMod.Sync
                     if (_expectedChunks > 0)
                     {
                         _incomingChunks.Clear();
+                        _clientReceivedSnapshotBytes = 0;
+                        _clientRxLastSampleBytes = 0;
+                        _clientSmoothedRxBps = 0.0;
                     }
                     _expectedSaveBytes = r.ReadInt32();
                     _expectedChunks = r.ReadInt32();
@@ -4616,6 +4957,19 @@ namespace TABCoopMod.Sync
                     _incomingEntityIdCounter = r.ReadInt64();
                     _lastSnapshotRxTicks = DXHelper_Environment.Ticks;
                     _lastSnapshotChunkRequestTicks = _lastSnapshotRxTicks;
+                    if (_clientRxLastSampleTicks < 0.0)
+                    {
+                        _clientRxLastSampleTicks = _lastSnapshotRxTicks;
+                        _clientRxLastSampleBytes = _clientReceivedSnapshotBytes;
+                    }
+                    if (IsInSyncedLevel && GameBridge.CurrentLevelState != null)
+                    {
+                        CaptureLocalControlGroupsForMidGameReload();
+                        IsInSyncedLevel = false;
+                        CommandInterceptor.IsInterceptionEnabled = false;
+                        LockstepClock.SetSessionPause(true);
+                        if (DXGame.Current != null) DXGame.Current.InputEnabled = false;
+                    }
                     ModLogger.Info($"[CoopSessionManager] Receiving Snapshot from Host ({_expectedSaveBytes:N0} bytes, {_expectedChunks} chunks, seed={_incomingRandomSeed}, idCounter={_incomingEntityIdCounter}); buffered={_incomingChunks.Count}.");
                     GameBridge.ShowTopBanner("Receiving Map Snapshot from Host...", Color.Cyan, 3000);
                     TryAssembleSnapshot();
@@ -4631,10 +4985,21 @@ namespace TABCoopMod.Sync
                     // reorders even ReliableOrdered). Buffer by index; assemble once complete.
                     if (chunkIdx >= 0)
                     {
+                        if (_incomingChunks.TryGetValue(chunkIdx, out var prevChunk) && prevChunk != null)
+                            _clientReceivedSnapshotBytes = Math.Max(0, _clientReceivedSnapshotBytes - prevChunk.Length);
                         _incomingChunks[chunkIdx] = data;
+                        _clientReceivedSnapshotBytes += data.Length;
                         _lastSnapshotRxTicks = DXHelper_Environment.Ticks;
+                        if (_clientRxLastSampleTicks < 0.0)
+                        {
+                            _clientRxLastSampleTicks = _lastSnapshotRxTicks;
+                            _clientRxLastSampleBytes = _clientReceivedSnapshotBytes;
+                        }
                     }
-                    ModLogger.Info($"[CoopSessionManager] Snapshot chunk {chunkIdx} received ({len:N0} bytes, buffered={_incomingChunks.Count}/{_expectedChunks}).");
+                    if (ModLogger.IsVerbose || chunkIdx == 0 || _incomingChunks.Count == _expectedChunks || (_incomingChunks.Count % 32) == 0)
+                    {
+                        ModLogger.Info($"[CoopSessionManager] Snapshot chunk {chunkIdx} received ({len:N0} bytes, buffered={_incomingChunks.Count}/{_expectedChunks}).");
+                    }
                     TryAssembleSnapshot();
                     break;
                 }
@@ -4642,6 +5007,8 @@ namespace TABCoopMod.Sync
                 case PacketType.SnapshotChunkRequest:
                 {
                     if (!Transport.IsHost || _activeSnapshotSavBytes == null || _activeSnapshotTotalChunks <= 0) break;
+                    if (_awaitingClientSnapshotAck)
+                        _awaitingClientAckStartTicks = DXHelper_Environment.Ticks;
                     bool needBegin = r.ReadBoolean();
                     ushort reqCount = r.ReadUInt16();
                     var requested = new List<int>(Math.Min((int)reqCount, 64));
@@ -4690,6 +5057,8 @@ namespace TABCoopMod.Sync
                     if (!Transport.IsHost) break;
                     int clientTick = r.ReadInt32();
                     _clientSnapshotAckPeers.Add(senderId);
+                    if (_awaitingClientSnapshotAck)
+                        _awaitingClientAckStartTicks = DXHelper_Environment.Ticks;
                     bool allAcked = AreAllConnectedClientsSnapshotAcked();
                     if (allAcked)
                         _clientSnapshotAckReceived = true;
@@ -4708,6 +5077,8 @@ namespace TABCoopMod.Sync
                     byte hostDelay = r.BaseStream.Position < r.BaseStream.Length ? r.ReadByte() : (byte)MinInputDelayTicks;
                     byte protoFlags = r.BaseStream.Position < r.BaseStream.Length ? r.ReadByte() : (byte)0;
                     byte parallelWorkers = r.BaseStream.Position < r.BaseStream.Length ? r.ReadByte() : (byte)0;
+                    ushort posQuant = r.BaseStream.Position + 2 <= r.BaseStream.Length ? r.ReadUInt16() : (ushort)256;
+                    ushort velQuant = r.BaseStream.Position + 2 <= r.BaseStream.Length ? r.ReadUInt16() : (ushort)256;
                     if (_awaitingSnapshotLoad || LockstepClock.LoadingLevel || !string.IsNullOrEmpty(_pendingClientSnapshotLoadPath))
                     {
                         _deferredSessionStartPending = true;
@@ -4717,10 +5088,12 @@ namespace TABCoopMod.Sync
                         _deferredSessionStartHostDelay = hostDelay;
                         _deferredSessionStartProtoFlags = protoFlags;
                         _deferredSessionStartParallelWorkers = parallelWorkers;
+                        _deferredSessionStartPosQuant = posQuant;
+                        _deferredSessionStartVelQuant = velQuant;
                         ModLogger.InfoImmediate($"[CoopSessionManager] Deferred SessionStart from Host (tick={startTick}, localTick={DXGame.Current?.IAIterationInt ?? 0}) while local snapshot load completes.");
                         break;
                     }
-                    ApplySessionStart(startTick, seed, idCounter, hostDelay, protoFlags, parallelWorkers);
+                    ApplySessionStart(startTick, seed, idCounter, hostDelay, protoFlags, parallelWorkers, posQuant, velQuant);
                     break;
                 }
 
@@ -4927,6 +5300,13 @@ namespace TABCoopMod.Sync
                     break;
                 }
 
+                case PacketType.ZombieMidpointSync:
+                {
+                    if (Transport.IsHost || !IsInSyncedLevel) break;
+                    ZombieMidpointCanceller.OnClientPacketReceived(r);
+                    break;
+                }
+
                 case PacketType.PosDriftStatsReport:
                 {
                     if (!Transport.IsHost) break;
@@ -4987,12 +5367,10 @@ namespace TABCoopMod.Sync
                         }
                     }
 
-                    // Baseline-only ACK/NACK reports (from cache-miss or corrupt-baseline skip) must not mutate streak counters.
-                    if (hasExplicitAck && comparedCount == 0 && lifeDiffCount == 0 && missingOnClient == 0 && missingOnHost == 0 && !exceededThreshold)
-                        break;
-
                     List<ulong> favorKillIds = null;
                     List<ZombieFavorKeepFarFix> favorKeepFar = null;
+                    int idTypeCollisions = 0;
+                    int suspectedIdShiftCount = 0;
                     if (r.BaseStream.Position + 2 <= r.BaseStream.Length)
                     {
                         ushort fkCount = r.ReadUInt16();
@@ -5022,9 +5400,19 @@ namespace TABCoopMod.Sync
                                 }
                             }
                         }
+                        if (r.BaseStream.Position + 8 <= r.BaseStream.Length)
+                        {
+                            idTypeCollisions = r.ReadInt32();
+                            suspectedIdShiftCount = r.ReadInt32();
+                        }
                     }
-                    if (EnableZombieFavorAlign
-                        && ((favorKillIds != null && favorKillIds.Count > 0) || (favorKeepFar != null && favorKeepFar.Count > 0)))
+
+                    // Baseline-only ACK/NACK reports (from cache-miss or corrupt-baseline skip) must not mutate streak counters.
+                    if (hasExplicitAck && comparedCount == 0 && lifeDiffCount == 0 && missingOnClient == 0 && missingOnHost == 0
+                        && !exceededThreshold && idTypeCollisions == 0 && suspectedIdShiftCount == 0)
+                        break;
+
+                    if ((favorKillIds != null && favorKillIds.Count > 0) || (favorKeepFar != null && favorKeepFar.Count > 0))
                     {
                         _incomingZombieFavorAlignQueue.Enqueue(new PendingZombieFavorAlign
                         {
@@ -5056,43 +5444,57 @@ namespace TABCoopMod.Sync
                     else
                         peerState.ConsecutiveMissingOnClient = 0;
 
+                    bool severeIdCollision = idTypeCollisions > 0 || suspectedIdShiftCount >= 3;
+                    if (severeIdCollision)
+                        peerState.ConsecutiveIdCollisions++;
+                    else
+                        peerState.ConsecutiveIdCollisions = 0;
+
                     peerState.LastClientMissingOnClient = missingOnClient;
                     peerState.LastClientMissingOnHost = missingOnHost;
 
                     double statsNow = DXHelper_Environment.Ticks;
                     bool notablePosDrift = killsApplied > 0 || lifeApplied > 0
                         || missingOnClient >= 5 || missingOnHost >= 5
-                        || maxDelta >= 2.0f || exceededThreshold
+                        || maxDelta >= 2.0f || exceededThreshold || severeIdCollision
                         || peerState.ConsecutiveMissingOnClient > 0 || peerState.ConsecutivePosExceeded > 0
                         || ModLogger.IsVerbose;
                     if (notablePosDrift || statsNow < _lastPosDriftStatsLogMs || (statsNow - _lastPosDriftStatsLogMs) >= PosAlignLogIntervalMs)
                     {
                         _lastPosDriftStatsLogMs = statsNow;
+                        string idColSuffix = (idTypeCollisions > 0 || suspectedIdShiftCount > 0)
+                            ? $" IdCol={idTypeCollisions}/{suspectedIdShiftCount}(s={peerState.ConsecutiveIdCollisions})"
+                            : string.Empty;
                         ModLogger.Info(
                             $"[PosDriftStats] Client({senderId}) Tick={pTick} Applied={wasApplied}({appliedCount}/{comparedCount}) " +
                             $"Drifted(>0.001={drifted001}, >0.01={drifted01}, >0.1={drifted1}, >0.5={drifted5}) " +
                             $"MaxDelta={maxDelta:F4} RmsDelta={rmsDelta:F4} Type={maxType} Exceeded={exceededThreshold} Streak={peerState.ConsecutivePosExceeded} " +
-                            $"LifeDiff={lifeDiffCount} LifeFix={lifeApplied} Kills={killsApplied} MissingOnHost={missingOnHost} MissingOnClient={missingOnClient} MissingStreak={peerState.ConsecutiveMissingOnClient}");
+                            $"LifeDiff={lifeDiffCount} LifeFix={lifeApplied} Kills={killsApplied} MissingOnHost={missingOnHost} MissingOnClient={missingOnClient} MissingStreak={peerState.ConsecutiveMissingOnClient}{idColSuffix}");
                     }
 
+                    bool triggerIdCollisionResync = !IsStrictMode && peerState.ConsecutiveIdCollisions >= IdCollisionReloadStreak;
                     bool triggerMissingResync = !IsStrictMode && peerState.ConsecutiveMissingOnClient >= MissingOnClientReloadStreak;
                     bool triggerPosResync = IsStrictMode
                         ? (widePosDrift || peerState.ConsecutivePosExceeded >= 3)
                         : (peerState.ConsecutivePosExceeded >= WidePosReloadStreak);
-                    if ((triggerPosResync || triggerMissingResync) && EnableAutoResync && !_awaitingClientSnapshotAck && !_pendingHostSnapshotExport)
+                    if ((triggerIdCollisionResync || triggerPosResync || triggerMissingResync) && EnableAutoResync && !_awaitingClientSnapshotAck && !_pendingHostSnapshotExport)
                     {
                         double now = DXHelper_Environment.Ticks;
-                        double requiredCooldown = triggerMissingResync ? StructuralResyncCooldownMs : AutoResyncCooldownMs;
+                        double requiredCooldown = (triggerIdCollisionResync || triggerMissingResync) ? StructuralResyncCooldownMs : AutoResyncCooldownMs;
                         if (now - _lastAutoResyncTicks >= requiredCooldown)
                         {
                             _lastAutoResyncTicks = now;
                             ResetTieredResyncState();
                             DiagnosticBeginHostDump(pTick,
-                                triggerMissingResync
-                                    ? $"missingOnClient={missingOnClient}"
-                                    : $"posDrift max={maxDelta:F4} rms={rmsDelta:F4} d5={drifted5}",
+                                triggerIdCollisionResync
+                                    ? $"idCollision typeCol={idTypeCollisions} shifted={suspectedIdShiftCount}"
+                                    : triggerMissingResync
+                                        ? $"missingOnClient={missingOnClient}"
+                                        : $"posDrift max={maxDelta:F4} rms={rmsDelta:F4} d5={drifted5}",
                                 senderId);
-                            if (triggerMissingResync)
+                            if (triggerIdCollisionResync)
+                                ModLogger.WarnImmediate($"[CoopSessionManager] Auto-resync triggered after IdCollision({senderId}) at Tick {pTick} (typeCol={idTypeCollisions}, shifted={suspectedIdShiftCount}, MissingOnClient={missingOnClient}, MissingOnHost={missingOnHost}).");
+                            else if (triggerMissingResync)
                                 ModLogger.WarnImmediate($"[CoopSessionManager] Auto-resync triggered after MissingOnClient({senderId}) at Tick {pTick} (MissingOnClient={missingOnClient}, MissingOnHost={missingOnHost}).");
                             else
                                 ModLogger.WarnImmediate($"[CoopSessionManager] Auto-resync triggered after PosDrift({senderId}) at Tick {pTick} (MaxDelta={maxDelta:F4}, RmsDelta={rmsDelta:F4}, Drifted5={drifted5}).");
@@ -5238,6 +5640,21 @@ namespace TABCoopMod.Sync
                             };
                             if (pid == Transport.LocalPlayerId && rawRtt >= 0f && rawRtt < 5000f)
                                 LocalRttToHostMs = rawRtt;
+                        }
+                        if (r.BaseStream.Position < r.BaseStream.Length)
+                        {
+                            byte bulkCount = r.ReadByte();
+                            for (int i = 0; i < bulkCount && r.BaseStream.Position < r.BaseStream.Length; i++)
+                            {
+                                byte pid = r.ReadByte();
+                                string bulkPath = r.ReadString();
+                                uint bulkKbps = r.ReadUInt32();
+                                if (_syncedRoomPeerLinks.TryGetValue(pid, out var existing))
+                                {
+                                    existing.BulkPathSummary = bulkPath;
+                                    existing.BulkKbps = bulkKbps;
+                                }
+                            }
                         }
                     }
                     Transport.SendToPeer(1, SendChannel.UnreliableSequenced, PacketType.RttPong, w =>
@@ -5720,8 +6137,9 @@ namespace TABCoopMod.Sync
                 string hostSummary = hostRec.Summary ?? FormatDigestSummary(in host);
                 string clientSummary = kv.Value.Summary ?? FormatDigestSummary(in client);
 
-                if (hostRec.SyncedIdCounter != 0L && kv.Value.SyncedIdCounter != 0L
-                    && hostRec.SyncedIdCounter != kv.Value.SyncedIdCounter)
+                bool idCounterDrifted = hostRec.SyncedIdCounter != 0L && kv.Value.SyncedIdCounter != 0L
+                    && hostRec.SyncedIdCounter != kv.Value.SyncedIdCounter;
+                if (idCounterDrifted)
                 {
                     ModLogger.Warn($"[StateChecksum] ID COUNTER DRIFT at Tick {tick}: Host={hostRec.SyncedIdCounter}, Client({senderId})={kv.Value.SyncedIdCounter}, delta={hostRec.SyncedIdCounter - kv.Value.SyncedIdCounter}");
                 }
@@ -5776,7 +6194,10 @@ namespace TABCoopMod.Sync
                     peerState.ConsecutiveEconMismatch = timeDiff ? peerState.ConsecutiveEconMismatch + 1 : 0;
                     peerState.ConsecutiveAsyncEconMismatch = econAsyncDiff ? peerState.ConsecutiveAsyncEconMismatch + 1 : 0;
                     peerState.ConsecutiveStructuralMismatch = structuralDiff ? peerState.ConsecutiveStructuralMismatch + 1 : 0;
-                    bool substantiveDiff = timeDiff || peerState.ConsecutiveAsyncEconMismatch >= 3 || absEntityDelta > entityTol;
+                    peerState.ConsecutiveIdCounterDrift = (idCounterDrifted && (hardCoreDiff || coarsePosDiff))
+                        ? peerState.ConsecutiveIdCounterDrift + 1
+                        : 0;
+                    bool substantiveDiff = timeDiff || peerState.ConsecutiveAsyncEconMismatch >= 3 || absEntityDelta > entityTol || idCounterDrifted;
                     if (substantiveDiff)
                     {
                         if (peerState.DivergedSinceTicks < 0) peerState.DivergedSinceTicks = now;
@@ -5791,7 +6212,8 @@ namespace TABCoopMod.Sync
                     && _verifiedChecksumCycles <= 3
                     && (peerState.ConsecutiveEconMismatch >= EconReloadStreak || peerState.ConsecutiveAsyncEconMismatch >= AsyncEconFallbackStreak);
                 bool structuralCooldownElapsed = !IsStrictMode
-                    && peerState.ConsecutiveStructuralMismatch >= StructuralReloadStreak
+                    && (peerState.ConsecutiveStructuralMismatch >= StructuralReloadStreak
+                        || peerState.ConsecutiveIdCounterDrift >= IdDriftReloadStreak)
                     && (now - _lastAutoResyncTicks >= StructuralResyncCooldownMs);
                 bool cooldownElapsed = (now - _lastAutoResyncTicks >= AutoResyncCooldownMs) || earlyEconBypass || structuralCooldownElapsed;
                 bool canReloadNow = EnableAutoResync && !_awaitingClientSnapshotAck && !_pendingHostSnapshotExport
@@ -5802,6 +6224,7 @@ namespace TABCoopMod.Sync
                     : canReloadNow && (peerState.ConsecutiveEconMismatch >= EconReloadStreak
                         || peerState.ConsecutiveAsyncEconMismatch >= AsyncEconFallbackStreak
                         || peerState.ConsecutiveStructuralMismatch >= StructuralReloadStreak
+                        || peerState.ConsecutiveIdCounterDrift >= IdDriftReloadStreak
                         || longPeriodDue);
 
                 if (triggerHardDesync)
@@ -5814,6 +6237,7 @@ namespace TABCoopMod.Sync
                         : peerState.ConsecutiveEconMismatch >= EconReloadStreak ? $"time/econ x{peerState.ConsecutiveEconMismatch}"
                         : peerState.ConsecutiveAsyncEconMismatch >= AsyncEconFallbackStreak ? $"asyncEconFallback x{peerState.ConsecutiveAsyncEconMismatch}"
                         : peerState.ConsecutiveStructuralMismatch >= StructuralReloadStreak ? $"entityDelta={absEntityDelta} x{peerState.ConsecutiveStructuralMismatch}"
+                        : peerState.ConsecutiveIdCounterDrift >= IdDriftReloadStreak ? $"idCounterDrift x{peerState.ConsecutiveIdCounterDrift}"
                         : $"long-period realign after {(now - peerState.DivergedSinceTicks) / 1000.0:F0}s";
                     ModLogger.Error($"[StateChecksum] HARD DESYNC DETECTED at Tick {tick} ({reason})! Life={lifeDiff} Aggro={aggroDiff} Entity={entityDiff} Econ={econDiff} Proj={projDiff} Pos={posDiff} (Host=0x{host.FullHash:X16}, Client({senderId})=0x{client.FullHash:X16})");
                     ModLogger.Error($"[StateChecksum]   Host   : {hostSummary ?? "(none)"}");
@@ -5866,8 +6290,10 @@ namespace TABCoopMod.Sync
                     }
                     bool needEcon = (resAmountDiff || resvDiff || (IsMultiFactionActive && host.HardHash != client.HardHash)) && !IsStrictMode;
                     bool needProd = prodDiff && !IsStrictMode;
-                    bool needStructMeta = (entityDiff || resvDiff) && !IsStrictMode;
-                    bool needSpawnMeta = (entityDiff || peerState.LastClientMissingOnClient > 0) && !IsStrictMode;
+                    // Never request ID-based structure destruction/rebuild or dynamic entity spawning while
+                    // SyncedIdCounter is drifted between Host and Client: shifted IDs cause cross-type collisions.
+                    bool needStructMeta = !idCounterDrifted && (entityDiff || resvDiff) && !IsStrictMode;
+                    bool needSpawnMeta = !idCounterDrifted && (entityDiff || peerState.LastClientMissingOnClient > 0) && !IsStrictMode;
                     bool needAnySync = posDiff || lifeDiff || entityDiff || needEcon || needProd || resvDiff || aggroDiff;
                     double effectivePosCooldownMs = host.EntityCount > 8000 ? AsyncPosAlignCooldownMs * 2.5 : AsyncPosAlignCooldownMs;
                     double effectiveSoftCooldownMs = host.EntityCount > 8000 ? AsyncSoftPosAlignCooldownMs * 2.5 : AsyncSoftPosAlignCooldownMs;
@@ -6018,6 +6444,23 @@ namespace TABCoopMod.Sync
         private static void DrainAsyncQueues()
         {
             int curGen = _asyncGeneration;
+
+            if (Transport != null && Transport.IsHost && IsInSyncedLevel
+                && Transport.ConnectedPeers != null && Transport.ConnectedPeers.Count > 1)
+            {
+                while (ZombieMidpointCanceller.TryDequeueHostOutgoingPacket(out byte[] midpointPayload))
+                {
+                    try
+                    {
+                        byte[] payloadCopy = midpointPayload;
+                        Transport.Broadcast(SendChannel.UnreliableSequenced, PacketType.ZombieMidpointSync, w => w.Write(payloadCopy));
+                    }
+                    catch (Exception ex)
+                    {
+                        ModLogger.Warn($"[ZombieMidpoint] Host broadcast failed: {ex.Message}");
+                    }
+                }
+            }
 
             while (_outgoingPosSyncQueue.TryDequeue(out var batch))
             {
@@ -6190,7 +6633,8 @@ namespace TABCoopMod.Sync
                 if (structBuilt > 0 || structDestroyed > 0)
                     ModLogger.Info($"[AsyncStructAlign] Tick={item.Tick} built={structBuilt} destroyed={structDestroyed}");
 
-                if ((item.HostMaxId & 0xC000000000000000UL) == 0
+                if (item.IdTypeCollisions == 0 && item.SuspectedIdShiftCount < 3
+                    && (item.HostMaxId & 0xC000000000000000UL) == 0
                     && item.HostMaxId < 0x3FFFFFFFFFFFFFFFUL - 1024UL
                     && (long)item.HostMaxId > LockstepClock.CurrentSyncedEntityIdCounter)
                 {
@@ -6198,19 +6642,35 @@ namespace TABCoopMod.Sync
                 }
 
                 // Phase 3B: Small dynamic spawn alignment (1..32 missing entities, sorted by ID)
+                // Never materialize non-player/zombie spawns inside the 18-cell player defense zone:
+                // combat divergence near a base must resolve via favor-kill or clean resync, never by
+                // popping zombies into a sealed base.
+                PlayerDefenseCoarseGrid defenseGrid = null;
                 int dynSpawned = 0;
+                int dynSpawnBlockedNearBase = 0;
                 if (item.DynamicSpawns != null && item.DynamicSpawns.Count > 0 && game != null)
                 {
                     for (int i = 0; i < item.DynamicSpawns.Count; i++)
                     {
                         var ds = item.DynamicSpawns[i];
                         if (game.GetEntityByID(ds.Id) != null) continue;
+                        if (ds.TeamRaw != 0)
+                        {
+                            if (defenseGrid == null)
+                                defenseGrid = new PlayerDefenseCoarseGrid(game, nCells);
+                            if (defenseGrid.TryGetMinDistSqToPlayer(ds.X, ds.Y, out float distSqSpawn)
+                                && distSqSpawn <= PlayerDefenseCoarseGrid.MaxSafeRadiusSq)
+                            {
+                                dynSpawnBlockedNearBase++;
+                                continue;
+                            }
+                        }
                         if (GameBridge.SpawnSyncedDynamicEntity(ds.Id, ds.TemplateId, ds.X, ds.Y, ds.Life, ds.TeamRaw, ds.TargetEntityId, ds.OwnerPlayerId))
                             dynSpawned++;
                     }
-                    if (dynSpawned > 0)
-                        ModLogger.Info($"[AsyncSpawnAlign] Tick={item.Tick} spawned={dynSpawned}/{item.DynamicSpawns.Count} dynamic entities.");
-                    DiagnosticRecordAsync("spawn", item.Tick, dynSpawned, 0f, $"requested={item.DynamicSpawns.Count}");
+                    if (dynSpawned > 0 || dynSpawnBlockedNearBase > 0)
+                        ModLogger.Info($"[AsyncSpawnAlign] Tick={item.Tick} spawned={dynSpawned}/{item.DynamicSpawns.Count} dynamic entities (blockedNearBase={dynSpawnBlockedNearBase}).");
+                    DiagnosticRecordAsync("spawn", item.Tick, dynSpawned, 0f, $"requested={item.DynamicSpawns.Count} blockedNearBase={dynSpawnBlockedNearBase}");
                 }
 
                 if (anyResvApplied || prodFixed > 0 || structBuilt > 0 || structDestroyed > 0 || dynSpawned > 0)
@@ -6227,7 +6687,6 @@ namespace TABCoopMod.Sync
                 int targetAligned = 0;
                 HashSet<ulong> targetAlignedIds = null;
                 List<ZombieFavorKeepFarFix> favorKeepFarFixes = null;
-                PlayerDefenseCoarseGrid defenseGrid = null;
                 byte localPid = CommandInterceptor.LocalPlayerId;
                 if (item.ApplyPosCorrection && item.Deltas != null && game != null)
                 {
@@ -6247,6 +6706,8 @@ namespace TABCoopMod.Sync
                     for (int i = 0; i < item.Deltas.Count; i++)
                     {
                         var d = item.Deltas[i];
+                        if (item.CollidedIds != null && item.CollidedIds.Contains(d.Id))
+                            continue;
                         if (_lastEntityPosCorrectedTick.TryGetValue(d.Id, out int prevTick))
                         {
                             int elapsedTicks = item.Tick - prevTick;
@@ -6259,7 +6720,8 @@ namespace TABCoopMod.Sync
 
                         bool isZombie = GameBridge.IsZombieType(e.GetType());
                         float dist = (float)Math.Sqrt(d.Dx * d.Dx + d.Dy * d.Dy);
-                        if (!isZombie && dist > MaxAsyncNudgeCells)
+                        float maxAllowedSnap = isZombie ? MaxAsyncZombieSnapCells : MaxAsyncNudgeCells;
+                        if (dist > maxAllowedSnap)
                             continue;
                         if (TryGetActiveUnitOwner(e.ID, item.Tick, e, out byte ownerId)
                             && ownerId == localPid
@@ -6282,30 +6744,42 @@ namespace TABCoopMod.Sync
                         nx = Math.Max(0.5f, Math.Min(maxCoord, nx));
                         ny = Math.Max(0.5f, Math.Min(maxCoord, ny));
 
-                        // Player-favorable micro-snap: for small zombie nudges near any player unit/building,
-                        // keep the position farther from players and tell Host to converge to that safe spot.
-                        if (EnableZombieFavorAlign && isZombie && dist <= MaxAsyncNudgeCells)
+                        // Unconditional base-safety + player-favorable zombie alignment:
+                        // 1) Never allow a >MaxAsyncNudgeCells zombie snap into/inside the 18-cell player defense zone.
+                        // 2) For <=MaxAsyncNudgeCells nudges inside the defense zone, never pull a zombie closer to
+                        //    players (including from outside the danger mask into the defense zone); instead keep the
+                        //    safer position and ask Host to converge if walkable.
+                        if (isZombie)
                         {
                             if (defenseGrid == null)
                                 defenseGrid = new PlayerDefenseCoarseGrid(game, nCells);
                             PointF curPos = e.Position;
-                            if ((defenseGrid.HasDangerNear(curPos.X, curPos.Y) || defenseGrid.HasDangerNear(nx, ny))
-                                && defenseGrid.TryGetMinDistSqToPlayer(nx, ny, out float distSqH)
-                                && distSqH <= PlayerDefenseCoarseGrid.MaxSafeRadiusSq
-                                && defenseGrid.TryGetMinDistSqToPlayer(curPos.X, curPos.Y, out float distSqC)
-                                && distSqC > distSqH
-                                && (Math.Sqrt(distSqC) - Math.Sqrt(distSqH)) >= PlayerDefenseCoarseGrid.MinFarAdvantageCells
-                                && PlayerDefenseCoarseGrid.IsZombieFallbackCellWalkable(curPos.X, curPos.Y, nCells))
+                            bool targetNearPlayer = defenseGrid.TryGetMinDistSqToPlayer(nx, ny, out float distSqH)
+                                && distSqH <= PlayerDefenseCoarseGrid.MaxSafeRadiusSq;
+                            if (targetNearPlayer)
                             {
-                                float safeX = LockstepClock.QuantizeCoord(Math.Max(0.5f, Math.Min(maxCoord, curPos.X)));
-                                float safeY = LockstepClock.QuantizeCoord(Math.Max(0.5f, Math.Min(maxCoord, curPos.Y)));
-                                _lastEntityPosCorrectedTick[e.ID] = item.Tick;
-                                if (favorKeepFarFixes == null)
-                                    favorKeepFarFixes = new List<ZombieFavorKeepFarFix>(16);
-                                if (favorKeepFarFixes.Count < 64)
-                                    favorKeepFarFixes.Add(new ZombieFavorKeepFarFix { Id = e.ID, X = safeX, Y = safeY });
-                                favorFarKept++;
-                                continue;
+                                if (dist > MaxAsyncNudgeCells)
+                                    continue;
+
+                                bool hasCurDist = defenseGrid.TryGetMinDistSqToPlayer(curPos.X, curPos.Y, out float distSqC);
+                                bool curIsSafer = !hasCurDist
+                                    || (distSqC > distSqH
+                                        && (Math.Sqrt(distSqC) - Math.Sqrt(distSqH)) >= PlayerDefenseCoarseGrid.MinFarAdvantageCells);
+                                if (curIsSafer)
+                                {
+                                    if (PlayerDefenseCoarseGrid.IsZombieFallbackCellWalkable(curPos.X, curPos.Y, nCells))
+                                    {
+                                        float safeX = LockstepClock.QuantizeCoord(Math.Max(0.5f, Math.Min(maxCoord, curPos.X)));
+                                        float safeY = LockstepClock.QuantizeCoord(Math.Max(0.5f, Math.Min(maxCoord, curPos.Y)));
+                                        _lastEntityPosCorrectedTick[e.ID] = item.Tick;
+                                        if (favorKeepFarFixes == null)
+                                            favorKeepFarFixes = new List<ZombieFavorKeepFarFix>(16);
+                                        if (favorKeepFarFixes.Count < 64)
+                                            favorKeepFarFixes.Add(new ZombieFavorKeepFarFix { Id = e.ID, X = safeX, Y = safeY });
+                                        favorFarKept++;
+                                    }
+                                    continue;
+                                }
                             }
                         }
 
@@ -6326,7 +6800,8 @@ namespace TABCoopMod.Sync
                         _lastEntityPosCorrectedTick[e.ID] = item.Tick;
                         if (dist <= 3.5f)
                             RenderVisualInterpolationPatch.RecordVisualSnapOffset(e.ID, -actualDx, -actualDy);
-                        if (item.TargetFixes != null && item.TargetFixes.TryGetValue(e.ID, out var snappedTf))
+                        if (item.TargetFixes != null && item.TargetFixes.TryGetValue(e.ID, out var snappedTf)
+                            && (item.CollidedIds == null || !item.CollidedIds.Contains(snappedTf.TargetEntityId)))
                         {
                             if (GameBridge.TryAlignEntityCombatAndMoveTarget(e, snappedTf.TargetEntityId, snappedTf.MoveX, snappedTf.MoveY))
                                 targetAligned++;
@@ -6353,6 +6828,8 @@ namespace TABCoopMod.Sync
                     {
                         if (targetAlignedIds != null && targetAlignedIds.Contains(kv.Key)) continue;
                         if (kv.Value.TargetEntityId == 0UL) continue;
+                        if (item.CollidedIds != null && (item.CollidedIds.Contains(kv.Key) || item.CollidedIds.Contains(kv.Value.TargetEntityId)))
+                            continue;
                         if (_lastEntityPosCorrectedTick.TryGetValue(kv.Key, out int prevCorrTick))
                         {
                             int elapsedTicks = item.Tick - prevCorrTick;
@@ -6382,13 +6859,17 @@ namespace TABCoopMod.Sync
                     for (int i = 0; i < item.LifeFixes.Count; i++)
                     {
                         var lf = item.LifeFixes[i];
+                        if (item.CollidedIds != null && item.CollidedIds.Contains(lf.Id)) continue;
                         DXEntity e = game.GetEntityByID(lf.Id);
                         if (e == null || e.Disposed) continue;
+                        Type et = e.GetType();
                         // Missing-on-Host kills (Delta==0) are limited to zombies so an ID mismatch can
                         // never delete a player unit or building.
-                        if (lf.Kill && lf.Delta == 0 && !GameBridge.IsZombieType(e.GetType())) continue;
-                        if (lf.ExpectedTeamFilter == 1 && !GameBridge.IsPlayerEntity(e)) continue;
-                        if (lf.ExpectedTeamFilter == 2 && GameBridge.IsPlayerEntity(e)) continue;
+                        if (lf.Kill && lf.Delta == 0 && !GameBridge.IsZombieType(et)) continue;
+                        if (lf.ExpectedTeamFilter == 1 && (e.PhysicalType != DXBodyType.Dynamic || GameBridge.IsZombieType(et))) continue;
+                        if (lf.ExpectedTeamFilter == 2 && (e.PhysicalType != DXBodyType.Dynamic || !GameBridge.IsZombieType(et))) continue;
+                        if (lf.ExpectedTeamFilter == 3 && !GameBridge.IsStructureType(et)) continue;
+                        if (lf.ExpectedTeamFilter == 4 && (e.PhysicalType == DXBodyType.Dynamic || GameBridge.IsStructureType(et))) continue;
                         if (GameBridge.TryCorrectLife(e, lf.Delta, lf.Kill))
                         {
                             if (lf.Kill) killsApplied++;
@@ -6408,6 +6889,7 @@ namespace TABCoopMod.Sync
                 double alignNow = DXHelper_Environment.Ticks;
                 bool notableAlign = killsApplied > 0 || lifeApplied > 0 || favorFarKept > 0
                     || (item.FavorKillZombiesForHost != null && item.FavorKillZombiesForHost.Count > 0)
+                    || item.IdTypeCollisions > 0 || item.SuspectedIdShiftCount > 0
                     || item.MissingOnClient >= 5 || item.MissingOnHost >= 5
                     || item.MaxDelta >= 2.0f || item.ExceededThreshold
                     || ModLogger.IsVerbose;
@@ -6415,11 +6897,14 @@ namespace TABCoopMod.Sync
                 {
                     _lastAsyncPosAlignLogMs = alignNow;
                     int favorKillCount = item.FavorKillZombiesForHost != null ? item.FavorKillZombiesForHost.Count : 0;
+                    string idColSuffix = (item.IdTypeCollisions > 0 || item.SuspectedIdShiftCount > 0)
+                        ? $" IdCol={item.IdTypeCollisions}/{item.SuspectedIdShiftCount}"
+                        : string.Empty;
                     ModLogger.Info(
                         $"[AsyncPosAlign] Tick={item.Tick} Apply={item.ApplyCorrection}(pos={(item.ApplyPosCorrection ? 1 : 0)}:{appliedCount}/{item.ComparedCount}, selfProt={protectedSelfOwned}, favorFar={favorFarKept}, tgt={targetAligned}) " +
                         $"Drifted(>0.001={item.Drifted001}, >0.01={item.Drifted01}, >0.1={item.Drifted1}, >0.5={item.Drifted5}) " +
                         $"MaxDelta={item.MaxDelta:F4} Rms={item.RmsDelta:F4} MaxType={maxType} Exceeded={item.ExceededThreshold} " +
-                        $"LifeDiff={item.LifeDiffCount} LifeFix={lifeApplied} Kills={killsApplied} FavorKills={favorKillCount} MissingOnHost={item.MissingOnHost} MissingOnClient={item.MissingOnClient}");
+                        $"LifeDiff={item.LifeDiffCount} LifeFix={lifeApplied} Kills={killsApplied} FavorKills={favorKillCount} MissingOnHost={item.MissingOnHost} MissingOnClient={item.MissingOnClient}{idColSuffix}");
                     DiagnosticRecordAsync("pos", item.Tick, appliedCount, item.MaxDelta,
                         $"apply={item.ApplyCorrection} pos={item.ApplyPosCorrection} tgt={targetAligned} life={lifeApplied} kills={killsApplied} missingH={item.MissingOnHost} missingC={item.MissingOnClient} type={maxType}");
                 }
@@ -6457,13 +6942,14 @@ namespace TABCoopMod.Sync
                         w.Write(ff.X);
                         w.Write(ff.Y);
                     }
+                    w.Write(item.IdTypeCollisions);
+                    w.Write(item.SuspectedIdShiftCount);
                 });
             }
 
             PlayerDefenseCoarseGrid hostDefenseGrid = null;
             while (_incomingZombieFavorAlignQueue.TryDequeue(out var favor))
             {
-                if (!EnableZombieFavorAlign) continue;
                 if (favor.Generation != curGen || Transport == null || !Transport.IsHost) continue;
                 if (!EnableAsyncPosAlign) continue;
                 var game = DXGame.Current;
@@ -6824,8 +7310,8 @@ namespace TABCoopMod.Sync
                         using (var rawMs = new MemoryStream(estCap))
                         using (var bw = new BinaryWriter(rawMs))
                         {
-                            bw.Write((ushort)0x0000); // v2 compact sentinel (sentMask is always non-zero)
-                            bw.Write((byte)2);
+                            bw.Write((ushort)0x0000); // v3 compact sentinel (sentMask is always non-zero)
+                            bw.Write((byte)3);
                             bw.Write(sentMask);
                             bw.Write(flags);
                             bw.Write(seq);
@@ -6837,9 +7323,10 @@ namespace TABCoopMod.Sync
                             {
                                 var fs = filtered[i];
                                 ulong id = fs.Id;
+                                byte kind = EncodeSampleKind(in fs);
                                 NetCommand.WriteVarUInt64(bw, id - prevId);
                                 prevId = id;
-                                nextBaseline[id] = new DriftBaselineEntry { X = fs.X, Y = fs.Y, Life = fs.Life };
+                                nextBaseline[id] = new DriftBaselineEntry { X = fs.X, Y = fs.Y, Life = fs.Life, Kind = kind };
 
                                 DynamicTargetSample tm = default;
                                 StructSampleMeta sm = default;
@@ -6850,6 +7337,7 @@ namespace TABCoopMod.Sync
 
                                 if (baselineSamples != null && !hasT && !hasS && !hasD
                                     && baselineSamples.TryGetValue(id, out var prevS)
+                                    && prevS.Kind == kind
                                     && prevS.Life == fs.Life
                                     && Math.Abs(prevS.X - fs.X) < 0.002f
                                     && Math.Abs(prevS.Y - fs.Y) < 0.002f)
@@ -6860,9 +7348,9 @@ namespace TABCoopMod.Sync
 
                                 ulong packedXY = 0UL;
                                 bool isPacked = TryPackPos5B(fs.X, fs.Y, out packedXY);
-                                byte eFlags = 0;
+                                byte eFlags = (byte)((kind & 0x03) << 6); // bits 6..7 = 2-bit entity kind
                                 if (fs.Life != 0) eFlags |= 0x02;
-                                eFlags |= isPacked ? (byte)0x04 : (byte)0x40;
+                                if (isPacked) eFlags |= 0x04;
                                 if (hasT) eFlags |= 0x08;
                                 if (hasS) eFlags |= 0x10;
                                 if (hasD) eFlags |= 0x20;
@@ -7197,6 +7685,7 @@ namespace TABCoopMod.Sync
                     bool flagHasStructMeta;
                     bool flagHasTargetMeta;
                     bool flagHasSpawnMeta;
+                    bool hasSampleKind = false;
                     int decodedChunkSeq = 0;
                     int baselineSeqUsed = 0;
                     int missingBaselineCount = 0;
@@ -7214,7 +7703,8 @@ namespace TABCoopMod.Sync
                         if (firstU16 == 0)
                         {
                             byte ver = br.ReadByte();
-                            if (ver != 2) throw new InvalidDataException($"Unsupported PosDriftSync v{ver}");
+                            if (ver != 2 && ver != 3) throw new InvalidDataException($"Unsupported PosDriftSync v{ver}");
+                            hasSampleKind = ver >= 3;
                             hostMask = br.ReadUInt16();
                             byte flags = br.ReadByte();
                             flagApplyLife = (flags & 1) != 0;
@@ -7279,7 +7769,24 @@ namespace TABCoopMod.Sync
                                         sx = br.ReadSingle();
                                         sy = br.ReadSingle();
                                     }
-                                    sample = new StateHasher.EntityPosSample { Id = id, X = sx, Y = sy, Life = life };
+                                    if (hasSampleKind)
+                                    {
+                                        byte kind = (byte)((eFlags >> 6) & 0x03);
+                                        sample = new StateHasher.EntityPosSample
+                                        {
+                                            Id = id,
+                                            X = sx,
+                                            Y = sy,
+                                            Life = life,
+                                            IsDynamic = kind == SampleKindDynamicNonZombie || kind == SampleKindDynamicZombie,
+                                            IsStructure = kind == SampleKindStructure,
+                                            IsZombie = kind == SampleKindDynamicZombie
+                                        };
+                                    }
+                                    else
+                                    {
+                                        sample = new StateHasher.EntityPosSample { Id = id, X = sx, Y = sy, Life = life };
+                                    }
 
                                     if ((eFlags & 0x08) != 0)
                                     {
@@ -7594,12 +8101,14 @@ namespace TABCoopMod.Sync
                     int comparedCount = 0;
                     int drifted001 = 0, drifted01 = 0, drifted1 = 0, drifted5 = 0;
                     int lifeDiffCount = 0, missingOnHost = 0, missingOnClient = 0;
+                    int idTypeCollisions = 0, suspectedIdShiftCount = 0;
                     float maxDelta = 0f;
                     ulong maxDeltaId = 0;
                     ulong hostMaxId = 0;
                     double sumSq = 0.0;
                     List<EntityDeltaFix> deltas = apply ? new List<EntityDeltaFix>(64) : null;
                     HashSet<ulong> driftedPosIds15 = (apply && flagHasTargetMeta) ? new HashSet<ulong>() : null;
+                    HashSet<ulong> collidedIds = null;
                     List<EntityLifeFix> lifeFixes = effectiveApplyLife ? new List<EntityLifeFix>(64) : null;
                     List<ulong> favorKillZombiesForHost = null;
                     HashSet<ulong> favorLocallyDeadZombieIds = null;
@@ -7607,6 +8116,13 @@ namespace TABCoopMod.Sync
                     var hostSampleMap = (flagHasSpawnMeta || flagHasStructMeta)
                         ? new Dictionary<ulong, StateHasher.EntityPosSample>(hostSamples.Count)
                         : null;
+                    HashSet<ulong> hostStructIdSet = null;
+                    if (flagHasStructMeta && hostStructMetas != null && hostStructMetas.Count > 0)
+                    {
+                        hostStructIdSet = new HashSet<ulong>();
+                        for (int i = 0; i < hostStructMetas.Count; i++)
+                            hostStructIdSet.Add(hostStructMetas[i].Id);
+                    }
                     Dictionary<ulong, byte> hostSpawnTeamMap = null;
                     if (flagHasSpawnMeta && hostSpawnMetas != null)
                     {
@@ -7623,12 +8139,14 @@ namespace TABCoopMod.Sync
                         if (hs.Id > hostMaxId) hostMaxId = hs.Id;
                         if (!clientMap.TryGetValue(hs.Id, out StateHasher.EntityPosSample cs))
                         {
-                            bool isTeamCollision = hostSpawnTeamMap != null
-                                && hostSpawnTeamMap.TryGetValue(hs.Id, out byte ht)
-                                && ht == 0;
+                            bool isNonZombieHost = (hasSampleKind && !hs.IsZombie)
+                                || (hostStructIdSet != null && hostStructIdSet.Contains(hs.Id))
+                                || (hostSpawnTeamMap != null
+                                    && hostSpawnTeamMap.TryGetValue(hs.Id, out byte ht)
+                                    && ht == 0);
                             // Zombie alive on Client in previous epoch and now gone locally => killed by players on Client.
                             // Keep it dead locally and forward to Host rather than respawning it via DynamicSpawns.
-                            if (EnableZombieFavorAlign && effectiveApplyLife && !isTeamCollision && hs.Life > 0
+                            if (effectiveApplyLife && !isNonZombieHost && hs.Life > 0
                                 && prevAliveZombies != null && prevAliveZombies.Contains(hs.Id)
                                 && (favorKillZombiesForHost == null || favorKillZombiesForHost.Count < 32))
                             {
@@ -7640,14 +8158,59 @@ namespace TABCoopMod.Sync
                             continue;
                         }
 
+                        // Strong cross-type ID collision guard: Host static buildings / player units can never
+                        // be matched against Client zombies (or vice versa) when DXGuid counters drift.
+                        bool kindMismatch = false;
+                        if (hasSampleKind)
+                        {
+                            kindMismatch = hs.IsDynamic != cs.IsDynamic
+                                || hs.IsStructure != cs.IsStructure
+                                || hs.IsZombie != cs.IsZombie;
+                        }
+                        else if (hostStructIdSet != null && hostStructIdSet.Contains(hs.Id) && !cs.IsStructure)
+                        {
+                            kindMismatch = true;
+                        }
+
                         byte expTeamFilter = 0;
-                        if (hostSpawnTeamMap != null && hostSpawnTeamMap.TryGetValue(hs.Id, out byte hTeamRaw))
+                        if (hasSampleKind)
+                        {
+                            if (hs.IsDynamic) expTeamFilter = hs.IsZombie ? (byte)2 : (byte)1;
+                            else expTeamFilter = hs.IsStructure ? (byte)3 : (byte)4;
+                        }
+                        if (!kindMismatch && hostSpawnTeamMap != null && hostSpawnTeamMap.TryGetValue(hs.Id, out byte hTeamRaw))
                         {
                             bool hIsPlayer = hTeamRaw == 0;
-                            bool cIsZombie = cs.IsZombie;
-                            if (hIsPlayer == cIsZombie)
-                                continue; // Skip ID-collided entity between player unit and zombie.
-                            expTeamFilter = hIsPlayer ? (byte)1 : (byte)2;
+                            if (hIsPlayer == cs.IsZombie)
+                                kindMismatch = true;
+                            else if (expTeamFilter == 0)
+                                expTeamFilter = hIsPlayer ? (byte)1 : (byte)2;
+                        }
+
+                        if (kindMismatch)
+                        {
+                            idTypeCollisions++;
+                            if (collidedIds == null) collidedIds = new HashSet<ulong>();
+                            collidedIds.Add(hs.Id);
+                            continue;
+                        }
+
+                        bool bothDynamic = cs.IsDynamic && (!hasSampleKind || hs.IsDynamic);
+                        float dx = 0f, dy = 0f, dist = 0f;
+                        if (bothDynamic)
+                        {
+                            dx = hs.X - cs.X;
+                            dy = hs.Y - cs.Y;
+                            dist = (float)Math.Sqrt(dx * dx + dy * dy);
+                            // Same-kind dynamic entities separated by >MaxIdCollisionDistCells indicate a
+                            // DXGuid ID-shift across unrelated units/zombies: never teleport, overwrite HP, or retarget.
+                            if (dist > MaxIdCollisionDistCells)
+                            {
+                                suspectedIdShiftCount++;
+                                if (collidedIds == null) collidedIds = new HashSet<ulong>();
+                                collidedIds.Add(hs.Id);
+                                continue;
+                            }
                         }
 
                         // Host-authoritative HP, except Zombie death/alive divergence favors Death on both peers.
@@ -7656,7 +8219,7 @@ namespace TABCoopMod.Sync
                             lifeDiffCount++;
                             if (effectiveApplyLife)
                             {
-                                if (EnableZombieFavorAlign && cs.IsZombie && cs.Life <= 0 && hs.Life > 0
+                                if (cs.IsZombie && cs.Life <= 0 && hs.Life > 0
                                     && (favorKillZombiesForHost == null || favorKillZombiesForHost.Count < 32))
                                 {
                                     (favorKillZombiesForHost ?? (favorKillZombiesForHost = new List<ulong>(8))).Add(hs.Id);
@@ -7669,12 +8232,9 @@ namespace TABCoopMod.Sync
                             }
                         }
 
-                        if (!cs.IsDynamic) continue;
+                        if (!bothDynamic) continue;
                         comparedCount++;
 
-                        float dx = hs.X - cs.X;
-                        float dy = hs.Y - cs.Y;
-                        float dist = (float)Math.Sqrt(dx * dx + dy * dy);
                         if (dist > 0.001f)
                         {
                             drifted001++;
@@ -7692,15 +8252,18 @@ namespace TABCoopMod.Sync
 
                         if (driftedPosIds15 != null && dist >= 0.15f)
                             driftedPosIds15.Add(hs.Id);
-                        if (apply && dist >= MinAsyncPosSnapCells && (cs.IsZombie || dist <= MaxAsyncNudgeCells))
+                        float maxAllowedSnap = cs.IsZombie ? MaxAsyncZombieSnapCells : MaxAsyncNudgeCells;
+                        if (apply && dist >= MinAsyncPosSnapCells && dist <= maxAllowedSnap)
                             deltas.Add(new EntityDeltaFix { Id = hs.Id, Dx = dx, Dy = dy });
                     }
+
+                    bool idCollisionTrip = idTypeCollisions > 0 || suspectedIdShiftCount >= 3;
 
                     // Dynamic entities alive on the client but absent on the Host at the same epoch tick, whose
                     // ID the Host has already allocated past, are candidates for host-killed stragglers.
                     // Never kill a large batch when MissingOnClient is also non-trivial: that signals a
                     // DXGuid ID-shift or unspawned wave where mass-killing would wipe out Client's own horde.
-                    var missingOnHostDynamicIds = effectiveApplyLife ? new List<ulong>(16) : null;
+                    var missingOnHostDynamicIds = (effectiveApplyLife && !idCollisionTrip) ? new List<ulong>(16) : null;
                     for (int i = 0; i < clientSnapshot.Length; i++)
                     {
                         var cs = clientSnapshot[i];
@@ -7710,7 +8273,7 @@ namespace TABCoopMod.Sync
                         missingOnHost++;
                         missingOnHostDynamicIds?.Add(cs.Id);
                     }
-                    if (effectiveApplyLife && missingOnHostDynamicIds != null
+                    if (effectiveApplyLife && !idCollisionTrip && missingOnHostDynamicIds != null
                         && missingOnHost > 0 && missingOnHost <= 8 && missingOnClient <= 4)
                     {
                         for (int i = 0; i < missingOnHostDynamicIds.Count; i++)
@@ -7832,16 +8395,46 @@ namespace TABCoopMod.Sync
                     }
 
                     // Phase 2C: Small static structure alignment (missing/extra <= 8)
+                    // Suppressed whenever ID collisions/shifts are detected, and guarded by spatial proximity so
+                    // an identical building with a shifted DXGuid is never destroyed or duplicated.
                     List<StructSampleMeta> structBuilds = null;
                     List<ulong> structDestroys = null;
-                    if (apply && flagHasStructMeta && flagIncludeStatic && hostStructMetas != null)
+                    if (apply && !idCollisionTrip && flagHasStructMeta && flagIncludeStatic && hostStructMetas != null)
                     {
+                        bool structShiftDetected = false;
                         var missingStructs = new List<StructSampleMeta>(8);
                         for (int i = 0; i < hostStructMetas.Count; i++)
                         {
                             var sm = hostStructMetas[i];
-                            if (!clientMap.ContainsKey(sm.Id))
-                                missingStructs.Add(sm);
+                            if (clientMap.ContainsKey(sm.Id)) continue;
+
+                            float hx = sm.CellX + sm.Width * 0.5f;
+                            float hy = sm.CellY + sm.Height * 0.5f;
+                            if (hostSampleMap != null && hostSampleMap.TryGetValue(sm.Id, out var hsm))
+                            {
+                                hx = hsm.X;
+                                hy = hsm.Y;
+                            }
+                            bool existsNearbyOnClient = false;
+                            for (int ci = 0; ci < clientSnapshot.Length; ci++)
+                            {
+                                var cs = clientSnapshot[ci];
+                                if (!cs.IsStructure) continue;
+                                float sdx = cs.X - hx;
+                                float sdy = cs.Y - hy;
+                                if (sdx * sdx + sdy * sdy <= 0.25f) // within 0.5 cells => exact same building cell under shifted ID (adjacent 1x1 walls are >= 1.0 cell apart)
+                                {
+                                    existsNearbyOnClient = true;
+                                    break;
+                                }
+                            }
+                            if (existsNearbyOnClient)
+                            {
+                                structShiftDetected = true;
+                                idTypeCollisions++;
+                                continue;
+                            }
+                            missingStructs.Add(sm);
                         }
                         var extraStructs = new List<ulong>(8);
                         for (int i = 0; i < clientSnapshot.Length; i++)
@@ -7849,10 +8442,40 @@ namespace TABCoopMod.Sync
                             var cs = clientSnapshot[i];
                             if (!cs.IsStructure) continue;
                             if ((hostMask & (1 << (int)(cs.Id & 0xFUL))) == 0) continue;
-                            if (!hostIds.Contains(cs.Id))
-                                extraStructs.Add(cs.Id);
+                            if (hostIds.Contains(cs.Id)) continue;
+
+                            bool existsNearbyOnHost = false;
+                            for (int hi = 0; hi < hostStructMetas.Count; hi++)
+                            {
+                                var sm = hostStructMetas[hi];
+                                float hx = sm.CellX + sm.Width * 0.5f;
+                                float hy = sm.CellY + sm.Height * 0.5f;
+                                if (hostSampleMap != null && hostSampleMap.TryGetValue(sm.Id, out var hsm))
+                                {
+                                    hx = hsm.X;
+                                    hy = hsm.Y;
+                                }
+                                float sdx = cs.X - hx;
+                                float sdy = cs.Y - hy;
+                                if (sdx * sdx + sdy * sdy <= 0.25f)
+                                {
+                                    existsNearbyOnHost = true;
+                                    break;
+                                }
+                            }
+                            if (existsNearbyOnHost)
+                            {
+                                structShiftDetected = true;
+                                idTypeCollisions++;
+                                continue;
+                            }
+                            extraStructs.Add(cs.Id);
                         }
-                        if (missingStructs.Count <= 8 && extraStructs.Count <= 8)
+                        if (structShiftDetected)
+                        {
+                            idCollisionTrip = true;
+                        }
+                        else if (missingStructs.Count <= 8 && extraStructs.Count <= 8)
                         {
                             if (missingStructs.Count > 0)
                             {
@@ -7869,7 +8492,7 @@ namespace TABCoopMod.Sync
 
                     // Phase 3B: Small dynamic entity spawns (1..32 missing on client, <= 64 missing on host)
                     List<DynamicSpawnSample> dynamicSpawns = null;
-                    if (apply && flagHasSpawnMeta && hostSpawnMetas != null && hostSampleMap != null && missingOnHost <= 64)
+                    if (apply && !idCollisionTrip && flagHasSpawnMeta && hostSpawnMetas != null && hostSampleMap != null && missingOnHost <= 64)
                     {
                         var pendingSpawns = new List<DynamicSpawnSample>(32);
                         for (int i = 0; i < hostSpawnMetas.Count; i++)
@@ -7901,8 +8524,12 @@ namespace TABCoopMod.Sync
                     bool exceededThreshold = maxDelta >= MaxAsyncTeleportCells;
                     bool emergencyPosOverride = maxDelta >= 3.5f || rmsDelta >= 1.2f;
                     bool effectiveApplyPos = apply && (flagApplyPos || emergencyPosOverride);
-                    if (exceededThreshold || missingOnClient > 16 || !effectiveApplyLife)
+                    if (idCollisionTrip || exceededThreshold || missingOnClient > 16 || !effectiveApplyLife)
                         favorKillZombiesForHost = null;
+                    if (idCollisionTrip)
+                    {
+                        ModLogger.Warn($"[AsyncPosAlign] Tick={simTick} ID-collision guard tripped (typeCol={idTypeCollisions}, shifted={suspectedIdShiftCount}): suppressed struct/spawn/kill patches.");
+                    }
 
                     if (gen != _asyncGeneration) return;
 
@@ -7949,6 +8576,9 @@ namespace TABCoopMod.Sync
                         DriftedPosIds15 = driftedPosIds15,
                         DynamicSpawns = dynamicSpawns,
                         FavorKillZombiesForHost = favorKillZombiesForHost,
+                        IdTypeCollisions = idTypeCollisions,
+                        SuspectedIdShiftCount = suspectedIdShiftCount,
+                        CollidedIds = collidedIds,
                         BaselineAckSeq = decodedChunkSeq,
                         SkipApplyBaselineOnly = false
                     });
@@ -8050,6 +8680,11 @@ namespace TABCoopMod.Sync
             }
             _incomingChunks.Clear();
             _expectedChunks = 0;
+            _expectedSaveBytes = 0;
+            _clientReceivedSnapshotBytes = 0;
+            _clientRxLastSampleBytes = 0;
+            _clientRxLastSampleTicks = -1.0;
+            _clientSmoothedRxBps = 0.0;
             _lastSnapshotRxTicks = -1.0;
             _lastSnapshotChunkRequestTicks = -1.0;
 

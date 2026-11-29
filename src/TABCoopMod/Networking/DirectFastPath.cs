@@ -46,6 +46,8 @@ namespace TABCoopMod.Networking
         private const byte KindUnreliable = 0x01;
         private const byte KindCommand = 0x02;
         private const byte KindAckOnly = 0x10;
+        private const byte KindBwProbeBurst = 0xFC;
+        private const byte KindBwProbeReport = 0xFD;
         private const byte KindProbePing = 0xFE;
         private const byte KindProbePong = 0xFF;
 
@@ -54,7 +56,13 @@ namespace TABCoopMod.Networking
 
         private const int ChunkPayloadBytes = 1080;
         private const int CommandWindowChunks = 48;
-        private const int BulkWindowChunks = 48;
+        private const int BulkWindowChunks = 64;
+        private const int BwProbePacketCount = 24;
+        private const int BwProbePacketBytes = 1100;
+        private const double BwProbeInitialDelayMs = 800.0;
+        private const double BwProbeRetryUnmeasuredMs = 8000.0;
+        private const double BwProbeRefreshIntervalMs = 90000.0;
+        private const double BwProbeMinGapPerPeerMs = 400.0;
         private const double KeepaliveHeartbeatMs = 1000.0;
         private const double DiscoveryProbeIntervalMs = 120.0;
         private const double DirectTimeoutMs = 5500.0;
@@ -130,6 +138,10 @@ namespace TABCoopMod.Networking
             public double SmoothedRttMs = -1.0;
             public int PongCount;
             public int ProbeSeq;
+            public uint MeasuredBulkKbps;
+            public long LastBwProbeSentTs;
+            public long LastBwProbeRecvTs;
+            public ushort LastBwProbeId;
         }
 
         private sealed class PeerDirectState
@@ -138,6 +150,8 @@ namespace TABCoopMod.Networking
             public readonly object Sync = new object();
             public readonly List<CandidateProbeState> Candidates = new List<CandidateProbeState>();
             public CandidateProbeState ActiveCandidate;
+            public CandidateProbeState BulkCandidate;
+            public IPEndPoint LastBulkRecvEp;
             public long LastAnyPacketRecvTs;
             public long LastDataProgressTs;
             public long ActivatedTs;
@@ -150,6 +164,25 @@ namespace TABCoopMod.Networking
             public bool CutoverAckedByPeer;
             public uint NextUnrelSeq = 1;
             public uint LastRecvUnrelSeq;
+            public ushort NextBwProbeId = 1;
+            public long LastPeerBwProbeSentTs;
+
+            // Receiver-side micro-burst dispersion state
+            public ushort RxBurstId;
+            public DirectCandidateKind RxBurstKind;
+            public IPEndPoint RxBurstRemoteEp;
+            public int RxBurstTotalPkts;
+            public int RxBurstRecvCount;
+            public int RxBurstBytesAfterFirst;
+            public long RxBurstFirstRecvTs;
+            public long RxBurstLastRecvTs;
+            public long RxBurstSenderStartTs;
+            public bool RxBurstReported;
+
+            // Passive live bulk throughput sampling
+            public uint BulkSampleStartAckBase;
+            public long BulkSampleStartTs;
+
             public readonly ChannelTxState BulkTx = new ChannelTxState();
             public readonly ChannelTxState CmdTx = new ChannelTxState();
             public readonly ChannelRxState BulkRx = new ChannelRxState();
@@ -279,6 +312,42 @@ namespace TABCoopMod.Networking
             return false;
         }
 
+        public bool TryGetPeerBulkRouteInfo(byte playerId, out string bulkSummary, out uint bulkKbps, out bool isDirectActive)
+        {
+            bulkSummary = null;
+            bulkKbps = 0;
+            isDirectActive = false;
+            lock (_stateLock)
+            {
+                if (!_peers.TryGetValue(playerId, out var peer)) return false;
+                lock (peer.Sync)
+                {
+                    if (!peer.TxEnabled) return false;
+                    var cand = peer.BulkCandidate ?? peer.ActiveCandidate;
+                    if (cand == null) return false;
+                    isDirectActive = true;
+                    bulkSummary = $"Direct {cand.Candidate.Kind}";
+                    bulkKbps = cand.MeasuredBulkKbps;
+                    return true;
+                }
+            }
+        }
+
+        public bool TryGetPeerBulkPendingBytes(byte playerId, out long pendingBytes)
+        {
+            pendingBytes = 0;
+            lock (_stateLock)
+            {
+                if (!_peers.TryGetValue(playerId, out var peer)) return false;
+                lock (peer.Sync)
+                {
+                    if (!peer.TxEnabled) return false;
+                    pendingBytes = (long)(peer.BulkTx.InFlight.Count + peer.BulkTx.PendingChunks.Count) * ChunkPayloadBytes;
+                    return true;
+                }
+            }
+        }
+
         public string GetDebugStatsLine()
         {
             lock (_stateLock)
@@ -290,7 +359,9 @@ namespace TABCoopMod.Networking
                 {
                     var p = kv.Value;
                     string active = p.ActiveCandidate != null ? $"{p.ActiveCandidate.Candidate.Kind}:{p.ActiveCandidate.SmoothedRttMs:F1}ms" : "none";
-                    sb.Append($", P{kv.Key}[tx={p.TxEnabled}, verified={p.VerifiedBidirectional}, active={active}, cmdFly={p.CmdTx.InFlight.Count}, bulkFly={p.BulkTx.InFlight.Count}]");
+                    var bc = p.BulkCandidate ?? p.ActiveCandidate;
+                    string bulkInfo = bc != null ? $"{bc.Candidate.Kind}:{bc.MeasuredBulkKbps}KB/s" : "none";
+                    sb.Append($", P{kv.Key}[tx={p.TxEnabled}, verified={p.VerifiedBidirectional}, cmd={active}, bulk={bulkInfo}, cmdFly={p.CmdTx.InFlight.Count}, bulkFly={p.BulkTx.InFlight.Count}]");
                 }
                 sb.Append(')');
                 return sb.ToString();
@@ -595,6 +666,17 @@ namespace TABCoopMod.Networking
         {
             _localCandidates.Clear();
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            if (string.Equals(Environment.GetEnvironmentVariable("TABCOOP_ENABLE_LOOPBACK_MP_PROBE"), "1", StringComparison.Ordinal))
+            {
+                _localCandidates.Add(new DirectEndpointCandidate
+                {
+                    Kind = DirectCandidateKind.LanIPv4,
+                    Address = IPAddress.Loopback,
+                    Port = _localUdpPort
+                });
+                seen.Add($"127.0.0.1:{_localUdpPort}");
+            }
 
             try
             {
@@ -1234,6 +1316,78 @@ namespace TABCoopMod.Networking
                 return;
             }
 
+            if (kind == KindBwProbeBurst)
+            {
+                if (len < 30) return;
+                var ckind = (DirectCandidateKind)buf[15];
+                ushort burstId = BitConverter.ToUInt16(buf, 16);
+                byte pktIdx = buf[18];
+                byte totalPkts = buf[19];
+                ushort pktBytes = BitConverter.ToUInt16(buf, 20);
+                long senderStartTs = BitConverter.ToInt64(buf, 22);
+
+                IPEndPoint replyEp = null;
+                uint readyKbps = 0;
+                byte readyRecvCount = 0;
+                long readySenderTs = 0;
+
+                lock (peer.Sync)
+                {
+                    peer.LastAnyPacketRecvTs = nowTs;
+                    if (peer.RxBurstId != burstId)
+                    {
+                        peer.RxBurstId = burstId;
+                        peer.RxBurstKind = ckind;
+                        peer.RxBurstRemoteEp = remoteEp;
+                        peer.RxBurstTotalPkts = Math.Max(1, (int)totalPkts);
+                        peer.RxBurstRecvCount = 1;
+                        peer.RxBurstBytesAfterFirst = 0;
+                        peer.RxBurstFirstRecvTs = nowTs;
+                        peer.RxBurstLastRecvTs = nowTs;
+                        peer.RxBurstSenderStartTs = senderStartTs;
+                        peer.RxBurstReported = false;
+                    }
+                    else if (!peer.RxBurstReported)
+                    {
+                        peer.RxBurstRecvCount++;
+                        peer.RxBurstBytesAfterFirst += Math.Max((int)pktBytes, len);
+                        peer.RxBurstLastRecvTs = nowTs;
+                        peer.RxBurstRemoteEp = remoteEp;
+                    }
+
+                    if (!peer.RxBurstReported && (peer.RxBurstRecvCount >= peer.RxBurstTotalPkts || pktIdx + 1 >= totalPkts))
+                    {
+                        peer.RxBurstReported = true;
+                        readyKbps = ComputeDispersionKbps(peer);
+                        readyRecvCount = (byte)Math.Min(255, peer.RxBurstRecvCount);
+                        readySenderTs = peer.RxBurstSenderStartTs;
+                        replyEp = peer.RxBurstRemoteEp;
+                    }
+                }
+
+                if (replyEp != null)
+                {
+                    SendBwProbeReport(replyEp, senderId, ckind, burstId, readyRecvCount, readyKbps, readySenderTs);
+                }
+                else
+                {
+                    _pumpWake.Set();
+                }
+                return;
+            }
+
+            if (kind == KindBwProbeReport)
+            {
+                if (len < 31) return;
+                var ckind = (DirectCandidateKind)buf[15];
+                ushort burstId = BitConverter.ToUInt16(buf, 16);
+                byte recvCount = buf[18];
+                uint dispersionKbps = BitConverter.ToUInt32(buf, 19);
+                long senderStartTs = BitConverter.ToInt64(buf, 23);
+                HandleBwProbeReport(peer, remoteEp, ckind, burstId, recvCount, dispersionKbps, senderStartTs, nowTs);
+                return;
+            }
+
             bool needWake = false;
             lock (peer.Sync)
             {
@@ -1267,8 +1421,11 @@ namespace TABCoopMod.Networking
                     ulong bulkSack = BitConverter.ToUInt64(buf, 19);
                     uint cmdAck = BitConverter.ToUInt32(buf, 27);
                     ulong cmdSack = BitConverter.ToUInt64(buf, 31);
+                    uint prevBulkAck = peer.BulkTx.AckBase;
                     bool progBulk = ApplyAckToTx(peer.BulkTx, bulkAck, bulkSack);
                     bool progCmd = ApplyAckToTx(peer.CmdTx, cmdAck, cmdSack);
+                    if (progBulk)
+                        ObserveLiveBulkAckProgress(peer, prevBulkAck, nowTs);
                     if (progBulk || progCmd)
                     {
                         peer.LastDataProgressTs = nowTs;
@@ -1293,12 +1450,18 @@ namespace TABCoopMod.Networking
                     ushort plen = BitConverter.ToUInt16(buf, 37);
                     if (39 + plen > len) return;
 
+                    if (kind == KindBulk)
+                        peer.LastBulkRecvEp = remoteEp;
+
                     // Process piggybacked ACK for our outbound stream on the matching channel
+                    uint prevBulkAck = peer.BulkTx.AckBase;
                     bool prog = kind == KindCommand
                         ? ApplyAckToTx(peer.CmdTx, peerAckBase, peerSackMask)
                         : ApplyAckToTx(peer.BulkTx, peerAckBase, peerSackMask);
                     if (prog)
                     {
+                        if (kind == KindBulk)
+                            ObserveLiveBulkAckProgress(peer, prevBulkAck, nowTs);
                         peer.LastDataProgressTs = nowTs;
                         if (peer.ConsecutiveDataStalls > 0 && peer.ActivatedTs > 0
                             && (nowTs - peer.ActivatedTs) * 1000.0 / Stopwatch.Frequency >= 20000.0)
@@ -1364,10 +1527,13 @@ namespace TABCoopMod.Networking
                     match.PongCount++;
                     peer.VerifiedBidirectional = true;
 
-                    // Pick highest-priority / lowest-RTT active candidate
+                    // Pick highest-priority / lowest-RTT active candidate for commands, and highest-throughput candidate for bulk
                     CandidateProbeState best = SelectBestCandidate(peer, nowTs);
                     if (best != null)
                         peer.ActiveCandidate = best;
+                    CandidateProbeState bestBulk = SelectBestBulkCandidate(peer, nowTs);
+                    if (bestBulk != null)
+                        peer.BulkCandidate = bestBulk;
 
                     if (!peer.TxEnabled && !peer.CutoverSignaled && !peer.CircuitBroken
                         && nowTs >= peer.FallbackCooldownUntilTs
@@ -1381,7 +1547,7 @@ namespace TABCoopMod.Networking
 
             if (triggerCutover)
             {
-                ModLogger.Info($"[DirectFastPath] Candidate verified for P{peer.PlayerId}: {peer.ActiveCandidate?.Candidate} (RTT={peer.ActiveCandidate?.SmoothedRttMs:F1}ms). Signaling Steam barrier cutover...");
+                ModLogger.Info($"[DirectFastPath] Candidate verified for P{peer.PlayerId}: {peer.ActiveCandidate?.Candidate} (RTT={peer.ActiveCandidate?.SmoothedRttMs:F1}ms). Signaling barrier cutover...");
                 PeerDirectCutoverNeeded?.Invoke(peer.PlayerId, _isHost);
             }
         }
@@ -1406,6 +1572,154 @@ namespace TABCoopMod.Networking
                 }
             }
             return best;
+        }
+
+        private static CandidateProbeState SelectBestBulkCandidate(PeerDirectState peer, long nowTs)
+        {
+            CandidateProbeState bestMeasured = null;
+            uint bestKbps = 0;
+            CandidateProbeState bestUnmeasuredNonVpn = null;
+            double bestNonVpnScore = double.MaxValue;
+
+            for (int i = 0; i < peer.Candidates.Count; i++)
+            {
+                var c = peer.Candidates[i];
+                if (c.PongCount <= 0) continue;
+                double ageMs = (nowTs - c.LastPongRecvTs) * 1000.0 / Stopwatch.Frequency;
+                if (ageMs > DirectTimeoutMs) continue;
+
+                if (c.MeasuredBulkKbps > bestKbps)
+                {
+                    bestKbps = c.MeasuredBulkKbps;
+                    bestMeasured = c;
+                }
+
+                if (c.Candidate.Kind != DirectCandidateKind.VirtualLan)
+                {
+                    double rtt = c.SmoothedRttMs >= 0 ? c.SmoothedRttMs : 50.0;
+                    double score = rtt + GetPriorityScore(c.Candidate.Kind) * 6.0;
+                    if (score < bestNonVpnScore)
+                    {
+                        bestNonVpnScore = score;
+                        bestUnmeasuredNonVpn = c;
+                    }
+                }
+            }
+
+            var cmdCand = peer.ActiveCandidate;
+            if (bestMeasured != null)
+            {
+                // Require >= 25% throughput gain to split Bulk away from ActiveCandidate so equal NICs stay unified.
+                if (cmdCand != null && cmdCand != bestMeasured && cmdCand.MeasuredBulkKbps > 0
+                    && bestKbps < (uint)(cmdCand.MeasuredBulkKbps * 1.25))
+                {
+                    return cmdCand;
+                }
+                return bestMeasured;
+            }
+
+            // Before micro-burst completes, avoid defaulting Bulk onto VirtualLan if a real LAN/IPv6/STUN path is already live.
+            if (cmdCand != null && cmdCand.Candidate.Kind == DirectCandidateKind.VirtualLan && bestUnmeasuredNonVpn != null)
+                return bestUnmeasuredNonVpn;
+
+            return cmdCand ?? bestUnmeasuredNonVpn;
+        }
+
+        private static uint ComputeDispersionKbps(PeerDirectState peer)
+        {
+            if (peer.RxBurstRecvCount < 3 || peer.RxBurstBytesAfterFirst <= 0)
+                return 32;
+            double spanSec = Math.Max(0.0005, (peer.RxBurstLastRecvTs - peer.RxBurstFirstRecvTs) / (double)Stopwatch.Frequency);
+            double rawKbps = (peer.RxBurstBytesAfterFirst / 1024.0) / spanSec;
+            double deliveryRatio = (double)peer.RxBurstRecvCount / Math.Max(1, peer.RxBurstTotalPkts);
+            if (deliveryRatio < 0.85)
+            {
+                // Heavy packet-drop policer penalty
+                rawKbps *= deliveryRatio * deliveryRatio * deliveryRatio * 0.35;
+            }
+            return (uint)Math.Max(16.0, Math.Min(500000.0, rawKbps));
+        }
+
+        private void HandleBwProbeReport(
+            PeerDirectState peer, IPEndPoint remoteEp, DirectCandidateKind candKind,
+            ushort burstId, byte recvCount, uint dispersionKbps, long senderStartTs, long nowTs)
+        {
+            IPAddress normAddr = remoteEp.Address;
+            if (normAddr.IsIPv4MappedToIPv6) normAddr = normAddr.MapToIPv4();
+
+            lock (peer.Sync)
+            {
+                peer.LastAnyPacketRecvTs = nowTs;
+                CandidateProbeState match = null;
+                for (int i = 0; i < peer.Candidates.Count; i++)
+                {
+                    var cs = peer.Candidates[i];
+                    if (cs.Candidate.Port == remoteEp.Port && cs.Candidate.Address.Equals(normAddr))
+                    {
+                        match = cs;
+                        break;
+                    }
+                }
+                if (match == null) return;
+
+                double totalMs = senderStartTs > 0 ? (nowTs - senderStartTs) * 1000.0 / Stopwatch.Frequency : 0.0;
+                double baseRttMs = match.SmoothedRttMs > 0.0 ? match.SmoothedRttMs : 20.0;
+                uint finalKbps = dispersionKbps;
+                if (totalMs > 0.5 && recvCount >= 3)
+                {
+                    double xferMs = Math.Max(0.6, totalMs - baseRttMs * 0.85);
+                    double totalBytes = recvCount * (double)BwProbePacketBytes;
+                    uint rttBoundedKbps = (uint)Math.Max(16.0, Math.Min(500000.0, (totalBytes / 1024.0) / (xferMs / 1000.0)));
+                    if (rttBoundedKbps < finalKbps)
+                        finalKbps = rttBoundedKbps;
+                }
+
+                match.MeasuredBulkKbps = match.MeasuredBulkKbps == 0
+                    ? finalKbps
+                    : (uint)(match.MeasuredBulkKbps * 0.4 + finalKbps * 0.6);
+                match.LastBwProbeRecvTs = nowTs;
+
+                var prevBulk = peer.BulkCandidate;
+                peer.BulkCandidate = SelectBestBulkCandidate(peer, nowTs);
+                ModLogger.Info($"[DirectFastPath] Idle BW probe P{peer.PlayerId} {match.Candidate}: {match.MeasuredBulkKbps:N0} KB/s (recv={recvCount}/{BwProbePacketCount}, RTT={match.SmoothedRttMs:F1}ms) -> BulkPath={peer.BulkCandidate?.Candidate}");
+                if (prevBulk != peer.BulkCandidate && peer.BulkCandidate != null)
+                {
+                    ModLogger.Info($"[DirectFastPath] Selected dedicated Bulk UDP path for P{peer.PlayerId}: {peer.BulkCandidate.Candidate} ({peer.BulkCandidate.MeasuredBulkKbps:N0} KB/s, CmdPath={peer.ActiveCandidate?.Candidate})");
+                }
+            }
+        }
+
+        private static void ObserveLiveBulkAckProgress(PeerDirectState peer, uint prevAckBase, long nowTs)
+        {
+            if (peer.BulkTx.AckBase <= prevAckBase) return;
+            if (peer.BulkSampleStartTs == 0 || peer.BulkTx.AckBase < peer.BulkSampleStartAckBase)
+            {
+                peer.BulkSampleStartAckBase = prevAckBase;
+                peer.BulkSampleStartTs = nowTs;
+                return;
+            }
+
+            uint ackedChunks = peer.BulkTx.AckBase - peer.BulkSampleStartAckBase;
+            double dtMs = (nowTs - peer.BulkSampleStartTs) * 1000.0 / Stopwatch.Frequency;
+            if (ackedChunks >= 48 && dtMs >= 200.0)
+            {
+                double bytes = ackedChunks * (double)ChunkPayloadBytes;
+                uint liveKbps = (uint)Math.Max(16.0, Math.Min(500000.0, (bytes / 1024.0) / (dtMs / 1000.0)));
+                var bc = peer.BulkCandidate ?? peer.ActiveCandidate;
+                if (bc != null)
+                {
+                    bc.MeasuredBulkKbps = bc.MeasuredBulkKbps == 0
+                        ? liveKbps
+                        : (uint)(bc.MeasuredBulkKbps * 0.5 + liveKbps * 0.5);
+                    peer.BulkCandidate = SelectBestBulkCandidate(peer, nowTs);
+                }
+                peer.BulkSampleStartAckBase = peer.BulkTx.AckBase;
+                peer.BulkSampleStartTs = nowTs;
+            }
+            else if (peer.BulkTx.InFlight.Count == 0 && peer.BulkTx.PendingChunks.Count == 0)
+            {
+                peer.BulkSampleStartTs = 0;
+            }
         }
 
         private void ProcessRxChunk(
@@ -1602,25 +1916,83 @@ namespace TABCoopMod.Networking
                                 peer.CutoverAckedByPeer = false;
                                 peer.VerifiedBidirectional = false;
                                 peer.ActiveCandidate = null;
+                                peer.BulkCandidate = null;
 
                                 fallbackMsgs = DrainUnackedMessagesForFallback(peer);
                                 fallbackPeerId = peer.PlayerId;
                             }
                         }
 
-                        // 3. Transmit/retransmit ReliableCommand first, then ReliableBulk, then ACKs
+                        // 2b. Finalize any partial incoming BW micro-burst if tail packets were dropped
+                        if (!peer.RxBurstReported && peer.RxBurstRecvCount > 0 && peer.RxBurstRemoteEp != null
+                            && (nowTs - peer.RxBurstLastRecvTs) * swToMs >= 160.0)
+                        {
+                            peer.RxBurstReported = true;
+                            uint kbps = ComputeDispersionKbps(peer);
+                            byte cnt = (byte)Math.Min(255, peer.RxBurstRecvCount);
+                            SendBwProbeReport(peer.RxBurstRemoteEp, peer.PlayerId, peer.RxBurstKind, peer.RxBurstId, cnt, kbps, peer.RxBurstSenderStartTs);
+                        }
+
+                        // 2c. Host-initiated idle micro-burst bandwidth probe across all verified candidates
+                        if (_isHost && _sessionToken != 0 && !peer.CircuitBroken && peer.VerifiedBidirectional
+                            && peer.CmdTx.InFlight.Count == 0 && peer.CmdTx.PendingChunks.Count == 0
+                            && peer.BulkTx.InFlight.Count == 0 && peer.BulkTx.PendingChunks.Count == 0)
+                        {
+                            double sinceAnyProbeMs = peer.LastPeerBwProbeSentTs > 0
+                                ? (nowTs - peer.LastPeerBwProbeSentTs) * swToMs
+                                : BwProbeMinGapPerPeerMs + 1.0;
+                            double sinceActiveMs = peer.ActivatedTs > 0
+                                ? (nowTs - peer.ActivatedTs) * swToMs
+                                : BwProbeInitialDelayMs + 1.0;
+
+                            if (sinceAnyProbeMs >= BwProbeMinGapPerPeerMs && sinceActiveMs >= BwProbeInitialDelayMs)
+                            {
+                                for (int c = 0; c < peer.Candidates.Count; c++)
+                                {
+                                    var cs = peer.Candidates[c];
+                                    if (cs.PongCount <= 0) continue;
+                                    if ((nowTs - cs.LastPongRecvTs) * swToMs > DirectTimeoutMs) continue;
+
+                                    double sinceCandProbeMs = cs.LastBwProbeSentTs > 0
+                                        ? (nowTs - cs.LastBwProbeSentTs) * swToMs
+                                        : double.MaxValue;
+                                    bool needsInitial = cs.MeasuredBulkKbps == 0 && sinceCandProbeMs >= BwProbeRetryUnmeasuredMs;
+                                    bool needsRefresh = cs.MeasuredBulkKbps > 0 && sinceCandProbeMs >= BwProbeRefreshIntervalMs;
+                                    if (needsInitial || needsRefresh)
+                                    {
+                                        ushort burstId = peer.NextBwProbeId++;
+                                        if (burstId == 0) burstId = peer.NextBwProbeId++;
+                                        cs.LastBwProbeSentTs = nowTs;
+                                        cs.LastBwProbeId = burstId;
+                                        peer.LastPeerBwProbeSentTs = nowTs;
+                                        SendBwProbeBurst(cs, peer.PlayerId, burstId, nowTs);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+
+                        // 3. Transmit/retransmit ReliableCommand on lowest-RTT ActiveCandidate, ReliableBulk on highest-BW BulkCandidate, then ACKs
                         if (peer.TxEnabled && peer.ActiveCandidate != null)
                         {
-                            var dest = peer.ActiveCandidate.SocketTarget;
-                            double rtt = peer.ActiveCandidate.SmoothedRttMs > 0 ? peer.ActiveCandidate.SmoothedRttMs : 40.0;
-                            double rtoMs = Math.Max(45.0, Math.Min(450.0, rtt * 1.6 + 15.0));
+                            var cmdDest = peer.ActiveCandidate.SocketTarget;
+                            double cmdRtt = peer.ActiveCandidate.SmoothedRttMs > 0 ? peer.ActiveCandidate.SmoothedRttMs : 40.0;
+                            double cmdRtoMs = Math.Max(45.0, Math.Min(450.0, cmdRtt * 1.6 + 15.0));
 
-                            PumpReliableChannel(peer, peer.CmdTx, KindCommand, dest, CommandWindowChunks, nowTs, swToMs, rtoMs);
-                            PumpReliableChannel(peer, peer.BulkTx, KindBulk, dest, BulkWindowChunks, nowTs, swToMs, rtoMs);
+                            var bulkCand = peer.BulkCandidate ?? peer.ActiveCandidate;
+                            var bulkDest = bulkCand.SocketTarget;
+                            double bulkRtt = bulkCand.SmoothedRttMs > 0 ? bulkCand.SmoothedRttMs : cmdRtt;
+                            double bulkRtoMs = Math.Max(45.0, Math.Min(450.0, bulkRtt * 1.6 + 15.0));
+
+                            PumpReliableChannel(peer, peer.CmdTx, KindCommand, cmdDest, CommandWindowChunks, nowTs, swToMs, cmdRtoMs);
+                            PumpReliableChannel(peer, peer.BulkTx, KindBulk, bulkDest, BulkWindowChunks, nowTs, swToMs, bulkRtoMs);
 
                             if (peer.CmdRx.AckDirty || peer.BulkRx.AckDirty)
                             {
-                                SendAckOnlyDatagram(dest, peer);
+                                bool alsoBulkEp = peer.BulkRx.AckDirty && peer.LastBulkRecvEp != null && !peer.LastBulkRecvEp.Equals(cmdDest);
+                                SendAckOnlyDatagram(cmdDest, peer);
+                                if (alsoBulkEp)
+                                    SendAckOnlyDatagram(peer.LastBulkRecvEp, peer);
                                 peer.CmdRx.AckDirty = false;
                                 peer.BulkRx.AckDirty = false;
                             }
@@ -1693,6 +2065,37 @@ namespace TABCoopMod.Networking
             Buffer.BlockCopy(BitConverter.GetBytes(nowTs), 0, pkt, 16, 8);
             Buffer.BlockCopy(BitConverter.GetBytes(++cs.ProbeSeq), 0, pkt, 24, 4);
             SendRaw(cs.SocketTarget, pkt, 28);
+        }
+
+        private void SendBwProbeBurst(CandidateProbeState cs, byte targetPlayerId, ushort burstId, long startTs)
+        {
+            byte[] pkt = new byte[BwProbePacketBytes];
+            WriteCommonHeader(pkt, KindBwProbeBurst, targetPlayerId);
+            pkt[15] = (byte)cs.Candidate.Kind;
+            Buffer.BlockCopy(BitConverter.GetBytes(burstId), 0, pkt, 16, 2);
+            pkt[19] = (byte)BwProbePacketCount;
+            Buffer.BlockCopy(BitConverter.GetBytes((ushort)BwProbePacketBytes), 0, pkt, 20, 2);
+            Buffer.BlockCopy(BitConverter.GetBytes(startTs), 0, pkt, 22, 8);
+
+            for (int i = 0; i < BwProbePacketCount; i++)
+            {
+                pkt[18] = (byte)i;
+                SendRaw(cs.SocketTarget, pkt, BwProbePacketBytes);
+            }
+        }
+
+        private void SendBwProbeReport(
+            IPEndPoint dest, byte targetPlayerId, DirectCandidateKind candKind,
+            ushort burstId, byte recvCount, uint measuredKbps, long senderStartTs)
+        {
+            byte[] pkt = new byte[31];
+            WriteCommonHeader(pkt, KindBwProbeReport, targetPlayerId);
+            pkt[15] = (byte)candKind;
+            Buffer.BlockCopy(BitConverter.GetBytes(burstId), 0, pkt, 16, 2);
+            pkt[18] = recvCount;
+            Buffer.BlockCopy(BitConverter.GetBytes(measuredKbps), 0, pkt, 19, 4);
+            Buffer.BlockCopy(BitConverter.GetBytes(senderStartTs), 0, pkt, 23, 8);
+            SendRaw(dest, pkt, 31);
         }
 
         private void SendUnreliableDatagram(IPEndPoint dest, byte targetPlayerId, uint seq, byte pktType, byte[] payload)

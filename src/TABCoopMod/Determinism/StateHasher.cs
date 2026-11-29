@@ -412,6 +412,14 @@ namespace TABCoopMod.Determinism
                 if (swappedToP1)
                     TABCoopMod.Sync.FactionContextManager.PopContext();
             }
+            ulong mfEconHash = 0UL;
+            if (TABCoopMod.Sync.CoopSessionManager.IsMultiFactionActive)
+            {
+                mfEconHash = TABCoopMod.Sync.FactionContextManager.ComputeEconomyHash();
+                // Fold all factions' economy + reservations into ReservationChecksum so VerifyTickChecksum
+                // immediately detects P2/P3 economy divergence as Econ=True instead of only checking P1.
+                reservationChecksum ^= unchecked((long)mfEconHash);
+            }
             digest.ReservationChecksum = reservationChecksum;
             digest.EntityCount = acc.EntityCount;
             digest.ProjectileCount = acc.ProjectileCount;
@@ -439,7 +447,7 @@ namespace TABCoopMod.Determinism
             if (TABCoopMod.Sync.CoopSessionManager.IsMultiFactionActive)
             {
                 Mix(unchecked((long)TABCoopMod.Sync.FactionOwnershipTracker.ComputeOwnershipHash()));
-                Mix(unchecked((long)TABCoopMod.Sync.FactionContextManager.ComputeEconomyHash()));
+                Mix(unchecked((long)mfEconHash));
                 Mix(unchecked((long)TABCoopMod.Sync.WonderCrowdfundManager.ComputeHash()));
             }
             digest.HardHash = hash;

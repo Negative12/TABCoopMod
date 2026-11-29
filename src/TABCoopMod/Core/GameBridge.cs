@@ -83,6 +83,9 @@ namespace TABCoopMod.Core
         private static MethodInfo _methodLevelSysClearPendingMode;
         private static MethodInfo _methodGetTemplateFromEntityType;
         private static MethodInfo _methodEntityCanPlaceAtCell;
+        private static MethodInfo _methodEntityCanPlaceAtCenter;
+        private static FieldInfo _fEntityPlaceErrorMsg;
+        private static FieldInfo _fieldLevelSysPendingCmd;
         private static MethodInfo _methodEntityUpdateCellPosition;
 
         private static MethodInfo _mGetEntityCmd;
@@ -277,7 +280,9 @@ namespace TABCoopMod.Core
         private static MethodInfo _mLsAddOnlyOne, _mLsHasOnlyOne;
         private static MethodInfo _mLsSellWood, _mLsSellStone, _mLsSellIron, _mLsSellOil;
 
+        public static readonly object VoucherCostSwapLock = new object();
         private static MethodInfo _mResCostForType;
+        private static MethodInfo _mResCostForEntity;
         private static PropertyInfo _pResGold, _pResWood, _pResStone, _pResIron, _pResOil, _pResFood, _pResWorkers, _pResEnergy;
         private static PropertyInfo _pCcTelescopeEnabled;
         private static FieldInfo _fBldgResCost, _fEntityCachedColor, _fEntityBaseColor;
@@ -286,8 +291,11 @@ namespace TABCoopMod.Core
         private static PropertyInfo _pDefMaxInstances, _pDefReturnFactor, _pDefCanEnhance, _pDefResGenTime, _pDefConvertResToGold;
         private static PropertyInfo _pDefColonists, _pDefResStorage, _pDefGoldGen, _pDefGoldPerCol, _pDefFoodNeed, _pDefWorkNeed, _pDefWorkSupply, _pDefEngNeed;
         private static PropertyInfo _pDefWoodGen, _pDefStoneGen, _pDefIronGen, _pDefOilGen, _pDefResCollectRadius, _pDefGoldCost, _pDefLevel;
-        private static PropertyInfo _pDefMinColonists, _pDefBuildingRequisite, _pDefEntityName;
-        private static MethodInfo _mCmdGetCost, _mCmdGetDefaultParams;
+        private static PropertyInfo _pDefMinColonists, _pDefBuildingRequisite, _pDefEntityName, _pDefPower;
+        private static MethodInfo _methodCLifeApplyDamage;
+        private static FieldInfo _fieldWorldGridEntitiesAtCell;
+        private static MethodInfo _mCmdGetCost, _mCmdGetDefaultParams, _mCmdGetHelp;
+        private static PropertyInfo _pHelpError, _pHelpResourcesCost;
         private static PropertyInfo _pCmdDefBuildingRequisite;
         private static FieldInfo _fCmdErrorMsg;
         private static PropertyInfo _pBldgOnlyOnceCmdsExecuted;
@@ -461,6 +469,14 @@ namespace TABCoopMod.Core
                 _methodGetTemplateFromEntityType = AccessTools.Method(TypeZXGame, "GetTemplateFromEntityType", new[] { typeof(Type) });
                 _methodEntityCanPlaceAtCell = AccessTools.Method(typeof(ZXEntity), ObfuscatedSymbols.Method_ZXEntity_CanPlaceAtCell,
                     new[] { typeof(int), typeof(int) });
+                _methodEntityCanPlaceAtCenter = AccessTools.Method(typeof(ZXEntity), ObfuscatedSymbols.Method_ZXEntity_CanPlaceAtCenter,
+                    new[] { typeof(int), typeof(int) });
+                _fEntityPlaceErrorMsg = typeof(ZXEntity).GetField(ObfuscatedSymbols.Field_ZXEntity_PlaceErrorMsg,
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+                _fieldLevelSysPendingCmd = TypeZXSystemGameLevel != null
+                    ? TypeZXSystemGameLevel.GetField(ObfuscatedSymbols.Field_LevelSys_PendingCommand,
+                        BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
+                    : null;
                 _methodEntityUpdateCellPosition = AccessTools.Method(typeof(ZXEntity), ObfuscatedSymbols.Method_ZXEntity_UpdateCellPosition,
                     Type.EmptyTypes);
 
@@ -483,6 +499,9 @@ namespace TABCoopMod.Core
                 Check(_methodPlaceBuilding, "Build.PlaceBuilding");
                 Check(_methodGetTemplateFromEntityType, "ZXGame.GetTemplateFromEntityType");
                 Check(_methodEntityCanPlaceAtCell, "ZXEntity.CanPlaceAtCell");
+                Check(_methodEntityCanPlaceAtCenter, "ZXEntity.CanPlaceAtCenter");
+                Check(_fEntityPlaceErrorMsg, "ZXEntity.PlaceErrorMsg");
+                Check(_fieldLevelSysPendingCmd, "ZXSystemGameLevel.PendingCommand");
                 Check(_methodEntityUpdateCellPosition, "ZXEntity.UpdateCellPosition");
 
                 // 6. Entity & Component Helpers
@@ -838,6 +857,11 @@ namespace TABCoopMod.Core
                     : null;
                 TypeCNeutralJoinable = GameAssembly.GetType(ObfuscatedSymbols.Type_CNeutralJoinable);
                 TypeCLife = GameAssembly.GetType(ObfuscatedSymbols.Type_CLife);
+                var damageEnumType = GameAssembly.GetType(ObfuscatedSymbols.Type_ZXDamageType);
+                _methodCLifeApplyDamage = (TypeCLife != null && damageEnumType != null)
+                    ? AccessTools.Method(TypeCLife, ObfuscatedSymbols.Method_CLife_ApplyDamage, new[] { typeof(int), typeof(bool), damageEnumType })
+                    : null;
+                _fieldWorldGridEntitiesAtCell = AccessTools.Field(typeof(DXWorldGrid), "_EntitiesAtCell");
                 TypeTrain = GameAssembly.GetType(ObfuscatedSymbols.Type_Train);
                 TypeUpgrade = GameAssembly.GetType(ObfuscatedSymbols.Type_Upgrade);
                 TypeCInvisibleWhenNotWatched = GameAssembly.GetType(ObfuscatedSymbols.Type_CInvisibleWhenNotWatched);
@@ -953,7 +977,10 @@ namespace TABCoopMod.Core
 
                 if (TypeZXResourcesCost != null)
                 {
-                    _mResCostForType = AccessTools.Method(TypeZXResourcesCost, "#=zg0ptF1Dj8iTQ", new[] { typeof(Type) });
+                    _mResCostForType = AccessTools.Method(TypeZXResourcesCost, ObfuscatedSymbols.Method_ZXResourcesCost_ForEntityType, new[] { typeof(Type) });
+                    _mResCostForEntity = TypeZXEntity != null
+                        ? AccessTools.Method(TypeZXResourcesCost, ObfuscatedSymbols.Method_ZXResourcesCost_ForEntity, new[] { TypeZXEntity })
+                        : null;
                     _pResGold = TypeZXResourcesCost.GetProperty("Gold", BindingFlags.Public | BindingFlags.Instance);
                     _pResWood = TypeZXResourcesCost.GetProperty("Wood", BindingFlags.Public | BindingFlags.Instance);
                     _pResStone = TypeZXResourcesCost.GetProperty("Stone", BindingFlags.Public | BindingFlags.Instance);
@@ -1013,6 +1040,7 @@ namespace TABCoopMod.Core
                     _pDefMinColonists = dpType.GetProperty("MinColonistsRequisite", BindingFlags.Public | BindingFlags.Instance);
                     _pDefBuildingRequisite = dpType.GetProperty("BuildingRequisite", BindingFlags.Public | BindingFlags.Instance);
                     _pDefEntityName = dpType.GetProperty("Name", BindingFlags.Public | BindingFlags.Instance);
+                    _pDefPower = dpType.GetProperty("Power", BindingFlags.Public | BindingFlags.Instance);
                 }
                 if (TypeZXCommand != null)
                 {
@@ -1027,7 +1055,16 @@ namespace TABCoopMod.Core
                     _pBldgOnlyOnceCmdsExecuted = TypeBuilding.GetProperty("OnlyOnceCommandsExecuted", BindingFlags.Public | BindingFlags.Instance);
                 }
                 if (TypeZXCommand != null && TypeZXEntity != null)
+                {
                     _mCmdGetCost = AccessTools.Method(TypeZXCommand, ObfuscatedSymbols.Method_ZXCommand_GetCost, new[] { TypeZXEntity });
+                    _mCmdGetHelp = AccessTools.Method(TypeZXCommand, ObfuscatedSymbols.Method_ZXCommand_GetHelp, new[] { TypeZXEntity });
+                    Type tHelp = _mCmdGetHelp?.ReturnType;
+                    if (tHelp != null)
+                    {
+                        _pHelpError = tHelp.GetProperty("Error", BindingFlags.Public | BindingFlags.Instance);
+                        _pHelpResourcesCost = tHelp.GetProperty("ResourcesCost", BindingFlags.Public | BindingFlags.Instance);
+                    }
+                }
                 if (TypeZXMayor != null)
                 {
                     _pMayorBonusEntities = TypeZXMayor.GetProperty("BonusEntities", BindingFlags.Public | BindingFlags.Instance);
@@ -1182,6 +1219,8 @@ namespace TABCoopMod.Core
                 Check(_mLsConsumeCost, "ZXLevelState.ConsumeCost");
                 Check(_mLsAddCost, "ZXLevelState.AddCost");
                 Check(_mResCostForType, "ZXResourcesCost.ForEntityType");
+                Check(_mResCostForEntity, "ZXResourcesCost.ForEntity");
+                Check(_mCmdGetHelp, "ZXCommand.GetHelp");
                 Check(_pCcTelescopeEnabled, "CommandCenter.TelescopeEnabled");
                 Check(_fBldgResCost, "Building.ResourceCost field");
                 Check(_pDefMaxInstances, "ZXEntityDefaultParams.MaxInstances");
@@ -1218,6 +1257,9 @@ namespace TABCoopMod.Core
                 Check(_methodCatalogDoomNestLarge, "Catalog.DoomNestLarge");
                 Check(_methodCatalogDoomNestMedium, "Catalog.DoomNestMedium");
                 Check(_methodCatalogDoomNestSmall, "Catalog.DoomNestSmall");
+                Check(_methodCLifeApplyDamage, "CLife.ApplyDamage");
+                Check(_fieldWorldGridEntitiesAtCell, "DXWorldGrid._EntitiesAtCell");
+                Check(_pDefPower, "ZXEntityDefaultParams.Power");
 
                 if (missingCount == 0)
                 {
@@ -2394,6 +2436,53 @@ namespace TABCoopMod.Core
                         }
                         ModLogger.Info($"[GameBridge] Rebuilt {rebuiltSets} _EntitiesPerType sets deterministically.");
                     }
+
+                    // Also rebuild _ComponentsPerType (Dictionary<Type, HashSet<DXComponent>>) in deterministic
+                    // entity-ID order so ComponentsOfType<CInfectionNest>() / ComponentsOfType<CUnitGenerator>()
+                    // iterate identically across fresh loads and mid-game reloads (prevents swapped DXGuid spawns).
+                    var compPerTypeField = AccessTools.Field(typeof(DXGame), "_ComponentsPerType");
+                    if (compPerTypeField?.GetValue(game) is Dictionary<Type, HashSet<DXComponent>> compPerType && compPerType.Count > 0)
+                    {
+                        int rebuiltCompSets = 0;
+                        lock (DXGame.SyncLogic)
+                        {
+                            var keys = new List<Type>(compPerType.Keys);
+                            keys.Sort((a, b) => string.CompareOrdinal(a?.FullName, b?.FullName));
+                            for (int k = 0; k < keys.Count; k++)
+                            {
+                                Type ct = keys[k];
+                                if (!compPerType.TryGetValue(ct, out var oldSet) || oldSet == null)
+                                    continue;
+                                var sortedComps = new List<DXComponent>(oldSet.Count);
+                                foreach (var comp in oldSet)
+                                {
+                                    if (comp == null) continue;
+                                    if (comp.Entity != null && comp.Entity.Disposed) continue;
+                                    sortedComps.Add(comp);
+                                }
+                                if (sortedComps.Count > 1)
+                                {
+                                    sortedComps.Sort((a, b) =>
+                                    {
+                                        ulong idA = a.Entity != null ? a.Entity.ID : 0UL;
+                                        ulong idB = b.Entity != null ? b.Entity.ID : 0UL;
+                                        int cmp = idA.CompareTo(idB);
+                                        if (cmp != 0) return cmp;
+                                        var comps = a.Entity?.Components;
+                                        if (comps != null)
+                                            return comps.IndexOf(a).CompareTo(comps.IndexOf(b));
+                                        return 0;
+                                    });
+                                }
+                                var freshSet = new HashSet<DXComponent>();
+                                for (int j = 0; j < sortedComps.Count; j++)
+                                    freshSet.Add(sortedComps[j]);
+                                compPerType[ct] = freshSet;
+                                rebuiltCompSets++;
+                            }
+                        }
+                        ModLogger.Info($"[GameBridge] Rebuilt {rebuiltCompSets} _ComponentsPerType sets deterministically.");
+                    }
                     InvalidateCommandCenterCache();
                 }
 
@@ -2417,6 +2506,33 @@ namespace TABCoopMod.Core
                         }
                     }
                     ModLogger.Info($"[GameBridge] Re-ordered {bodies.Count} physics bodies deterministically (preserved terrain/gate colliders).");
+                }
+
+                // Also sort per-cell entity lists in DXWorldGrid._EntitiesAtCell so spatial queries
+                // (GetNearestVisibleEntityAtPoint / GetVisibleEntitiesInCircle) start from identical
+                // cell-list ordering across fresh loads and mid-game snapshot reloads.
+                var gridField = _fieldWorldGridEntitiesAtCell ?? AccessTools.Field(typeof(DXWorldGrid), "_EntitiesAtCell");
+                if (gridField?.GetValue(null) is List<DXEntity>[,] cellGrid)
+                {
+                    int n0 = cellGrid.GetLength(0);
+                    int n1 = cellGrid.GetLength(1);
+                    int sortedCells = 0;
+                    lock (DXGame.SyncLogic)
+                    {
+                        for (int x = 0; x < n0; x++)
+                        {
+                            for (int y = 0; y < n1; y++)
+                            {
+                                var cellList = cellGrid[x, y];
+                                if (cellList != null && cellList.Count > 1)
+                                {
+                                    cellList.Sort(CompareEntitiesDeterministically);
+                                    sortedCells++;
+                                }
+                            }
+                        }
+                    }
+                    ModLogger.Info($"[GameBridge] Re-ordered {sortedCells} multi-entity DXWorldGrid cell list(s) deterministically.");
                 }
             }
             catch (Exception ex)
@@ -4259,6 +4375,8 @@ namespace TABCoopMod.Core
             if (entity == null || entity.Disposed || !IsStructureType(entity.GetType()))
                 return false;
             if (ReferenceEquals(entity, GetCommandCenterEntity()))
+                return false;
+            if (TypeCommandCenter != null && TypeCommandCenter.IsInstanceOfType(entity))
                 return false;
 
             Determinism.LockstepClock.EnterVisualVfxContext();
@@ -7889,12 +8007,105 @@ namespace TABCoopMod.Core
             if (entityType == null || _mResCostForType == null) return false;
             try
             {
-                object res = _mResCostForType.Invoke(null, new object[] { entityType });
+                object res;
+                lock (VoucherCostSwapLock)
+                {
+                    res = _mResCostForType.Invoke(null, new object[] { entityType });
+                }
                 if (res == null) return false;
                 ReadResourcesCostBoxed(res, out gold, out wood, out stone, out iron, out oil, out food, out workers, out energy);
                 return true;
             }
             catch { return false; }
+        }
+
+        public static bool TryGetEntityInstanceResourcesCost(DXEntity entity, out int gold, out int wood, out int stone, out int iron, out int oil, out int food, out int workers, out int energy)
+        {
+            gold = wood = stone = iron = oil = food = workers = energy = 0;
+            if (entity == null || _mResCostForEntity == null) return false;
+            try
+            {
+                object res = _mResCostForEntity.Invoke(null, new object[] { entity });
+                if (res == null) return false;
+                ReadResourcesCostBoxed(res, out gold, out wood, out stone, out iron, out oil, out food, out workers, out energy);
+                return true;
+            }
+            catch { return false; }
+        }
+
+        public static bool ProbeWonderBuildAtCell(Type buildingType, object executorCc, int cellX, int cellY, out Dictionary<string, object> result)
+        {
+            result = new Dictionary<string, object>();
+            if (buildingType == null)
+            {
+                result["error"] = "buildingType null";
+                return false;
+            }
+
+            object buildCmd = GetBuildCommandForType(buildingType);
+            DXEntity tmpl = DXGame.Current?.GetEntityFromType(buildingType) as DXEntity;
+            if (buildCmd == null || tmpl == null)
+            {
+                result["error"] = "missing buildCmd or template";
+                return false;
+            }
+
+            // 1. Evaluate Build command visibility, executability, tooltip Help, and GetCost.
+            bool vis = _methodIsVisibleCmd == null || (bool)_methodIsVisibleCmd.Invoke(buildCmd, new[] { executorCc });
+            bool canExec = _methodCanExecuteCmd == null || (bool)_methodCanExecuteCmd.Invoke(buildCmd, new[] { executorCc });
+            string helpErr = null;
+            if (_mCmdGetHelp != null)
+            {
+                object helpObj = _mCmdGetHelp.Invoke(buildCmd, new[] { executorCc });
+                if (helpObj != null)
+                    helpErr = _pHelpError?.GetValue(helpObj) as string;
+            }
+
+            TryGetCommandResourcesCost(buildCmd, executorCc, out int cg, out int cw, out int cs, out int ci, out int co, out int cf, out int ck, out int ce);
+            TryGetEntityInstanceResourcesCost(tmpl, out int eg, out int ew, out int es, out int ei, out int eo, out int ef, out int ek, out int ee);
+
+            // 2. Simulate OCellAreaCursor.#=zwffgY1s() preview placement check (with #=z0o_eM4o= = buildCmd).
+            bool canPlaceAtCenter = true;
+            bool canPlaceCells = CanPlaceBuildingAtTarget(buildingType, new PointF(cellX, cellY), new SizeF(tmpl.CellSize.Width, tmpl.CellSize.Height), new PointF(cellX, cellY));
+            string bannerError = null;
+            object lvlSys = LevelSystemInstance;
+            if (lvlSys != null && _methodEntityCanPlaceAtCenter != null && _fieldLevelSysPendingCmd != null)
+            {
+                object origCmd = _fieldLevelSysPendingCmd.GetValue(lvlSys);
+                object origBanner = _fEntityPlaceErrorMsg?.GetValue(null);
+                PointF origPos = tmpl.Position;
+                SizeF origSize = tmpl.Size;
+                Point origCell = tmpl.Cell;
+                try
+                {
+                    _fieldLevelSysPendingCmd.SetValue(lvlSys, buildCmd);
+                    _fEntityPlaceErrorMsg?.SetValue(null, null);
+                    Rectangle rect = ResolveBuildCellArea(tmpl, new PointF(cellX, cellY), new SizeF(tmpl.CellSize.Width, tmpl.CellSize.Height), new PointF(cellX, cellY));
+                    if (rect.Width > 0 && rect.Height > 0)
+                        tmpl.CellArea = rect;
+                    canPlaceAtCenter = (bool)_methodEntityCanPlaceAtCenter.Invoke(tmpl, new object[] { cellX, cellY });
+                    bannerError = _fEntityPlaceErrorMsg?.GetValue(null) as string;
+                }
+                finally
+                {
+                    tmpl.Size = origSize;
+                    tmpl.Position = origPos;
+                    tmpl.Cell = origCell;
+                    _methodEntityUpdateCellPosition?.Invoke(tmpl, null);
+                    _fieldLevelSysPendingCmd.SetValue(lvlSys, origCmd);
+                    _fEntityPlaceErrorMsg?.SetValue(null, origBanner);
+                }
+            }
+
+            result["visible"] = vis;
+            result["canExecute"] = canExec;
+            result["helpError"] = helpErr;
+            result["cmdCost"] = new Dictionary<string, object> { ["gold"] = cg, ["wood"] = cw, ["stone"] = cs, ["iron"] = ci, ["oil"] = co, ["food"] = cf, ["workers"] = ck, ["energy"] = ce };
+            result["entityInstanceCost"] = new Dictionary<string, object> { ["gold"] = eg, ["wood"] = ew, ["stone"] = es, ["iron"] = ei, ["oil"] = eo, ["food"] = ef, ["workers"] = ek, ["energy"] = ee };
+            result["canPlaceAtCenter"] = canPlaceAtCenter;
+            result["canPlaceCells"] = canPlaceCells;
+            result["bannerError"] = bannerError;
+            return true;
         }
 
         public static void ReadResourcesCostBoxed(object res, out int gold, out int wood, out int stone, out int iron, out int oil, out int food, out int workers, out int energy)

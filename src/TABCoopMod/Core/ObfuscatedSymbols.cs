@@ -150,6 +150,12 @@ namespace TABCoopMod.Core
         // ====================================================================
         public const string Method_ZXEntity_GetCommandable     = "#=zkK_YqS85HrT3g75MJrlvMYo=";
         public const string Method_ZXEntity_GetSelectable      = "#=zTXZoQFXOaWH7";
+        public const string Method_ZXEntity_Unselect           = "#=zIypU1vOCzKav";
+        public const string Method_ZXEntity_SpawnInfectedUnits = "#=z_IXLMWUM6hFWp6KjLg==";
+        public const string Type_CUnitsHolder                  = "ZX.Components.CUnitsHolder";
+        public const string Method_CUnitsHolder_LayoutUnits    = "#=z$u_Vq_TD1u1$HY7FEWzXbL0=";
+        public const string Method_LevelState_SpawnOverflowPickable = "#=z1IJD3jdQHb0_U6q0SvO_li0=";
+        public const string Method_ZXCommand_ApplyDamageToTarget    = "#=zySWFpQVBW8aiJpKOR5RMuUQ=";
         public const string Method_ZXEntity_GetLife            = "#=zS6TvFuwF_68l";
         public const string Method_ZXEntity_GetMovable         = "#=zCv3n3xlGOMilHuHlHA==";
         public const string Method_ZXEntity_GetDefaultParams   = "#=zcODCID3ur9P9";
@@ -252,6 +258,8 @@ namespace TABCoopMod.Core
         public const string Method_ZXEntity_GetBehaviour     = "#=zrPViR3ZjTZsjVndIuu8$9io=";
         public const string Field_BData_TargetRef            = "#=zP9AEykk6714q";
         public const string Method_ZXEntity_CanPlaceAtCell   = "#=z2IRuTX3OAzJgkAHNDKW65bN9UxnV";
+        public const string Method_ZXEntity_CanPlaceAtCenter = "#=zHioNf2xvLKIpURojtg==";
+        public const string Field_ZXEntity_PlaceErrorMsg     = "#=zBxlP89cKac0BdPTTLQ==";
         public const string Method_ZXEntity_UpdateCellPosition = "#=zthu8vuk=";
 
         // ====================================================================
@@ -346,6 +354,8 @@ namespace TABCoopMod.Core
         public const string Method_CNeutralJoinable_Update         = "#=z5GPRaBw=";
         public const string Type_CLife                             = "ZX.Components.CLife";
         public const string Method_CLife_Update                    = "#=zzHXxhbjNa0Zf";
+        public const string Method_CLife_ApplyDamage               = "#=zXdArBkQ=";
+        public const string Type_ZXDamageType                      = "ZX.ZXDamageType";
         public const string Method_LevelState_RecordEntityDead     = "#=zmGjBHwC$KPGs";
         public const string Field_ZXBehaviour_PickRoamingCell      = "#=zxLay8zPafKGD";
         public const string Field_ZXBehaviour_SetInfectedDestiny   = "#=zxSb56aPcvAt3Ruzqaw==";
@@ -393,6 +403,9 @@ namespace TABCoopMod.Core
         public const string Type_UndoBuilding                      = "ZX.Commands.UndoBuilding";
         public const string Type_Destroy                           = "ZX.Commands.Destroy";
         public const string Method_ZXCommand_GetCost               = "#=zcPu1$70ruiRE";
+        public const string Method_ZXCommand_NotEnoughResourcesMsg = "#=z7RS7sFWuvt33mk5KNov1rX4=";
+        public const string Method_ZXResourcesCost_ForEntityType   = "#=zg0ptF1Dj8iTQ";
+        public const string Method_ZXResourcesCost_ForEntity       = "#=zoL958Hc=";
         public const string Method_ZXCommand_CancelRefund          = "#=zTx92yEE=";
         public const string Method_ZXCommand_CancelProgress        = "#=z9whD4sw=";
         public const string Method_ZXMayor_LoadAll                 = "#=zl1IE4Os2suIF";
