@@ -5196,7 +5196,16 @@ namespace TABCoopMod.Core
                 }
                 catch { }
 
-                MethodInfo showMethod = isCampaign ? _methodLevelSysShowCampaignEnd : _methodLevelSysShowSurvivalEnd;
+                // Campaign's end screen is tied to the local campaign/mission state. A co-op
+                // Client is running a snapshot of the Host's campaign level and does not own that
+                // campaign state, so invoking ShowCampaignEnd there can null-reference while
+                // resolving the mission/reward panel. Keep the Host's native campaign flow, but
+                // use the generic survival end panel on Clients.
+                bool isHost = Sync.CoopSessionManager.Transport != null
+                    && Sync.CoopSessionManager.Transport.IsHost;
+                MethodInfo showMethod = isCampaign && isHost
+                    ? _methodLevelSysShowCampaignEnd
+                    : _methodLevelSysShowSurvivalEnd;
                 if (showMethod == null) return false;
                 showMethod.Invoke(lvlSys, new object[] { won, true });
                 return true;
@@ -5204,6 +5213,43 @@ namespace TABCoopMod.Core
             catch (Exception ex)
             {
                 ModLogger.Error("[GameBridge] ShowSyncedGameEnd failed", ex);
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Fallback for campaign end when the campaign-specific end screen throws. Keeps the
+        /// generic end modal available instead of letting the exception terminate the process.
+        /// </summary>
+        public static bool ShowFallbackGameEnd(bool won)
+        {
+            try
+            {
+                object ls = CurrentLevelState;
+                object lvlSys = LevelSystemInstance;
+                if (ls == null || lvlSys == null || _methodLevelSysShowSurvivalEnd == null)
+                    return false;
+
+                if (_propLevelStateEndStatus != null)
+                {
+                    object endVal = Enum.ToObject(_propLevelStateEndStatus.PropertyType, won ? 1 : 2);
+                    _propLevelStateEndStatus.SetValue(ls, endVal);
+                }
+                _fieldLevelSysGameEnded?.SetValue(lvlSys, true);
+
+                try
+                {
+                    if (DXModalScreen.IsInModal)
+                        DXModalScreen.CloseAll();
+                }
+                catch { }
+
+                _methodLevelSysShowSurvivalEnd.Invoke(lvlSys, new object[] { won, true });
+                return true;
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Error("[GameBridge] ShowFallbackGameEnd failed", ex);
                 return false;
             }
         }
