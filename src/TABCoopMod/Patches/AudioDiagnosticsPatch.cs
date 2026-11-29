@@ -66,6 +66,14 @@ namespace TABCoopMod.Patches
         private static long _seq;
         private static ulong _lastSyncedFp;
         private static ulong _lastRenderFp;
+        private static int _lastDiagTick = int.MinValue;
+        private static int _diagLinesThisTick;
+
+        private const int MaxSuspiciousLinesPerTick = 4;
+        private static readonly bool FullAudioDiag = string.Equals(
+            Environment.GetEnvironmentVariable("TABCOOP_AUDIO_DIAG_FULL"),
+            "1",
+            StringComparison.OrdinalIgnoreCase);
 
         internal static void Record(MethodBase method, object[] args)
         {
@@ -86,11 +94,11 @@ namespace TABCoopMod.Patches
                 ulong syncedFp = LockstepClock.SyncedRngFingerprint;
                 ulong auxFp = LockstepClock.AuxRngFingerprint;
                 ulong renderFp = LockstepClock.RenderRngFingerprint;
-                string argText = FormatArgs(args, 6);
 
                 string sequence;
                 bool syncChanged;
                 bool renderChanged;
+                bool shouldLog;
                 lock (_gate)
                 {
                     ulong prevSync = _lastSyncedFp;
@@ -101,8 +109,28 @@ namespace TABCoopMod.Patches
                     renderChanged = renderFp != prevRender;
                     _lastSyncedFp = syncedFp;
                     _lastRenderFp = renderFp;
+
+                    // Normal combat audio is extremely noisy and its sync fingerprint is
+                    // usually unchanged. Keep only audio that runs in deterministic context
+                    // or whose observed sync fingerprint changed, and cap it per tick.
+                    shouldLog = FullAudioDiag || inDet || syncChanged;
+                    if (shouldLog)
+                    {
+                        if (tick != _lastDiagTick)
+                        {
+                            _lastDiagTick = tick;
+                            _diagLinesThisTick = 0;
+                        }
+                        if (_diagLinesThisTick >= MaxSuspiciousLinesPerTick)
+                            shouldLog = false;
+                        else
+                            _diagLinesThisTick++;
+                    }
                 }
 
+                if (!shouldLog) return;
+
+                string argText = FormatArgs(args, 6);
                 ModLogger.Info(
                     $"[AudioDiag] seq={sequence} role={(CoopSessionManager.Transport != null && CoopSessionManager.Transport.IsHost ? "Host" : "Client")} " +
                     $"localP={CommandInterceptor.LocalPlayerId} tick={tick} tid={threadId} method={friendly} " +
