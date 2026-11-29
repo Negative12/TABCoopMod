@@ -2379,6 +2379,7 @@ namespace TABCoopMod.Sync
 
                 ModLogger.Info($"[CoopSessionManager] Exporting Host snapshot to {savPath}...");
                 GameBridge.WriteSaveFile(savPath);
+                SnapshotStateDump.Dump("host-export", savPath);
 
                 byte[] savBytes = File.ReadAllBytes(savPath);
                 string chkText = File.Exists(chkPath) ? File.ReadAllText(chkPath) : string.Empty;
@@ -3128,6 +3129,7 @@ namespace TABCoopMod.Sync
                     }
                     RestoreLocalControlGroupsAfterMidGameReload();
                     _hostWaitingOwnReload = false;
+                    SnapshotStateDump.Dump("host-reload", GameBridge.CurrentGameStateName);
                     ModLogger.InfoImmediate($"[CoopSessionManager] Host symmetric snapshot reload finished at tick={DXGame.Current?.IAIterationInt ?? 0} (clientAck={_clientSnapshotAckReceived}).");
                     byte[] savBytes = _pendingBroadcastSavBytes;
                     _pendingBroadcastSavBytes = null;
@@ -3188,6 +3190,7 @@ namespace TABCoopMod.Sync
             IsInSyncedLevel = false;
             LockstepClock.SetSessionPause(true);
             if (DXGame.Current != null) DXGame.Current.InputEnabled = false;
+            SnapshotStateDump.Dump("client-loaded", GameBridge.CurrentGameStateName);
             int clientTick = DXGame.Current?.IAIterationInt ?? 0;
             Transport.SendToPeer(1, SendChannel.ReliableCommand, PacketType.SnapshotLoadedAck, w =>
             {
