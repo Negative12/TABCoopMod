@@ -2536,6 +2536,8 @@ namespace TABCoopMod.Determinism
         private static long _asyncWaitStartTs;
         private static double _diagAsyncWaitMs;
         private static double _diagWorkerLogicMs;
+        private static double _diagWorkerQueueMs;
+        private static double _diagWorkerPureMs;
         private static readonly object _deferredAsyncLock = new object();
         private static readonly List<Action> _deferredAsyncPostMethods = new List<Action>();
 
@@ -2652,6 +2654,7 @@ namespace TABCoopMod.Determinism
                     {
                         long launchTs = _asyncLaunchTs;
                         long workerStartTs = System.Diagnostics.Stopwatch.GetTimestamp();
+                        double queueMs = (workerStartTs - launchTs) * swMs;
                         try
                         {
                             _fastRunLogicLambda(game);
@@ -2660,7 +2663,11 @@ namespace TABCoopMod.Determinism
                         {
                             PrecomputedPerceptionManager.EndWatchWindow();
                         }
-                        double workerMs = (System.Diagnostics.Stopwatch.GetTimestamp() - launchTs) * swMs;
+                        long workerEndTs = System.Diagnostics.Stopwatch.GetTimestamp();
+                        double workerMs = (workerEndTs - launchTs) * swMs;
+                        double pureLogicMs = (workerEndTs - workerStartTs) * swMs;
+                        _diagWorkerQueueMs = _diagWorkerQueueMs <= 0.0 ? queueMs : _diagWorkerQueueMs * 0.9 + queueMs * 0.1;
+                        _diagWorkerPureMs = _diagWorkerPureMs <= 0.0 ? pureLogicMs : _diagWorkerPureMs * 0.9 + pureLogicMs * 0.1;
                         _diagWorkerLogicMs = _diagWorkerLogicMs <= 0.0 ? workerMs : _diagWorkerLogicMs * 0.9 + workerMs * 0.1;
                         DiagAvgTickLogicMs = _diagWorkerLogicMs;
 
@@ -2716,6 +2723,8 @@ namespace TABCoopMod.Determinism
             _asyncWaitStartTs = 0;
             _diagAsyncWaitMs = 0.0;
             _diagWorkerLogicMs = 0.0;
+            _diagWorkerQueueMs = 0.0;
+            _diagWorkerPureMs = 0.0;
             Volatile.Write(ref _lastAsyncWorkerWorkTicks, 0L);
             ResetPerfRingBuffer();
             lock (_deferredAsyncLock) { _deferredAsyncPostMethods.Clear(); }
@@ -2776,6 +2785,13 @@ namespace TABCoopMod.Determinism
         internal static long DiagTickWatcherPrecompHits;
         internal static long DiagTickPrecompTicks;
         internal static long DiagTickPrecompBuilt;
+        internal static long DiagTickPrecompWatchTicks;
+        internal static long DiagTickPrecompActionTicks;
+        internal static long DiagTickPrecompCoarseTicks;
+        internal static long DiagTickPrepGridTicks;
+        internal static long DiagTickPrepPhysics1uTicks;
+        internal static long DiagTickPrepActiveTicks;
+        internal static long DiagPhysExitTicks;
         internal static long DiagTickPath1uBypassed;
         internal static int DiagActiveUpdateEntitiesCount;
         internal static int DiagTotalEntitiesCount;
@@ -3431,6 +3447,24 @@ namespace TABCoopMod.Determinism
                     $"physFor1={pFor1Ms:F2}ms physFor2={pFor2Ms:F2}ms quant={pQuantMs:F2}ms({pQuantMod}/{pQuantDyn}) pIter={AdaptivePhysicsStepPatch.CurrentIterations} path={pathMs:F2}ms({DiagTickPathfindCalls / tc}/t,hit={DiagTickPathfindCacheHits / tc}/t) p1uFast={DiagTickPath1uBypassed / tc}/t " +
                     $"watch={watchMs:F2}ms({DiagTickWatcherCalls / tc}/t,pre={DiagTickWatcherPrecompHits / tc}/t,skip={DiagTickWatcherBypassed / tc}/t) precomp={preMs:F2}ms({DiagTickPrecompBuilt / tc}/t) actEnt={DiagActiveUpdateEntitiesCount}/{DiagTotalEntitiesCount} coopTick={hashMs:F2}ms drain={drainMs:F2}ms " +
                     $"| calls/t: rngG={DiagRngGlobalCalls / tc} scoped={DiagRngScopedCalls / tc} gen={DiagRngGenCalls / tc} ctor={DiagRngCtorCalls / tc} guid={DiagGuidCalls / tc} post={DiagPostWrapCalls / tc} want={DiagLastWantedTicks} ran={ranThisFrame}");
+
+                double prepGridMs = DiagTickPrepGridTicks * _swTickToMs / tc;
+                double prepPhysics1uMs = DiagTickPrepPhysics1uTicks * _swTickToMs / tc;
+                double prepActiveMs = DiagTickPrepActiveTicks * _swTickToMs / tc;
+                double pcWatchMs = DiagTickPrecompWatchTicks * _swTickToMs / tc;
+                double pcActionMs = DiagTickPrecompActionTicks * _swTickToMs / tc;
+                double pcCoarseMs = DiagTickPrecompCoarseTicks * _swTickToMs / tc;
+                double logicKnownMs = preMs + watchMs + pathMs + movMs + prepGridMs + prepPhysics1uMs + prepActiveMs;
+                double logicOtherMs = Math.Max(0.0, DiagAvgTickLogicMs - logicKnownMs);
+                double physExitMs = DiagPhysExitTicks * _swTickToMs / Math.Max(1, DiagPhysStepWindowCount);
+                double physExitOtherMs = Math.Max(0.0, physExitMs - pullMs);
+                double physNativeOtherMs = Math.Max(0.0, DiagAvgPhysicsMs - pFor1Ms - pFor2Ms - physExitMs);
+                double physPerTickMs = DiagAvgPhysicsMs * DiagPhysStepWindowCount / Math.Max(1, tc);
+                ModLogger.Info($"[PerfSplit] tick={game.IAIterationInt} logic={DiagAvgTickLogicMs:F1}ms known={logicKnownMs:F1} other={logicOtherMs:F1} " +
+                    $"| prep grid={prepGridMs:F2} phys1u={prepPhysics1uMs:F2} active={prepActiveMs:F2} precomp={preMs:F2} " +
+                    $"| pcSum watch={pcWatchMs:F2} action={pcActionMs:F2} coarse={pcCoarseMs:F2} built={DiagTickPrecompBuilt / tc}/t " +
+                    $"| phys step={DiagAvgPhysicsMs:F1}ms perTick={physPerTickMs:F1}ms for1={pFor1Ms:F2} for2={pFor2Ms:F2} exit={physExitMs:F2} exitOther={physExitOtherMs:F2} quant={pQuantMs:F2} pull={pullMs:F2} nativeOther={physNativeOtherMs:F2} " +
+                    $"| async queue={_diagWorkerQueueMs:F2} pure={_diagWorkerPureMs:F2}");
                 if (!Testing.TestHarnessConfig.Enabled && !Testing.TestHarnessConfig.ForcePerfDiag)
                 {
                     DiagPerfSamplingActive = false;
@@ -3454,7 +3488,11 @@ namespace TABCoopMod.Determinism
             DiagPhysQuantDynTotal = 0;
             DiagRngGlobalCalls = 0; DiagRngScopedCalls = 0; DiagRngGenCalls = 0; DiagRngCtorCalls = 0; DiagGuidCalls = 0; DiagPostWrapCalls = 0;
             DiagTickWatcherBypassed = 0; DiagTickPath1uBypassed = 0;
-            DiagTickWatcherTicks = 0; DiagTickWatcherCalls = 0; DiagTickWatcherPrecompHits = 0; DiagTickPrecompTicks = 0; DiagTickPrecompBuilt = 0;
+            DiagTickWatcherTicks = 0; DiagTickWatcherCalls = 0; DiagTickWatcherPrecompHits = 0;
+            DiagTickPrecompTicks = 0; DiagTickPrecompBuilt = 0;
+            DiagTickPrecompWatchTicks = 0; DiagTickPrecompActionTicks = 0; DiagTickPrecompCoarseTicks = 0;
+            DiagTickPrepGridTicks = 0; DiagTickPrepPhysics1uTicks = 0; DiagTickPrepActiveTicks = 0;
+            DiagPhysExitTicks = 0;
             DiagTickWindowCount = 0; DiagPhysStepWindowCount = 0;
         }
 
@@ -3469,7 +3507,11 @@ namespace TABCoopMod.Determinism
             DiagPhysQuantDynTotal = 0;
             DiagRngGlobalCalls = 0; DiagRngScopedCalls = 0; DiagRngGenCalls = 0; DiagRngCtorCalls = 0; DiagGuidCalls = 0; DiagPostWrapCalls = 0;
             DiagTickWatcherBypassed = 0; DiagTickPath1uBypassed = 0;
-            DiagTickWatcherTicks = 0; DiagTickWatcherCalls = 0; DiagTickWatcherPrecompHits = 0; DiagTickPrecompTicks = 0; DiagTickPrecompBuilt = 0;
+            DiagTickWatcherTicks = 0; DiagTickWatcherCalls = 0; DiagTickWatcherPrecompHits = 0;
+            DiagTickPrecompTicks = 0; DiagTickPrecompBuilt = 0;
+            DiagTickPrecompWatchTicks = 0; DiagTickPrecompActionTicks = 0; DiagTickPrecompCoarseTicks = 0;
+            DiagTickPrepGridTicks = 0; DiagTickPrepPhysics1uTicks = 0; DiagTickPrepActiveTicks = 0;
+            DiagPhysExitTicks = 0;
             DiagActiveUpdateEntitiesCount = 0; DiagTotalEntitiesCount = 0;
             DiagTickWindowCount = 0; DiagPhysStepWindowCount = 0;
             DiagPerfSamplingActive = enableSampling;
@@ -3724,6 +3766,8 @@ namespace TABCoopMod.Determinism
         [HarmonyPostfix]
         public static void UpdatePhysics_Exit(uint __state)
         {
+            bool samplePerf = DeterministicSandboxPatches.DiagPerfSamplingActive;
+            long tExit = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
             bool didStep = LockstepClock.InPhysicsStep;
             bool mergedHandled = LockstepClock.MergedPhysicsReadbackHandled;
             LockstepClock.InPhysicsContext = false;
@@ -3751,6 +3795,9 @@ namespace TABCoopMod.Determinism
                     }
                 }
             }
+
+            if (samplePerf)
+                DeterministicSandboxPatches.DiagPhysExitTicks += System.Diagnostics.Stopwatch.GetTimestamp() - tExit;
         }
 
         // Prevent DXEntity.UpdateSceneObjectParallel from mutating authoritative Entity.Position and
@@ -5952,9 +5999,22 @@ namespace TABCoopMod.Determinism
                 var game = DXGame.Current;
                 if (game != null)
                 {
+                    bool samplePerf = DeterministicSandboxPatches.DiagPerfSamplingActive;
+                    long t0 = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
                     ZombieWatcherCoarseGrid.RebuildForTick(game);
+                    if (samplePerf)
+                        DeterministicSandboxPatches.DiagTickPrepGridTicks += System.Diagnostics.Stopwatch.GetTimestamp() - t0;
+
+                    t0 = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
                     Physics1uGrid.EnsureSynced(game);
+                    if (samplePerf)
+                        DeterministicSandboxPatches.DiagTickPrepPhysics1uTicks += System.Diagnostics.Stopwatch.GetTimestamp() - t0;
+
+                    t0 = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
                     ActiveUpdateEntityManager.PrepareForTick(game);
+                    if (samplePerf)
+                        DeterministicSandboxPatches.DiagTickPrepActiveTicks += System.Diagnostics.Stopwatch.GetTimestamp() - t0;
+
                     PrecomputedPerceptionManager.PrecomputeForTick(game);
                 }
             }
@@ -9126,6 +9186,14 @@ namespace TABCoopMod.Determinism
             public DXEntity TargetTrue;
         }
 
+        private struct PrecomputeRangeResult
+        {
+            public long Built;
+            public long WatchTicks;
+            public long ActionTicks;
+            public long CoarseTicks;
+        }
+
         private struct DirtyCellBox
         {
             public int MinX;
@@ -9772,13 +9840,20 @@ namespace TABCoopMod.Determinism
             bool samplePerf = DeterministicSandboxPatches.DiagPerfSamplingActive;
             long t0 = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
             long builtCount = 0;
+            long watchTicks = 0;
+            long actionTicks = 0;
+            long coarseTicks = 0;
 
             if (workers > 8) workers = 8;
             int chunkCount = count < 512 ? 1 : Math.Min(workers * 4, 32);
 
             if (chunkCount <= 1)
             {
-                builtCount = PrecomputeRange(active, 0, count, simTick);
+                var r = PrecomputeRange(active, 0, count, simTick, samplePerf);
+                builtCount = r.Built;
+                watchTicks = r.WatchTicks;
+                actionTicks = r.ActionTicks;
+                coarseTicks = r.CoarseTicks;
             }
             else
             {
@@ -9788,9 +9863,18 @@ namespace TABCoopMod.Determinism
                     int end = (int)(((long)count * (chunk + 1)) / chunkCount);
                     if (start < end)
                     {
-                        long c = PrecomputeRange(active, start, end, simTick);
-                        if (samplePerf && c != 0)
-                            Interlocked.Add(ref builtCount, c);
+                        var r = PrecomputeRange(active, start, end, simTick, samplePerf);
+                        if (samplePerf)
+                        {
+                            if (r.Built != 0)
+                                Interlocked.Add(ref builtCount, r.Built);
+                            if (r.WatchTicks != 0)
+                                Interlocked.Add(ref watchTicks, r.WatchTicks);
+                            if (r.ActionTicks != 0)
+                                Interlocked.Add(ref actionTicks, r.ActionTicks);
+                            if (r.CoarseTicks != 0)
+                                Interlocked.Add(ref coarseTicks, r.CoarseTicks);
+                        }
                     }
                 });
             }
@@ -9804,12 +9888,18 @@ namespace TABCoopMod.Determinism
             {
                 DeterministicSandboxPatches.DiagTickPrecompTicks += System.Diagnostics.Stopwatch.GetTimestamp() - t0;
                 DeterministicSandboxPatches.DiagTickPrecompBuilt += builtCount;
+                DeterministicSandboxPatches.DiagTickPrecompWatchTicks += watchTicks;
+                DeterministicSandboxPatches.DiagTickPrecompActionTicks += actionTicks;
+                DeterministicSandboxPatches.DiagTickPrecompCoarseTicks += coarseTicks;
             }
         }
 
-        private static long PrecomputeRange(List<DXEntity> active, int start, int end, int simTick)
+        private static PrecomputeRangeResult PrecomputeRange(List<DXEntity> active, int start, int end, int simTick, bool samplePerf)
         {
             long built = 0;
+            long watchTicks = 0;
+            long actionTicks = 0;
+            long coarseTicks = 0;
             PrecomputedEntry[] entries = _entries;
             Type tZombie = _tZombie;
 
@@ -9834,8 +9924,15 @@ namespace TABCoopMod.Determinism
                 DXEntity prevTarget = _getWatcherTarget(watcher);
                 Point rawCell = _getRawCell(e);
                 float watchRange = watchRangeBase + rangeBonus;
-                if (prevTarget == null && ZombieWatcherCoarseGrid.IsAreaEmptyAroundZombie(rawCell.X, rawCell.Y, watchRange))
-                    continue;
+                if (prevTarget == null)
+                {
+                    long tCoarse = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
+                    bool empty = ZombieWatcherCoarseGrid.IsAreaEmptyAroundZombie(rawCell.X, rawCell.Y, watchRange);
+                    if (samplePerf)
+                        coarseTicks += System.Diagnostics.Stopwatch.GetTimestamp() - tCoarse;
+                    if (empty)
+                        continue;
+                }
 
                 if (!_isLifeAlive(e))
                     continue;
@@ -9852,14 +9949,20 @@ namespace TABCoopMod.Determinism
                 }
 
                 PointF pos = e.Position;
+                long tQuery = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
                 DXEntity candFalse = DXWorldGrid.GetNearestVisibleEntityAtPoint(pos, watchRange, 0x8000u, opaqueMask, minDist);
+                if (samplePerf)
+                    watchTicks += System.Diagnostics.Stopwatch.GetTimestamp() - tQuery;
                 DXEntity resFalse = ResolveWatcherOutcome(watcher, e, candFalse, canJump, out bool earlyNullFalse);
 
                 DXEntity resTrue;
                 bool earlyNullTrue;
                 if (actionRange < watchRange && candFalse != null)
                 {
+                    tQuery = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
                     DXEntity candTrue = DXWorldGrid.GetNearestVisibleEntityAtPoint(pos, actionRange, 0x8000u, opaqueMask, minDist);
+                    if (samplePerf)
+                        actionTicks += System.Diagnostics.Stopwatch.GetTimestamp() - tQuery;
                     resTrue = ResolveWatcherOutcome(watcher, e, candTrue, canJump, out earlyNullTrue);
                 }
                 else
@@ -9886,7 +9989,13 @@ namespace TABCoopMod.Determinism
                 };
                 built++;
             }
-            return built;
+            return new PrecomputeRangeResult
+            {
+                Built = built,
+                WatchTicks = watchTicks,
+                ActionTicks = actionTicks,
+                CoarseTicks = coarseTicks
+            };
         }
 
         internal static bool TryApplyPrecomputed(object watcher, bool onlyActionRange)
