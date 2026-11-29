@@ -6546,6 +6546,63 @@ namespace TABCoopMod.Determinism
     }
 
     /// <summary>
+    /// Last-resort guard for the known DXComponent.set_Entity post-method NRE. In co-op this
+    /// exception otherwise terminates the process on every peer at the same tick, which makes
+    /// the root cause impossible to inspect. Swallow only this exact signature, request an
+    /// emergency snapshot resync, and leave all other exceptions untouched.
+    /// </summary>
+    [HarmonyPatch(typeof(DXPostMethodManager), nameof(DXPostMethodManager.ExecuteAll))]
+    public static class PostMethodSetEntityCrashGuardPatch
+    {
+        private static double _lastEmergencyResyncMs = -100000.0;
+        private const double EmergencyResyncCooldownMs = 15000.0;
+
+        [HarmonyFinalizer]
+        public static Exception Finalizer(Exception __exception)
+        {
+            if (__exception == null)
+                return null;
+
+            var nre = __exception as NullReferenceException
+                ?? __exception.InnerException as NullReferenceException;
+            if (nre == null)
+                return __exception;
+
+            string stack = nre.StackTrace ?? string.Empty;
+            if (stack.IndexOf("DXComponent", StringComparison.Ordinal) < 0
+                || stack.IndexOf("set_Entity", StringComparison.Ordinal) < 0)
+                return __exception;
+
+            var session = Sync.CoopSessionManager.Transport;
+            if (session == null || !Sync.CoopSessionManager.IsInSyncedLevel)
+                return __exception;
+
+            try
+            {
+                ModLogger.Error(
+                    $"[PostMethodGuard] Suppressed DXComponent.set_Entity NRE at tick={DXGame.Current?.IAIterationInt ?? 0}; requesting emergency resync.",
+                    __exception);
+
+                double now = DXHelper_Environment.Ticks;
+                if (now - _lastEmergencyResyncMs >= EmergencyResyncCooldownMs)
+                {
+                    _lastEmergencyResyncMs = now;
+                    if (session.IsHost)
+                        Sync.CoopSessionManager.RequestSnapshotBroadcast();
+                    else
+                        Sync.CoopSessionManager.RequestManualResync();
+                }
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[PostMethodGuard] emergency resync request failed: {ex.Message}");
+            }
+
+            return null;
+        }
+    }
+
+    /// <summary>
     /// Marks LoadingLevel = true right when ZXGame.LoadGameAndEnter begins loading a .zxsav file,
     /// allowing menu Co-op sessions to defer LoadingLevel until an actual save load occurs (so
     /// New Survival map generation creates normal tracked entity IDs rather than 0x8000... UI IDs).
