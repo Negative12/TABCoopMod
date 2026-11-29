@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Reflection;
 using System.Reflection.Emit;
@@ -2619,6 +2620,14 @@ namespace TABCoopMod.Determinism
         private static readonly double[] _perfSampleWorkMs = new double[PerfSampleCap];
         private static int _perfSampleHead;
         private static int _perfSampleCount;
+        private const int PerfFrameSampleCap = 512;
+        private static readonly double[] _diagFrameSamples = new double[PerfFrameSampleCap];
+        private static int _diagFrameSampleHead;
+        private static int _diagFrameSampleCount;
+        private static Process _diagProcess;
+        private static TimeSpan _diagLastCpuTime;
+        private static long _diagLastCpuTs;
+        private static long _diagLastGc0 = -1, _diagLastGc1 = -1, _diagLastGc2 = -1;
 
         public static double SecondsSinceLastSimPauseOrLoad =>
             _lastSimPauseOrLoadWallTs <= 0L
@@ -2629,6 +2638,8 @@ namespace TABCoopMod.Determinism
         {
             _perfSampleHead = 0;
             _perfSampleCount = 0;
+            _diagFrameSampleHead = 0;
+            _diagFrameSampleCount = 0;
             LastClientNetGateBlockTs = 0L;
             _lastSimPauseOrLoadWallTs = System.Diagnostics.Stopwatch.GetTimestamp();
         }
@@ -2777,6 +2788,7 @@ namespace TABCoopMod.Determinism
                 double dt = nowEntryMs - _diagLastEntryMs;
                 DiagLastFrameDtMs = dt;
                 DiagAvgFrameMs = DiagAvgFrameMs <= 0.0 ? dt : DiagAvgFrameMs * 0.85 + dt * 0.15;
+                RecordFrameSample(dt);
             }
             _diagLastEntryMs = nowEntryMs;
 
@@ -3131,11 +3143,105 @@ namespace TABCoopMod.Determinism
             return false;
         }
 
+        private static void RecordFrameSample(double dt)
+        {
+            if (dt <= 0.0 || dt > 2000.0) return;
+            _diagFrameSamples[_diagFrameSampleHead] = dt;
+            _diagFrameSampleHead = (_diagFrameSampleHead + 1) % PerfFrameSampleCap;
+            if (_diagFrameSampleCount < PerfFrameSampleCap) _diagFrameSampleCount++;
+        }
+
+        private static double Percentile(double[] sorted, int count, double p)
+        {
+            if (count <= 0) return 0.0;
+            int idx = (int)Math.Ceiling((p / 100.0) * count) - 1;
+            if (idx < 0) idx = 0;
+            if (idx >= count) idx = count - 1;
+            return sorted[idx];
+        }
+
+        private static double SampleProcessCpuPercent()
+        {
+            try
+            {
+                if (_diagProcess == null) _diagProcess = Process.GetCurrentProcess();
+                long nowTs = Stopwatch.GetTimestamp();
+                TimeSpan cpu = _diagProcess.TotalProcessorTime;
+                double result = 0.0;
+                if (_diagLastCpuTs > 0)
+                {
+                    double elapsedMs = (nowTs - _diagLastCpuTs) * _swTickToMs;
+                    double cpuMs = (cpu - _diagLastCpuTime).TotalMilliseconds;
+                    if (elapsedMs > 0.0 && cpuMs >= 0.0)
+                        result = cpuMs / elapsedMs / Math.Max(1, Environment.ProcessorCount) * 100.0;
+                }
+                _diagLastCpuTs = nowTs;
+                _diagLastCpuTime = cpu;
+                return result;
+            }
+            catch { return 0.0; }
+        }
+
+        private static void LogDetailedPerfWindow(DXGame game, int ranThisFrame)
+        {
+            try
+            {
+                int n = _diagFrameSampleCount;
+                double p50 = 0.0, p95 = 0.0, p99 = 0.0, max = 0.0;
+                if (n > 0)
+                {
+                    var samples = new double[n];
+                    for (int i = 0; i < n; i++) samples[i] = _diagFrameSamples[i];
+                    Array.Sort(samples);
+                    p50 = Percentile(samples, n, 50.0);
+                    p95 = Percentile(samples, n, 95.0);
+                    p99 = Percentile(samples, n, 99.0);
+                    max = samples[n - 1];
+                }
+
+                string zombieStats = DeterministicFogWatchHelpers.TakeZombieWatchStats();
+                string asyncStats = Sync.CoopSessionManager.TakeAsyncPerfSummary();
+                double cpu = SampleProcessCpuPercent();
+                int threads = 0;
+                try
+                {
+                    if (_diagProcess == null) _diagProcess = Process.GetCurrentProcess();
+                    threads = _diagProcess.Threads.Count;
+                }
+                catch { }
+                long gc0 = GC.CollectionCount(0);
+                long gc1 = GC.CollectionCount(1);
+                long gc2 = GC.CollectionCount(2);
+                long gcDelta0 = _diagLastGc0 < 0 ? 0 : gc0 - _diagLastGc0;
+                long gcDelta1 = _diagLastGc1 < 0 ? 0 : gc1 - _diagLastGc1;
+                long gcDelta2 = _diagLastGc2 < 0 ? 0 : gc2 - _diagLastGc2;
+                _diagLastGc0 = gc0; _diagLastGc1 = gc1; _diagLastGc2 = gc2;
+                double memMb = GC.GetTotalMemory(false) / (1024.0 * 1024.0);
+                string role = Sync.CoopSessionManager.Transport != null && Sync.CoopSessionManager.Transport.IsHost ? "Host" : "Client";
+                double fps = DiagAvgFrameMs > 0.0 ? 1000.0 / DiagAvgFrameMs : 0.0;
+
+                ModLogger.Info(
+                    $"[PerfWindow] tick={game.IAIterationInt} role={role} fps={fps:F1} frame={DiagAvgFrameMs:F1}ms " +
+                    $"p50={p50:F1} p95={p95:F1} p99={p99:F1} max={max:F1} samples={n} " +
+                    $"logic={DiagAvgTickLogicMs:F1}ms wait={_diagAsyncWaitMs:F1}ms phys={DiagAvgPhysicsMs:F1}ms " +
+                    $"active={DiagActiveUpdateEntitiesCount} total={DiagTotalEntitiesCount} " +
+                    $"zombies=[{zombieStats}] pathCalls={DiagTickPathfindCalls} pathHits={DiagTickPathfindCacheHits} " +
+                    $"async=[{asyncStats}] cpu={cpu:F1}% threads={threads} " +
+                    $"gc={gcDelta0}/{gcDelta1}/{gcDelta2} mem={memMb:F1}MB workers={Testing.TestHarnessConfig.ParallelWorkers} " +
+                    $"want={DiagLastWantedTicks} ran={ranThisFrame} physSteps={DiagPhysStepWindowCount}");
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[PerfWindow] detailed logging failed: {ex.Message}");
+            }
+        }
+
         private static void LogPerfWindow(DXGame game, int ranThisFrame)
         {
             int tc = DiagTickWindowCount;
             bool wasSampling = DiagPerfSamplingActive;
             double nowMs = DXHelper_Environment.Ticks;
+            LogDetailedPerfWindow(game, ranThisFrame);
             if (wasSampling)
             {
                 double movMs = DiagTickMovableSyncTicks * _swTickToMs / tc;
@@ -8512,11 +8618,8 @@ namespace TABCoopMod.Determinism
                 _tombstoneCount = 0;
             }
 
-            if (DeterministicSandboxPatches.DiagPerfSamplingActive)
-            {
-                DeterministicSandboxPatches.DiagActiveUpdateEntitiesCount = _slotByEntity.Count;
-                DeterministicSandboxPatches.DiagTotalEntitiesCount = raw.Count;
-            }
+            DeterministicSandboxPatches.DiagActiveUpdateEntitiesCount = _slotByEntity.Count;
+            DeterministicSandboxPatches.DiagTotalEntitiesCount = raw.Count;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]

@@ -60,6 +60,10 @@ namespace TABCoopMod.Sync
         private static readonly Queue<DiagCommandEntry> _diagCommands = new Queue<DiagCommandEntry>();
         private static readonly Queue<DiagAsyncEntry> _diagAsync = new Queue<DiagAsyncEntry>();
         private static readonly Queue<DiagDigestEntry> _diagDigests = new Queue<DiagDigestEntry>();
+        private static long _diagAsyncPosCount;
+        private static long _diagAsyncSpawnCount;
+        private static long _diagAsyncReverseCount;
+        private static long _diagAsyncProdCount;
         private static int _diagPendingDumpTick = -1;
         private static string _diagPendingDumpReason;
         private static int _diagPendingDumpPeer;
@@ -94,6 +98,23 @@ namespace TABCoopMod.Sync
                 _diagDumpCount = 0;
                 _diagFirstMismatchDumped = false;
                 _lastVisionLogTick = -100000;
+                _diagAsyncPosCount = 0;
+                _diagAsyncSpawnCount = 0;
+                _diagAsyncReverseCount = 0;
+                _diagAsyncProdCount = 0;
+            }
+        }
+
+        internal static string TakeAsyncPerfSummary()
+        {
+            lock (_diagGate)
+            {
+                string s = $"pos={_diagAsyncPosCount} spawn={_diagAsyncSpawnCount} reverse={_diagAsyncReverseCount} prod={_diagAsyncProdCount}";
+                _diagAsyncPosCount = 0;
+                _diagAsyncSpawnCount = 0;
+                _diagAsyncReverseCount = 0;
+                _diagAsyncProdCount = 0;
+                return s;
             }
         }
 
@@ -146,6 +167,11 @@ namespace TABCoopMod.Sync
         {
             lock (_diagGate)
             {
+                if (string.Equals(kind, "pos", StringComparison.Ordinal)) _diagAsyncPosCount++;
+                else if (string.Equals(kind, "spawn", StringComparison.Ordinal)) _diagAsyncSpawnCount++;
+                else if (string.Equals(kind, "reverse", StringComparison.Ordinal)) _diagAsyncReverseCount++;
+                else if (string.Equals(kind, "prod", StringComparison.Ordinal)) _diagAsyncProdCount++;
+
                 _diagAsync.Enqueue(new DiagAsyncEntry
                 {
                     Tick = tick,

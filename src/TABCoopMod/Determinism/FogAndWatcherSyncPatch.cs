@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Reflection;
 using System.Reflection.Emit;
+using System.Threading;
 using DXVision;
 using HarmonyLib;
 using TABCoopMod.Core;
@@ -209,6 +210,17 @@ namespace TABCoopMod.Determinism
         private static Func<object, Point, int, bool> _origIsNearExplored;
         private static Func<object, bool> _getFogEnabled;
         private static Func<object, int[]> _getExploredCells;
+        private static long _diagZombieWatchCalls;
+        private static long _diagZombieWatch1x;
+        private static long _diagZombieWatch5x;
+
+        internal static string TakeZombieWatchStats()
+        {
+            long calls = Interlocked.Exchange(ref _diagZombieWatchCalls, 0);
+            long one = Interlocked.Exchange(ref _diagZombieWatch1x, 0);
+            long five = Interlocked.Exchange(ref _diagZombieWatch5x, 0);
+            return $"calls={calls} oneX={one} fiveX={five}";
+        }
 
         internal static void EnsureInit()
         {
@@ -314,19 +326,22 @@ namespace TABCoopMod.Determinism
             if (!LockstepClock.IsDeterministicModeActive)
                 return _origIsExplored == null || mapLayers == null || _origIsExplored(mapLayers, cell);
 
-            if (GameBridge.GetLevelStateShowFullMap())
-                return true;
-
             DXEntity owner = _getBDataOwner != null && bData != null ? _getBDataOwner(bData) : null;
             if (owner == null || !GameBridge.IsZombieType(owner.GetType()))
                 return true;
 
-            if (!ZombieWatcherCoarseGrid.IsReadyForCurrentTick())
-                return true;
+            bool watched;
+            if (GameBridge.GetLevelStateShowFullMap())
+                watched = true;
+            else if (!ZombieWatcherCoarseGrid.IsReadyForCurrentTick())
+                watched = true;
+            else
+                watched = !ZombieWatcherCoarseGrid.IsAreaEmptyAroundZombie(cell.X, cell.Y, 15.0f);
 
-            // Keep shrouded zombies at the 5x cadence identically on all peers, and step up to 1x
-            // whenever any player unit/building is within coarse watch proximity (~16-24 cells).
-            return !ZombieWatcherCoarseGrid.IsAreaEmptyAroundZombie(cell.X, cell.Y, 15.0f);
+            Interlocked.Increment(ref _diagZombieWatchCalls);
+            if (watched) Interlocked.Increment(ref _diagZombieWatch1x);
+            else Interlocked.Increment(ref _diagZombieWatch5x);
+            return watched;
         }
 
         public static bool DeterministicIsWatchedForWatch(object mapLayers, Point cell, object bData)
