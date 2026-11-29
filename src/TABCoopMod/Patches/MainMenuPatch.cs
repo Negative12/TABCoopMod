@@ -168,6 +168,11 @@ namespace TABCoopMod.Patches
                 if (!GameBridge.IsGameLoading())
                     GameBridge.ClearLoadingFadeOverlay();
                 GameBridge.ClearWaitCursor();
+                // Vanilla ReturnToMainMenu can leave ZXSystemGameLevel enabled while the scene
+                // transition destroys its SceneObjects; the next SetCamera then drives
+                // UpdateSceneObjectParallel -> CShadow against disposed objects. Disable the
+                // level system and detach entities before the transition starts.
+                GameBridge.PrepareForProgrammaticLoad();
                 CoopLobbyWindow.ForceHideWithoutStopping();
                 CoopSessionManager.OnReturningToMainMenu();
                 ModLogger.Info("[ReturnToMainMenuPatch] Prefix complete.");

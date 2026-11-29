@@ -64,6 +64,19 @@ namespace TABCoopMod.Testing
         /// <summary>Worker count for Two-Phase deterministic parallel physics/pathfinding (TABCOOP_PARALLEL_WORKERS).</summary>
         public static int ParallelWorkers { get; private set; } = 1;
 
+        /// <summary>
+        /// Host-authoritative worker count received in SessionStart. Keeps peers from deriving
+        /// different worker counts from their local CPU core count, which is a determinism risk.
+        /// </summary>
+        public static void SetParallelWorkersFromNetwork(int workers)
+        {
+            workers = Math.Max(1, Math.Min(8, workers));
+            if (workers == ParallelWorkers) return;
+            int previous = ParallelWorkers;
+            ParallelWorkers = workers;
+            ModLogger.Info($"[TestHarness] ParallelWorkers {previous} -> {workers} (from Host SessionStart).");
+        }
+
         /// <summary>Makes all CommandCenters immune to damage/infection for FinalSwarm stress tests (TABCOOP_CC_INVULN=1).</summary>
         public static bool InvulnerableCommandCenters { get; private set; }
 

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Reflection;
 using System.Reflection.Emit;
@@ -68,6 +69,72 @@ namespace TABCoopMod.Determinism
         private static DXRandom _syncedGlobalRandom;
         private static DXRandom _auxGlobalRandom;
         private static DXRandom _renderGlobalRandom;
+        private static FieldInfo _rngStateField;
+        private static FieldInfo _rngIndexField;
+        private static bool _rngFingerprintInit;
+
+        public static ulong SyncedRngFingerprint => ComputeRngFingerprint(_syncedGlobalRandom);
+        public static ulong AuxRngFingerprint => ComputeRngFingerprint(_auxGlobalRandom);
+        public static ulong RenderRngFingerprint => ComputeRngFingerprint(_renderGlobalRandom);
+
+        private static void EnsureRngFingerprintMeta()
+        {
+            if (_rngFingerprintInit) return;
+            _rngFingerprintInit = true;
+            try
+            {
+                foreach (var f in typeof(DXRandom).GetFields(BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public))
+                {
+                    if (_rngStateField == null && (f.FieldType == typeof(int[]) || f.FieldType == typeof(uint[])))
+                        _rngStateField = f;
+                    if (_rngIndexField == null && f.FieldType == typeof(int)
+                        && f.Name.IndexOf("mti", StringComparison.OrdinalIgnoreCase) >= 0)
+                        _rngIndexField = f;
+                }
+            }
+            catch
+            {
+                _rngStateField = null;
+                _rngIndexField = null;
+            }
+        }
+
+        private static ulong ComputeRngFingerprint(DXRandom rng)
+        {
+            if (rng == null) return 0UL;
+            EnsureRngFingerprintMeta();
+            try
+            {
+                ulong hash = 14695981039346656037UL;
+                object state = _rngStateField?.GetValue(rng);
+                if (state is int[] ia)
+                {
+                    for (int i = 0; i < ia.Length; i++)
+                    {
+                        hash ^= unchecked((uint)ia[i]);
+                        hash *= 1099511628211UL;
+                    }
+                }
+                else if (state is uint[] ua)
+                {
+                    for (int i = 0; i < ua.Length; i++)
+                    {
+                        hash ^= ua[i];
+                        hash *= 1099511628211UL;
+                    }
+                }
+                if (_rngIndexField != null)
+                {
+                    hash ^= unchecked((uint)Convert.ToInt32(_rngIndexField.GetValue(rng)));
+                    hash *= 1099511628211UL;
+                }
+                return hash;
+            }
+            catch
+            {
+                return 0UL;
+            }
+        }
 
         /// <summary>Managed thread ID executing DXGame._TaskLogic (captured in OnStartUpdate).</summary>
         public static volatile int LogicThreadId;
@@ -833,10 +900,17 @@ namespace TABCoopMod.Determinism
             PendingLoadSeed = seed;
             PendingSnapshotEntityIdCounter = snapshotEntityIdCounter;
             HasPendingPostLoadCalibration = true;
-            if (markLoading) LoadingLevel = true;
+            // Always synchronize LoadingLevel with markLoading so an aborted earlier save load cannot
+            // leak LoadingLevel=true into a subsequent New Survival MapGenerator run.
+            LoadingLevel = markLoading;
             AllowPhysicsThisFrame = false;
             DXGame.LastGameTimeIAUpdate = 0.0;
             DXPhysicWorld.LastGameTimeUpdatePhysics = 0.0;
+        }
+
+        internal static void ClearLoadingFlag()
+        {
+            LoadingLevel = false;
         }
 
         /// <summary>
@@ -2213,11 +2287,26 @@ namespace TABCoopMod.Determinism
 
             // Only isolate render-thread transient IDs into the 0x8000... UI range once a synced
             // level or deterministic replay is actually running. Offline/pre-sync map generation
-            // (e.g., Host starting a New Survival Game after clicking Co-op Host in the menu) must
-            // produce normal non-masked entity IDs so StateHasher, ControlServer, and replays track them.
+            // (e.g., Host starting a New Survival Game after clicking Co-op Host in the menu) runs
+            // on a background worker thread and must allocate clean low-bit deterministic IDs so
+            // vanilla DXGuid.New()'s upper bits and NextLocalUiGuid() never hide gameplay entities
+            // from StateHasher and CalibrateEntityIdCounterFromLoadedLevel.
             if (Sync.CoopSessionManager.IsInSyncedLevel || Testing.DeterministicReplayVerifier.IsRunning)
             {
                 __result = LockstepClock.NextLocalUiGuid();
+                return false;
+            }
+
+            if (Sync.CoopSessionManager.IsSessionActive
+                && Sync.CoopSessionManager.Transport != null
+                && Sync.CoopSessionManager.Transport.IsHost
+                && !Sync.CoopSessionManager.IsHostSnapshotReloadPending
+                && (LockstepClock.InMapDrawer
+                    || (LockstepClock.MainThreadId != 0 && Thread.CurrentThread.ManagedThreadId != LockstepClock.MainThreadId)))
+            {
+                __result = LockstepClock.IsInProjectileGuidContext
+                    ? LockstepClock.NextSyncedProjectileGuid()
+                    : LockstepClock.NextSyncedGuid();
                 return false;
             }
 
@@ -2392,6 +2481,7 @@ namespace TABCoopMod.Determinism
                     if (game != null && !game.Disposing && _fastRunLogicLambda != null)
                     {
                         long launchTs = _asyncLaunchTs;
+                        long workerStartTs = System.Diagnostics.Stopwatch.GetTimestamp();
                         try
                         {
                             _fastRunLogicLambda(game);
@@ -2421,6 +2511,7 @@ namespace TABCoopMod.Determinism
                                 DiagPhysStepWindowCount++;
                             }
                         }
+                        Volatile.Write(ref _lastAsyncWorkerWorkTicks, System.Diagnostics.Stopwatch.GetTimestamp() - workerStartTs);
                     }
                 }
                 catch (Exception ex)
@@ -2455,6 +2546,8 @@ namespace TABCoopMod.Determinism
             _asyncWaitStartTs = 0;
             _diagAsyncWaitMs = 0.0;
             _diagWorkerLogicMs = 0.0;
+            Volatile.Write(ref _lastAsyncWorkerWorkTicks, 0L);
+            ResetPerfRingBuffer();
             lock (_deferredAsyncLock) { _deferredAsyncPostMethods.Clear(); }
             LockstepClock._physPullWorkerCount = 0;
             LockstepClock._physPullLevel = null;
@@ -2519,6 +2612,101 @@ namespace TABCoopMod.Determinism
         internal static int DiagTickWindowCount;
         internal static int DiagPhysStepWindowCount;
         private static readonly double _swTickToMs = 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+        private static long _lastAsyncWorkerWorkTicks;
+        internal static long LastClientNetGateBlockTs;
+        private static long _lastSimPauseOrLoadWallTs;
+        private const int PerfSampleCap = 512;
+        private static readonly long[] _perfSampleTs = new long[PerfSampleCap];
+        private static readonly double[] _perfSampleWorkMs = new double[PerfSampleCap];
+        private static int _perfSampleHead;
+        private static int _perfSampleCount;
+        private const int PerfFrameSampleCap = 512;
+        private static readonly double[] _diagFrameSamples = new double[PerfFrameSampleCap];
+        private static int _diagFrameSampleHead;
+        private static int _diagFrameSampleCount;
+        private static Process _diagProcess;
+        private static TimeSpan _diagLastCpuTime;
+        private static long _diagLastCpuTs;
+        private static long _diagLastGc0 = -1, _diagLastGc1 = -1, _diagLastGc2 = -1;
+
+        public static double SecondsSinceLastSimPauseOrLoad =>
+            _lastSimPauseOrLoadWallTs <= 0L
+                ? 999.0
+                : (System.Diagnostics.Stopwatch.GetTimestamp() - _lastSimPauseOrLoadWallTs) * _swTickToMs / 1000.0;
+
+        internal static void ResetPerfRingBuffer()
+        {
+            _perfSampleHead = 0;
+            _perfSampleCount = 0;
+            _diagFrameSampleHead = 0;
+            _diagFrameSampleCount = 0;
+            LastClientNetGateBlockTs = 0L;
+            _lastSimPauseOrLoadWallTs = System.Diagnostics.Stopwatch.GetTimestamp();
+        }
+
+        internal static void RecordCompletedTickPerf(double tickWorkMs)
+        {
+            long nowTs = System.Diagnostics.Stopwatch.GetTimestamp();
+            _perfSampleTs[_perfSampleHead] = nowTs;
+            _perfSampleWorkMs[_perfSampleHead] = tickWorkMs > 0.0 ? tickWorkMs : 0.0;
+            _perfSampleHead = (_perfSampleHead + 1) % PerfSampleCap;
+            if (_perfSampleCount < PerfSampleCap) _perfSampleCount++;
+        }
+
+        public static void GetPerfMetrics(out double mspt, out double tps)
+        {
+            mspt = 0.0;
+            tps = 0.0;
+            int total = _perfSampleCount;
+            if (total <= 0) return;
+
+            long nowTs = System.Diagnostics.Stopwatch.GetTimestamp();
+            long windowTicks = System.Diagnostics.Stopwatch.Frequency; // 1.0 second
+            long cutoffTs = nowTs - windowTicks;
+
+            int inWindow = 0;
+            double sumWorkMs = 0.0;
+            long oldestTs = 0L;
+            long newestTs = 0L;
+
+            for (int i = 0; i < total; i++)
+            {
+                int idx = (_perfSampleHead - 1 - i + PerfSampleCap) % PerfSampleCap;
+                long ts = _perfSampleTs[idx];
+                if (ts < cutoffTs) break;
+                if (inWindow == 0) newestTs = ts;
+                oldestTs = ts;
+                sumWorkMs += _perfSampleWorkMs[idx];
+                inWindow++;
+            }
+
+            if (inWindow == 0) return;
+            mspt = sumWorkMs / inWindow;
+
+            double ageNewestMs = (nowTs - newestTs) * _swTickToMs;
+            bool isPaused = LockstepClock.PausedBySession || (DXGame.Current != null && DXGame.Current.Paused);
+            if (isPaused && ageNewestMs > 60.0)
+            {
+                tps = 0.0;
+                return;
+            }
+            if (ageNewestMs > 400.0)
+            {
+                double spanFromOldestSec = (nowTs - oldestTs) * _swTickToMs / 1000.0;
+                tps = inWindow / Math.Max(0.25, spanFromOldestSec);
+                return;
+            }
+
+            if (inWindow >= 2)
+            {
+                double spanSec = (newestTs - oldestTs) * _swTickToMs / 1000.0;
+                tps = spanSec > 0.001 ? (inWindow - 1) / spanSec : 0.0;
+            }
+            else
+            {
+                tps = 1.0;
+            }
+        }
 
         // 3. Fixed-step clock: drive GameTime in exact 33.333..ms increments and only advance a
         //    tick when the active ITickGate allows it. Vanilla's UpdateGameLogic runs a Task and
@@ -2567,6 +2755,7 @@ namespace TABCoopMod.Determinism
             // clobber the save's restored GameTime while ReadSaveFile/InitLevel runs on T9/T11.
             if (LockstepClock.LoadingLevel || DXScene.Current == null || !(DXScene.Current.RootObject is DXIsometricGridObject))
             {
+                _lastSimPauseOrLoadWallTs = System.Diagnostics.Stopwatch.GetTimestamp();
                 LockstepClock.ResetHostTickPacing();
                 LockstepClock.AllowPhysicsThisFrame = false;
                 return false;
@@ -2599,11 +2788,13 @@ namespace TABCoopMod.Determinism
                 double dt = nowEntryMs - _diagLastEntryMs;
                 DiagLastFrameDtMs = dt;
                 DiagAvgFrameMs = DiagAvgFrameMs <= 0.0 ? dt : DiagAvgFrameMs * 0.85 + dt * 0.15;
+                RecordFrameSample(dt);
             }
             _diagLastEntryMs = nowEntryMs;
 
             if (LockstepClock.PausedBySession)
             {
+                _lastSimPauseOrLoadWallTs = System.Diagnostics.Stopwatch.GetTimestamp();
                 if (inCoop)
                 {
                     int pausedTick = __instance.IAIterationInt;
@@ -2628,6 +2819,7 @@ namespace TABCoopMod.Determinism
 
             if (__instance.Paused || !Core.GameBridge.IsCurrentLevelSystemEnabled() || Core.GameBridge.IsLevelEnded())
             {
+                _lastSimPauseOrLoadWallTs = System.Diagnostics.Stopwatch.GetTimestamp();
                 LockstepClock.ResetHostTickPacing();
                 LockstepClock.SetDeterministicGameTime(__instance, DXGame.LastGameTimeIAUpdate);
                 LockstepClock.AllowPhysicsThisFrame = false;
@@ -2668,6 +2860,7 @@ namespace TABCoopMod.Determinism
                         : 1;
                     if (readyAhead < 0)
                     {
+                        LastClientNetGateBlockTs = System.Diagnostics.Stopwatch.GetTimestamp();
                         maxTicksThisFrame = 0;
                     }
                     else
@@ -2830,7 +3023,8 @@ namespace TABCoopMod.Determinism
 
                 if (_mUpdateGameLogic == null && _fastRunLogicLambda == null) break;
 
-                double tLogicStart = System.Diagnostics.Stopwatch.GetTimestamp() * swFreqMs;
+                long tSyncTickStart = System.Diagnostics.Stopwatch.GetTimestamp();
+                double tLogicStart = tSyncTickStart * swFreqMs;
                 if (_fastRunLogicLambda != null)
                 {
                     if (inCoop)
@@ -2928,6 +3122,8 @@ namespace TABCoopMod.Determinism
                         DiagTickHashTicks += System.Diagnostics.Stopwatch.GetTimestamp() - tHashStart;
                 }
 
+                RecordCompletedTickPerf((System.Diagnostics.Stopwatch.GetTimestamp() - tSyncTickStart) * swFreqMs);
+
                 DiagTickWindowCount++;
                 if (DiagTickWindowCount >= 60)
                     LogPerfWindow(__instance, ticksRan);
@@ -2947,11 +3143,105 @@ namespace TABCoopMod.Determinism
             return false;
         }
 
+        private static void RecordFrameSample(double dt)
+        {
+            if (dt <= 0.0 || dt > 2000.0) return;
+            _diagFrameSamples[_diagFrameSampleHead] = dt;
+            _diagFrameSampleHead = (_diagFrameSampleHead + 1) % PerfFrameSampleCap;
+            if (_diagFrameSampleCount < PerfFrameSampleCap) _diagFrameSampleCount++;
+        }
+
+        private static double Percentile(double[] sorted, int count, double p)
+        {
+            if (count <= 0) return 0.0;
+            int idx = (int)Math.Ceiling((p / 100.0) * count) - 1;
+            if (idx < 0) idx = 0;
+            if (idx >= count) idx = count - 1;
+            return sorted[idx];
+        }
+
+        private static double SampleProcessCpuPercent()
+        {
+            try
+            {
+                if (_diagProcess == null) _diagProcess = Process.GetCurrentProcess();
+                long nowTs = Stopwatch.GetTimestamp();
+                TimeSpan cpu = _diagProcess.TotalProcessorTime;
+                double result = 0.0;
+                if (_diagLastCpuTs > 0)
+                {
+                    double elapsedMs = (nowTs - _diagLastCpuTs) * _swTickToMs;
+                    double cpuMs = (cpu - _diagLastCpuTime).TotalMilliseconds;
+                    if (elapsedMs > 0.0 && cpuMs >= 0.0)
+                        result = cpuMs / elapsedMs / Math.Max(1, Environment.ProcessorCount) * 100.0;
+                }
+                _diagLastCpuTs = nowTs;
+                _diagLastCpuTime = cpu;
+                return result;
+            }
+            catch { return 0.0; }
+        }
+
+        private static void LogDetailedPerfWindow(DXGame game, int ranThisFrame)
+        {
+            try
+            {
+                int n = _diagFrameSampleCount;
+                double p50 = 0.0, p95 = 0.0, p99 = 0.0, max = 0.0;
+                if (n > 0)
+                {
+                    var samples = new double[n];
+                    for (int i = 0; i < n; i++) samples[i] = _diagFrameSamples[i];
+                    Array.Sort(samples);
+                    p50 = Percentile(samples, n, 50.0);
+                    p95 = Percentile(samples, n, 95.0);
+                    p99 = Percentile(samples, n, 99.0);
+                    max = samples[n - 1];
+                }
+
+                string zombieStats = DeterministicFogWatchHelpers.TakeZombieWatchStats();
+                string asyncStats = Sync.CoopSessionManager.TakeAsyncPerfSummary();
+                double cpu = SampleProcessCpuPercent();
+                int threads = 0;
+                try
+                {
+                    if (_diagProcess == null) _diagProcess = Process.GetCurrentProcess();
+                    threads = _diagProcess.Threads.Count;
+                }
+                catch { }
+                long gc0 = GC.CollectionCount(0);
+                long gc1 = GC.CollectionCount(1);
+                long gc2 = GC.CollectionCount(2);
+                long gcDelta0 = _diagLastGc0 < 0 ? 0 : gc0 - _diagLastGc0;
+                long gcDelta1 = _diagLastGc1 < 0 ? 0 : gc1 - _diagLastGc1;
+                long gcDelta2 = _diagLastGc2 < 0 ? 0 : gc2 - _diagLastGc2;
+                _diagLastGc0 = gc0; _diagLastGc1 = gc1; _diagLastGc2 = gc2;
+                double memMb = GC.GetTotalMemory(false) / (1024.0 * 1024.0);
+                string role = Sync.CoopSessionManager.Transport != null && Sync.CoopSessionManager.Transport.IsHost ? "Host" : "Client";
+                double fps = DiagAvgFrameMs > 0.0 ? 1000.0 / DiagAvgFrameMs : 0.0;
+
+                ModLogger.Info(
+                    $"[PerfWindow] tick={game.IAIterationInt} role={role} fps={fps:F1} frame={DiagAvgFrameMs:F1}ms " +
+                    $"p50={p50:F1} p95={p95:F1} p99={p99:F1} max={max:F1} samples={n} " +
+                    $"logic={DiagAvgTickLogicMs:F1}ms wait={_diagAsyncWaitMs:F1}ms phys={DiagAvgPhysicsMs:F1}ms " +
+                    $"active={DiagActiveUpdateEntitiesCount} total={DiagTotalEntitiesCount} " +
+                    $"zombies=[{zombieStats}] pathCalls={DiagTickPathfindCalls} pathHits={DiagTickPathfindCacheHits} " +
+                    $"async=[{asyncStats}] cpu={cpu:F1}% threads={threads} " +
+                    $"gc={gcDelta0}/{gcDelta1}/{gcDelta2} mem={memMb:F1}MB workers={Testing.TestHarnessConfig.ParallelWorkers} " +
+                    $"want={DiagLastWantedTicks} ran={ranThisFrame} physSteps={DiagPhysStepWindowCount}");
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[PerfWindow] detailed logging failed: {ex.Message}");
+            }
+        }
+
         private static void LogPerfWindow(DXGame game, int ranThisFrame)
         {
             int tc = DiagTickWindowCount;
             bool wasSampling = DiagPerfSamplingActive;
             double nowMs = DXHelper_Environment.Ticks;
+            LogDetailedPerfWindow(game, ranThisFrame);
             if (wasSampling)
             {
                 double movMs = DiagTickMovableSyncTicks * _swTickToMs / tc;
@@ -3068,6 +3358,7 @@ namespace TABCoopMod.Determinism
                             LockstepClock.AllowPhysicsThisFrame = false;
                             LockstepClock.LogicTickActive = false;
                             LockstepClock.LogicThreadId = 0;
+                            Volatile.Write(ref _lastAsyncWorkerWorkTicks, System.Diagnostics.Stopwatch.GetTimestamp() - launchTs);
                         }
                     }, System.Threading.Tasks.TaskContinuationOptions.ExecuteSynchronously);
                     _fTaskLogic.SetValue(__instance, cont);
@@ -3125,6 +3416,8 @@ namespace TABCoopMod.Determinism
                     lock (_deferredAsyncLock) { _deferredAsyncPostMethods.Clear(); }
                     return;
                 }
+
+                long mainFinalizeStartTs = System.Diagnostics.Stopwatch.GetTimestamp();
 
                 if (!didChainedPhysics && DXGame.IsIADeterministic && _mUpdatePhysics != null)
                 {
@@ -3188,6 +3481,11 @@ namespace TABCoopMod.Determinism
                     Sync.CoopSessionManager.OnSimulationTickCompleted(__instance.IAIterationInt);
                     DiagTickHashTicks += System.Diagnostics.Stopwatch.GetTimestamp() - tHashStart;
                 }
+                long workerTicks = Volatile.Read(ref _lastAsyncWorkerWorkTicks);
+                Volatile.Write(ref _lastAsyncWorkerWorkTicks, 0L);
+                long mainFinalizeTicks = System.Diagnostics.Stopwatch.GetTimestamp() - mainFinalizeStartTs;
+                RecordCompletedTickPerf((workerTicks + mainFinalizeTicks) * swFreqMs);
+
                 RenderVisualInterpolationPatch.OnLogicTickCompleted(1);
 
                 DiagTickWindowCount++;
@@ -3324,6 +3622,22 @@ namespace TABCoopMod.Determinism
 
             RenderVisualInterpolationPatch.UpdateFrameAlpha();
             FlushPendingAsyncTick(DXGame.Current);
+        }
+
+        // RenderFrame() runs in parallel with DedicatedSimWorker, but FinishFrame() immediately runs
+        // DXSystem.OnFinishFrame() and ProcessInputEvents(false) (mouse clicks/moves/hotkeys, command UI
+        // CanExecute/IsVisible, Structure diagonal/EntitiesOfType checks, OCellAreaCursor). Flush any in-flight
+        // async tick BEFORE FinishFrame touches simulation collections, FactionContextManager, or templates.
+        [HarmonyPatch(typeof(DXGame), "FinishFrame")]
+        [HarmonyPrefix]
+        public static void FinishFrame_FlushAsyncTick(DXGame __instance)
+        {
+            if (_asyncTickInFlight && !_inFinalizeAsyncTick
+                && LockstepClock.MainThreadId != 0
+                && Thread.CurrentThread.ManagedThreadId == LockstepClock.MainThreadId)
+            {
+                FlushPendingAsyncTick(__instance);
+            }
         }
     }
 
@@ -6232,6 +6546,63 @@ namespace TABCoopMod.Determinism
     }
 
     /// <summary>
+    /// Last-resort guard for the known DXComponent.set_Entity post-method NRE. In co-op this
+    /// exception otherwise terminates the process on every peer at the same tick, which makes
+    /// the root cause impossible to inspect. Swallow only this exact signature, request an
+    /// emergency snapshot resync, and leave all other exceptions untouched.
+    /// </summary>
+    [HarmonyPatch(typeof(DXPostMethodManager), nameof(DXPostMethodManager.ExecuteAll))]
+    public static class PostMethodSetEntityCrashGuardPatch
+    {
+        private static double _lastEmergencyResyncMs = -100000.0;
+        private const double EmergencyResyncCooldownMs = 15000.0;
+
+        [HarmonyFinalizer]
+        public static Exception Finalizer(Exception __exception)
+        {
+            if (__exception == null)
+                return null;
+
+            var nre = __exception as NullReferenceException
+                ?? __exception.InnerException as NullReferenceException;
+            if (nre == null)
+                return __exception;
+
+            string stack = nre.StackTrace ?? string.Empty;
+            if (stack.IndexOf("DXComponent", StringComparison.Ordinal) < 0
+                || stack.IndexOf("set_Entity", StringComparison.Ordinal) < 0)
+                return __exception;
+
+            var session = Sync.CoopSessionManager.Transport;
+            if (session == null || !Sync.CoopSessionManager.IsInSyncedLevel)
+                return __exception;
+
+            try
+            {
+                ModLogger.Error(
+                    $"[PostMethodGuard] Suppressed DXComponent.set_Entity NRE at tick={DXGame.Current?.IAIterationInt ?? 0}; requesting emergency resync.",
+                    __exception);
+
+                double now = DXHelper_Environment.Ticks;
+                if (now - _lastEmergencyResyncMs >= EmergencyResyncCooldownMs)
+                {
+                    _lastEmergencyResyncMs = now;
+                    if (session.IsHost)
+                        Sync.CoopSessionManager.RequestSnapshotBroadcast();
+                    else
+                        Sync.CoopSessionManager.RequestManualResync();
+                }
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[PostMethodGuard] emergency resync request failed: {ex.Message}");
+            }
+
+            return null;
+        }
+    }
+
+    /// <summary>
     /// Marks LoadingLevel = true right when ZXGame.LoadGameAndEnter begins loading a .zxsav file,
     /// allowing menu Co-op sessions to defer LoadingLevel until an actual save load occurs (so
     /// New Survival map generation creates normal tracked entity IDs rather than 0x8000... UI IDs).
@@ -7595,25 +7966,33 @@ namespace TABCoopMod.Determinism
             return !_disabledByEnv && _ready && !_needsRebuild && _dynamic1uCount == 0 && _nCells > 0;
         }
 
-        private static bool TryComputePaddedBounds(DXPhysicBody body, int nCells, out CellRect rect)
+        private static bool TryComputePaddedBounds(DXPhysicBody body, int nCells, out CellRect rect, out bool hasEntity)
         {
             rect = default;
+            hasEntity = false;
             if (body == null || body.Handle == IntPtr.Zero || nCells <= 0) return false;
             if (System.Runtime.InteropServices.Marshal.ReadIntPtr(body.Handle, 0x88) == IntPtr.Zero) return false;
 
             float left = float.MaxValue, top = float.MaxValue, right = float.MinValue, bottom = float.MinValue;
-            PointF center = body.PositionComputed;
+            // Read native body center (cpBody->p) and extents; DXPhysicsNative.Body_GetSize returns
+            // negative Height (-h) for cpPolyShape rectangles (including all CAccesibleLayer terrain colliders).
+            PointF center = body.PhysicPosition;
             SizeF ps = body.PhysicSize;
-            if (ps.Width > 0f && ps.Height > 0f)
+            float pw = Math.Abs(ps.Width);
+            float ph = Math.Abs(ps.Height);
+            if (pw > 0f && ph > 0f)
             {
-                left = center.X - ps.Width * 0.5f;
-                right = center.X + ps.Width * 0.5f;
-                top = center.Y - ps.Height * 0.5f;
-                bottom = center.Y + ps.Height * 0.5f;
+                float hx = pw * 0.5f;
+                float hy = ph * 0.5f;
+                left = center.X - hx;
+                right = center.X + hx;
+                top = center.Y - hy;
+                bottom = center.Y + hy;
             }
 
             var e = body.GameEntity;
-            bool isDyn = e != null && e.PhysicalType == DXBodyType.Dynamic;
+            hasEntity = e != null;
+            bool isDyn = e != null ? e.PhysicalType == DXBodyType.Dynamic : body.BodyType == DXBodyType.Dynamic;
             if (e != null)
             {
                 Rectangle cellRect = e.CellArea;
@@ -7696,6 +8075,9 @@ namespace TABCoopMod.Determinism
 
             lock (_sync)
             {
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                _ready = false;
+                _needsRebuild = true;
                 _tracked.Clear();
                 _dynamic1uCount = 0;
                 _nCells = nCells;
@@ -7707,6 +8089,9 @@ namespace TABCoopMod.Determinism
                 if (_coarseRefCount.Length < coarseLen) _coarseRefCount = new ushort[coarseLen];
                 else Array.Clear(_coarseRefCount, 0, coarseLen);
 
+                int noEntityCount = 0;
+                int entityCount = 0;
+                int skippedCount = 0;
                 var bodies = DXPhysicWorld.Bodies;
                 if (bodies != null)
                 {
@@ -7716,18 +8101,33 @@ namespace TABCoopMod.Determinism
                         if (b == null || b.Handle == IntPtr.Zero) continue;
                         if (System.Runtime.InteropServices.Marshal.ReadIntPtr(b.Handle, 0x88) == IntPtr.Zero) continue;
                         if ((b.CategoryMask & 1u) == 0u) continue;
-                        if (TryComputePaddedBounds(b, nCells, out CellRect r))
+                        if (TryComputePaddedBounds(b, nCells, out CellRect r, out bool hasEntity))
                         {
                             _tracked[b] = r;
                             if (r.Dynamic1u) _dynamic1uCount++;
+                            if (hasEntity) entityCount++;
+                            else noEntityCount++;
                             ApplyDelta(in r, +1);
+                        }
+                        else
+                        {
+                            skippedCount++;
                         }
                     }
                 }
 
+                int blockedCells = 0;
+                for (int i = 0; i < cellLen; i++)
+                    if (_cellRefCount[i] != 0) blockedCells++;
+                int blockedCoarse = 0;
+                for (int i = 0; i < coarseLen; i++)
+                    if (_coarseRefCount[i] != 0) blockedCoarse++;
+
                 _builtLevel = level;
                 _needsRebuild = false;
                 _ready = true;
+                sw.Stop();
+                ModLogger.Info($"[Perf] Physics1uGrid built: tracked={_tracked.Count} (terrain/noEntity={noEntityCount}, entity={entityCount}, dyn1u={_dynamic1uCount}, skipped={skippedCount}), blockedCells={blockedCells}/{cellLen}, blockedCoarse={blockedCoarse}/{coarseLen}, nCells={nCells}, {sw.Elapsed.TotalMilliseconds:F2}ms");
             }
         }
 
@@ -7741,15 +8141,27 @@ namespace TABCoopMod.Determinism
                 bool wasTracked = _tracked.TryGetValue(body, out CellRect oldRect);
                 if (!has1u && !wasTracked) return;
 
+                CellRect newRect = default;
+                bool hasNew = has1u
+                    && body.Handle != IntPtr.Zero
+                    && System.Runtime.InteropServices.Marshal.ReadIntPtr(body.Handle, 0x88) != IntPtr.Zero
+                    && TryComputePaddedBounds(body, _nCells, out newRect, out _);
+
+                if (wasTracked && hasNew
+                    && oldRect.X0 == newRect.X0 && oldRect.Y0 == newRect.Y0
+                    && oldRect.X1 == newRect.X1 && oldRect.Y1 == newRect.Y1
+                    && oldRect.Dynamic1u == newRect.Dynamic1u)
+                {
+                    return;
+                }
+
                 if (wasTracked)
                 {
                     ApplyDelta(in oldRect, -1);
                     if (oldRect.Dynamic1u && _dynamic1uCount > 0) _dynamic1uCount--;
                     _tracked.Remove(body);
                 }
-                if (has1u && body.Handle != IntPtr.Zero
-                    && System.Runtime.InteropServices.Marshal.ReadIntPtr(body.Handle, 0x88) != IntPtr.Zero
-                    && TryComputePaddedBounds(body, _nCells, out CellRect newRect))
+                if (hasNew)
                 {
                     _tracked[body] = newRect;
                     if (newRect.Dynamic1u) _dynamic1uCount++;
@@ -7761,7 +8173,13 @@ namespace TABCoopMod.Determinism
         internal static void OnBodyGeometryChanged(DXPhysicBody body)
         {
             if (!_ready || _needsRebuild || body == null || LockstepClock.LoadingLevel) return;
-            uint mask = body.Handle != IntPtr.Zero ? body.CategoryMask : 0u;
+            // DXPhysicsNative.Body_GetCategoryMask dereferences [Handle+0x88] (cpShape) without a null
+            // check, unlike Body_SetCategoryMask / Body_GetSize. Shape-less bodies (DXPhysicalShape.None
+            // via DXPhysicBody.Create) leave [Handle+0x88] == IntPtr.Zero and would AV if queried.
+            IntPtr handle = body.Handle;
+            uint mask = (handle != IntPtr.Zero && System.Runtime.InteropServices.Marshal.ReadIntPtr(handle, 0x88) != IntPtr.Zero)
+                ? body.CategoryMask
+                : 0u;
             if ((mask & 1u) == 0u && _tracked.Count == 0) return;
             OnBodyCategoryMaskSet(body, mask);
         }
@@ -7943,6 +8361,62 @@ namespace TABCoopMod.Determinism
         public static void Postfix()
         {
             Physics1uGrid.Invalidate();
+        }
+    }
+
+    /// <summary>
+    /// Defers patching static DXPhysicBody.Create* factory methods until after DXPhysicWorld.Init()
+    /// has allocated DXPhysicWorld.Bodies. Patching them at startup before ZXGame initializes physics
+    /// triggers DXPhysicBody..cctor() (Empty = new DXPhysicBody()) while Bodies == null, permanently
+    /// poisoning DXPhysicBody with a cached TypeInitializationException for the whole AppDomain.
+    /// </summary>
+    [HarmonyPatch(typeof(DXPhysicWorld), nameof(DXPhysicWorld.Init), new[] { typeof(int) })]
+    public static class PhysicWorldInitCreate1uPatches
+    {
+        private static int _applied;
+
+        [HarmonyPostfix]
+        public static void Postfix()
+        {
+            if (Interlocked.Exchange(ref _applied, 1) != 0)
+                return;
+            var harmony = TABCoopMod.Bootstrap.ModEntry.HarmonyInstance;
+            if (harmony == null || DXPhysicWorld.Bodies == null)
+                return;
+
+            try
+            {
+                var postfix = new HarmonyMethod(typeof(PhysicWorldInitCreate1uPatches), nameof(CreateBodyPostfix));
+                var targets = new MethodInfo[]
+                {
+                    AccessTools.Method(typeof(DXPhysicBody), nameof(DXPhysicBody.Create),
+                        new[] { typeof(float), typeof(PointF), typeof(float), typeof(DXBodyType), typeof(object) }),
+                    AccessTools.Method(typeof(DXPhysicBody), nameof(DXPhysicBody.CreateCircle),
+                        new[] { typeof(float), typeof(PointF), typeof(float), typeof(DXBodyType), typeof(object) }),
+                    AccessTools.Method(typeof(DXPhysicBody), nameof(DXPhysicBody.CreateRectangle),
+                        new[] { typeof(float), typeof(RectangleF), typeof(DXBodyType), typeof(object) })
+                };
+                int patched = 0;
+                for (int i = 0; i < targets.Length; i++)
+                {
+                    if (targets[i] != null)
+                    {
+                        harmony.Patch(targets[i], postfix: postfix);
+                        patched++;
+                    }
+                }
+                ModLogger.Info($"[Perf] Applied deferred DXPhysicBody.Create* Physics1uGrid patches ({patched}/3).");
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[Perf] Failed to apply deferred DXPhysicBody.Create* patches: {ex.Message}");
+            }
+        }
+
+        public static void CreateBodyPostfix(DXPhysicBody __result)
+        {
+            if (LockstepClock.IsDeterministicModeActive)
+                Physics1uGrid.OnBodyGeometryChanged(__result);
         }
     }
 
@@ -8201,11 +8675,8 @@ namespace TABCoopMod.Determinism
                 _tombstoneCount = 0;
             }
 
-            if (DeterministicSandboxPatches.DiagPerfSamplingActive)
-            {
-                DeterministicSandboxPatches.DiagActiveUpdateEntitiesCount = _slotByEntity.Count;
-                DeterministicSandboxPatches.DiagTotalEntitiesCount = raw.Count;
-            }
+            DeterministicSandboxPatches.DiagActiveUpdateEntitiesCount = _slotByEntity.Count;
+            DeterministicSandboxPatches.DiagTotalEntitiesCount = raw.Count;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]

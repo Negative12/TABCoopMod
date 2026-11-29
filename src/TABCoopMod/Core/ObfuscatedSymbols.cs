@@ -108,8 +108,9 @@ namespace TABCoopMod.Core
         public const string Method_LevelSys_ExecutePendingCmd  = "#=zN0jTYBQMVgRf";
         public const string Method_LevelSys_GroupMoveSelected  = "#=zQp2M56bpPd9jmiNkVA==";
         public const string Method_LevelSys_AssignGroupMove    = "#=zgn6bDkSd9MGS3$WvAQ==";
-        public const string Method_LevelSys_ShowGroundIndicator= "#=znoo7TyEtVemrA_J6FQ==";
-        public const string Method_LevelSys_ShowTopBanner      = "#=zhWLC3K8=";
+        public const string Method_LevelSys_ShowGroundIndicator= "#=znoo7TyEtVemrA_J6FQ==";       
+        public const string Method_LevelSys_OpenGameMenu       = "#=zzka5dmAa0T2CCA26KA==";       
+        public const string Method_LevelSys_ShowTopBanner      = "#=zhWLC3K8=";                   
         public const string Method_LevelSys_EnqueueNotification= "#=zYWs2Gv9F3GD5";
         public const string Method_LevelSys_RefreshCmdPanel    = "#=zR1qHCYY=";
         public const string Method_LevelSys_RefreshSelectionGroupsHud = "#=zOAZllFnsly4T";
@@ -130,6 +131,13 @@ namespace TABCoopMod.Core
         public const string Method_ZXCommand_IsVisible         = "#=zXAX1VeKTLe7O";
         public const string Method_ZXCommand_GetResourcesCost  = "#=zcPu1$70ruiRE";
         public const string Method_ZXCommand_CancelExecution   = "#=z9whD4sw=";
+        public const string Method_ZXCommand_GetTitle        = "#=zRIE20Dk=";
+        public const string Method_ZXCommand_GetDescription  = "#=zN6RTGJU=";
+        public const string Method_ZXCommand_GetIcon         = "#=z03r0ANZ63gzr";
+        public const string Method_ZXCommand_GetHelp         = "#=zBe_DERidxpqJ";
+        public const string Type_ContractMercenary             = "ZX.Commands.ContractMercenary";
+        public const string Type_TheInn                        = "ZX.Entities.TheInn";
+        public const string Method_TheInn_GetMercenaries       = "#=zsHCRSAjADbRATwM37ZifboM=";
         public const string Method_Build_PlaceBuilding         = "#=zBTwSMLo=";
         public const string Method_BuildOrTrain_GetForType     = "#=zQ4lx63I=";
 
@@ -179,6 +187,7 @@ namespace TABCoopMod.Core
         public const string Method_ZXLevelState_ConsumeBonus   = "#=z0b0u0bUCzEHXjLBj5A==";
         public const string Method_ZXLevelState_GetBonusCount  = "#=zBoOUVPKgrQd5bNC4RA==";
         public const string Method_ZXLevelState_GetSelectionGroups = "#=zjt55PivoReTlHchOXA==";
+        public const string Method_ZXLevelState_RecalcResources = "#=zgW9mPqUC4s5b";
 
         // ====================================================================
         // 9. GUI & MessageBox Helpers

@@ -39,6 +39,17 @@ namespace TABCoopMod.Patches
             return t != null ? AccessTools.Method(t, "#=zv7139RDgRLf_PO97vA==", Type.EmptyTypes) : null;
         }
 
+        [HarmonyPrefix]
+        public static void Prefix()
+        {
+            // In single-faction deterministic mode, invalidate Building.UnderEnhancerBuilding's render-frame
+            // cache before vanilla ZXLevelState.#=zBpC6By32LAqv() sums totals (RecalculateAllFactions does
+            // this per-faction in Multi-Faction mode). Note: #=zBpC6By32LAqv() itself contains Eazfuscator
+            // 'catch when' IL and must not be patched directly.
+            if (LockstepClock.IsDeterministicModeActive && !LockstepClock.LoadingLevel && !CoopSessionManager.IsMultiFactionActive)
+                GameBridge.InvalidateAllBuildingsEnhancerCache();
+        }
+
         [HarmonyPostfix]
         public static void Postfix(ref bool __result)
         {
@@ -136,7 +147,7 @@ namespace TABCoopMod.Patches
             if (!ShouldPushContextForGenerator(__instance))
                 return;
 
-            byte owner = FactionOwnershipTracker.GetOwner(ent.ID);
+            byte owner = FactionOwnershipTracker.ResolveOrAssignOwner(ent);
             if (owner != 0)
             {
                 FactionContextManager.PushContext(owner);
@@ -148,6 +159,28 @@ namespace TABCoopMod.Patches
         public static void Finalizer(bool __state)
         {
             if (__state) FactionContextManager.PopContext();
+        }
+    }
+
+    /// <summary>
+    /// Ensures Building.UnderEnhancerBuilding cache stamps are invalidated deterministically before
+    /// single-faction ZXLevelState recalculation or 8-hour tax steps so local FPS differences never
+    /// skew Bank/Market/Warehouse aura refresh timing across peers.
+    /// </summary>
+    [HarmonyPatch]
+    public static class Patch_ZXLevelState_Determinism_EnhancerCacheReset
+    {
+        public static MethodBase TargetMethod()
+        {
+            Type lsType = GameBridge.LevelStateType ?? GameBridge.GameAssembly?.GetType("ZX.ZXLevelState");
+            return lsType != null ? AccessTools.Method(lsType, ObfuscatedSymbols.Method_LevelState_8hStep, new[] { typeof(int) }) : null;
+        }
+
+        [HarmonyPrefix]
+        public static void Prefix()
+        {
+            if (LockstepClock.IsDeterministicModeActive && !LockstepClock.LoadingLevel)
+                GameBridge.InvalidateAllBuildingsEnhancerCache();
         }
     }
 
@@ -172,7 +205,7 @@ namespace TABCoopMod.Patches
             if (!CoopSessionManager.IsMultiFactionActive || !FactionContextManager.IsInitialized || !(__instance is DXEntity ent))
                 return;
 
-            byte owner = FactionOwnershipTracker.GetOwner(ent.ID);
+            byte owner = FactionOwnershipTracker.ResolveOrAssignOwner(ent);
             if (owner != 0)
             {
                 FactionContextManager.PushContext(owner);
@@ -336,7 +369,7 @@ namespace TABCoopMod.Patches
             if (ReferenceEquals(__originalMethod, _mUpdateTick) && !HasProgressCmdFast(__instance))
                 return;
 
-            byte owner = FactionOwnershipTracker.GetOwner(__instance.Entity.ID);
+            byte owner = FactionOwnershipTracker.ResolveOrAssignOwner(__instance.Entity);
             if (owner != 0)
             {
                 FactionContextManager.PushContext(owner);
@@ -428,7 +461,7 @@ namespace TABCoopMod.Patches
                     }
                 }
 
-                byte owner = FactionOwnershipTracker.GetOwner(exec.ID);
+                byte owner = FactionOwnershipTracker.ResolveOrAssignOwner(exec);
                 if (owner != 0)
                 {
                     FactionContextManager.PushContext(owner);
@@ -530,11 +563,14 @@ namespace TABCoopMod.Patches
             var game = DXGame.Current;
             if (game == null || entType == null) return 0;
             int count = 0;
-            foreach (var ent in game.EntitiesOfType(entType))
+            lock (DXGame.SyncLogic)
             {
-                if (ent == null || ent.Disposed) continue;
-                if (FactionOwnershipTracker.GetOwner(ent.ID) == owner)
-                    count++;
+                foreach (var ent in game.EntitiesOfType(entType))
+                {
+                    if (ent == null || ent.Disposed) continue;
+                    if (FactionOwnershipTracker.GetOwner(ent.ID) == owner)
+                        count++;
+                }
             }
             return count;
         }
@@ -543,11 +579,14 @@ namespace TABCoopMod.Patches
         {
             var game = DXGame.Current;
             if (game == null || entType == null) return false;
-            foreach (var ent in game.EntitiesOfType(entType))
+            lock (DXGame.SyncLogic)
             {
-                if (ent == null || ent.Disposed) continue;
-                if (FactionOwnershipTracker.GetOwner(ent.ID) == owner && GameBridge.IsEntityEnabled(ent))
-                    return true;
+                foreach (var ent in game.EntitiesOfType(entType))
+                {
+                    if (ent == null || ent.Disposed) continue;
+                    if (FactionOwnershipTracker.GetOwner(ent.ID) == owner && GameBridge.IsEntityEnabled(ent))
+                        return true;
+                }
             }
             return false;
         }
@@ -1056,7 +1095,7 @@ namespace TABCoopMod.Patches
             if (!GameBridge.HasBuildingOnlyOnceCommandsExecuted(ent))
                 return;
 
-            byte owner = FactionOwnershipTracker.GetOwner(ent.ID);
+            byte owner = FactionOwnershipTracker.ResolveOrAssignOwner(ent);
             if (owner != 0)
             {
                 FactionContextManager.PushContext(owner);
@@ -1200,22 +1239,38 @@ namespace TABCoopMod.Patches
         [HarmonyPrefix]
         public static bool Prefix(object __0)
         {
-            if (!CoopSessionManager.IsMultiFactionActive || !WonderCrowdfundManager.IsInitialized)
+            // The vanilla wonder-completed screen is a local modal: opening it pauses only the
+            // local peer, and closing it does not go through PauseSyncController. In co-op that
+            // creates an unsynchronized pause window (host closes instantly, clients stay paused).
+            // Suppress the blocking modal in every co-op mode and leave a non-blocking banner.
+            if (!CoopSessionManager.IsSessionActive || !CoopSessionManager.IsInSyncedLevel)
                 return true;
 
             if (__0 is DXEntity ent && WonderCrowdfundManager.TryClassifyEntityType(ent.GetType(), out var fKind))
             {
-                var st = WonderCrowdfundManager.GetState(fKind);
-                if (st != null && st.Phase == WonderPhase.Building)
-                    WonderCrowdfundManager.HandleConstructionCompleted(fKind, ent);
+                if (CoopSessionManager.IsMultiFactionActive && WonderCrowdfundManager.IsInitialized)
+                {
+                    var st = WonderCrowdfundManager.GetState(fKind);
+                    if (st != null && st.Phase == WonderPhase.Building)
+                        WonderCrowdfundManager.HandleConstructionCompleted(fKind, ent);
+                }
                 string label = WonderCrowdfundManager.GetDisplayName(fKind);
                 string extra = fKind == FunctionalWonderType.Spire
                     ? $" (+{WonderCrowdfundManager.GetScaledSpireEnergy(800)} Shared Energy Grid)"
                     : (fKind == FunctionalWonderType.Academy ? " (Global Veteran Rank)" : " (Global Full Map)");
+                // The modal is only a notification; do not lose its map effect when suppressing it.
+                if (fKind == FunctionalWonderType.Telescope)
+                {
+                    CoopSessionManager.RequestShowFullMap(true);
+                }
+                ModLogger.Info($"[WonderModal] Suppressed local completion modal for {fKind} (entity={ent.ID}, tick={DXGame.Current?.IAIterationInt ?? 0}, showFullMap={GameBridge.GetLevelStateShowFullMap()}).");
                 GameBridge.ShowTopBanner($"{label} Completed!{extra}", Color.LimeGreen, 4500);
                 return false;
             }
-            return true;
+
+            ModLogger.Info($"[WonderModal] Suppressed local completion modal (non-functional wonder, tick={DXGame.Current?.IAIterationInt ?? 0}).");
+            GameBridge.ShowTopBanner("Wonder Completed!", Color.LimeGreen, 3500);
+            return false;
         }
     }
 
@@ -1318,6 +1373,37 @@ namespace TABCoopMod.Patches
             byte owner = FactionOwnershipTracker.GetOwner(__instance.ID);
             if (owner >= 1 && owner <= 3)
                 __result = FactionOwnershipTracker.GetPlayerColor(owner);
+        }
+    }
+
+    /// <summary>
+    /// Ensures every vanilla manual/autosave/save-and-exit flow (ZXGame.SaveGameFlow) persists the latest
+    /// Multi-Faction ownership map, ledgers, Wonder state, and map metadata into ZXLevelState.ScriptVariables
+    /// right before ZipSerializer writes the .zxsav archive.
+    /// </summary>
+    [HarmonyPatch]
+    public static class Patch_ZXGame_SaveGameFlow_MultiFaction
+    {
+        public static MethodBase TargetMethod()
+        {
+            return GameBridge.TypeZXGame != null
+                ? AccessTools.Method(
+                    GameBridge.TypeZXGame,
+                    ObfuscatedSymbols.Method_ZXGame_SaveGameFlow,
+                    new[] { typeof(string), typeof(Action), typeof(bool), typeof(bool) })
+                : null;
+        }
+
+        [HarmonyPrefix]
+        public static void Prefix(bool __2)
+        {
+            // confirmModal == false means actual save execution is running now.
+            if (__2) return;
+            if ((CoopSessionManager.IsMultiFactionActive || FactionOwnershipTracker.IsInitialized)
+                && GameBridge.CurrentLevelState != null)
+            {
+                FactionOwnershipTracker.SaveToLevelScriptVariables();
+            }
         }
     }
 }

@@ -16,8 +16,8 @@ if ([string]::IsNullOrWhiteSpace($WorkspaceDir)) {
 
 # Keep the zip name / config version in sync with ModInfo.cs unless -Version is passed explicitly.
 $modInfoPath = Join-Path $WorkspaceDir "src\TABCoopMod\Core\ModInfo.cs"
-$asmVersion = "0.2.9.0"
-$modVersion = "0.2.9-6p"
+$asmVersion = "0.2.14.0"
+$modVersion = "0.2.14-6p"
 if (Test-Path $modInfoPath) {
     $modInfoText = Get-Content $modInfoPath -Raw
     $mv = [regex]::Match($modInfoText, 'Version\s*=\s*"([^"]+)"')
@@ -63,6 +63,11 @@ if (Test-Path $pdbPath) {
 
 [System.IO.File]::WriteAllText((Join-Path $stageDir "steam_appid.txt"), "644930")
 
+$asmVersion = "0.2.14.0"
+if ($Version -match '(\d+)\.(\d+)\.(\d+)') {
+    $asmVersion = "$($Matches[1]).$($Matches[2]).$($Matches[3]).0"
+}
+
 $configXml = @"
 <?xml version="1.0" encoding="utf-8"?>
 <configuration>
@@ -92,7 +97,10 @@ $guideText = @"
   2. 打开 Steam 客户端 -> 右键《They Are Billions》-> 管理 -> 浏览本地文件，
      打开游戏根目录（即包含 TheyAreBillions.exe 的文件夹）。
   3. 【强烈建议先备份】将游戏根目录中原有的 TheyAreBillions.exe.config
-     复制一份命名为 TheyAreBillions.exe.config.bak（方便日后卸载还原）。
+     复制到游戏目录之外（例如 %USERPROFILE%\Documents\TABCoopMod_Config_Backup\
+     TheyAreBillions.exe.config.original）。
+     不要改名为 TheyAreBillions.exe.config.bak，也不要留在游戏根目录，
+     否则可能触发游戏反盗版检查。
   4. 将本压缩包内的所有文件直接解压复制到游戏根目录，提示替换
      TheyAreBillions.exe.config 时选择“替换/覆盖”。
 
@@ -144,11 +152,11 @@ $guideText = @"
        TABCoopMod_Logs\ 目录（如存在）
        TABCoopMod_使用说明.txt
   3. 还原 TheyAreBillions.exe.config：
-     - 若此前备份了 TheyAreBillions.exe.config.bak，删掉当前的
-       TheyAreBillions.exe.config 并把 .bak 改回原名即可；
-     - 若未备份，可在 Steam 中右键游戏 -> 属性 -> 已安装文件 ->
-       “验证游戏文件的完整性”自动恢复原版文件，或将 TheyAreBillions.exe.config
-       内容改回以下 3 行原版内容：
+     - 从游戏目录外的备份复制回游戏根目录，例如：
+       %USERPROFILE%\Documents\TABCoopMod_Config_Backup\TheyAreBillions.exe.config.original
+     - 不要使用游戏根目录下的 .bak 文件；如果从未备份，可在 Steam 中
+       右键游戏 -> 属性 -> 已安装文件 -> “验证游戏文件的完整性”自动恢复原版，
+       或将 TheyAreBillions.exe.config 内容改回以下 3 行原版内容：
 
 <?xml version="1.0" encoding="utf-8"?>
 <configuration>
