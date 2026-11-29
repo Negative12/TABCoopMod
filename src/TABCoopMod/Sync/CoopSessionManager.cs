@@ -2901,6 +2901,10 @@ namespace TABCoopMod.Sync
         {
             if (Transport == null || Transport.IsHost || !EnableAsyncPosAlign || dynamicPositions == null || dynamicPositions.Count == 0)
                 return null;
+            // Archon shares one faction. Letting a client overwrite the Host's shared-unit positions
+            // breaks host authority (visible as Host-side teleports). Reverse position authority is
+            // only appropriate for independent MultiFaction units.
+            if (!IsMultiFactionActive) return null;
             var game = DXGame.Current;
             if (game == null) return null;
 
@@ -4316,6 +4320,7 @@ namespace TABCoopMod.Sync
 
             long idCounter = LockstepClock.CurrentSyncedEntityIdCounter;
             DiagnosticRecordDigest(in digest, idCounter);
+            DiagnosticMaybeLogVision(digest.SimTick);
             if (Transport.IsHost)
             {
                 _hostTickDigests[digest.SimTick] = new TickDigestRecord { Digest = digest, Summary = null, SyncedIdCounter = idCounter, HasFullDetail = true };
@@ -6463,6 +6468,7 @@ namespace TABCoopMod.Sync
             while (_incomingReverseAlignQueue.TryDequeue(out var rev))
             {
                 if (rev.Generation != curGen || Transport == null || !Transport.IsHost) continue;
+                if (!IsMultiFactionActive) continue;
                 if (!EnableAsyncPosAlign || rev.Units == null || rev.Units.Count == 0) continue;
                 if (!_tickPosCache.TryGetValue(rev.Tick, out var hostSamples) || hostSamples == null || hostSamples.Count == 0)
                     continue;

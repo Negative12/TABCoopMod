@@ -1334,6 +1334,8 @@ namespace TABCoopMod.Core
         private static FieldInfo _mapLayersCurrentField;
         private static PropertyInfo _fogEnabledProp;
         private static PropertyInfo _shadowEnabledProp;
+        private static FieldInfo _exploredCellsField;
+        private static FieldInfo _visibleCellsField;
 
         private static bool SetMapLayersBoolProperty(ref PropertyInfo propCache, string propName, bool on)
         {
@@ -1345,11 +1347,50 @@ namespace TABCoopMod.Core
             try { propCache.SetValue(inst, on); return true; } catch { return false; }
         }
 
+        private static bool GetMapLayersBoolProperty(ref PropertyInfo propCache, string propName)
+        {
+            object inst = GetMapLayersInstance();
+            if (inst == null) return false;
+            if (propCache == null)
+                propCache = _mapLayersType.GetProperty(propName, BindingFlags.Public | BindingFlags.Instance);
+            if (propCache == null || !propCache.CanRead) return false;
+            try { return (bool)propCache.GetValue(inst); } catch { return false; }
+        }
+
         /// <summary>Toggles ZXSystemMapLayers.FogEnabled (the global fog-of-war switch).</summary>
         public static bool SetFogEnabled(bool on) => SetMapLayersBoolProperty(ref _fogEnabledProp, "FogEnabled", on);
 
         /// <summary>Toggles ZXSystemMapLayers.ShadowEnabled (the global dynamic shadow-of-war switch).</summary>
         public static bool SetShadowEnabled(bool on) => SetMapLayersBoolProperty(ref _shadowEnabledProp, "ShadowEnabled", on);
+
+        public static bool GetFogEnabled() => GetMapLayersBoolProperty(ref _fogEnabledProp, "FogEnabled");
+        public static bool GetShadowEnabled() => GetMapLayersBoolProperty(ref _shadowEnabledProp, "ShadowEnabled");
+
+        public static ulong GetExploredCellsHash(out int nonZeroCount)
+            => GetMapLayerHash(ref _exploredCellsField, ObfuscatedSymbols.Field_MapLayers_ExploredCells, -16777216, out nonZeroCount);
+
+        public static ulong GetVisibleCellsHash(out int nonZeroCount)
+            => GetMapLayerHash(ref _visibleCellsField, ObfuscatedSymbols.Field_MapLayers_VisibleCells, 0, out nonZeroCount);
+
+        private static ulong GetMapLayerHash(ref FieldInfo cache, string fieldName, int sentinel, out int nonZeroCount)
+        {
+            nonZeroCount = 0;
+            object inst = GetMapLayersInstance();
+            if (inst == null || _mapLayersType == null) return 0UL;
+            if (cache == null)
+                cache = _mapLayersType.GetField(fieldName, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            if (cache?.GetValue(inst) is not int[] values) return 0UL;
+
+            ulong hash = 14695981039346656037UL;
+            for (int i = 0; i < values.Length; i++)
+            {
+                int v = values[i];
+                hash ^= unchecked((uint)v);
+                hash *= 1099511628211UL;
+                if (v != sentinel) nonZeroCount++;
+            }
+            return hash;
+        }
 
         /// <summary>
         /// Checks whether <paramref name="key"/> matches the player's currently active game

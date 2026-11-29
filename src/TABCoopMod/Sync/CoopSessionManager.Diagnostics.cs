@@ -72,6 +72,7 @@ namespace TABCoopMod.Sync
         private static double _lastDiagDumpMs = -100000.0;
         private static int _diagDumpCount;
         private static bool _diagFirstMismatchDumped;
+        private static int _lastVisionLogTick = -100000;
 
         private static void DiagnosticResetSession()
         {
@@ -92,7 +93,22 @@ namespace TABCoopMod.Sync
                 _lastDiagDumpMs = -100000.0;
                 _diagDumpCount = 0;
                 _diagFirstMismatchDumped = false;
+                _lastVisionLogTick = -100000;
             }
+        }
+
+        private static void DiagnosticMaybeLogVision(int tick)
+        {
+            if (tick - _lastVisionLogTick < 300 && tick >= _lastVisionLogTick) return;
+            _lastVisionLogTick = tick;
+
+            ulong exploredHash = GameBridge.GetExploredCellsHash(out int exploredCount);
+            ulong visibleHash = GameBridge.GetVisibleCellsHash(out int visibleCount);
+            ModLogger.Info(
+                $"[VisionStats] tick={tick} role={(Transport != null && Transport.IsHost ? "Host" : "Client")} " +
+                $"showFullMap={GameBridge.GetLevelStateShowFullMap()} fog={GameBridge.GetFogEnabled()} shadow={GameBridge.GetShadowEnabled()} " +
+                $"explored={exploredHash:X16}/{exploredCount} visible={visibleHash:X16}/{visibleCount} " +
+                $"idCounter={LockstepClock.CurrentSyncedEntityIdCounter}");
         }
 
         private static void DiagnosticOnFirstChecksumMismatch(int tick, byte peerId)
@@ -335,6 +351,14 @@ namespace TABCoopMod.Sync
                 sb.Append("pausedBySession=").Append(LockstepClock.PausedBySession).Append('\n');
                 sb.Append("inModal=").Append(DXVision.GUI.DXModalScreen.IsInModal).Append('\n');
                 sb.Append("showFullMap=").Append(GameBridge.GetLevelStateShowFullMap()).Append('\n');
+                sb.Append("fogEnabled=").Append(GameBridge.GetFogEnabled()).Append('\n');
+                sb.Append("shadowEnabled=").Append(GameBridge.GetShadowEnabled()).Append('\n');
+                ulong exploredHash = GameBridge.GetExploredCellsHash(out int exploredCount);
+                ulong visibleHash = GameBridge.GetVisibleCellsHash(out int visibleCount);
+                sb.Append("exploredHash=").Append(exploredHash.ToString("X", CultureInfo.InvariantCulture)).Append('\n');
+                sb.Append("exploredCount=").Append(exploredCount).Append('\n');
+                sb.Append("visibleHash=").Append(visibleHash.ToString("X", CultureInfo.InvariantCulture)).Append('\n');
+                sb.Append("visibleCount=").Append(visibleCount).Append('\n');
                 sb.Append("idCounter=").Append(LockstepClock.CurrentSyncedEntityIdCounter).Append('\n');
                 sb.Append("modVersion=").Append(ModInfo.Version ?? string.Empty).Append('\n');
                 sb.Append("os=").Append(Environment.OSVersion).Append('\n');
