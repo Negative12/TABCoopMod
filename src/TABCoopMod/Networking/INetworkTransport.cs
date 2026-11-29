@@ -109,7 +109,7 @@ namespace TABCoopMod.Networking
         event Action<byte> OnPeerDisconnected;
         event Action<string, string, string> OnVersionMismatch;
 
-        void StartHost(int maxPlayers = 3);
+        void StartHost(int maxPlayers = CoopLimits.MaxPlayers);
         void ConnectToHost(string targetAddressOrSteamId);
         void SendToPeer(byte targetPlayerId, SendChannel channel, PacketType type, Action<BinaryWriter> writePayload);
         void Broadcast(SendChannel channel, PacketType type, Action<BinaryWriter> writePayload);
@@ -133,7 +133,7 @@ namespace TABCoopMod.Networking
         private NetworkStream _streamToHost;
         private PeerSendState _clientToHostState;
         private readonly List<PeerInfo> _peers = new List<PeerInfo>();
-        private int _maxPlayers = 3;
+        private int _maxPlayers = CoopLimits.MaxPlayers;
 
         /// <summary>
         /// Per-peer TCP writer. All reliable frames share one ordered stream, so commands can
@@ -321,7 +321,7 @@ namespace TABCoopMod.Networking
         public event Action<byte> OnPeerDisconnected;
         public event Action<string, string, string> OnVersionMismatch;
 
-        public void StartHost(int maxPlayers = 3)
+        public void StartHost(int maxPlayers = CoopLimits.MaxPlayers)
         {
             Dispose();
             IsHost = true;
@@ -583,7 +583,7 @@ namespace TABCoopMod.Networking
                             if (_peers.Count >= _maxPlayers || assignedId == 0)
                             {
                                 byte[] reject = BuildFrame(1, PacketType.JoinRejected,
-                                    w => w.Write("房间已满（最多 3 人）"));
+                                    w => w.Write($"房间已满（最多 {_maxPlayers} 人）"));
                                 TryWriteFrame(pending.Stream, reject);
                                 ModLogger.Info($"[LocalTcpLoopbackTransport] Rejected client: room full ({_peers.Count}/{_maxPlayers}).");
                                 ClosePending(i);
@@ -1162,7 +1162,7 @@ namespace TABCoopMod.Networking
                     for (int i = 0; i < slotCount && reader.BaseStream.Position < reader.BaseStream.Length; i++)
                     {
                         byte slot = reader.ReadByte();
-                        if (i < _peers.Count && slot >= 1 && slot <= 3)
+                        if (i < _peers.Count && slot >= 1 && slot <= CoopLimits.MaxPlayers)
                             _peers[i].FactionSlot = slot;
                     }
                 }

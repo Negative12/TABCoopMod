@@ -59,6 +59,8 @@ namespace TABCoopMod.Sync
         public static int CurrentSessionSeed { get; private set; } = SyncSeed;
         public static LobbyRoomPhase RoomPhase { get; private set; } = LobbyRoomPhase.Idle;
         public static CoopBalancePreset BalancePreset { get; private set; } = CoopBalancePreset.Balanced;
+        // 0 = auto (actual player count, capped at MaxBalanceEnhancementPlayers); 2/3 = explicit scaling tier.
+        public static int BalanceEnhancementPlayers { get; private set; } = 0;
         public static CoopGameMode GameMode { get; private set; } = CoopGameMode.Archon;
         public static MultiFactionDefeatRule DefeatRule { get; private set; } = MultiFactionDefeatRule.AllBasesLost;
         public static MultiFactionSpawnMode SpawnMode { get; private set; } = MultiFactionSpawnMode.Separated;
@@ -1096,9 +1098,41 @@ namespace TABCoopMod.Sync
                 : CoopBalancePreset.Balanced);
         }
 
+        public static void SetBalanceEnhancementPlayers(int value)
+        {
+            if (!IsSessionActive || !Transport.IsHost) return;
+            int clamped = Math.Max(0, Math.Min(CoopLimits.MaxBalanceEnhancementPlayers, value));
+            if (clamped == 1) clamped = 2; // 1P enhancement is not a supported tier.
+            if (BalanceEnhancementPlayers == clamped) return;
+            BalanceEnhancementPlayers = clamped;
+            ModLogger.Info($"[CoopSessionManager] BalanceEnhancementPlayers changed to {clamped} (0=auto).");
+            BroadcastLobbyRoster();
+            LobbyStateChanged?.Invoke();
+        }
+
+        public static int GetEffectiveBalanceEnhancementPlayers()
+        {
+            int actual = GetEffectivePeers().Count;
+            if (actual < 2) return 0;
+            int effective = BalanceEnhancementPlayers > 0
+                ? BalanceEnhancementPlayers
+                : Math.Min(actual, CoopLimits.MaxBalanceEnhancementPlayers);
+            return Math.Max(2, Math.Min(CoopLimits.MaxBalanceEnhancementPlayers, effective));
+        }
+
         public static void SetGameMode(CoopGameMode mode)
         {
             if (!IsSessionActive || !Transport.IsHost) return;
+
+            if (mode == CoopGameMode.MultiFaction &&
+                GetEffectivePeers().Count > CoopLimits.MaxFactionPlayers)
+            {
+                GameBridge.ShowTopBanner(
+                    $"独立基地最多 {CoopLimits.MaxFactionPlayers} 人，已保持执政官模式",
+                    Color.Orange, 3500);
+                mode = CoopGameMode.Archon;
+            }
+
             if (GameMode == mode) return;
             GameMode = mode;
             ModLogger.Info($"[CoopSessionManager] GameMode changed to {mode}.");
@@ -1246,6 +1280,7 @@ namespace TABCoopMod.Sync
                 w.Write((byte)_lobbyRoster.Count);
                 foreach (var p in _lobbyRoster)
                     w.Write(p.EffectiveFactionSlot);
+                w.Write((byte)BalanceEnhancementPlayers);
             });
             SyncLocalFactionSlotFromRoster();
         }
@@ -1272,21 +1307,29 @@ namespace TABCoopMod.Sync
             return transportPlayerId;
         }
 
+        /// <summary>
+        /// Number of assignable faction/slot ids for the current mode.
+        /// Independent-base (multi-faction) mode caps at MaxFactionPlayers (3); Archon mode uses MaxPlayers (6).
+        /// </summary>
+        public static int MaxFactionSlots =>
+            GameMode == CoopGameMode.MultiFaction ? CoopLimits.MaxFactionPlayers : CoopLimits.MaxPlayers;
+
         public static byte[] GetOccupiedFactionSlotsSorted()
         {
             var set = new SortedSet<byte>();
+            int maxSlots = MaxFactionSlots;
             if (IsSessionActive)
             {
                 foreach (var p in GetEffectivePeers())
                 {
                     if (p == null) continue;
                     byte s = p.EffectiveFactionSlot;
-                    if (s >= 1 && s <= 3) set.Add(s);
+                    if (s >= 1 && s <= maxSlots) set.Add(s);
                 }
             }
             if (set.Count == 0)
             {
-                byte fallback = (byte)(CommandInterceptor.LocalPlayerId >= 1 && CommandInterceptor.LocalPlayerId <= 3 ? CommandInterceptor.LocalPlayerId : 1);
+                byte fallback = (byte)(CommandInterceptor.LocalPlayerId >= 1 && CommandInterceptor.LocalPlayerId <= maxSlots ? CommandInterceptor.LocalPlayerId : 1);
                 set.Add(fallback);
             }
             var arr = new byte[set.Count];
@@ -1302,7 +1345,7 @@ namespace TABCoopMod.Sync
                 return;
             }
             byte slot = GetFactionSlotForTransportId(Transport.LocalPlayerId);
-            if (slot < 1 || slot > 3) slot = Transport.LocalPlayerId;
+            if (slot < 1 || slot > MaxFactionSlots) slot = Transport.LocalPlayerId;
             if (CommandInterceptor.LocalPlayerId != slot)
             {
                 CommandInterceptor.LocalPlayerId = slot;
@@ -1320,14 +1363,15 @@ namespace TABCoopMod.Sync
                 used.Add(p.EffectiveFactionSlot);
             }
 
-            if (preferredSlot.HasValue && preferredSlot.Value >= 1 && preferredSlot.Value <= 3 && !used.Contains(preferredSlot.Value))
+            int maxSlots = MaxFactionSlots;
+            if (preferredSlot.HasValue && preferredSlot.Value >= 1 && preferredSlot.Value <= maxSlots && !used.Contains(preferredSlot.Value))
                 return preferredSlot.Value;
-            if (peer != null && peer.FactionSlot >= 1 && peer.FactionSlot <= 3 && !used.Contains(peer.FactionSlot))
+            if (peer != null && peer.FactionSlot >= 1 && peer.FactionSlot <= maxSlots && !used.Contains(peer.FactionSlot))
                 return peer.FactionSlot;
-            if (peer != null && peer.PlayerId >= 1 && peer.PlayerId <= 3 && !used.Contains(peer.PlayerId))
+            if (peer != null && peer.PlayerId >= 1 && peer.PlayerId <= maxSlots && !used.Contains(peer.PlayerId))
                 return peer.PlayerId;
 
-            for (byte s = 1; s <= 3; s++)
+            for (byte s = 1; s <= maxSlots; s++)
             {
                 if (!used.Contains(s)) return s;
             }
@@ -1336,7 +1380,7 @@ namespace TABCoopMod.Sync
 
         public static void RequestSeatSwap(byte targetSlot)
         {
-            if (targetSlot < 1 || targetSlot > 3) return;
+            if (targetSlot < 1 || targetSlot > MaxFactionSlots) return;
             if (!IsSessionActive || Transport == null || IsInSyncedLevel || RoomPhase != LobbyRoomPhase.InLobby)
                 return;
             if (Transport.LocalPlayerId == 0) return;
@@ -1356,7 +1400,7 @@ namespace TABCoopMod.Sync
         private static void ApplyHostSeatSwap(byte requesterTransportId, byte targetSlot)
         {
             if (!IsSessionActive || Transport == null || !Transport.IsHost) return;
-            if (IsInSyncedLevel || RoomPhase != LobbyRoomPhase.InLobby || targetSlot < 1 || targetSlot > 3) return;
+            if (IsInSyncedLevel || RoomPhase != LobbyRoomPhase.InLobby || targetSlot < 1 || targetSlot > MaxFactionSlots) return;
 
             var requester = _lobbyRoster.Find(p => p.PlayerId == requesterTransportId);
             if (requester == null) return;
@@ -1465,7 +1509,7 @@ namespace TABCoopMod.Sync
                 ? (INetworkTransport)CreateLanTransport(host: true, port: lanPort)
                 : CreateTransport(useLoopback);
             BindTransportEvents();
-            Transport.StartHost(3);
+            Transport.StartHost(CoopLimits.MaxPlayers);
 
             _lobbyRoster.Clear();
             if (Transport.ConnectedPeers != null)
@@ -1484,6 +1528,7 @@ namespace TABCoopMod.Sync
             }
             RoomPhase = LobbyRoomPhase.InLobby;
             BalancePreset = CoopBalancePreset.Balanced;
+            BalanceEnhancementPlayers = 0;
             GameMode = CoopGameMode.Archon;
             DefeatRule = MultiFactionDefeatRule.AllBasesLost;
             SpawnMode = MultiFactionSpawnMode.Separated;
@@ -1514,6 +1559,7 @@ namespace TABCoopMod.Sync
 
             RoomPhase = LobbyRoomPhase.InLobby;
             BalancePreset = CoopBalancePreset.Balanced;
+            BalanceEnhancementPlayers = 0;
             GameMode = CoopGameMode.Archon;
             DefeatRule = MultiFactionDefeatRule.AllBasesLost;
             SpawnMode = MultiFactionSpawnMode.Separated;
@@ -1535,6 +1581,7 @@ namespace TABCoopMod.Sync
             IsInSyncedLevel = false;
             RoomPhase = LobbyRoomPhase.Idle;
             BalancePreset = CoopBalancePreset.Balanced;
+            BalanceEnhancementPlayers = 0;
             GameMode = CoopGameMode.Archon;
             DefeatRule = MultiFactionDefeatRule.AllBasesLost;
             SpawnMode = MultiFactionSpawnMode.Separated;
@@ -1817,6 +1864,18 @@ namespace TABCoopMod.Sync
                             return;
                         }
 
+                        int rosterCountExcludingPeer = 0;
+                        foreach (var rp in _lobbyRoster)
+                            if (rp != null && rp.PlayerId != peer.PlayerId) rosterCountExcludingPeer++;
+                        if (GameMode == CoopGameMode.MultiFaction &&
+                            rosterCountExcludingPeer + 1 > CoopLimits.MaxFactionPlayers)
+                        {
+                            GameBridge.ShowTopBanner(
+                                $"房间超过 {CoopLimits.MaxFactionPlayers} 人，已自动切回执政官模式",
+                                Color.Orange, 3500);
+                            SetGameMode(CoopGameMode.Archon);
+                        }
+
                         if (!TryAcceptLateJoin(peer))
                         {
                             LobbyStateChanged?.Invoke();
@@ -1833,7 +1892,17 @@ namespace TABCoopMod.Sync
                     else
                     {
                         if (peer != null)
+                        {
                             UpsertHostLobbyPeer(peer, ready: peer.PlayerId == 1 || peer.IsReady);
+                            if (GameMode == CoopGameMode.MultiFaction &&
+                                _lobbyRoster.Count > CoopLimits.MaxFactionPlayers)
+                            {
+                                GameBridge.ShowTopBanner(
+                                    $"房间超过 {CoopLimits.MaxFactionPlayers} 人，已自动切回执政官模式",
+                                    Color.Orange, 3500);
+                                SetGameMode(CoopGameMode.Archon);
+                            }
+                        }
                         GameBridge.ShowTopBanner($"Co-op Peer Connected: {peer?.PlayerName}", Color.SpringGreen, 3000);
                         BroadcastLobbyRoster();
                     }
@@ -2050,7 +2119,7 @@ namespace TABCoopMod.Sync
             if (GameMode == CoopGameMode.MultiFaction)
                 return FactionOwnershipTracker.PickReconnectFactionSlot(peer.SteamId64, occupied);
 
-            for (byte s = 2; s <= 3; s++)
+            for (byte s = 2; s <= MaxFactionSlots; s++)
                 if (!occupied.Contains(s)) return s;
             return !occupied.Contains(1) ? (byte)1 : (byte)0;
         }
@@ -2104,9 +2173,9 @@ namespace TABCoopMod.Sync
                     if (p != null && p.PlayerId != 1 && p.PlayerId != peer.PlayerId)
                         otherClientCount++;
                 }
-                if (otherClientCount >= 2)
+                if (otherClientCount >= CoopLimits.MaxPlayers - 1)
                 {
-                    reason = "房间已满（最多 3 人）";
+                    reason = $"房间已满（最多 {CoopLimits.MaxPlayers} 人）";
                 }
                 else
                 {
@@ -4444,9 +4513,14 @@ namespace TABCoopMod.Sync
                         for (int i = 0; i < slotCount && r.BaseStream.Position < r.BaseStream.Length; i++)
                         {
                             byte slot = r.ReadByte();
-                            if (i < _lobbyRoster.Count && slot >= 1 && slot <= 3)
+                            if (i < _lobbyRoster.Count && slot >= 1 && slot <= MaxFactionSlots)
                                 _lobbyRoster[i].FactionSlot = slot;
                         }
+                    }
+                    if (r.BaseStream.Position + 1 <= r.BaseStream.Length)
+                    {
+                        BalanceEnhancementPlayers = Math.Max(0, Math.Min(
+                            CoopLimits.MaxBalanceEnhancementPlayers, (int)r.ReadByte()));
                     }
                     Transport.SyncPeers(_lobbyRoster);
                     SyncLocalFactionSlotFromRoster();
@@ -4524,7 +4598,7 @@ namespace TABCoopMod.Sync
                     if (Transport.IsHost) break;
                     string reason = r.BaseStream.Position < r.BaseStream.Length
                         ? r.ReadString()
-                        : "房间已满（最多 3 人）";
+                        : $"房间已满（最多 {CoopLimits.MaxPlayers} 人）";
                     _pendingJoinRejectReason = reason;
                     break;
                 }
