@@ -728,7 +728,6 @@ namespace TABCoopMod.UI
             });
             _roomView.AddObject(_btnHostCustomMap);
 
-            float leaveY = bodyH - _btnInviteSteam.Height + 2f * u;
             float settingsPadX = 8f * u;
             float colGap = 10f * u;
             float colW = (rightW - settingsPadX * 2f - colGap) * 0.5f;
@@ -737,14 +736,17 @@ namespace TABCoopMod.UI
 
             float lblH = 14f * u;
             float cmbH = 22f * u;
-            float settingsTop = ry + _btnHostCustomMap.Height + 2f * u;
+            float settingsTop = ry + _btnHostCustomMap.Height + 8f * u;
             float row1LblY = settingsTop + 5f * u;
             float row1CmbY = row1LblY + lblH + 2f * u;
             float row2LblY = row1CmbY + cmbH + 5f * u;
             float row2CmbY = row2LblY + lblH + 2f * u;
-            float row3LblY = row2CmbY + cmbH + 5f * u;
-            float row3CmbY = row3LblY + lblH + 2f * u;
-            float settingsH = (row3CmbY + cmbH + 6f * u) - settingsTop;
+            float settingsH = (row2CmbY + cmbH + 6f * u) - settingsTop;
+
+            float leaveY = bodyH - _btnInviteSteam.Height + 2f * u;
+            float settingsBottom = settingsTop + settingsH;
+            if (leaveY < settingsBottom + 10f * u)
+                leaveY = settingsBottom + 10f * u;
 
             _roomSettingsPanelBg = CreateSolidBox(rightX, settingsTop, rightW, settingsH, PanelBgColor, BorderGoldColor, 1f);
             _roomSettingsPanelBg.Z = -10;
@@ -818,7 +820,7 @@ namespace TABCoopMod.UI
             _cmbDefeatRule.Z = 10;
             _roomView.AddObject(_cmbDefeatRule);
 
-            _lblBalanceEnhance = CreateTextBox(col1X, row3LblY, rightW - settingsPadX * 2f, lblH, 9f * u, FontStyle.Bold, Color.Khaki,
+            _lblBalanceEnhance = CreateTextBox(col1X, row2LblY, rightW - settingsPadX * 2f, lblH, 9f * u, FontStyle.Bold, Color.Khaki,
                 ContentAlignment.MiddleLeft, Color.Transparent, Color.Transparent, 0f);
             _lblBalanceEnhance.Text = "平衡增强 (仅联机均衡生效)";
             _lblBalanceEnhance.Z = 5;
@@ -827,7 +829,7 @@ namespace TABCoopMod.UI
             _cmbBalanceEnhance = CreateNativeComboBox(
                 new List<string> { "自动 (按人数, ≤3)", "2人增强", "3人增强" },
                 BalanceEnhancementToIndex(CoopSessionManager.BalanceEnhancementPlayers),
-                col1X, row3CmbY, rightW - settingsPadX * 2f, cmbH, idx =>
+                col1X, row2CmbY, rightW - settingsPadX * 2f, cmbH, idx =>
                 {
                     CoopSessionManager.SetBalanceEnhancementPlayers(BalanceEnhancementFromIndex(idx));
                     RefreshUI();
