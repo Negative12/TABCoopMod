@@ -174,6 +174,9 @@ namespace TABCoopMod.Sync
         public const float MaxAsyncTeleportCells = 8.0f;
         public const float MaxAsyncZombieSnapCells = 16.0f;
         public const float MaxIdCollisionDistCells = 24.0f;
+        // Player-favorable zombie alignment was found to amplify divergence in practice.
+        // Keep the base-safety rules but disable client-reported favor kills/keep-far moves.
+        private static readonly bool EnableZombieFavorAlign = false;
         public const double AsyncPosAlignCooldownMs = 2000.0;
         public const double AsyncSoftPosAlignCooldownMs = 8000.0;
         public const int EntityPosRealignCooldownTicks = 180;
@@ -5412,7 +5415,8 @@ namespace TABCoopMod.Sync
                         && !exceededThreshold && idTypeCollisions == 0 && suspectedIdShiftCount == 0)
                         break;
 
-                    if ((favorKillIds != null && favorKillIds.Count > 0) || (favorKeepFar != null && favorKeepFar.Count > 0))
+                    if (EnableZombieFavorAlign
+                        && ((favorKillIds != null && favorKillIds.Count > 0) || (favorKeepFar != null && favorKeepFar.Count > 0)))
                     {
                         _incomingZombieFavorAlignQueue.Enqueue(new PendingZombieFavorAlign
                         {
@@ -6767,7 +6771,8 @@ namespace TABCoopMod.Sync
                                         && (Math.Sqrt(distSqC) - Math.Sqrt(distSqH)) >= PlayerDefenseCoarseGrid.MinFarAdvantageCells);
                                 if (curIsSafer)
                                 {
-                                    if (PlayerDefenseCoarseGrid.IsZombieFallbackCellWalkable(curPos.X, curPos.Y, nCells))
+                                    if (EnableZombieFavorAlign
+                                        && PlayerDefenseCoarseGrid.IsZombieFallbackCellWalkable(curPos.X, curPos.Y, nCells))
                                     {
                                         float safeX = LockstepClock.QuantizeCoord(Math.Max(0.5f, Math.Min(maxCoord, curPos.X)));
                                         float safeY = LockstepClock.QuantizeCoord(Math.Max(0.5f, Math.Min(maxCoord, curPos.Y)));
@@ -6950,6 +6955,7 @@ namespace TABCoopMod.Sync
             PlayerDefenseCoarseGrid hostDefenseGrid = null;
             while (_incomingZombieFavorAlignQueue.TryDequeue(out var favor))
             {
+                if (!EnableZombieFavorAlign) continue;
                 if (favor.Generation != curGen || Transport == null || !Transport.IsHost) continue;
                 if (!EnableAsyncPosAlign) continue;
                 var game = DXGame.Current;
@@ -8146,7 +8152,8 @@ namespace TABCoopMod.Sync
                                     && ht == 0);
                             // Zombie alive on Client in previous epoch and now gone locally => killed by players on Client.
                             // Keep it dead locally and forward to Host rather than respawning it via DynamicSpawns.
-                            if (effectiveApplyLife && !isNonZombieHost && hs.Life > 0
+                            if (EnableZombieFavorAlign
+                                && effectiveApplyLife && !isNonZombieHost && hs.Life > 0
                                 && prevAliveZombies != null && prevAliveZombies.Contains(hs.Id)
                                 && (favorKillZombiesForHost == null || favorKillZombiesForHost.Count < 32))
                             {
@@ -8219,7 +8226,8 @@ namespace TABCoopMod.Sync
                             lifeDiffCount++;
                             if (effectiveApplyLife)
                             {
-                                if (cs.IsZombie && cs.Life <= 0 && hs.Life > 0
+                                if (EnableZombieFavorAlign
+                                    && cs.IsZombie && cs.Life <= 0 && hs.Life > 0
                                     && (favorKillZombiesForHost == null || favorKillZombiesForHost.Count < 32))
                                 {
                                     (favorKillZombiesForHost ?? (favorKillZombiesForHost = new List<ulong>(8))).Add(hs.Id);
