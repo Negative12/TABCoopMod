@@ -7937,8 +7937,6 @@ namespace TABCoopMod.Determinism
 
         private static Delegate _original;
         private static PropertyInfo _targetPositionProp;
-        private static MethodInfo _entityGetter;
-        private static PropertyInfo _entityPositionProp;
         private static bool _wrapped;
         private static long _reused;
         private static long _rerolled;
@@ -7967,14 +7965,9 @@ namespace TABCoopMod.Determinism
                 Delegate original = onExecuteProp?.GetValue(roamNode, null) as Delegate;
                 _targetPositionProp = bdata.GetProperty("TargetPosition",
                     BindingFlags.Instance | BindingFlags.Public);
-                _entityGetter = bdata.GetMethod("#=zHKPHAW92Cyls",
-                    BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
-                    null, Type.EmptyTypes, null);
-                _entityPositionProp = typeof(DXEntity).GetProperty("Position",
-                    BindingFlags.Instance | BindingFlags.Public);
-                if (original == null || _targetPositionProp == null || _entityGetter == null || _entityPositionProp == null)
+                if (original == null || _targetPositionProp == null)
                 {
-                    ModLogger.Warn("[RoamOpt] roam reflection members missing.");
+                    ModLogger.Warn($"[RoamOpt] roam reflection members missing (original={original != null}, targetProp={_targetPositionProp != null}).");
                     return;
                 }
 
@@ -8042,13 +8035,9 @@ namespace TABCoopMod.Determinism
 
                 if (state.Target.HasValue && tick < state.NextAllowedTick)
                 {
-                    if (!ReachedTarget(data, state.Target.Value))
-                    {
-                        _targetPositionProp.SetValue(data, state.Target, null);
-                        Interlocked.Increment(ref _reused);
-                        return IARes.Success;
-                    }
-                    state.Target = null;
+                    _targetPositionProp.SetValue(data, state.Target, null);
+                    Interlocked.Increment(ref _reused);
+                    return IARes.Success;
                 }
 
                 IARes result = ((Func<TData, IARes>)_original)(data);
@@ -8062,17 +8051,6 @@ namespace TABCoopMod.Determinism
             {
                 return ((Func<TData, IARes>)_original)(data);
             }
-        }
-
-        private static bool ReachedTarget(object data, PointF target)
-        {
-            object entity = _entityGetter.Invoke(data, null);
-            if (entity == null)
-                return true;
-            PointF pos = (PointF)_entityPositionProp.GetValue(entity, null);
-            float dx = pos.X - target.X;
-            float dy = pos.Y - target.Y;
-            return dx * dx + dy * dy <= 0.25f;
         }
 
         internal static string TakeStats(int tickWindow)
