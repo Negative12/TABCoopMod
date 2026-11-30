@@ -3476,6 +3476,10 @@ namespace TABCoopMod.Determinism
                 if (!string.IsNullOrEmpty(behaviourTop))
                     ModLogger.Info($"[BehaviourTop] tick={game.IAIterationInt} {behaviourTop}");
 
+                string entityTop = ScopedEntityAndComponentRngPatch.TakeTypeBreakdown(8, _swTickToMs, tc);
+                if (!string.IsNullOrEmpty(entityTop))
+                    ModLogger.Info($"[EntityTop] tick={game.IAIterationInt} {entityTop}");
+
                 if (!Testing.TestHarnessConfig.Enabled && !Testing.TestHarnessConfig.ForcePerfDiag)
                 {
                     DiagPerfSamplingActive = false;
@@ -3505,6 +3509,7 @@ namespace TABCoopMod.Determinism
             DiagTickPrepGridTicks = 0; DiagTickPrepPhysics1uTicks = 0; DiagTickPrepActiveTicks = 0;
             DiagTickBehaviourTicks = 0; DiagTickBehaviourCalls = 0;
             ZXBehaviourRunRngScopePatch.ClearTypeBreakdown();
+            ScopedEntityAndComponentRngPatch.ClearTypeBreakdown();
             DiagPhysExitTicks = 0;
             DiagTickWindowCount = 0; DiagPhysStepWindowCount = 0;
         }
@@ -3526,6 +3531,7 @@ namespace TABCoopMod.Determinism
         DiagTickPrepGridTicks = 0; DiagTickPrepPhysics1uTicks = 0; DiagTickPrepActiveTicks = 0;
         DiagTickBehaviourTicks = 0; DiagTickBehaviourCalls = 0;
         ZXBehaviourRunRngScopePatch.ClearTypeBreakdown();
+        ScopedEntityAndComponentRngPatch.ClearTypeBreakdown();
         DiagPhysExitTicks = 0;
         DiagActiveUpdateEntitiesCount = 0; DiagTotalEntitiesCount = 0;
             DiagTickWindowCount = 0; DiagPhysStepWindowCount = 0;
@@ -7553,12 +7559,33 @@ namespace TABCoopMod.Determinism
                 yield return m;
         }
 
-        [HarmonyPrefix]
-        public static void Prefix(object __instance, out bool __state)
+        public struct EntityPerfState
         {
-            __state = false;
+            public bool Pushed;
+            public long StartTs;
+            public Type EntityType;
+        }
+
+        private sealed class EntityTypeStat
+        {
+            public long Ticks;
+            public int Calls;
+        }
+
+        private static readonly Dictionary<Type, EntityTypeStat> _typeStats = new Dictionary<Type, EntityTypeStat>();
+
+        [HarmonyPrefix]
+        public static void Prefix(object __instance, out EntityPerfState __state)
+        {
+            __state = default;
             if (!LockstepClock.IsDeterministicModeActive || __instance == null)
                 return;
+
+            if (DeterministicSandboxPatches.DiagPerfSamplingActive)
+            {
+                __state.StartTs = System.Diagnostics.Stopwatch.GetTimestamp();
+                __state.EntityType = __instance.GetType();
+            }
 
             ulong id = 0UL;
             if (__instance is DXEntity ent)
@@ -7570,15 +7597,53 @@ namespace TABCoopMod.Determinism
                 return;
 
             LockstepClock.PushRngScope(id, LockstepClock.RngDomainTag.EntityUpdate);
-            __state = true;
+            __state.Pushed = true;
         }
 
         [HarmonyFinalizer]
-        public static void Finalizer(bool __state)
+        public static void Finalizer(EntityPerfState __state)
         {
-            if (__state)
+            if (__state.StartTs != 0L)
+            {
+                long dt = System.Diagnostics.Stopwatch.GetTimestamp() - __state.StartTs;
+                Type type = __state.EntityType;
+                if (type != null)
+                {
+                    if (!_typeStats.TryGetValue(type, out EntityTypeStat stat))
+                    {
+                        stat = new EntityTypeStat();
+                        _typeStats[type] = stat;
+                    }
+                    stat.Ticks += dt;
+                    stat.Calls++;
+                }
+            }
+            if (__state.Pushed)
                 LockstepClock.PopRngScope();
         }
+
+        internal static string TakeTypeBreakdown(int maxTypes, double tickToMs, int tickWindow)
+        {
+            if (_typeStats.Count == 0 || tickWindow <= 0)
+                return null;
+
+            var list = new List<KeyValuePair<Type, EntityTypeStat>>(_typeStats);
+            _typeStats.Clear();
+            list.Sort((a, b) => b.Value.Ticks.CompareTo(a.Value.Ticks));
+
+            var sb = new StringBuilder();
+            int n = Math.Min(maxTypes, list.Count);
+            for (int i = 0; i < n; i++)
+            {
+                var kv = list[i];
+                double ms = kv.Value.Ticks * tickToMs / tickWindow;
+                int calls = kv.Value.Calls / tickWindow;
+                sb.Append(kv.Key.Name).Append('=').Append(ms.ToString("F2")).Append("ms(").Append(calls).Append("/t) ");
+            }
+            return sb.ToString();
+        }
+
+        internal static void ClearTypeBreakdown() => _typeStats.Clear();
     }
 
     /// <summary>
