@@ -7960,14 +7960,15 @@ namespace TABCoopMod.Determinism
                 if (bdata == null || roamNode == null)
                     return;
 
-                PropertyInfo onExecuteProp = roamNode.GetType().GetProperty("OnExecute",
-                    BindingFlags.Instance | BindingFlags.Public);
-                Delegate original = onExecuteProp?.GetValue(roamNode, null) as Delegate;
-                _targetPositionProp = bdata.GetProperty("TargetPosition",
-                    BindingFlags.Instance | BindingFlags.Public);
-                if (original == null || _targetPositionProp == null)
+                const BindingFlags memberFlags =
+                    BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.FlattenHierarchy;
+                Type nodeType = roamNode.GetType();
+                PropertyInfo onOpenProp = nodeType.GetProperty("OnOpen", memberFlags);
+                Delegate original = onOpenProp?.GetValue(roamNode, null) as Delegate;
+                _targetPositionProp = bdata.GetProperty("TargetPosition", memberFlags);
+                if (original == null || _targetPositionProp == null || onOpenProp == null)
                 {
-                    ModLogger.Warn($"[RoamOpt] roam reflection members missing (original={original != null}, targetProp={_targetPositionProp != null}).");
+                    ModLogger.Warn($"[RoamOpt] reflection missing (node={nodeType.FullName}, original={original != null}, targetProp={_targetPositionProp != null}, onOpenProp={onOpenProp != null}).");
                     return;
                 }
 
@@ -7975,15 +7976,14 @@ namespace TABCoopMod.Determinism
                 MethodInfo wrapMethod = typeof(ZombieRoamOptimizationPatch).GetMethod(
                     nameof(WrapRoam), BindingFlags.Static | BindingFlags.Public);
                 MethodInfo typedWrap = wrapMethod.MakeGenericMethod(bdata);
-                Type resultType = onExecuteProp.PropertyType.GetGenericArguments()[1];
                 var dm = new DynamicMethod("TABCoop_ZombieRoamWrap",
-                    resultType, new[] { bdata }, typeof(ZombieRoamOptimizationPatch).Module, true);
+                    typeof(void), new[] { bdata }, typeof(ZombieRoamOptimizationPatch).Module, true);
                 var il = dm.GetILGenerator();
                 il.Emit(OpCodes.Ldarg_0);
                 il.Emit(OpCodes.Call, typedWrap);
                 il.Emit(OpCodes.Ret);
-                Delegate wrapper = dm.CreateDelegate(onExecuteProp.PropertyType);
-                onExecuteProp.SetValue(roamNode, wrapper, null);
+                Delegate wrapper = dm.CreateDelegate(onOpenProp.PropertyType);
+                onOpenProp.SetValue(roamNode, wrapper, null);
                 _wrapped = true;
                 ModLogger.Info("[RoamOpt] zxLay roam target reuse enabled.");
             }
@@ -8017,7 +8017,7 @@ namespace TABCoopMod.Determinism
             return null;
         }
 
-        public static IARes WrapRoam<TData>(TData data)
+        public static void WrapRoam<TData>(TData data)
         {
             try
             {
@@ -8030,26 +8030,25 @@ namespace TABCoopMod.Determinism
                     state.Target = currentTarget;
                     state.NextAllowedTick = tick + RoamCooldownTicks;
                     Interlocked.Increment(ref _reused);
-                    return IARes.Success;
+                    return;
                 }
 
                 if (state.Target.HasValue && tick < state.NextAllowedTick)
                 {
                     _targetPositionProp.SetValue(data, state.Target, null);
                     Interlocked.Increment(ref _reused);
-                    return IARes.Success;
+                    return;
                 }
 
-                IARes result = ((Func<TData, IARes>)_original)(data);
+                ((Action<TData>)_original)(data);
                 PointF? selected = (PointF?)_targetPositionProp.GetValue(data, null);
                 state.Target = selected;
                 state.NextAllowedTick = selected.HasValue ? tick + RoamCooldownTicks : 0;
                 Interlocked.Increment(ref _rerolled);
-                return result;
             }
             catch
             {
-                return ((Func<TData, IARes>)_original)(data);
+                ((Action<TData>)_original)(data);
             }
         }
 
