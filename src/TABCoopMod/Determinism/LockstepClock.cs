@@ -3462,7 +3462,7 @@ namespace TABCoopMod.Determinism
                 double physPerTickMs = DiagAvgPhysicsMs * DiagPhysStepWindowCount / Math.Max(1, tc);
                 ModLogger.Info($"[PerfSplit] tick={game.IAIterationInt} logic={DiagAvgTickLogicMs:F1}ms known={logicKnownMs:F1} other={logicOtherMs:F1} " +
                     $"| prep grid={prepGridMs:F2} phys1u={prepPhysics1uMs:F2} active={prepActiveMs:F2} precomp={preMs:F2} " +
-                    $"| pcSum watch={pcWatchMs:F2} action={pcActionMs:F2} coarse={pcCoarseMs:F2} built={DiagTickPrecompBuilt / tc}/t " +
+                    $"| pcSum watch={pcWatchMs:F2} action={pcActionMs:F2} coarse={pcCoarseMs:F2} built={DiagTickPrecompBuilt / tc}/t prevIds={PrecomputedPerceptionManager.LastWatcherCallIdCount} " +
                     $"| phys step={DiagAvgPhysicsMs:F1}ms perTick={physPerTickMs:F1}ms for1={pFor1Ms:F2} for2={pFor2Ms:F2} exit={physExitMs:F2} exitOther={physExitOtherMs:F2} quant={pQuantMs:F2} pull={pullMs:F2} nativeOther={physNativeOtherMs:F2} " +
                     $"| async queue={_diagWorkerQueueMs:F2} pure={_diagWorkerPureMs:F2}");
                 if (!Testing.TestHarnessConfig.Enabled && !Testing.TestHarnessConfig.ForcePerfDiag)
@@ -9237,6 +9237,10 @@ namespace TABCoopMod.Determinism
         private static int _curTickNonSkippedWatchCalls;
         private static int _prevTickNonSkippedWatchCalls;
         private static bool _demandPrecomputeActive;
+        private static HashSet<ulong> _lastWatcherCallIds = new HashSet<ulong>();
+        private static HashSet<ulong> _curWatcherCallIds = new HashSet<ulong>();
+        private static bool _hasWatcherCallSnapshot;
+        internal static int LastWatcherCallIdCount => _lastWatcherCallIds.Count;
         private const int DemandActivateThreshold = 128;
         private const int DemandDeactivateThreshold = 64;
 
@@ -9670,12 +9674,24 @@ namespace TABCoopMod.Determinism
             _curTickNonSkippedWatchCalls = 0;
             _prevTickNonSkippedWatchCalls = 0;
             _demandPrecomputeActive = false;
+            _lastWatcherCallIds.Clear();
+            _curWatcherCallIds.Clear();
+            _hasWatcherCallSnapshot = false;
         }
 
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal static void RecordNonSkippedWatchCall()
+        internal static void RecordNonSkippedWatchCall(object watcher)
         {
             _curTickNonSkippedWatchCalls++;
+            if (watcher == null)
+                return;
+
+            EnsureMeta();
+            if (_getCompEntity == null)
+                return;
+
+            DXEntity entity = _getCompEntity(watcher);
+            if (entity != null && !entity.Disposed)
+                _curWatcherCallIds.Add(entity.ID);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -9792,6 +9808,13 @@ namespace TABCoopMod.Determinism
 
         internal static void PrecomputeForTick(DXGame game)
         {
+            var previousCallIds = _lastWatcherCallIds;
+            _lastWatcherCallIds = _curWatcherCallIds;
+            _curWatcherCallIds = previousCallIds;
+            _curWatcherCallIds.Clear();
+            bool useCallFilter = _hasWatcherCallSnapshot;
+            _hasWatcherCallSnapshot = true;
+
             _prevTickNonSkippedWatchCalls = _curTickNonSkippedWatchCalls;
             _curTickNonSkippedWatchCalls = 0;
             if (_demandPrecomputeActive)
@@ -9809,6 +9832,13 @@ namespace TABCoopMod.Determinism
             _watchWindowActive = false;
 
             if (!_demandPrecomputeActive || Testing.TestHarnessConfig.DisablePerceptionPrecompute || game == null || LockstepClock.LoadingLevel)
+            {
+                _builtSimTick = -1;
+                return;
+            }
+
+            HashSet<ulong> targetIds = useCallFilter ? _lastWatcherCallIds : null;
+            if (targetIds != null && targetIds.Count == 0)
             {
                 _builtSimTick = -1;
                 return;
@@ -9849,7 +9879,7 @@ namespace TABCoopMod.Determinism
 
             if (chunkCount <= 1)
             {
-                var r = PrecomputeRange(active, 0, count, simTick, samplePerf);
+                var r = PrecomputeRange(active, 0, count, simTick, samplePerf, targetIds);
                 builtCount = r.Built;
                 watchTicks = r.WatchTicks;
                 actionTicks = r.ActionTicks;
@@ -9863,7 +9893,7 @@ namespace TABCoopMod.Determinism
                     int end = (int)(((long)count * (chunk + 1)) / chunkCount);
                     if (start < end)
                     {
-                        var r = PrecomputeRange(active, start, end, simTick, samplePerf);
+                        var r = PrecomputeRange(active, start, end, simTick, samplePerf, targetIds);
                         if (samplePerf)
                         {
                             if (r.Built != 0)
@@ -9894,7 +9924,7 @@ namespace TABCoopMod.Determinism
             }
         }
 
-        private static PrecomputeRangeResult PrecomputeRange(List<DXEntity> active, int start, int end, int simTick, bool samplePerf)
+        private static PrecomputeRangeResult PrecomputeRange(List<DXEntity> active, int start, int end, int simTick, bool samplePerf, HashSet<ulong> targetIds)
         {
             long built = 0;
             long watchTicks = 0;
@@ -9907,6 +9937,9 @@ namespace TABCoopMod.Determinism
             {
                 DXEntity e = active[i];
                 if (e == null || e.Disposed || (e.Flags & DXEntity.DXEntityFlags.FreeingToPool) != 0 || !tZombie.IsInstanceOfType(e))
+                    continue;
+
+                if (targetIds != null && !targetIds.Contains(e.ID))
                     continue;
 
                 object watcher = _getWatcher(e);
@@ -10094,7 +10127,7 @@ namespace TABCoopMod.Determinism
         {
             bool detActive = LockstepClock.IsDeterministicModeActive && !LockstepClock.LoadingLevel;
             if (detActive)
-                PrecomputedPerceptionManager.RecordNonSkippedWatchCall();
+                PrecomputedPerceptionManager.RecordNonSkippedWatchCall(__instance);
 
             bool samplePerf = detActive && DeterministicSandboxPatches.DiagPerfSamplingActive;
             __state = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
