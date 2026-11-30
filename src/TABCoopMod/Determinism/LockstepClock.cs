@@ -3480,6 +3480,10 @@ namespace TABCoopMod.Determinism
                 if (!string.IsNullOrEmpty(entityTop))
                     ModLogger.Info($"[EntityTop] tick={game.IAIterationInt} {entityTop}");
 
+                string updateTop = EntityOnUpdateProfilePatch.TakeTypeBreakdown(10, _swTickToMs, tc);
+                if (!string.IsNullOrEmpty(updateTop))
+                    ModLogger.Info($"[UpdateTop] tick={game.IAIterationInt} {updateTop}");
+
                 if (!Testing.TestHarnessConfig.Enabled && !Testing.TestHarnessConfig.ForcePerfDiag)
                 {
                     DiagPerfSamplingActive = false;
@@ -3510,6 +3514,7 @@ namespace TABCoopMod.Determinism
             DiagTickBehaviourTicks = 0; DiagTickBehaviourCalls = 0;
             ZXBehaviourRunRngScopePatch.ClearTypeBreakdown();
             ScopedEntityAndComponentRngPatch.ClearTypeBreakdown();
+            EntityOnUpdateProfilePatch.ClearTypeBreakdown();
             DiagPhysExitTicks = 0;
             DiagTickWindowCount = 0; DiagPhysStepWindowCount = 0;
         }
@@ -3532,6 +3537,7 @@ namespace TABCoopMod.Determinism
         DiagTickBehaviourTicks = 0; DiagTickBehaviourCalls = 0;
         ZXBehaviourRunRngScopePatch.ClearTypeBreakdown();
         ScopedEntityAndComponentRngPatch.ClearTypeBreakdown();
+        EntityOnUpdateProfilePatch.ClearTypeBreakdown();
         DiagPhysExitTicks = 0;
         DiagActiveUpdateEntitiesCount = 0; DiagTotalEntitiesCount = 0;
             DiagTickWindowCount = 0; DiagPhysStepWindowCount = 0;
@@ -7638,6 +7644,129 @@ namespace TABCoopMod.Determinism
                 var kv = list[i];
                 double ms = kv.Value.Ticks * tickToMs / tickWindow;
                 int calls = kv.Value.Calls / tickWindow;
+                sb.Append(kv.Key.Name).Append('=').Append(ms.ToString("F2")).Append("ms(").Append(calls).Append("/t) ");
+            }
+            return sb.ToString();
+        }
+
+        internal static void ClearTypeBreakdown() => _typeStats.Clear();
+    }
+
+    [HarmonyPatch]
+    public static class EntityOnUpdateProfilePatch
+    {
+        private const int SampleMask = 15;
+
+        public struct UpdatePerfState
+        {
+            public long StartTs;
+            public Type EntityType;
+        }
+
+        private sealed class UpdateTypeStat
+        {
+            public long Ticks;
+            public long Calls;
+        }
+
+        private static readonly ConcurrentDictionary<Type, UpdateTypeStat> _typeStats =
+            new ConcurrentDictionary<Type, UpdateTypeStat>();
+
+        [ThreadStatic] private static int _sampleCounter;
+
+        public static IEnumerable<MethodBase> TargetMethods()
+        {
+            if (!Testing.TestHarnessConfig.UpdateProfile)
+                yield break;
+
+            var asm = Core.GameBridge.GameAssembly;
+            if (asm == null)
+                yield break;
+
+            Type[] types;
+            try
+            {
+                types = asm.GetTypes();
+            }
+            catch (ReflectionTypeLoadException ex)
+            {
+                types = ex.Types;
+            }
+            catch
+            {
+                yield break;
+            }
+
+            if (types == null)
+                yield break;
+
+            Type baseType = typeof(DXEntity);
+            for (int i = 0; i < types.Length; i++)
+            {
+                Type type = types[i];
+                if (type == null || type.IsAbstract || !baseType.IsAssignableFrom(type))
+                    continue;
+
+                MethodInfo method = null;
+                try
+                {
+                    method = type.GetMethod("OnUpdate",
+                        BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly,
+                        null, Type.EmptyTypes, null);
+                }
+                catch
+                {
+                    continue;
+                }
+
+                if (method != null && !method.IsAbstract)
+                    yield return method;
+            }
+        }
+
+        [HarmonyPrefix]
+        public static void Prefix(object __instance, out UpdatePerfState __state)
+        {
+            __state = default;
+            if (!Testing.TestHarnessConfig.UpdateProfile || !LockstepClock.IsDeterministicModeActive || __instance == null)
+                return;
+
+            int sample = _sampleCounter++;
+            if ((sample & SampleMask) != 0)
+                return;
+
+            __state.StartTs = System.Diagnostics.Stopwatch.GetTimestamp();
+            __state.EntityType = __instance.GetType();
+        }
+
+        [HarmonyFinalizer]
+        public static void Finalizer(UpdatePerfState __state)
+        {
+            if (__state.StartTs == 0L || __state.EntityType == null || !Testing.TestHarnessConfig.UpdateProfile)
+                return;
+
+            long dt = System.Diagnostics.Stopwatch.GetTimestamp() - __state.StartTs;
+            UpdateTypeStat stat = _typeStats.GetOrAdd(__state.EntityType, _ => new UpdateTypeStat());
+            Interlocked.Add(ref stat.Ticks, dt * (SampleMask + 1));
+            Interlocked.Add(ref stat.Calls, SampleMask + 1);
+        }
+
+        internal static string TakeTypeBreakdown(int maxTypes, double tickToMs, int tickWindow)
+        {
+            if (_typeStats.Count == 0 || tickWindow <= 0)
+                return null;
+
+            var list = new List<KeyValuePair<Type, UpdateTypeStat>>(_typeStats);
+            _typeStats.Clear();
+            list.Sort((a, b) => b.Value.Ticks.CompareTo(a.Value.Ticks));
+
+            var sb = new StringBuilder();
+            int n = Math.Min(maxTypes, list.Count);
+            for (int i = 0; i < n; i++)
+            {
+                var kv = list[i];
+                double ms = kv.Value.Ticks * tickToMs / tickWindow;
+                long calls = kv.Value.Calls / tickWindow;
                 sb.Append(kv.Key.Name).Append('=').Append(ms.ToString("F2")).Append("ms(").Append(calls).Append("/t) ");
             }
             return sb.ToString();

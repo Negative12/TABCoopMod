@@ -96,6 +96,9 @@ namespace TABCoopMod.Testing
         /// <summary>Disables Stage 4D two-phase CEntityWatcher perception precomputation (TABCOOP_DISABLE_PERCEPTION=1).</summary>
         public static bool DisablePerceptionPrecompute { get; private set; }
 
+        /// <summary>Enables sampled DXEntity.OnUpdate profiling (TABCOOP_UPDATE_PROFILE=1).</summary>
+        public static bool UpdateProfile { get; private set; }
+
         /// <summary>True when the MCP control server is enabled (TABCOOP_CONTROL_PORT set).</summary>
         public static bool ControlEnabled => ControlPort > 0;
 
@@ -139,6 +142,7 @@ namespace TABCoopMod.Testing
             SoloDeterministicMode = Env("TABCOOP_DET_SOLO") == "1";
             AdaptivePhysicsIterations = Env("TABCOOP_ADAPTIVE_PHYS_ITER") == "1";
             DisablePerceptionPrecompute = Env("TABCOOP_DISABLE_PERCEPTION") == "1";
+            UpdateProfile = Env("TABCOOP_UPDATE_PROFILE") == "1";
 
             string logDir = null;
             try { logDir = Path.GetDirectoryName(ModLogger.LogFilePath); } catch { }
