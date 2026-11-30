@@ -4946,15 +4946,20 @@ namespace TABCoopMod.Sync
 
                 case PacketType.SnapshotBegin:
                 {
-                    if (_expectedChunks > 0)
+                    int newSaveBytes = r.ReadInt32();
+                    int newExpectedChunks = r.ReadInt32();
+                    int oldBuffered = _incomingChunks.Count;
+                    if (_expectedChunks > 0 || oldBuffered > newExpectedChunks)
                     {
                         _incomingChunks.Clear();
                         _clientReceivedSnapshotBytes = 0;
                         _clientRxLastSampleBytes = 0;
                         _clientSmoothedRxBps = 0.0;
+                        if (oldBuffered > 0)
+                            ModLogger.Warn($"[CoopSessionManager] SnapshotBegin cleared {oldBuffered} stale buffered chunk(s) before new transfer ({newExpectedChunks} expected).");
                     }
-                    _expectedSaveBytes = r.ReadInt32();
-                    _expectedChunks = r.ReadInt32();
+                    _expectedSaveBytes = newSaveBytes;
+                    _expectedChunks = newExpectedChunks;
                     _incomingCheckContent = r.ReadString();
                     _incomingRandomSeed = r.ReadInt32();
                     _incomingEntityIdCounter = r.ReadInt64();
@@ -8645,7 +8650,7 @@ namespace TABCoopMod.Sync
         private static void PumpClientSnapshotMissingCheck()
         {
             if (Transport == null || Transport.IsHost || !IsSessionActive) return;
-            if (_expectedChunks <= 0 || _incomingChunks.Count >= _expectedChunks) return;
+            if (_expectedChunks <= 0) return;
             double now = DXHelper_Environment.Ticks;
             if (_lastSnapshotRxTicks <= 0.0 || now - _lastSnapshotRxTicks < 4000.0) return;
             if (_lastSnapshotChunkRequestTicks > 0.0 && now - _lastSnapshotChunkRequestTicks < 4000.0) return;
@@ -8678,6 +8683,25 @@ namespace TABCoopMod.Sync
 
             int total = 0;
             for (int i = 0; i < _expectedChunks; i++) total += _incomingChunks[i].Length;
+            if (_expectedSaveBytes > 0 && total != _expectedSaveBytes)
+            {
+                ModLogger.Warn($"[CoopSessionManager] Snapshot chunk byte mismatch ({total:N0} assembled / {_expectedSaveBytes:N0} expected); restarting transfer.");
+                _incomingChunks.Clear();
+                _expectedChunks = 0;
+                _expectedSaveBytes = 0;
+                _clientReceivedSnapshotBytes = 0;
+                _clientRxLastSampleBytes = 0;
+                _clientRxLastSampleTicks = -1.0;
+                _clientSmoothedRxBps = 0.0;
+                _lastSnapshotRxTicks = -1.0;
+                _lastSnapshotChunkRequestTicks = -1.0;
+                Transport?.SendToPeer(1, SendChannel.ReliableCommand, PacketType.SnapshotChunkRequest, w =>
+                {
+                    w.Write(true);
+                    w.Write((ushort)0);
+                });
+                return;
+            }
             byte[] savBytes = new byte[total];
             int offset = 0;
             for (int i = 0; i < _expectedChunks; i++)
