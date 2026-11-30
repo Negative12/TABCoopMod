@@ -7675,49 +7675,11 @@ namespace TABCoopMod.Determinism
 
         public static IEnumerable<MethodBase> TargetMethods()
         {
-            var asm = Core.GameBridge.GameAssembly;
-            if (asm == null)
-                yield break;
-
-            Type[] types;
-            try
-            {
-                types = asm.GetTypes();
-            }
-            catch (ReflectionTypeLoadException ex)
-            {
-                types = ex.Types;
-            }
-            catch
-            {
-                yield break;
-            }
-
-            if (types == null)
-                yield break;
-
-            Type baseType = typeof(DXEntity);
-            for (int i = 0; i < types.Length; i++)
-            {
-                Type type = types[i];
-                if (type == null || !baseType.IsAssignableFrom(type))
-                    continue;
-
-                MethodInfo method = null;
-                try
-                {
-                    method = type.GetMethod("OnUpdate",
-                        BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly,
-                        null, Type.EmptyTypes, null);
-                }
-                catch
-                {
-                    continue;
-                }
-
-                if (method != null && !method.IsAbstract)
-                    yield return method;
-            }
+            MethodInfo method = typeof(DXEntity).GetMethod("Update",
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+                null, Type.EmptyTypes, null);
+            if (method != null)
+                yield return method;
         }
 
         internal static void ApplyManual(HarmonyLib.Harmony harmony)
@@ -7747,7 +7709,7 @@ namespace TABCoopMod.Determinism
                 }
             }
 
-            ModLogger.Info($"[UpdateProfile] OnUpdate patches: applied={applied}, failed={failed}.");
+            ModLogger.Info($"[UpdateProfile] DXEntity.Update patches: applied={applied}, failed={failed}.");
         }
 
         [HarmonyPrefix]
