@@ -7940,6 +7940,7 @@ namespace TABCoopMod.Determinism
         private static bool _wrapped;
         private static long _reused;
         private static long _rerolled;
+        private static long _skipped;
 
         internal static void EnsureWrapped()
         {
@@ -8066,17 +8067,24 @@ namespace TABCoopMod.Determinism
                     return;
                 }
 
-                if (state.Target.HasValue && tick < state.NextAllowedTick)
+                if (tick < state.NextAllowedTick)
                 {
-                    _targetPositionProp.SetValue(data, state.Target, null);
-                    Interlocked.Increment(ref _reused);
+                    if (state.Target.HasValue)
+                    {
+                        _targetPositionProp.SetValue(data, state.Target, null);
+                        Interlocked.Increment(ref _reused);
+                    }
+                    else
+                    {
+                        Interlocked.Increment(ref _skipped);
+                    }
                     return;
                 }
 
                 ((Action<TData>)_original)(data);
                 PointF? selected = (PointF?)_targetPositionProp.GetValue(data, null);
                 state.Target = selected;
-                state.NextAllowedTick = selected.HasValue ? tick + RoamCooldownTicks : 0;
+                state.NextAllowedTick = tick + RoamCooldownTicks;
                 Interlocked.Increment(ref _rerolled);
             }
             catch
@@ -8089,15 +8097,17 @@ namespace TABCoopMod.Determinism
         {
             long reused = Interlocked.Exchange(ref _reused, 0);
             long rerolled = Interlocked.Exchange(ref _rerolled, 0);
-            if (reused == 0 && rerolled == 0)
+            long skipped = Interlocked.Exchange(ref _skipped, 0);
+            if (reused == 0 && rerolled == 0 && skipped == 0)
                 return null;
-            return $"reused={reused / Math.Max(1, tickWindow)}/t rerolled={rerolled / Math.Max(1, tickWindow)}/t";
+            return $"reused={reused / Math.Max(1, tickWindow)}/t skipped={skipped / Math.Max(1, tickWindow)}/t rerolled={rerolled / Math.Max(1, tickWindow)}/t";
         }
 
         internal static void Clear()
         {
             Interlocked.Exchange(ref _reused, 0);
             Interlocked.Exchange(ref _rerolled, 0);
+            Interlocked.Exchange(ref _skipped, 0);
         }
     }
 
