@@ -7,6 +7,7 @@ using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using DXVision;
@@ -3470,6 +3471,11 @@ namespace TABCoopMod.Determinism
                     $"| pcSum watch={pcWatchMs:F2} action={pcActionMs:F2} coarse={pcCoarseMs:F2} built={DiagTickPrecompBuilt / tc}/t prevIds={PrecomputedPerceptionManager.LastWatcherCallIdCount} " +
                     $"| phys step={DiagAvgPhysicsMs:F1}ms perTick={physPerTickMs:F1}ms for1={pFor1Ms:F2} for2={pFor2Ms:F2} exit={physExitMs:F2} exitOther={physExitOtherMs:F2} quant={pQuantMs:F2} pull={pullMs:F2} nativeOther={physNativeOtherMs:F2} " +
                     $"| async queue={_diagWorkerQueueMs:F2} pure={_diagWorkerPureMs:F2}");
+
+                string behaviourTop = ZXBehaviourRunRngScopePatch.TakeTypeBreakdown(6, _swTickToMs, tc);
+                if (!string.IsNullOrEmpty(behaviourTop))
+                    ModLogger.Info($"[BehaviourTop] tick={game.IAIterationInt} {behaviourTop}");
+
                 if (!Testing.TestHarnessConfig.Enabled && !Testing.TestHarnessConfig.ForcePerfDiag)
                 {
                     DiagPerfSamplingActive = false;
@@ -3498,6 +3504,7 @@ namespace TABCoopMod.Determinism
             DiagTickPrecompWatchTicks = 0; DiagTickPrecompActionTicks = 0; DiagTickPrecompCoarseTicks = 0;
             DiagTickPrepGridTicks = 0; DiagTickPrepPhysics1uTicks = 0; DiagTickPrepActiveTicks = 0;
             DiagTickBehaviourTicks = 0; DiagTickBehaviourCalls = 0;
+            ZXBehaviourRunRngScopePatch.ClearTypeBreakdown();
             DiagPhysExitTicks = 0;
             DiagTickWindowCount = 0; DiagPhysStepWindowCount = 0;
         }
@@ -3518,6 +3525,7 @@ namespace TABCoopMod.Determinism
             DiagTickPrecompWatchTicks = 0; DiagTickPrecompActionTicks = 0; DiagTickPrecompCoarseTicks = 0;
         DiagTickPrepGridTicks = 0; DiagTickPrepPhysics1uTicks = 0; DiagTickPrepActiveTicks = 0;
         DiagTickBehaviourTicks = 0; DiagTickBehaviourCalls = 0;
+        ZXBehaviourRunRngScopePatch.ClearTypeBreakdown();
         DiagPhysExitTicks = 0;
         DiagActiveUpdateEntitiesCount = 0; DiagTotalEntitiesCount = 0;
             DiagTickWindowCount = 0; DiagPhysStepWindowCount = 0;
@@ -7420,7 +7428,16 @@ namespace TABCoopMod.Determinism
         {
             public bool Pushed;
             public long StartTs;
+            public Type BehaviourType;
         }
+
+        private sealed class BehaviourTypeStat
+        {
+            public long Ticks;
+            public int Calls;
+        }
+
+        private static readonly Dictionary<Type, BehaviourTypeStat> _typeStats = new Dictionary<Type, BehaviourTypeStat>();
 
         [HarmonyPrefix]
         public static void Prefix(object __instance, out BehaviourRunPerfState __state)
@@ -7430,7 +7447,10 @@ namespace TABCoopMod.Determinism
                 return;
 
             if (DeterministicSandboxPatches.DiagPerfSamplingActive)
+            {
                 __state.StartTs = System.Diagnostics.Stopwatch.GetTimestamp();
+                __state.BehaviourType = __instance != null ? __instance.GetType() : null;
+            }
 
             ulong id = ResolveEntityId(__instance);
             if (id == 0UL || (id & 0x8000000000000000UL) != 0UL)
@@ -7445,12 +7465,48 @@ namespace TABCoopMod.Determinism
         {
             if (__state.StartTs != 0L)
             {
-                DeterministicSandboxPatches.DiagTickBehaviourTicks += System.Diagnostics.Stopwatch.GetTimestamp() - __state.StartTs;
+                long dt = System.Diagnostics.Stopwatch.GetTimestamp() - __state.StartTs;
+                DeterministicSandboxPatches.DiagTickBehaviourTicks += dt;
                 DeterministicSandboxPatches.DiagTickBehaviourCalls++;
+
+                Type type = __state.BehaviourType;
+                if (type != null)
+                {
+                    if (!_typeStats.TryGetValue(type, out BehaviourTypeStat stat))
+                    {
+                        stat = new BehaviourTypeStat();
+                        _typeStats[type] = stat;
+                    }
+                    stat.Ticks += dt;
+                    stat.Calls++;
+                }
             }
             if (__state.Pushed)
                 LockstepClock.PopRngScope();
         }
+
+        internal static string TakeTypeBreakdown(int maxTypes, double tickToMs, int tickWindow)
+        {
+            if (_typeStats.Count == 0 || tickWindow <= 0)
+                return null;
+
+            var list = new List<KeyValuePair<Type, BehaviourTypeStat>>(_typeStats);
+            _typeStats.Clear();
+            list.Sort((a, b) => b.Value.Ticks.CompareTo(a.Value.Ticks));
+
+            var sb = new StringBuilder();
+            int n = Math.Min(maxTypes, list.Count);
+            for (int i = 0; i < n; i++)
+            {
+                var kv = list[i];
+                double ms = kv.Value.Ticks * tickToMs / tickWindow;
+                int calls = kv.Value.Calls / tickWindow;
+                sb.Append(kv.Key.Name).Append('=').Append(ms.ToString("F2")).Append("ms(").Append(calls).Append("/t) ");
+            }
+            return sb.ToString();
+        }
+
+        internal static void ClearTypeBreakdown() => _typeStats.Clear();
     }
 
     /// <summary>
