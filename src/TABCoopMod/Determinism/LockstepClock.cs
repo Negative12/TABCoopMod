@@ -7956,18 +7956,11 @@ namespace TABCoopMod.Determinism
 
                 Type bdata = asm.GetType("ZX.Behaviours.BData");
                 Type t = asm.GetType("ZX.Behaviours.ZXBehaviour");
-                FieldInfo field = t?.GetField("#=z3WFD$4wsbSYv",
+                FieldInfo roamField = t?.GetField("#=zxLay8zPafKGD",
                     BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
-                object root = field?.GetValue(null);
-                if (bdata == null || root == null)
+                object roamNode = roamField?.GetValue(null);
+                if (bdata == null || roamNode == null)
                     return;
-
-                object roamNode = FindNode(root, "zxLay8zPafKGD");
-                if (roamNode == null)
-                {
-                    ModLogger.Warn("[RoamOpt] zxLay roam node not found.");
-                    return;
-                }
 
                 PropertyInfo onExecuteProp = roamNode.GetType().GetProperty("OnExecute",
                     BindingFlags.Instance | BindingFlags.Public);
