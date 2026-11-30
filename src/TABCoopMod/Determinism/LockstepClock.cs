@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Linq.Expressions;
 using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
@@ -3484,6 +3485,10 @@ namespace TABCoopMod.Determinism
                 if (!string.IsNullOrEmpty(updateTop))
                     ModLogger.Info($"[UpdateTop] tick={game.IAIterationInt} {updateTop}");
 
+                string branchTop = ZombieBranchProfilePatch.TakeBreakdown(_swTickToMs, tc);
+                if (!string.IsNullOrEmpty(branchTop))
+                    ModLogger.Info($"[ZombieBranchTop] tick={game.IAIterationInt} {branchTop}");
+
                 if (!Testing.TestHarnessConfig.Enabled && !Testing.TestHarnessConfig.ForcePerfDiag)
                 {
                     DiagPerfSamplingActive = false;
@@ -3515,6 +3520,7 @@ namespace TABCoopMod.Determinism
             ZXBehaviourRunRngScopePatch.ClearTypeBreakdown();
             ScopedEntityAndComponentRngPatch.ClearTypeBreakdown();
             EntityOnUpdateProfilePatch.ClearTypeBreakdown();
+            ZombieBranchProfilePatch.Clear();
             DiagPhysExitTicks = 0;
             DiagTickWindowCount = 0; DiagPhysStepWindowCount = 0;
         }
@@ -3538,6 +3544,7 @@ namespace TABCoopMod.Determinism
         ZXBehaviourRunRngScopePatch.ClearTypeBreakdown();
         ScopedEntityAndComponentRngPatch.ClearTypeBreakdown();
         EntityOnUpdateProfilePatch.ClearTypeBreakdown();
+        ZombieBranchProfilePatch.Clear();
         DiagPhysExitTicks = 0;
         DiagActiveUpdateEntitiesCount = 0; DiagTotalEntitiesCount = 0;
             DiagTickWindowCount = 0; DiagPhysStepWindowCount = 0;
@@ -7719,6 +7726,9 @@ namespace TABCoopMod.Determinism
             if (!Testing.TestHarnessConfig.UpdateProfile || !LockstepClock.IsDeterministicModeActive || __instance == null)
                 return;
 
+            if (DeterministicSandboxPatches.DiagPerfSamplingActive)
+                ZombieBranchProfilePatch.EnsureWrapped();
+
             int sample = _sampleCounter++;
             if ((sample & SampleMask) != 0)
                 return;
@@ -7761,6 +7771,140 @@ namespace TABCoopMod.Determinism
         }
 
         internal static void ClearTypeBreakdown() => _typeStats.Clear();
+    }
+
+    public static class ZombieBranchProfilePatch
+    {
+        private static readonly List<object> _rootChildren = new List<object>(8);
+        private static readonly List<string> _branchNames = new List<string>(8);
+        private static readonly long[] _ticks = new long[16];
+        private static readonly int[] _calls = new int[16];
+        private static bool _wrapped;
+
+        internal static void ApplyManual(HarmonyLib.Harmony harmony)
+        {
+            if (harmony == null || !string.Equals(
+                    Environment.GetEnvironmentVariable("TABCOOP_UPDATE_PROFILE"), "1",
+                    StringComparison.Ordinal))
+                return;
+
+            EnsureWrapped();
+        }
+
+        internal static void EnsureWrapped()
+        {
+            if (_wrapped)
+                return;
+
+            try
+            {
+                var asm = Core.GameBridge.GameAssembly;
+                if (asm == null)
+                    return;
+
+                Type bdata = asm.GetType("ZX.Behaviours.BData");
+                Type t = asm.GetType("ZX.Behaviours.ZXBehaviour");
+                FieldInfo field = t?.GetField("#=z3WFD$4wsbSYv",
+                    BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+                object root = field?.GetValue(null);
+                if (bdata == null || root == null)
+                    return;
+
+                PropertyInfo childrenProp = root.GetType().GetProperty("Children",
+                    BindingFlags.Instance | BindingFlags.Public);
+                PropertyInfo nameProp = root.GetType().GetProperty("Name",
+                    BindingFlags.Instance | BindingFlags.Public);
+                var children = childrenProp?.GetValue(root, null) as System.Collections.IEnumerable;
+                if (children == null)
+                    return;
+
+                int index = 0;
+                foreach (object child in children)
+                {
+                    if (child == null)
+                        continue;
+
+                    PropertyInfo onExecuteProp = child.GetType().GetProperty("OnExecute",
+                        BindingFlags.Instance | BindingFlags.Public);
+                    Delegate original = onExecuteProp?.GetValue(child, null) as Delegate;
+                    if (original == null)
+                        continue;
+
+                    while (_rootChildren.Count <= index)
+                    {
+                        _rootChildren.Add(null);
+                        _branchNames.Add(string.Empty);
+                    }
+                    _rootChildren[index] = child;
+                    string name = nameProp?.GetValue(child, null) as string;
+                    _branchNames[index] = string.IsNullOrEmpty(name) ? $"Branch{index}" : name;
+
+                    int branchIndex = index;
+                    ParameterExpression dataParam = Expression.Parameter(bdata, "data");
+                    MethodInfo wrapMethod = typeof(ZombieBranchProfilePatch).GetMethod(
+                        nameof(WrapDelegate), BindingFlags.Static | BindingFlags.Public);
+                    Expression body = Expression.Convert(
+                        Expression.Call(wrapMethod,
+                            Expression.Constant(original, typeof(Delegate)),
+                            Expression.Convert(dataParam, typeof(object)),
+                            Expression.Constant(branchIndex)),
+                        onExecuteProp.PropertyType.GetGenericArguments()[1]);
+                    Delegate wrapper = Expression.Lambda(onExecuteProp.PropertyType, body, dataParam).Compile();
+                    onExecuteProp.SetValue(child, wrapper, null);
+                    index++;
+                }
+
+                _wrapped = _rootChildren.Count > 0;
+                if (_wrapped)
+                    ModLogger.Info($"[UpdateProfile] Zombie root branches wrapped={_rootChildren.Count}.");
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[UpdateProfile] Zombie branch wrapping failed: {ex.Message}");
+            }
+        }
+
+        public static object WrapDelegate(Delegate original, object data, int index)
+        {
+            long start = System.Diagnostics.Stopwatch.GetTimestamp();
+            try
+            {
+                return original.DynamicInvoke(new object[] { data });
+            }
+            finally
+            {
+                if ((uint)index < (uint)_ticks.Length)
+                {
+                    _ticks[index] += System.Diagnostics.Stopwatch.GetTimestamp() - start;
+                    _calls[index]++;
+                }
+            }
+        }
+
+        internal static string TakeBreakdown(double tickToMs, int tickWindow)
+        {
+            if (_rootChildren.Count == 0 || tickWindow <= 0)
+                return null;
+
+            var sb = new StringBuilder();
+            for (int i = 0; i < _rootChildren.Count && i < _ticks.Length; i++)
+            {
+                if (_calls[i] == 0)
+                    continue;
+                double ms = _ticks[i] * tickToMs / tickWindow;
+                int calls = _calls[i] / tickWindow;
+                sb.Append(_branchNames[i]).Append('=').Append(ms.ToString("F2")).Append("ms(").Append(calls).Append("/t) ");
+                _ticks[i] = 0;
+                _calls[i] = 0;
+            }
+            return sb.ToString();
+        }
+
+        internal static void Clear()
+        {
+            Array.Clear(_ticks, 0, _ticks.Length);
+            Array.Clear(_calls, 0, _calls.Length);
+        }
     }
 
     /// <summary>
