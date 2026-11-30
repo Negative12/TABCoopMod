@@ -7700,7 +7700,7 @@ namespace TABCoopMod.Determinism
             for (int i = 0; i < types.Length; i++)
             {
                 Type type = types[i];
-                if (type == null || type.IsAbstract || !baseType.IsAssignableFrom(type))
+                if (type == null || !baseType.IsAssignableFrom(type))
                     continue;
 
                 MethodInfo method = null;
