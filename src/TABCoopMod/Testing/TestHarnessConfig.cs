@@ -99,9 +99,6 @@ namespace TABCoopMod.Testing
         /// <summary>Enables sampled DXEntity.OnUpdate profiling (TABCOOP_UPDATE_PROFILE=1).</summary>
         public static bool UpdateProfile { get; private set; }
 
-        /// <summary>Enables conservative zombie roam target reuse (TABCOOP_ROAM_OPT=1).</summary>
-        public static bool RoamOptimization { get; private set; }
-
         /// <summary>True when the MCP control server is enabled (TABCOOP_CONTROL_PORT set).</summary>
         public static bool ControlEnabled => ControlPort > 0;
 
@@ -146,7 +143,6 @@ namespace TABCoopMod.Testing
             AdaptivePhysicsIterations = Env("TABCOOP_ADAPTIVE_PHYS_ITER") == "1";
             DisablePerceptionPrecompute = Env("TABCOOP_DISABLE_PERCEPTION") == "1";
             UpdateProfile = Env("TABCOOP_UPDATE_PROFILE") == "1";
-            RoamOptimization = Env("TABCOOP_ROAM_OPT") == "1";
 
             string logDir = null;
             try { logDir = Path.GetDirectoryName(ModLogger.LogFilePath); } catch { }

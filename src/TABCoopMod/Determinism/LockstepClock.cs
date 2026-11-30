@@ -2912,9 +2912,6 @@ namespace TABCoopMod.Determinism
 
             if (!LockstepClock.IsDeterministicModeActive) return true;
 
-            if (Testing.TestHarnessConfig.RoamOptimization)
-                ZombieRoamOptimizationPatch.EnsureWrapped();
-
             if (_inSingleTickStep)
             {
                 int tickIdx = __instance.IAIterationInt;
@@ -3491,10 +3488,6 @@ namespace TABCoopMod.Determinism
                 if (!string.IsNullOrEmpty(branchTop))
                     ModLogger.Info($"[ZombieBranchTop] tick={game.IAIterationInt} {branchTop}");
 
-                string roamStats = ZombieRoamOptimizationPatch.TakeStats(tc);
-                if (!string.IsNullOrEmpty(roamStats))
-                    ModLogger.Info($"[RoamOpt] tick={game.IAIterationInt} {roamStats}");
-
                 if (!Testing.TestHarnessConfig.Enabled && !Testing.TestHarnessConfig.ForcePerfDiag)
                 {
                     DiagPerfSamplingActive = false;
@@ -3527,7 +3520,6 @@ namespace TABCoopMod.Determinism
             ScopedEntityAndComponentRngPatch.ClearTypeBreakdown();
             EntityOnUpdateProfilePatch.ClearTypeBreakdown();
             ZombieBranchProfilePatch.Clear();
-            ZombieRoamOptimizationPatch.Clear();
             DiagPhysExitTicks = 0;
             DiagTickWindowCount = 0; DiagPhysStepWindowCount = 0;
         }
@@ -3552,7 +3544,6 @@ namespace TABCoopMod.Determinism
         ScopedEntityAndComponentRngPatch.ClearTypeBreakdown();
         EntityOnUpdateProfilePatch.ClearTypeBreakdown();
         ZombieBranchProfilePatch.Clear();
-        ZombieRoamOptimizationPatch.Clear();
         DiagPhysExitTicks = 0;
         DiagActiveUpdateEntitiesCount = 0; DiagTotalEntitiesCount = 0;
             DiagTickWindowCount = 0; DiagPhysStepWindowCount = 0;
@@ -7919,195 +7910,6 @@ namespace TABCoopMod.Determinism
         {
             Array.Clear(_ticks, 0, _ticks.Length);
             Array.Clear(_calls, 0, _calls.Length);
-        }
-    }
-
-    public static class ZombieRoamOptimizationPatch
-    {
-        private const int RoamCooldownTicks = 30;
-
-        private sealed class RoamState
-        {
-            public PointF? Target;
-            public int NextAllowedTick;
-        }
-
-        private static readonly ConditionalWeakTable<object, RoamState> _states =
-            new ConditionalWeakTable<object, RoamState>();
-
-        private static Delegate _original;
-        private static PropertyInfo _targetPositionProp;
-        private static bool _wrapped;
-        private static long _reused;
-        private static long _rerolled;
-        private static long _skipped;
-
-        internal static void EnsureWrapped()
-        {
-            if (_wrapped || !Testing.TestHarnessConfig.RoamOptimization)
-                return;
-
-            try
-            {
-                var asm = Core.GameBridge.GameAssembly;
-                if (asm == null)
-                    return;
-
-                Type bdata = asm.GetType("ZX.Behaviours.BData");
-                Type t = asm.GetType("ZX.Behaviours.ZXBehaviour");
-                FieldInfo roamField = t?.GetField("#=zxLay8zPafKGD",
-                    BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
-                FieldInfo rootField = t?.GetField("#=z3WFD$4wsbSYv",
-                    BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
-                object sourceNode = roamField?.GetValue(null);
-                object root = rootField?.GetValue(null);
-                if (bdata == null || sourceNode == null || root == null)
-                    return;
-
-                const BindingFlags memberFlags =
-                    BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.FlattenHierarchy;
-                Type nodeType = sourceNode.GetType();
-                PropertyInfo sourceOnOpenProp = nodeType.GetProperty("OnOpen", memberFlags);
-                Delegate original = sourceOnOpenProp?.GetValue(sourceNode, null) as Delegate;
-                object roamNode = original != null ? FindNodeByOnOpen(root, original) : null;
-                if (roamNode == null)
-                    roamNode = sourceNode;
-
-                PropertyInfo onOpenProp = roamNode.GetType().GetProperty("OnOpen", memberFlags);
-                _targetPositionProp = bdata.GetProperty("TargetPosition", memberFlags);
-                if (original == null || _targetPositionProp == null || onOpenProp == null)
-                {
-                    ModLogger.Warn($"[RoamOpt] reflection missing (node={nodeType.FullName}, original={original != null}, targetProp={_targetPositionProp != null}, onOpenProp={onOpenProp != null}).");
-                    return;
-                }
-
-                _original = original;
-                MethodInfo wrapMethod = typeof(ZombieRoamOptimizationPatch).GetMethod(
-                    nameof(WrapRoam), BindingFlags.Static | BindingFlags.Public);
-                MethodInfo typedWrap = wrapMethod.MakeGenericMethod(bdata);
-                var dm = new DynamicMethod("TABCoop_ZombieRoamWrap",
-                    typeof(void), new[] { bdata }, typeof(ZombieRoamOptimizationPatch).Module, true);
-                var il = dm.GetILGenerator();
-                il.Emit(OpCodes.Ldarg_0);
-                il.Emit(OpCodes.Call, typedWrap);
-                il.Emit(OpCodes.Ret);
-                Delegate wrapper = dm.CreateDelegate(onOpenProp.PropertyType);
-                onOpenProp.SetValue(roamNode, wrapper, null);
-                _wrapped = true;
-                ModLogger.Info($"[RoamOpt] zxLay roam target reuse enabled (treeNode={!ReferenceEquals(roamNode, sourceNode)}).");
-            }
-            catch (Exception ex)
-            {
-                ModLogger.Warn($"[RoamOpt] Failed to wrap roam node: {ex.Message}");
-            }
-        }
-
-        private static object FindNodeByOnOpen(object node, Delegate target)
-        {
-            if (node == null || target == null)
-                return null;
-
-            const BindingFlags memberFlags =
-                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.FlattenHierarchy;
-            PropertyInfo onOpenProp = node.GetType().GetProperty("OnOpen", memberFlags);
-            if (onOpenProp?.GetValue(node, null) is Delegate onOpen && ReferenceEquals(onOpen, target))
-                return node;
-
-            PropertyInfo childrenProp = node.GetType().GetProperty("Children",
-                BindingFlags.Instance | BindingFlags.Public);
-            var children = childrenProp?.GetValue(node, null) as System.Collections.IEnumerable;
-            if (children == null)
-                return null;
-            foreach (object child in children)
-            {
-                object found = FindNodeByOnOpen(child, target);
-                if (found != null)
-                    return found;
-            }
-            return null;
-        }
-
-        private static object FindNode(object node, string namePart)
-        {
-            if (node == null)
-                return null;
-            PropertyInfo nameProp = node.GetType().GetProperty("Name",
-                BindingFlags.Instance | BindingFlags.Public);
-            string name = nameProp?.GetValue(node, null) as string;
-            if (!string.IsNullOrEmpty(name) && name.IndexOf(namePart, StringComparison.Ordinal) >= 0)
-                return node;
-
-            PropertyInfo childrenProp = node.GetType().GetProperty("Children",
-                BindingFlags.Instance | BindingFlags.Public);
-            var children = childrenProp?.GetValue(node, null) as System.Collections.IEnumerable;
-            if (children == null)
-                return null;
-            foreach (object child in children)
-            {
-                object found = FindNode(child, namePart);
-                if (found != null)
-                    return found;
-            }
-            return null;
-        }
-
-        public static void WrapRoam<TData>(TData data)
-        {
-            try
-            {
-                int tick = DXGame.Current?.IAIterationInt ?? 0;
-                RoamState state = _states.GetOrCreateValue(data);
-                PointF? currentTarget = (PointF?)_targetPositionProp.GetValue(data, null);
-
-                if (currentTarget.HasValue)
-                {
-                    state.Target = currentTarget;
-                    state.NextAllowedTick = tick + RoamCooldownTicks;
-                    Interlocked.Increment(ref _reused);
-                    return;
-                }
-
-                if (tick < state.NextAllowedTick)
-                {
-                    if (state.Target.HasValue)
-                    {
-                        _targetPositionProp.SetValue(data, state.Target, null);
-                        Interlocked.Increment(ref _reused);
-                    }
-                    else
-                    {
-                        Interlocked.Increment(ref _skipped);
-                    }
-                    return;
-                }
-
-                ((Action<TData>)_original)(data);
-                PointF? selected = (PointF?)_targetPositionProp.GetValue(data, null);
-                state.Target = selected;
-                state.NextAllowedTick = tick + RoamCooldownTicks;
-                Interlocked.Increment(ref _rerolled);
-            }
-            catch
-            {
-                ((Action<TData>)_original)(data);
-            }
-        }
-
-        internal static string TakeStats(int tickWindow)
-        {
-            long reused = Interlocked.Exchange(ref _reused, 0);
-            long rerolled = Interlocked.Exchange(ref _rerolled, 0);
-            long skipped = Interlocked.Exchange(ref _skipped, 0);
-            if (reused == 0 && rerolled == 0 && skipped == 0)
-                return null;
-            return $"reused={reused / Math.Max(1, tickWindow)}/t skipped={skipped / Math.Max(1, tickWindow)}/t rerolled={rerolled / Math.Max(1, tickWindow)}/t";
-        }
-
-        internal static void Clear()
-        {
-            Interlocked.Exchange(ref _reused, 0);
-            Interlocked.Exchange(ref _rerolled, 0);
-            Interlocked.Exchange(ref _skipped, 0);
         }
     }
 
