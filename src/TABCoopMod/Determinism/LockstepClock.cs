@@ -2912,6 +2912,9 @@ namespace TABCoopMod.Determinism
 
             if (!LockstepClock.IsDeterministicModeActive) return true;
 
+            if (Testing.TestHarnessConfig.RoamOptimization)
+                ZombieRoamOptimizationPatch.EnsureWrapped();
+
             if (_inSingleTickStep)
             {
                 int tickIdx = __instance.IAIterationInt;
@@ -3488,6 +3491,10 @@ namespace TABCoopMod.Determinism
                 if (!string.IsNullOrEmpty(branchTop))
                     ModLogger.Info($"[ZombieBranchTop] tick={game.IAIterationInt} {branchTop}");
 
+                string roamStats = ZombieRoamOptimizationPatch.TakeStats(tc);
+                if (!string.IsNullOrEmpty(roamStats))
+                    ModLogger.Info($"[RoamOpt] tick={game.IAIterationInt} {roamStats}");
+
                 if (!Testing.TestHarnessConfig.Enabled && !Testing.TestHarnessConfig.ForcePerfDiag)
                 {
                     DiagPerfSamplingActive = false;
@@ -3520,6 +3527,7 @@ namespace TABCoopMod.Determinism
             ScopedEntityAndComponentRngPatch.ClearTypeBreakdown();
             EntityOnUpdateProfilePatch.ClearTypeBreakdown();
             ZombieBranchProfilePatch.Clear();
+            ZombieRoamOptimizationPatch.Clear();
             DiagPhysExitTicks = 0;
             DiagTickWindowCount = 0; DiagPhysStepWindowCount = 0;
         }
@@ -3544,6 +3552,7 @@ namespace TABCoopMod.Determinism
         ScopedEntityAndComponentRngPatch.ClearTypeBreakdown();
         EntityOnUpdateProfilePatch.ClearTypeBreakdown();
         ZombieBranchProfilePatch.Clear();
+        ZombieRoamOptimizationPatch.Clear();
         DiagPhysExitTicks = 0;
         DiagActiveUpdateEntitiesCount = 0; DiagTotalEntitiesCount = 0;
             DiagTickWindowCount = 0; DiagPhysStepWindowCount = 0;
@@ -7910,6 +7919,182 @@ namespace TABCoopMod.Determinism
         {
             Array.Clear(_ticks, 0, _ticks.Length);
             Array.Clear(_calls, 0, _calls.Length);
+        }
+    }
+
+    public static class ZombieRoamOptimizationPatch
+    {
+        private const int RoamCooldownTicks = 30;
+
+        private sealed class RoamState
+        {
+            public PointF? Target;
+            public int NextAllowedTick;
+        }
+
+        private static readonly ConditionalWeakTable<object, RoamState> _states =
+            new ConditionalWeakTable<object, RoamState>();
+
+        private static Delegate _original;
+        private static PropertyInfo _targetPositionProp;
+        private static MethodInfo _entityGetter;
+        private static PropertyInfo _entityPositionProp;
+        private static bool _wrapped;
+        private static long _reused;
+        private static long _rerolled;
+
+        internal static void EnsureWrapped()
+        {
+            if (_wrapped || !Testing.TestHarnessConfig.RoamOptimization)
+                return;
+
+            try
+            {
+                var asm = Core.GameBridge.GameAssembly;
+                if (asm == null)
+                    return;
+
+                Type bdata = asm.GetType("ZX.Behaviours.BData");
+                Type t = asm.GetType("ZX.Behaviours.ZXBehaviour");
+                FieldInfo field = t?.GetField("#=z3WFD$4wsbSYv",
+                    BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+                object root = field?.GetValue(null);
+                if (bdata == null || root == null)
+                    return;
+
+                object roamNode = FindNode(root, "zxLay8zPafKGD");
+                if (roamNode == null)
+                {
+                    ModLogger.Warn("[RoamOpt] zxLay roam node not found.");
+                    return;
+                }
+
+                PropertyInfo onExecuteProp = roamNode.GetType().GetProperty("OnExecute",
+                    BindingFlags.Instance | BindingFlags.Public);
+                Delegate original = onExecuteProp?.GetValue(roamNode, null) as Delegate;
+                _targetPositionProp = bdata.GetProperty("TargetPosition",
+                    BindingFlags.Instance | BindingFlags.Public);
+                _entityGetter = bdata.GetMethod("#=zHKPHAW92Cyls",
+                    BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+                    null, Type.EmptyTypes, null);
+                _entityPositionProp = typeof(DXEntity).GetProperty("Position",
+                    BindingFlags.Instance | BindingFlags.Public);
+                if (original == null || _targetPositionProp == null || _entityGetter == null || _entityPositionProp == null)
+                {
+                    ModLogger.Warn("[RoamOpt] roam reflection members missing.");
+                    return;
+                }
+
+                _original = original;
+                MethodInfo wrapMethod = typeof(ZombieRoamOptimizationPatch).GetMethod(
+                    nameof(WrapRoam), BindingFlags.Static | BindingFlags.Public);
+                MethodInfo typedWrap = wrapMethod.MakeGenericMethod(bdata);
+                Type resultType = onExecuteProp.PropertyType.GetGenericArguments()[1];
+                var dm = new DynamicMethod("TABCoop_ZombieRoamWrap",
+                    resultType, new[] { bdata }, typeof(ZombieRoamOptimizationPatch).Module, true);
+                var il = dm.GetILGenerator();
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Call, typedWrap);
+                il.Emit(OpCodes.Ret);
+                Delegate wrapper = dm.CreateDelegate(onExecuteProp.PropertyType);
+                onExecuteProp.SetValue(roamNode, wrapper, null);
+                _wrapped = true;
+                ModLogger.Info("[RoamOpt] zxLay roam target reuse enabled.");
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[RoamOpt] Failed to wrap roam node: {ex.Message}");
+            }
+        }
+
+        private static object FindNode(object node, string namePart)
+        {
+            if (node == null)
+                return null;
+            PropertyInfo nameProp = node.GetType().GetProperty("Name",
+                BindingFlags.Instance | BindingFlags.Public);
+            string name = nameProp?.GetValue(node, null) as string;
+            if (!string.IsNullOrEmpty(name) && name.IndexOf(namePart, StringComparison.Ordinal) >= 0)
+                return node;
+
+            PropertyInfo childrenProp = node.GetType().GetProperty("Children",
+                BindingFlags.Instance | BindingFlags.Public);
+            var children = childrenProp?.GetValue(node, null) as System.Collections.IEnumerable;
+            if (children == null)
+                return null;
+            foreach (object child in children)
+            {
+                object found = FindNode(child, namePart);
+                if (found != null)
+                    return found;
+            }
+            return null;
+        }
+
+        public static IARes WrapRoam<TData>(TData data)
+        {
+            try
+            {
+                int tick = DXGame.Current?.IAIterationInt ?? 0;
+                RoamState state = _states.GetOrCreateValue(data);
+                PointF? currentTarget = (PointF?)_targetPositionProp.GetValue(data, null);
+
+                if (currentTarget.HasValue)
+                {
+                    state.Target = currentTarget;
+                    state.NextAllowedTick = tick + RoamCooldownTicks;
+                    Interlocked.Increment(ref _reused);
+                    return IARes.Success;
+                }
+
+                if (state.Target.HasValue && tick < state.NextAllowedTick)
+                {
+                    if (!ReachedTarget(data, state.Target.Value))
+                    {
+                        _targetPositionProp.SetValue(data, state.Target, null);
+                        Interlocked.Increment(ref _reused);
+                        return IARes.Success;
+                    }
+                    state.Target = null;
+                }
+
+                IARes result = ((Func<TData, IARes>)_original)(data);
+                PointF? selected = (PointF?)_targetPositionProp.GetValue(data, null);
+                state.Target = selected;
+                state.NextAllowedTick = selected.HasValue ? tick + RoamCooldownTicks : 0;
+                Interlocked.Increment(ref _rerolled);
+                return result;
+            }
+            catch
+            {
+                return ((Func<TData, IARes>)_original)(data);
+            }
+        }
+
+        private static bool ReachedTarget(object data, PointF target)
+        {
+            object entity = _entityGetter.Invoke(data, null);
+            if (entity == null)
+                return true;
+            PointF pos = (PointF)_entityPositionProp.GetValue(entity, null);
+            float dx = pos.X - target.X;
+            float dy = pos.Y - target.Y;
+            return dx * dx + dy * dy <= 0.25f;
+        }
+
+        internal static string TakeStats(int tickWindow)
+        {
+            long reused = Interlocked.Exchange(ref _reused, 0);
+            long rerolled = Interlocked.Exchange(ref _rerolled, 0);
+            if (reused == 0 && rerolled == 0)
+                return null;
+            return $"reused={reused / Math.Max(1, tickWindow)}/t rerolled={rerolled / Math.Max(1, tickWindow)}/t";
+        }
+
+        internal static void Clear()
+        {
+            Interlocked.Exchange(ref _reused, 0);
+            Interlocked.Exchange(ref _rerolled, 0);
         }
     }
 
