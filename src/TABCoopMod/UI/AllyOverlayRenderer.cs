@@ -156,17 +156,24 @@ namespace TABCoopMod.UI
                 return img;
 
             Color c = GetPlayerColor(playerId);
+            // Draw a true circle in a square texture: IsometricMiddle already applies the 45-deg
+            // ground rotation and 1/sqrt(2) vertical foreshortening, projecting a world-space circle
+            // into a level horizontal isometric ellipse on screen (matching CSelectable's native ring).
             img = DXImage.FromFunction(() =>
             {
-                var bmp = new Bitmap(48, 32, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                const int TexSize = 128;
+                const float Margin = 12f;
+                const float CircleSize = TexSize - Margin * 2f;
+                var bmp = new Bitmap(TexSize, TexSize, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
                 using (var g = Graphics.FromImage(bmp))
                 {
                     g.Clear(Color.Transparent);
                     g.SmoothingMode = SmoothingMode.AntiAlias;
-                    using (var shadowPen = new Pen(Color.FromArgb(200, 10, 12, 16), 5f))
-                        g.DrawEllipse(shadowPen, 4f, 4f, 40f, 24f);
-                    using (var pen = new Pen(Color.FromArgb(245, c), 3f))
-                        g.DrawEllipse(pen, 4f, 4f, 40f, 24f);
+                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    using (var shadowPen = new Pen(Color.FromArgb(200, 10, 12, 16), 12.5f))
+                        g.DrawEllipse(shadowPen, Margin, Margin, CircleSize, CircleSize);
+                    using (var pen = new Pen(Color.FromArgb(245, c), 7.5f))
+                        g.DrawEllipse(pen, Margin, Margin, CircleSize, CircleSize);
                 }
                 return bmp;
             });
@@ -235,7 +242,8 @@ namespace TABCoopMod.UI
                     if (owner < 1 || owner > 3) continue;
 
                     var ent = game.GetEntityByID(kv.Key);
-                    if (ent == null || ent.Disposed) continue;
+                    if (ent == null || ent.Disposed || !ent.InScene) continue;
+                    if (ent.SceneObject != null && !ent.SceneObject.Visible) continue;
 
                     PointF pos = ent.Position;
                     PointF scenePos = DXWorldGrid.ScenePointFromWorldPoint(pos);
@@ -253,17 +261,27 @@ namespace TABCoopMod.UI
                     {
                         ring = new DXObject
                         {
-                            Z = 10,
+                            // Sit underneath native CSelectable selection/hover rings (Z = 0) inside IsometricMiddle.
+                            Z = -10,
                             InheritImageAttributes = false,
-                            MouseClickInteractionEnabled = false
+                            MouseClickInteractionEnabled = false,
+                            PixelVisibilityMode = DXObject.TPixelVisibilityMode.Invisible,
+                            ImageFilter = DXObject.TImageFilter.Linear
                         };
                         _unitRingPool.Add(ring);
                         middle.AddObject(ring);
                     }
 
+                    // Keep Area strictly square in world-grid coordinates so IsometricMiddle's 45-deg
+                    // rotation + 1/sqrt(2) Y-scale projects the circle into a level screen-space ellipse.
+                    float unitSpan = Math.Max(ent.Width, ent.Height);
+                    float diameter = unitSpan > 0.01f
+                        ? Math.Max(0.95f, unitSpan * 1.35f)
+                        : 1.0f;
+                    float half = diameter * 0.5f;
+
                     ring.Image = GetOrCreateFactionRingImage(owner);
-                    ring.Z = Math.Max(1, DXWorldGrid.GetZ(pos) - 10);
-                    ring.Area = new RectangleF(pos.X - 0.58f, pos.Y - 0.36f, 1.16f, 0.72f);
+                    ring.Area = new RectangleF(pos.X - half, pos.Y - half, diameter, diameter);
                     ring.Visible = true;
                     used++;
                 }

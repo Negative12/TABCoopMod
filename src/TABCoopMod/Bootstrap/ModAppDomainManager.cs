@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using HarmonyLib;
@@ -25,6 +26,7 @@ namespace TABCoopMod.Bootstrap
             {
                 ModLogger.Initialize();
                 ModLogger.Info("ModAppDomainManager.InitializeNewDomain triggered.");
+                MigrateLegacyConfigBackupIfPresent();
 
                 AppDomain.CurrentDomain.UnhandledException += (sender, args) =>
                 {
@@ -37,6 +39,42 @@ namespace TABCoopMod.Bootstrap
             catch (Exception ex)
             {
                 ModLogger.Error("Fatal error in ModAppDomainManager.InitializeNewDomain", ex);
+            }
+        }
+
+        /// <summary>
+        /// Migrates legacy TheyAreBillions.exe.config.bak created by older TABCoopMod installers/guides
+        /// out of the top-level game directory into TABCoopMod_Logs/ConfigBackup/ before EntryAssembly
+        /// Main() runs, preventing top-level ".bak" filenames from polluting game root directory scans.
+        /// </summary>
+        private static void MigrateLegacyConfigBackupIfPresent()
+        {
+            try
+            {
+                string asmLoc = typeof(ModAppDomainManager).Assembly.Location;
+                string gameDir = !string.IsNullOrEmpty(asmLoc)
+                    ? Path.GetDirectoryName(asmLoc)
+                    : AppDomain.CurrentDomain.BaseDirectory;
+                if (string.IsNullOrEmpty(gameDir))
+                    return;
+
+                string legacyBak = Path.Combine(gameDir, "TheyAreBillions.exe.config.bak");
+                if (!File.Exists(legacyBak))
+                    return;
+
+                string safeDir = Path.Combine(gameDir, "TABCoopMod_Logs", "ConfigBackup");
+                Directory.CreateDirectory(safeDir);
+                string safePath = Path.Combine(safeDir, "TheyAreBillions.exe.config.vanilla");
+                if (!File.Exists(safePath))
+                {
+                    File.Copy(legacyBak, safePath, overwrite: true);
+                }
+                File.Delete(legacyBak);
+                ModLogger.Info("[Bootstrap] Migrated legacy TheyAreBillions.exe.config.bak to TABCoopMod_Logs/ConfigBackup/TheyAreBillions.exe.config.vanilla.");
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[Bootstrap] Legacy config backup migration skipped: {ex.Message}");
             }
         }
 

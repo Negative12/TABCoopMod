@@ -458,10 +458,30 @@ namespace TABCoopMod.Core
         public const string Field_CMapWatcher_WatchRange           = "#=z5A00j9MXV3op";
         public const string Type_CInvisibleWhenNotWatched          = "ZX.Components.CInvisibleWhenNotWatched";
         public const string Method_CInvisibleWhenNotWatched_UpdateOpacity = "#=zeSvSmIE=";
+        public const string Method_CInvisibleWhenNotWatched_OnUpdate      = "#=zzHXxhbjNa0Zf";
         public const string Field_MapLayers_FogEnabled             = "#=zAWAnTYtmVWSWf5QWuplIscs=";
         public const string Method_MapLayers_RevealCellRadius      = "#=z$YIzGtguLyaT";
         public const string Method_MapLayers_IsExploredPoint       = "#=zm1sFXg4ILBZxoivUvA==";
         public const string Method_MapLayers_IsWatchedPoint        = "#=z4SfTR0oOSoLp";
         public const string Method_MapLayers_IsNearExplored        = "#=zdnaioeiQZgd6TvCsa2ua8_w=";
+
+        // ====================================================================
+        // 23. Multi-Faction Economy/Energy/UI & Pickable Isolation Fixes
+        // ====================================================================
+        public const string Type_SystemForBuildings                = "ZX.Entities.SystemForBuildings";
+        public const string Method_SystemForBuildings_RefreshEnergyDisable = "#=zODytuS1LHM4E_N3DvA==";
+        public const string Method_ZXComponent_OnEnabledChanged    = "#=zIk2EaEJTf3c6";
+        public const string Field_PickableItem_AlreadyPicked       = "#=zoaEq1wU=";
+        public const string Field_LevelSys_IsLoadingSave           = "#=zRaAr7bjjJYff";
+        public const string Method_LevelSys_UpdateArmyUnitPortraits = "#=zrzf6zLNtxR3U";
+        public const string Field_LevelSys_ArmyUnitSlots           = "#=z$WhvGGGoeVGLk_jSOA==";
+        public const string Type_HumanArmyUnit                     = "ZX.Entities.HumanArmyUnit";
+        public const string Method_ZXEntity_GetPortraitImage       = "#=z4rAEZvL3sXcas_ze0A==";
+        public const string Type_CInfected                         = "ZX.Components.CInfected";
+        public const string Method_CInfected_ApplyInfection        = "#=zwFrxy9J7y13r";
+        public const string Method_CCommandable_ClearQueue         = "#=z3P7$1GylMKheq8krbEnTC$I=";
+        public const string Type_Repair                            = "ZX.Commands.Repair";
+        public const string Method_CCommandable_BuildAvailableCmds = "#=zRhI5xDfzIk02";
+        public const string Field_CCommandable_StaticCmdCache      = "#=zLGijJIRgCor_hMppCw==";
     }
 }

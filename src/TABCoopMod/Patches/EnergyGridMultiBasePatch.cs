@@ -30,7 +30,7 @@ namespace TABCoopMod.Patches
         [HarmonyPrefix]
         public static bool Prefix(object __instance)
         {
-            var ccs = GameBridge.GetAliveCommandCentersCached();
+            var ccs = GameBridge.GetEnergyAnchorCommandCenters();
             if (!CoopSessionManager.IsMultiFactionActive && ccs.Count <= 1)
                 return true;
             if (ccs.Count == 0)
@@ -169,7 +169,7 @@ namespace TABCoopMod.Patches
         [HarmonyPrefix]
         public static bool Prefix()
         {
-            var ccs = GameBridge.GetAliveCommandCentersCached();
+            var ccs = GameBridge.GetEnergyAnchorCommandCenters();
             if (!CoopSessionManager.IsMultiFactionActive && ccs.Count <= 1)
                 return true;
             if (ccs.Count == 0)

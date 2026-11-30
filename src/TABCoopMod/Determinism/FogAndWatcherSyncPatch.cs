@@ -384,6 +384,171 @@ namespace TABCoopMod.Determinism
             }
             return false;
         }
+
+        /// <summary>
+        /// Visual fog-visibility helper for CInvisibleWhenNotWatched: unlike vanilla's Point overload
+        /// (#=z4SfTR0oOSoLp(Point)), which ignores FogEnabled and ShowFullMap, this immediately treats
+        /// cells as watched when FogEnabled == false or ShowFullMap == true.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static bool IsCellWatchedForVisibility(object mapLayers, Point cell)
+        {
+            if (mapLayers == null)
+                return true;
+            if (_getFogEnabled != null && !_getFogEnabled(mapLayers))
+                return true;
+            if (GameBridge.GetLevelStateShowFullMap())
+                return true;
+            return _origIsWatched == null || _origIsWatched(mapLayers, cell);
+        }
+    }
+
+    /// <summary>
+    /// Fixes two vanilla visual-invisibility bugs in ZX.Components.CInvisibleWhenNotWatched with zero
+    /// per-tick Harmony wrapper overhead (pure IL Transpiler on #=zzHXxhbjNa0Zf):
+    /// 1. Vanilla's watched fade-in branch wrote `if (dXObject.Opacity == 0f) dXObject.Visible = false;`
+    ///    and never set `dXObject.Visible = true`, leaving any zombie whose Visible flag became false
+    ///    permanently invisible inside watched player territory.
+    /// 2. Vanilla called `#=z4SfTR0oOSoLp(Point)` which ignores `FogEnabled == false` / `ShowFullMap`.
+    /// </summary>
+    [HarmonyPatch]
+    public static class CInvisibleWhenNotWatchedTickTranspiler
+    {
+        public static MethodBase TargetMethod()
+        {
+            Type t = GameBridge.TypeCInvisibleWhenNotWatched ?? GameBridge.GameAssembly?.GetType(ObfuscatedSymbols.Type_CInvisibleWhenNotWatched);
+            return t != null ? AccessTools.Method(t, ObfuscatedSymbols.Method_CInvisibleWhenNotWatched_OnUpdate, Type.EmptyTypes) : null;
+        }
+
+        [HarmonyTranspiler]
+        public static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
+        {
+            DeterministicFogWatchHelpers.EnsureInit();
+            MethodInfo mWatchPt = DeterministicFogWatchHelpers.MethodIsWatchedPoint;
+            MethodInfo mRepWatch = AccessTools.Method(typeof(DeterministicFogWatchHelpers), nameof(DeterministicFogWatchHelpers.IsCellWatchedForVisibility));
+            MethodInfo mSetOpacity = typeof(DXObject).GetProperty(nameof(DXObject.Opacity), BindingFlags.Public | BindingFlags.Instance)?.GetSetMethod(true);
+            MethodInfo mGetOpacity = typeof(DXObject).GetProperty(nameof(DXObject.Opacity), BindingFlags.Public | BindingFlags.Instance)?.GetGetMethod(true);
+            MethodInfo mSetVisible = typeof(DXObject).GetProperty(nameof(DXObject.Visible), BindingFlags.Public | BindingFlags.Instance)?.GetSetMethod(true);
+
+            var list = new List<CodeInstruction>(instructions);
+            int replacedWatch = 0;
+            int fixedVisible = 0;
+
+            for (int i = 0; i < list.Count; i++)
+            {
+                var ins = list[i];
+                if (mWatchPt != null && mRepWatch != null
+                    && (ins.opcode == OpCodes.Callvirt || ins.opcode == OpCodes.Call)
+                    && Equals(ins.operand, mWatchPt))
+                {
+                    ins.opcode = OpCodes.Call;
+                    ins.operand = mRepWatch;
+                    replacedWatch++;
+                }
+            }
+
+            if (mSetOpacity != null && mGetOpacity != null && mSetVisible != null)
+            {
+                for (int i = 0; i + 7 < list.Count; i++)
+                {
+                    // Match watched fade-in tail right after dXObject.Opacity = Math.Min(1f, opacity + 0.09f):
+                    //   [i]   callvirt DXObject.set_Opacity
+                    //   [i+1] ldloc.0
+                    //   [i+2] callvirt DXObject.get_Opacity
+                    //   [i+3] ldc.r4 0.0
+                    //   [i+4] bne.un.s -> ret
+                    //   [i+5] ldloc.0
+                    //   [i+6] ldc.i4.0
+                    //   [i+7] callvirt DXObject.set_Visible
+                    if ((list[i].opcode == OpCodes.Callvirt || list[i].opcode == OpCodes.Call) && Equals(list[i].operand, mSetOpacity)
+                        && list[i + 1].opcode == OpCodes.Ldloc_0
+                        && (list[i + 2].opcode == OpCodes.Callvirt || list[i + 2].opcode == OpCodes.Call) && Equals(list[i + 2].operand, mGetOpacity)
+                        && list[i + 3].opcode == OpCodes.Ldc_R4
+                        && (list[i + 4].opcode == OpCodes.Bne_Un_S || list[i + 4].opcode == OpCodes.Bne_Un)
+                        && list[i + 5].opcode == OpCodes.Ldloc_0
+                        && list[i + 6].opcode == OpCodes.Ldc_I4_0
+                        && (list[i + 7].opcode == OpCodes.Callvirt || list[i + 7].opcode == OpCodes.Call) && Equals(list[i + 7].operand, mSetVisible))
+                    {
+                        list[i + 1].MoveLabelsTo(list[i + 5]);
+                        list[i + 1].MoveBlocksTo(list[i + 5]);
+                        list[i + 6].opcode = OpCodes.Ldc_I4_1; // Visible = true
+                        list.RemoveRange(i + 1, 4);
+                        fixedVisible++;
+                        break;
+                    }
+                }
+            }
+
+            if (replacedWatch != 1 || fixedVisible != 1)
+                ModLogger.Warn($"[LockstepClock] CInvisibleWhenNotWatchedTickTranspiler expected (watch=1, visible=1), got ({replacedWatch}, {fixedVisible}).");
+            else
+                ModLogger.Info("[LockstepClock] Transpiled CInvisibleWhenNotWatched.OnUpdate (watched Visible=true + ShowFullMap awareness).");
+
+            return list;
+        }
+    }
+
+    /// <summary>
+    /// Ensures one-shot spawn/scene-add opacity initialization in CInvisibleWhenNotWatched also respects
+    /// ShowFullMap / !FogEnabled and never leaves pooled zombies at Opacity=0 / Visible=false when
+    /// HideEnemiesIfNotWatched is disabled on custom maps.
+    /// </summary>
+    [HarmonyPatch]
+    public static class CInvisibleWhenNotWatchedInitPatches
+    {
+        public static MethodBase TargetMethod()
+        {
+            Type t = GameBridge.TypeCInvisibleWhenNotWatched ?? GameBridge.GameAssembly?.GetType(ObfuscatedSymbols.Type_CInvisibleWhenNotWatched);
+            return t != null ? AccessTools.Method(t, ObfuscatedSymbols.Method_CInvisibleWhenNotWatched_UpdateOpacity, Type.EmptyTypes) : null;
+        }
+
+        [HarmonyTranspiler]
+        public static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
+        {
+            DeterministicFogWatchHelpers.EnsureInit();
+            MethodInfo mWatchPt = DeterministicFogWatchHelpers.MethodIsWatchedPoint;
+            MethodInfo mRepWatch = AccessTools.Method(typeof(DeterministicFogWatchHelpers), nameof(DeterministicFogWatchHelpers.IsCellWatchedForVisibility));
+            if (mWatchPt == null || mRepWatch == null) return instructions;
+
+            var list = new List<CodeInstruction>(instructions);
+            for (int i = 0; i < list.Count; i++)
+            {
+                if ((list[i].opcode == OpCodes.Callvirt || list[i].opcode == OpCodes.Call) && Equals(list[i].operand, mWatchPt))
+                {
+                    list[i].opcode = OpCodes.Call;
+                    list[i].operand = mRepWatch;
+                }
+            }
+            return list;
+        }
+
+        [HarmonyPostfix]
+        public static void Postfix(DXComponent __instance)
+        {
+            var so = __instance?.Entity?.SceneObject;
+            if (so != null && !so.Visible)
+                so.Visible = true;
+        }
+    }
+
+    [HarmonyPatch]
+    public static class CInvisibleWhenNotWatchedSceneAddedPatch
+    {
+        public static MethodBase TargetMethod()
+        {
+            Type t = GameBridge.TypeCInvisibleWhenNotWatched ?? GameBridge.GameAssembly?.GetType(ObfuscatedSymbols.Type_CInvisibleWhenNotWatched);
+            return t != null ? AccessTools.DeclaredMethod(t, "OnSceneAdded", Type.EmptyTypes) : null;
+        }
+
+        [HarmonyPostfix]
+        public static void Postfix(DXComponent __instance)
+        {
+            var so = __instance?.Entity?.SceneObject;
+            if (so == null) return;
+            so.Visible = true;
+            if (!GameBridge.IsHideEnemiesIfNotWatched() && so.Opacity < 0.01f)
+                so.Opacity = 1f;
+        }
     }
 
     [HarmonyPatch]

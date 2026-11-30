@@ -8,9 +8,16 @@ namespace TABCoopMod.Patches
 {
     internal static class LevelEndSyncHelper
     {
+        private static bool IsSyncedOrReloadingSession()
+        {
+            return CoopSessionManager.IsSessionActive
+                && CoopSessionManager.Transport != null
+                && (CoopSessionManager.IsInSyncedLevel || CoopSessionManager.IsSnapshotReloadOrBarrierInProgress);
+        }
+
         public static bool HandleTriggerGameEndPrefix(bool won)
         {
-            if (!CoopSessionManager.IsSessionActive || !CoopSessionManager.IsInSyncedLevel || CoopSessionManager.Transport == null)
+            if (!IsSyncedOrReloadingSession())
                 return true;
 
             if (!won
@@ -19,6 +26,12 @@ namespace TABCoopMod.Patches
                 && FactionOwnershipTracker.CountAliveCommandCenters() > 0)
             {
                 ModLogger.Info("[LevelEndSyncPatch] Suppressed TriggerGameEnd(won=false) under AllBasesLost rule while surviving CommandCenter(s) remain.");
+                return false;
+            }
+
+            if (CoopSessionManager.IsSnapshotReloadOrBarrierInProgress && !CoopSessionManager.IsReceivingRemoteLevelEnd)
+            {
+                ModLogger.Info($"[LevelEndSyncPatch] Suppressed transient TriggerGameEnd(won={won}) while snapshot reload/barrier is in progress.");
                 return false;
             }
 
@@ -40,8 +53,23 @@ namespace TABCoopMod.Patches
             if (!isIntroDelay)
                 return true;
 
-            if (!CoopSessionManager.IsSessionActive || !CoopSessionManager.IsInSyncedLevel || CoopSessionManager.Transport == null)
+            if (!IsSyncedOrReloadingSession())
                 return true;
+
+            if (!won
+                && CoopSessionManager.IsMultiFactionActive
+                && CoopSessionManager.DefeatRule == MultiFactionDefeatRule.AllBasesLost
+                && FactionOwnershipTracker.CountAliveCommandCenters() > 0)
+            {
+                ModLogger.Info($"[LevelEndSyncPatch] Suppressed {source}(won=false) under AllBasesLost rule while surviving CommandCenter(s) remain.");
+                return false;
+            }
+
+            if (CoopSessionManager.IsSnapshotReloadOrBarrierInProgress && !CoopSessionManager.IsReceivingRemoteLevelEnd)
+            {
+                ModLogger.Info($"[LevelEndSyncPatch] Suppressed transient {source}(won={won}) while snapshot reload/barrier is in progress.");
+                return false;
+            }
 
             if (CoopSessionManager.Transport.IsHost)
             {

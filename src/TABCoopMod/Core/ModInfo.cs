@@ -10,9 +10,9 @@ namespace TABCoopMod.Core
     /// </summary>
     public static class ModInfo
     {
-        public const string Version = "0.2.15-6p";
+        public const string Version = "0.2.16-6p";
         public const string Tag = "v" + Version;
-        public const string AssemblyVersion = "0.2.15.0";
+        public const string AssemblyVersion = "0.2.16.0";
 
         public static string GetBuildTimestamp()
         {

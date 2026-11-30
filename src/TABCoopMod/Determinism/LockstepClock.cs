@@ -6779,15 +6779,35 @@ namespace TABCoopMod.Determinism
                 System.Threading.Interlocked.Increment(ref DeterministicSandboxPatches.DiagPostWrapCalls);
 
             // Propagate the caller's entity RngScope (e.g. ZXEntity infection spawns, Locomotive smoke)
-            // into deferred OnStartFrame/OnFinishFrame callbacks so they never pollute shared _syncedSceneRandom.
+            // and Multi-Faction spawn/command ownership context (e.g. Build trap/wall overwrite, Train, Upgrade)
+            // into deferred OnStartFrame/OnFinishFrame callbacks so they never pollute shared _syncedSceneRandom
+            // or lose creator ownership.
             Action wrapped = orig;
-            if (LockstepClock.TryCaptureCurrentRngScopeForCallback(out ulong capturedScopeId))
+            bool hasScope = LockstepClock.TryCaptureCurrentRngScopeForCallback(out ulong capturedScopeId);
+            byte capturedSpawnOwner = Sync.CoopSessionManager.IsMultiFactionActive ? Patches.FactionSpawnContext.ActiveSpawningOwner : (byte)0;
+            byte capturedCmdPlayer = Sync.CoopSessionManager.IsMultiFactionActive ? Commands.CommandExecutor.ActiveCommandPlayerId : (byte)0;
+            if (hasScope || capturedSpawnOwner != 0 || capturedCmdPlayer != 0)
             {
                 wrapped = () =>
                 {
-                    LockstepClock.PushRngScope(capturedScopeId, LockstepClock.RngDomainTag.PostCallback);
+                    byte prevSpawnOwner = Patches.FactionSpawnContext.ActiveSpawningOwner;
+                    byte prevCmdPlayer = Commands.CommandExecutor.ActiveCommandPlayerId;
+                    if (capturedSpawnOwner != 0 && prevSpawnOwner == 0)
+                        Patches.FactionSpawnContext.ActiveSpawningOwner = capturedSpawnOwner;
+                    if (capturedCmdPlayer != 0 && prevCmdPlayer == 0)
+                        Commands.CommandExecutor.ActiveCommandPlayerId = capturedCmdPlayer;
+                    if (hasScope)
+                        LockstepClock.PushRngScope(capturedScopeId, LockstepClock.RngDomainTag.PostCallback);
                     try { orig(); }
-                    finally { LockstepClock.PopRngScope(); }
+                    finally
+                    {
+                        if (hasScope)
+                            LockstepClock.PopRngScope();
+                        if (capturedSpawnOwner != 0 && prevSpawnOwner == 0)
+                            Patches.FactionSpawnContext.ActiveSpawningOwner = prevSpawnOwner;
+                        if (capturedCmdPlayer != 0 && prevCmdPlayer == 0)
+                            Commands.CommandExecutor.ActiveCommandPlayerId = prevCmdPlayer;
+                    }
                 };
             }
 
@@ -7296,6 +7316,35 @@ namespace TABCoopMod.Determinism
     [HarmonyPatch(typeof(DXEntity), nameof(DXEntity.OnPoolNew))]
     public static class DXEntityOnPoolNewPatch
     {
+        private static bool _animAccessorInit;
+        private static Func<DXObject, DXAnimation> _getRawAnimation;
+
+        private static Func<DXObject, DXAnimation> GetRawAnimationAccessor()
+        {
+            if (_animAccessorInit) return _getRawAnimation;
+            _animAccessorInit = true;
+            try
+            {
+                var fAnim = typeof(DXObject).GetField("_Animation", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance);
+                if (fAnim != null && fAnim.FieldType == typeof(DXAnimation))
+                {
+                    var dm = new DynamicMethod(
+                        "TABCoop_GetRawDXObjectAnimation",
+                        typeof(DXAnimation),
+                        new[] { typeof(DXObject) },
+                        typeof(DXEntityOnPoolNewPatch).Module,
+                        skipVisibility: true);
+                    var il = dm.GetILGenerator();
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Ldfld, fAnim);
+                    il.Emit(OpCodes.Ret);
+                    _getRawAnimation = (Func<DXObject, DXAnimation>)dm.CreateDelegate(typeof(Func<DXObject, DXAnimation>));
+                }
+            }
+            catch { }
+            return _getRawAnimation;
+        }
+
         private static bool IsProjectileEntity(DXEntity ent)
         {
             return ent != null && string.Equals(ent.GetType().Name, "Proyectile", StringComparison.Ordinal);
@@ -7305,13 +7354,31 @@ namespace TABCoopMod.Determinism
         public static void Prefix(DXEntity __instance, out bool __state)
         {
             __state = false;
-            if (LockstepClock.IsDeterministicModeActive && __instance != null)
+            if (__instance != null)
             {
-                __instance.ID = 0L;
-                if (IsProjectileEntity(__instance))
+                // Reset SceneObject visual state left behind by corpse fade-out animations (Opacity=0,
+                // Saturation=0.5, Contrast=0.5, or Visible=false) before the pooled entity re-enters Scene.
+                var so = __instance.SceneObject;
+                if (so != null)
                 {
-                    LockstepClock.EnterProjectileGuidContext();
-                    __state = true;
+                    var getAnim = GetRawAnimationAccessor();
+                    var anim = getAnim != null ? getAnim(so) : null;
+                    anim?.Clear();
+                    so.Visible = true;
+                    so.Opacity = 1f;
+                    so.Brightness = 1f;
+                    so.Contrast = 1f;
+                    so.Saturation = 1f;
+                }
+
+                if (LockstepClock.IsDeterministicModeActive)
+                {
+                    __instance.ID = 0L;
+                    if (IsProjectileEntity(__instance))
+                    {
+                        LockstepClock.EnterProjectileGuidContext();
+                        __state = true;
+                    }
                 }
             }
         }

@@ -48,12 +48,27 @@ namespace TABCoopMod.Sync
     {
         public const string ScriptVarKey = "TABCoop_MultiFactionState";
 
+        public struct SlotPlayerBinding
+        {
+            public byte Slot;
+            public ulong SteamId64;
+            public string PlayerName;
+        }
+
+        private sealed class OwnerBox
+        {
+            public byte Owner;
+        }
+
         private static readonly object _sync = new object();
         private static readonly Dictionary<ulong, byte> _entityOwners = new Dictionary<ulong, byte>();
         private static readonly Dictionary<ulong, byte> _pendingCcOwners = new Dictionary<ulong, byte>();
         private static readonly HashSet<byte> _exiledPlayers = new HashSet<byte>();
         private static readonly Dictionary<ulong, byte> _subSwarmEventTargets = new Dictionary<ulong, byte>();
         private static readonly Dictionary<ulong, byte> _zombieSwarmTargets = new Dictionary<ulong, byte>();
+        private static readonly Dictionary<byte, SlotPlayerBinding> _slotBindings = new Dictionary<byte, SlotPlayerBinding>();
+        private static System.Runtime.CompilerServices.ConditionalWeakTable<DXEntity, OwnerBox> _pendingInstanceOwners =
+            new System.Runtime.CompilerServices.ConditionalWeakTable<DXEntity, OwnerBox>();
 
         public static byte ActivePlayerCount { get; private set; }
         public static bool IsInitialized { get; private set; }
@@ -135,8 +150,11 @@ namespace TABCoopMod.Sync
             return arr;
         }
 
-        public static byte PickReconnectFactionSlot(ulong steamId64, ICollection<byte> occupiedSlots)
+        public static byte PickReconnectFactionSlot(ulong steamId64, ICollection<byte> occupiedSlots, string playerName = null)
         {
+            if (TryResolveSavedSlotForPeer(steamId64, playerName, occupiedSlots, out byte savedSlot) && !IsExiled(savedSlot))
+                return savedSlot;
+
             var ccs = GameBridge.GetAllCommandCenters(aliveOnly: true);
             for (int i = 0; i < ccs.Count; i++)
             {
@@ -155,6 +173,98 @@ namespace TABCoopMod.Sync
                     return pid;
             }
             return 0;
+        }
+
+        public static bool HasSavedSlotBindings
+        {
+            get { lock (_sync) return _slotBindings.Count > 0; }
+        }
+
+        public static void CaptureCurrentLobbySlotBindings(bool clearExisting = false)
+        {
+            if (!CoopSessionManager.IsSessionActive)
+                return;
+            var peers = CoopSessionManager.GetEffectivePeers();
+            if (peers == null || peers.Count == 0)
+                return;
+
+            lock (_sync)
+            {
+                if (clearExisting)
+                    _slotBindings.Clear();
+                for (int i = 0; i < peers.Count; i++)
+                {
+                    var p = peers[i];
+                    if (p == null) continue;
+                    byte slot = p.EffectiveFactionSlot;
+                    if (slot < 1 || slot > 3) continue;
+                    _slotBindings[slot] = new SlotPlayerBinding
+                    {
+                        Slot = slot,
+                        SteamId64 = p.SteamId64,
+                        PlayerName = p.PlayerName ?? string.Empty
+                    };
+                }
+            }
+        }
+
+        public static bool TryResolveSavedSlotForPeer(ulong steamId64, string playerName, ICollection<byte> takenSlots, out byte resolvedSlot)
+        {
+            resolvedSlot = 0;
+            lock (_sync)
+            {
+                if (_slotBindings.Count == 0)
+                    return false;
+
+                if (steamId64 != 0UL)
+                {
+                    foreach (var kv in _slotBindings.OrderBy(k => k.Key))
+                    {
+                        if (kv.Value.SteamId64 == steamId64
+                            && kv.Key >= 1 && kv.Key <= 3
+                            && (takenSlots == null || !takenSlots.Contains(kv.Key)))
+                        {
+                            resolvedSlot = kv.Key;
+                            return true;
+                        }
+                    }
+                }
+
+                string cleanName = NormalizeBindingPlayerName(playerName);
+                if (!string.IsNullOrEmpty(cleanName))
+                {
+                    byte matchedSlot = 0;
+                    int matchCount = 0;
+                    foreach (var kv in _slotBindings.OrderBy(k => k.Key))
+                    {
+                        if (kv.Key < 1 || kv.Key > 3) continue;
+                        if (takenSlots != null && takenSlots.Contains(kv.Key)) continue;
+                        string candName = NormalizeBindingPlayerName(kv.Value.PlayerName);
+                        if (!string.IsNullOrEmpty(candName) && string.Equals(candName, cleanName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            matchedSlot = kv.Key;
+                            matchCount++;
+                        }
+                    }
+                    if (matchCount == 1)
+                    {
+                        resolvedSlot = matchedSlot;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        private static string NormalizeBindingPlayerName(string rawName)
+        {
+            if (string.IsNullOrWhiteSpace(rawName))
+                return string.Empty;
+            string trimmed = rawName.Trim();
+            int hashIdx = trimmed.IndexOf('#');
+            if (hashIdx > 0)
+                trimmed = trimmed.Substring(0, hashIdx).Trim();
+            return trimmed;
         }
 
         public static int EnsureUnownedPlayerEntitiesAssigned()
@@ -200,20 +310,25 @@ namespace TABCoopMod.Sync
             return newlyAssigned;
         }
 
-        public static void Reset()
+        public static void Reset(bool preservePendingGeneration = false)
         {
             lock (_sync)
             {
                 _entityOwners.Clear();
-                _pendingCcOwners.Clear();
                 _exiledPlayers.Clear();
                 _subSwarmEventTargets.Clear();
                 _zombieSwarmTargets.Clear();
+                _slotBindings.Clear();
+                _pendingInstanceOwners = new System.Runtime.CompilerServices.ConditionalWeakTable<DXEntity, OwnerBox>();
                 ActivePlayerCount = 0;
                 IsInitialized = false;
-                ActiveSpawnMode = MultiFactionSpawnMode.Separated;
-                ActiveMutationTendency = MutationTendency.Balanced;
-                ActiveMapSeed = 0;
+                if (!preservePendingGeneration || _pendingCcOwners.Count == 0)
+                {
+                    _pendingCcOwners.Clear();
+                    ActiveSpawnMode = MultiFactionSpawnMode.Separated;
+                    ActiveMutationTendency = MutationTendency.Balanced;
+                    ActiveMapSeed = 0;
+                }
             }
             GameBridge.LocalEntityControlFilter = null;
             GameBridge.InvalidateCommandCenterCache();
@@ -291,10 +406,34 @@ namespace TABCoopMod.Sync
             return entity == null ? (byte)0 : GetOwner(entity.ID);
         }
 
+        public static void BindEntityInstanceOwner(DXEntity entity, byte playerId)
+        {
+            if (entity == null || playerId < 1 || playerId > 3)
+                return;
+            lock (_sync)
+            {
+                if (_pendingInstanceOwners.TryGetValue(entity, out var box))
+                    box.Owner = playerId;
+                else
+                    _pendingInstanceOwners.Add(entity, new OwnerBox { Owner = playerId });
+            }
+            if (entity.ID != 0UL && (entity.ID & 0x8000000000000000UL) == 0)
+                SetOwner(entity.ID, playerId);
+        }
+
+        public static byte GetBoundInstanceOwner(DXEntity entity)
+        {
+            if (entity == null) return 0;
+            lock (_sync)
+            {
+                return _pendingInstanceOwners.TryGetValue(entity, out var box) ? box.Owner : (byte)0;
+            }
+        }
+
         /// <summary>
-        /// Resolves the authoritative faction owner for an entity, falling back to the active
-        /// spawn/command context or nearest alive CommandCenter and persisting that ownership
-        /// for player entities so an unattributed entity never mutates another player's ledger.
+        /// Resolves the authoritative faction owner for an entity, falling back to bound instance
+        /// ownership, active spawn/command context, or nearest alive CommandCenter and persisting
+        /// that ownership for player entities so an unattributed entity never mutates another player's ledger.
         /// </summary>
         public static byte ResolveOrAssignOwner(DXEntity entity)
         {
@@ -302,11 +441,13 @@ namespace TABCoopMod.Sync
             byte owner = GetOwner(entity.ID);
             if (owner != 0) return owner;
 
-            if (Patches.FactionSpawnContext.ActiveSpawningOwner != 0)
+            owner = GetBoundInstanceOwner(entity);
+            if (owner == 0 && Patches.FactionSpawnContext.ActiveSpawningOwner != 0)
                 owner = Patches.FactionSpawnContext.ActiveSpawningOwner;
-            else if (Commands.CommandExecutor.ActiveCommandPlayerId != 0)
+            else if (owner == 0 && Commands.CommandExecutor.ActiveCommandPlayerId != 0)
                 owner = Commands.CommandExecutor.ActiveCommandPlayerId;
 
+            bool usedGeographyFallback = false;
             if (owner == 0 && IsInitialized && GameBridge.IsPlayerEntity(entity))
             {
                 var ccs = GameBridge.GetAllCommandCenters(aliveOnly: true);
@@ -327,10 +468,17 @@ namespace TABCoopMod.Sync
                     }
                 }
                 owner = bestPid;
+                usedGeographyFallback = owner != 0;
             }
 
             if (owner != 0 && (entity.ID & 0x8000000000000000UL) == 0 && GameBridge.IsPlayerEntity(entity))
+            {
                 SetOwner(entity.ID, owner);
+                if (usedGeographyFallback && (DXGame.Current?.IAIterationInt ?? 0) > 5)
+                {
+                    ModLogger.Info($"[FactionOwnership] Fallback-assigned unattributed entity {entity.GetType().Name} (ID={entity.ID}) at ({entity.CellX},{entity.CellY}) to nearest CC P{owner}.");
+                }
+            }
 
             return owner;
         }
@@ -418,8 +566,45 @@ namespace TABCoopMod.Sync
                     return ccs[i];
             }
             if (CoopSessionManager.IsMultiFactionActive)
+            {
+                var allCcs = GameBridge.GetAllCommandCenters(aliveOnly: false);
+                for (int i = 0; i < allCcs.Count; i++)
+                {
+                    var cc = allCcs[i];
+                    if (cc != null && !cc.Disposed && GameBridge.IsEntityAlive(cc) && GetOwner(cc.ID) == playerId)
+                        return cc;
+                }
                 return null;
+            }
             return ccs.Count > 0 ? ccs[0] : null;
+        }
+
+        public static bool HasHealthyCommandCenterForPlayer(byte playerId)
+        {
+            if (playerId == 0) return false;
+            var ccs = GameBridge.GetAllCommandCenters(aliveOnly: true);
+            for (int i = 0; i < ccs.Count; i++)
+            {
+                if (GetOwner(ccs[i].ID) == playerId)
+                    return true;
+            }
+            return false;
+        }
+
+        public static bool HasInfectedCommandCenterForPlayer(byte playerId)
+        {
+            if (playerId == 0) return false;
+            var allCcs = GameBridge.GetAllCommandCenters(aliveOnly: false);
+            for (int i = 0; i < allCcs.Count; i++)
+            {
+                var cc = allCcs[i];
+                if (cc != null && !cc.Disposed && GameBridge.IsEntityAlive(cc)
+                    && GameBridge.IsBuildingInfected(cc) && GetOwner(cc.ID) == playerId)
+                {
+                    return true;
+                }
+            }
+            return false;
         }
 
         public static List<DXEntity> GetAliveCommandCentersForPlayer(byte playerId)
@@ -528,6 +713,7 @@ namespace TABCoopMod.Sync
             }
 
             InstallControlFilterIfNeeded();
+            CaptureCurrentLobbySlotBindings(clearExisting: true);
             FactionContextManager.InitializeFromCurrentLevelState(ActivePlayerCount);
             WonderCrowdfundManager.Initialize(ActivePlayerCount);
             GameBridge.SetZeroFeeMayorActive(CoopSessionManager.IsMultiFactionActive && !FactionContextManager.ZeroTransferFeeActive);
@@ -541,11 +727,16 @@ namespace TABCoopMod.Sync
             if (game == null || !CoopSessionManager.IsMultiFactionActive) return;
             List<KeyValuePair<ulong, byte>> snapshot;
             lock (_sync) snapshot = _entityOwners.ToList();
+            var healedTypes = new HashSet<Type>();
             for (int i = 0; i < snapshot.Count; i++)
             {
                 var ent = game.GetEntityByID(snapshot[i].Key);
                 if (ent != null && !ent.Disposed)
+                {
                     GameBridge.RefreshEntityFactionColor(ent, GetPlayerColor(snapshot[i].Value));
+                    if (healedTypes.Add(ent.GetType()))
+                        GameBridge.EnsureCanonicalCommandableCacheForType(ent.GetType());
+                }
             }
         }
 
@@ -988,7 +1179,7 @@ namespace TABCoopMod.Sync
             {
                 lock (_sync)
                 {
-                    w.Write((byte)3); // format version 3 includes M4 spawn mode, tendency, seed, and active sub-swarm targets
+                    w.Write((byte)4); // format version 4 adds persistent FactionSlot -> (SteamId64, PlayerName) seat bindings
                     w.Write((byte)CoopSessionManager.GameMode);
                     w.Write((byte)CoopSessionManager.DefeatRule);
                     w.Write(ActivePlayerCount);
@@ -1029,6 +1220,15 @@ namespace TABCoopMod.Sync
                         w.Write(zTargets[i].Key);
                         w.Write(zTargets[i].Value);
                     }
+
+                    var seatList = _slotBindings.Values.Where(b => b.Slot >= 1 && b.Slot <= 3).OrderBy(b => b.Slot).ToArray();
+                    w.Write((byte)seatList.Length);
+                    for (int i = 0; i < seatList.Length; i++)
+                    {
+                        w.Write(seatList[i].Slot);
+                        w.Write(seatList[i].SteamId64);
+                        w.Write(seatList[i].PlayerName ?? string.Empty);
+                    }
                 }
                 return ms.ToArray();
             }
@@ -1043,7 +1243,7 @@ namespace TABCoopMod.Sync
                 using (var r = new BinaryReader(ms))
                 {
                     byte ver = r.ReadByte();
-                    if (ver < 1 || ver > 3) return false;
+                    if (ver < 1 || ver > 4) return false;
 
                     var mode = (CoopGameMode)r.ReadByte();
                     var defeatRule = (MultiFactionDefeatRule)r.ReadByte();
@@ -1078,6 +1278,7 @@ namespace TABCoopMod.Sync
                         IsInitialized = initialized;
                         _subSwarmEventTargets.Clear();
                         _zombieSwarmTargets.Clear();
+                        _slotBindings.Clear();
                     }
 
                     if (ver >= 2 && r.BaseStream.Position < r.BaseStream.Length)
@@ -1129,6 +1330,32 @@ namespace TABCoopMod.Sync
                         CoopSessionManager.ApplySyncedSpawnMode(spawnMode);
                     }
 
+                    if (ver >= 4 && r.BaseStream.Position + 1 <= r.BaseStream.Length)
+                    {
+                        byte seatCount = r.ReadByte();
+                        var loadedSeats = new List<SlotPlayerBinding>(seatCount);
+                        for (int i = 0; i < seatCount && r.BaseStream.Position + 9 <= r.BaseStream.Length; i++)
+                        {
+                            byte slot = r.ReadByte();
+                            ulong sid = r.ReadUInt64();
+                            string pname = r.ReadString();
+                            if (slot >= 1 && slot <= 3)
+                            {
+                                loadedSeats.Add(new SlotPlayerBinding
+                                {
+                                    Slot = slot,
+                                    SteamId64 = sid,
+                                    PlayerName = pname ?? string.Empty
+                                });
+                            }
+                        }
+                        lock (_sync)
+                        {
+                            for (int i = 0; i < loadedSeats.Count; i++)
+                                _slotBindings[loadedSeats[i].Slot] = loadedSeats[i];
+                        }
+                    }
+
                     GameBridge.SetZeroFeeMayorActive(CoopSessionManager.IsMultiFactionActive && !FactionContextManager.ZeroTransferFeeActive);
                     RefreshAllTrackedEntityColors();
                 }
@@ -1148,6 +1375,8 @@ namespace TABCoopMod.Sync
             if (!CoopSessionManager.IsMultiFactionActive && (!IsInitialized || ActivePlayerCount < 2)) return;
             var vars = GameBridge.GetLevelScriptVariables();
             if (vars == null) return;
+            if (CoopSessionManager.IsSessionActive)
+                CaptureCurrentLobbySlotBindings(clearExisting: false);
             byte[] bytes = SerializeToBytes();
             vars[ScriptVarKey] = Convert.ToBase64String(bytes);
         }

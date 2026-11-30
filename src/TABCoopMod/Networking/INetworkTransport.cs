@@ -359,6 +359,7 @@ namespace TABCoopMod.Networking
         private DirectFastPathManager _direct;
         private readonly ConcurrentQueue<Action> _mainThreadActions = new ConcurrentQueue<Action>();
         private readonly Dictionary<byte, TcpPeerBwState> _tcpPeerBw = new Dictionary<byte, TcpPeerBwState>();
+        private readonly Dictionary<byte, bool> _pinnedSnapshotUseSidecar = new Dictionary<byte, bool>();
         private long _nextDirectRetryTs;
         private readonly List<PeerInfo> _peers = new List<PeerInfo>();
         private int _maxPlayers = CoopLimits.MaxPlayers;
@@ -673,17 +674,22 @@ namespace TABCoopMod.Networking
             return frame;
         }
 
-        private void SendToPeerPayload(byte targetPlayerId, SendChannel channel, PacketType type, byte[] payload, byte[] prebuiltTcpFrame = null)
+        private void SendToPeerPayload(byte targetPlayerId, SendChannel channel, PacketType type, byte[] payload, byte[] prebuiltTcpFrame = null, bool forceTcpForSnapshot = false)
         {
             if (!IsActive) return;
 
             bool isSnapshotBulk = type == PacketType.SnapshotBegin || type == PacketType.SnapshotChunk;
-            if (IsHost && isSnapshotBulk && _direct != null)
+            if (IsHost && isSnapshotBulk && !forceTcpForSnapshot && _direct != null)
             {
-                ResolvePeerBulkRoute(targetPlayerId, out bool useDirectSidecar, out string chosenBulk, out uint chosenKbps);
-                if (type == PacketType.SnapshotBegin)
+                bool useDirectSidecar;
+                if (type == PacketType.SnapshotBegin || !_pinnedSnapshotUseSidecar.TryGetValue(targetPlayerId, out useDirectSidecar))
                 {
-                    ModLogger.Info($"[LocalTcpLoopbackTransport] Snapshot route for P{targetPlayerId}: BulkPath=\"{chosenBulk}\" ({chosenKbps:N0} KB/s, useDirectSidecar={useDirectSidecar}) | MatchCmdPath=\"{ActivePathSummary}\"");
+                    ResolvePeerBulkRoute(targetPlayerId, out useDirectSidecar, out string chosenBulk, out uint chosenKbps);
+                    _pinnedSnapshotUseSidecar[targetPlayerId] = useDirectSidecar;
+                    if (type == PacketType.SnapshotBegin)
+                    {
+                        ModLogger.Info($"[LocalTcpLoopbackTransport] Snapshot route for P{targetPlayerId}: BulkPath=\"{chosenBulk}\" ({chosenKbps:N0} KB/s, useDirectSidecar={useDirectSidecar}) | MatchCmdPath=\"{ActivePathSummary}\"");
+                    }
                 }
                 if (useDirectSidecar && _direct.TrySendPacket(targetPlayerId, SendChannel.ReliableOrdered, type, payload))
                     return;
@@ -711,7 +717,9 @@ namespace TABCoopMod.Networking
         {
             if (!IsActive) return;
             byte[] payload = SerializePayload(writePayload);
-            SendToPeerPayload(targetPlayerId, channel, type, payload);
+            // Targeted SendToPeer for SnapshotBegin/SnapshotChunk is only invoked on SnapshotChunkRequest
+            // stall recovery; bypass Direct UDP sidecar so retransmitted chunks are guaranteed over TCP.
+            SendToPeerPayload(targetPlayerId, channel, type, payload, prebuiltTcpFrame: null, forceTcpForSnapshot: true);
         }
 
         public void Broadcast(SendChannel channel, PacketType type, Action<BinaryWriter> writePayload)
@@ -724,7 +732,7 @@ namespace TABCoopMod.Networking
             {
                 for (int i = 0; i < _clients.Count; i++)
                 {
-                    SendToPeerPayload(_clients[i].PeerId, channel, type, payload, sharedTcpFrame);
+                    SendToPeerPayload(_clients[i].PeerId, channel, type, payload, sharedTcpFrame, forceTcpForSnapshot: false);
                 }
             }
             else
@@ -861,6 +869,7 @@ namespace TABCoopMod.Networking
                             entry.Dispose();
                             _clients.RemoveAt(i);
                             _tcpPeerBw.Remove(deadId);
+                            _pinnedSnapshotUseSidecar.Remove(deadId);
                             _direct?.RemovePeer(deadId);
                             _peers.RemoveAll(p => p.PlayerId == deadId);
                             OnPeerDisconnected?.Invoke(deadId);
@@ -929,6 +938,7 @@ namespace TABCoopMod.Networking
                 }
             }
             _tcpPeerBw.Remove(playerId);
+            _pinnedSnapshotUseSidecar.Remove(playerId);
             _direct?.RemovePeer(playerId);
             _peers.RemoveAll(p => p.PlayerId == playerId);
         }
@@ -945,6 +955,7 @@ namespace TABCoopMod.Networking
                 }
             }
             _tcpPeerBw.Remove(playerId);
+            _pinnedSnapshotUseSidecar.Remove(playerId);
             _direct?.RemovePeer(playerId);
             _peers.RemoveAll(p => p.PlayerId == playerId);
             OnPeerDisconnected?.Invoke(playerId);
@@ -1785,6 +1796,7 @@ namespace TABCoopMod.Networking
             IsActive = false;
             DisposeDirectSidecar();
             _tcpPeerBw.Clear();
+            _pinnedSnapshotUseSidecar.Clear();
             try { _listener?.Stop(); } catch { }
             _listener = null;
 

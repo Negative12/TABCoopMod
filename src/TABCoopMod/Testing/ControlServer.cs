@@ -845,6 +845,47 @@ namespace TABCoopMod.Testing
                     bool killed = ent != null && GameBridge.TryCorrectLife(ent, 0, forceKill: true);
                     return new Dictionary<string, object> { ["ok"] = killed };
                 }
+                case "test_infect_entity":
+                {
+                    ulong eid = GetULong(args, "entityId", 0);
+                    var ent = eid != 0UL ? DXGame.Current?.GetEntityByID(eid) : null;
+                    bool infected = ent != null && GameBridge.TryInfectBuildingForTest(ent);
+                    return new Dictionary<string, object>
+                    {
+                        ["ok"] = infected,
+                        ["isInfected"] = ent != null && GameBridge.IsBuildingInfected(ent),
+                        ["aliveCommandCenters"] = Sync.FactionOwnershipTracker.CountAliveCommandCenters()
+                    };
+                }
+                case "inspect_entity":
+                {
+                    ulong eid = GetULong(args, "entityId", 0);
+                    var ent = eid != 0UL ? DXGame.Current?.GetEntityByID(eid) : null;
+                    return GameBridge.InspectEntityCommandsDiagnostic(ent);
+                }
+                case "request_resync":
+                {
+                    bool okResync = Sync.CoopSessionManager.RequestManualResync();
+                    return new Dictionary<string, object> { ["ok"] = okResync };
+                }
+                case "test_make_neutral_joinable":
+                {
+                    ulong eid = GetULong(args, "entityId", 0);
+                    var ent = eid != 0UL ? DXGame.Current?.GetEntityByID(eid) : null;
+                    Type tNj = GameBridge.GameAssembly?.GetType("ZX.Components.CNeutralJoinable");
+                    if (ent == null || tNj == null)
+                        return new Dictionary<string, object> { ["ok"] = false };
+                    Sync.FactionOwnershipTracker.RemoveEntity(ent.ID);
+                    GameBridge.SetEntityTeamAndRelation(ent, ZX.ZXTeamType.NeutralJoinable, ZX.ZXRelationshipType.Neutral);
+                    if (!GameBridge.HasComponent(ent, tNj))
+                    {
+                        var comp = Activator.CreateInstance(tNj) as DXComponent;
+                        if (comp != null) ent.AddComponent(comp);
+                    }
+                    if (Sync.FactionContextManager.IsInitialized)
+                        Sync.FactionContextManager.RecalculateAllFactions();
+                    return new Dictionary<string, object> { ["ok"] = true, ["owner"] = (int)Sync.FactionOwnershipTracker.GetOwner(ent.ID) };
+                }
                 case "test_swarm_audit":
                 {
                     bool triggerLive = GetBool(args, "triggerLive", false);
@@ -1241,11 +1282,18 @@ namespace TABCoopMod.Testing
                 var l = FactionContextManager.GetLedger(pid);
                 if (l == null) continue;
                 var e = l.Economy;
+                int bonusEntityTotal = 0;
+                foreach (var kv in l.BonusEntityTemplates)
+                {
+                    if (kv.Value > 0) bonusEntityTotal += kv.Value;
+                }
                 players.Add(new Dictionary<string, object>
                 {
                     ["playerId"] = pid,
                     ["exiled"] = FactionOwnershipTracker.IsExiled(pid),
                     ["gold"] = e.Gold,
+                    ["goldByCc"] = e.GoldByCc,
+                    ["goldProd"] = e.GoldProd,
                     ["wood"] = e.Wood,
                     ["stone"] = e.Stone,
                     ["iron"] = e.Iron,
@@ -1260,7 +1308,8 @@ namespace TABCoopMod.Testing
                     ["ownEnergyNeeded"] = l.OwnEnergyNeeded,
                     ["nMarkets"] = e.NMarkets,
                     ["showFullMap"] = l.ShowFullMap,
-                    ["onlyOneCmdCount"] = l.OnlyOneExecutedCommands.Count
+                    ["onlyOneCmdCount"] = l.OnlyOneExecutedCommands.Count,
+                    ["bonusEntityTotal"] = bonusEntityTotal
                 });
             }
 

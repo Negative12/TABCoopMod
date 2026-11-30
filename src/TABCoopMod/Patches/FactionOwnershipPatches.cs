@@ -71,17 +71,38 @@ namespace TABCoopMod.Patches
                 new[] { GameBridge.TypeZXEntity, GameBridge.TypeZXCommandTarget, typeof(Type), typeof(bool), typeof(bool), typeof(DXEntityTemplate) });
         }
 
-        [HarmonyPrefix]
-        public static void Prefix(object __0, out byte __state)
+        public struct BuildOwnerScopeState
         {
-            __state = FactionSpawnContext.ActiveSpawningOwner;
+            public byte PrevSpawnOwner;
+            public bool PushedContext;
+        }
+
+        [HarmonyPrefix]
+        public static void Prefix(object __0, out BuildOwnerScopeState __state)
+        {
+            __state = new BuildOwnerScopeState
+            {
+                PrevSpawnOwner = FactionSpawnContext.ActiveSpawningOwner,
+                PushedContext = false
+            };
             if (!CoopSessionManager.IsMultiFactionActive) return;
 
             byte owner = CommandExecutor.ActiveCommandPlayerId;
+            if (owner == 0) owner = FactionSpawnContext.ActiveSpawningOwner;
             if (owner == 0 && __0 is DXEntity execEnt)
                 owner = FactionOwnershipTracker.ResolveOrAssignOwner(execEnt);
+            if (owner == 0 && FactionContextManager.ContextDepth > 0)
+                owner = FactionContextManager.CurrentActiveOwner;
+
             if (owner != 0)
+            {
                 FactionSpawnContext.ActiveSpawningOwner = owner;
+                if (FactionContextManager.IsInitialized && FactionContextManager.CurrentActiveOwner != owner)
+                {
+                    FactionContextManager.PushContext(owner);
+                    __state.PushedContext = true;
+                }
+            }
         }
 
         [HarmonyPostfix]
@@ -90,20 +111,23 @@ namespace TABCoopMod.Patches
             if (!CoopSessionManager.IsMultiFactionActive || __result == null)
                 return;
 
-            // Prefer authoritative lockstep command PlayerId first so a missing or fallback
-            // executor owner can never misattribute a newly built structure to another faction.
+            // Prefer authoritative lockstep command / spawn PlayerId first so a missing or fallback
+            // executor owner (including deferred trap/wall overwrite rebuilds) never misattributes structures.
             byte owner = CommandExecutor.ActiveCommandPlayerId;
+            if (owner == 0) owner = FactionSpawnContext.ActiveSpawningOwner;
             if (owner == 0) owner = FactionOwnershipTracker.ResolveOrAssignOwner(__0 as DXEntity);
             if (owner != 0)
             {
-                FactionOwnershipTracker.SetOwner(__result.ID, owner);
+                FactionOwnershipTracker.BindEntityInstanceOwner(__result, owner);
             }
         }
 
         [HarmonyFinalizer]
-        public static void Finalizer(byte __state)
+        public static void Finalizer(BuildOwnerScopeState __state)
         {
-            FactionSpawnContext.ActiveSpawningOwner = __state;
+            if (__state.PushedContext)
+                FactionContextManager.PopContext();
+            FactionSpawnContext.ActiveSpawningOwner = __state.PrevSpawnOwner;
         }
     }
 
@@ -123,7 +147,7 @@ namespace TABCoopMod.Patches
             __state = FactionSpawnContext.ActiveSpawningOwner;
             if (!CoopSessionManager.IsMultiFactionActive) return;
 
-            byte owner = FactionOwnershipTracker.GetOwner(__0 as DXEntity);
+            byte owner = FactionOwnershipTracker.ResolveOrAssignOwner(__0 as DXEntity);
             if (owner == 0) owner = CommandExecutor.ActiveCommandPlayerId;
             if (owner != 0)
                 FactionSpawnContext.ActiveSpawningOwner = owner;
@@ -168,8 +192,8 @@ namespace TABCoopMod.Patches
             };
             if (!CoopSessionManager.IsMultiFactionActive) return;
 
-            byte owner = FactionOwnershipTracker.GetOwner(__0 as DXEntity);
-            if (owner == 0) owner = CommandExecutor.ActiveCommandPlayerId;
+            byte owner = CommandExecutor.ActiveCommandPlayerId;
+            if (owner == 0) owner = FactionOwnershipTracker.ResolveOrAssignOwner(__0 as DXEntity);
             if (owner != 0)
             {
                 FactionSpawnContext.ActiveSpawningOwner = owner;
@@ -327,8 +351,8 @@ namespace TABCoopMod.Patches
             __state = FactionSpawnContext.ActiveSpawningOwner;
             if (!CoopSessionManager.IsMultiFactionActive) return;
 
-            byte owner = FactionOwnershipTracker.GetOwner(__0 as DXEntity);
-            if (owner == 0) owner = CommandExecutor.ActiveCommandPlayerId;
+            byte owner = CommandExecutor.ActiveCommandPlayerId;
+            if (owner == 0) owner = FactionOwnershipTracker.ResolveOrAssignOwner(__0 as DXEntity);
             if (owner != 0)
                 FactionSpawnContext.ActiveSpawningOwner = owner;
         }
@@ -349,12 +373,81 @@ namespace TABCoopMod.Patches
             if (!CoopSessionManager.IsMultiFactionActive || __instance == null)
                 return;
             byte owner = FactionSpawnContext.ActiveSpawningOwner;
+            if (owner == 0) owner = CommandExecutor.ActiveCommandPlayerId;
             if (owner != 0 && GameBridge.IsPlayerEntity(__instance))
             {
-                FactionOwnershipTracker.SetOwner(__instance.ID, owner);
+                FactionOwnershipTracker.BindEntityInstanceOwner(__instance, owner);
             }
             if (GameBridge.IsCommandCenter(__instance))
                 GameBridge.InvalidateCommandCenterCache();
+        }
+    }
+
+    /// <summary>
+    /// Finalizes ownership registration, faction tinting, and canonical CCommandable command cache
+    /// whenever any player DXEntity enters the scene directly (Build, Upgrade, Train deferred OnStartFrame,
+    /// Bonus, Mercenary) after DXGame.AddEntityToList has guaranteed a non-zero ID and SceneObject.
+    /// </summary>
+    [HarmonyPatch(typeof(DXEntity), "AddToScene", new[] { typeof(DXObject) })]
+    public static class Patch_DXEntity_AddToScene_AssignOwner
+    {
+        [HarmonyPostfix]
+        public static void Postfix(DXEntity __instance)
+        {
+            if (__instance == null || __instance.Disposed)
+                return;
+
+            if (GameBridge.IsCommandCenter(__instance))
+                GameBridge.InvalidateCommandCenterCache();
+
+            if (GameBridge.IsPlayerEntity(__instance))
+                GameBridge.EnsureCanonicalCommandableCacheForType(__instance.GetType());
+
+            if (!CoopSessionManager.IsMultiFactionActive || LockstepClock.LoadingLevel)
+                return;
+            if (!GameBridge.IsPlayerEntity(__instance))
+                return;
+
+            byte owner = FactionOwnershipTracker.GetOwner(__instance.ID);
+            if (owner == 0) owner = FactionOwnershipTracker.GetBoundInstanceOwner(__instance);
+            if (owner == 0) owner = FactionSpawnContext.ActiveSpawningOwner;
+            if (owner == 0) owner = CommandExecutor.ActiveCommandPlayerId;
+            if (owner >= 1 && owner <= 3)
+            {
+                FactionOwnershipTracker.SetOwner(__instance.ID, owner);
+                GameBridge.RefreshEntityFactionColor(__instance, FactionOwnershipTracker.GetPlayerColor(owner));
+            }
+        }
+    }
+
+    /// <summary>
+    /// Prevents pre-placed map Fortress walls / non-salvable ruin structures (whose template DefaultParams
+    /// have CanBeDestroyed=false) from poisoning CCommandable's static per-Type AvailableCommands dictionary
+    /// (#=zLGijJIRgCor_hMppCw==) during InitLevel, which stripped the Destroy (demolish) option from player-built
+    /// Ballista and WallWood/WallStone after snapshot sync or save reload.
+    /// </summary>
+    [HarmonyPatch]
+    public static class Patch_CCommandable_CanonicalTemplateCommands
+    {
+        public static MethodBase TargetMethod()
+        {
+            Type tCmdComp = GameBridge.GameAssembly?.GetType("ZX.Components.CCommandable");
+            return tCmdComp != null && GameBridge.TypeZXEntity != null
+                ? AccessTools.Method(tCmdComp, ObfuscatedSymbols.Method_CCommandable_BuildAvailableCmds, new[] { GameBridge.TypeZXEntity })
+                : null;
+        }
+
+        [HarmonyPrefix]
+        public static void Prefix(ref object __0)
+        {
+            if (!(__0 is DXEntity ent))
+                return;
+            DXEntity canonical = GameBridge.GetCanonicalTemplateEntity(ent.GetType());
+            if (canonical != null && !object.ReferenceEquals(canonical, ent)
+                && GameBridge.TypeZXEntity != null && GameBridge.TypeZXEntity.IsInstanceOfType(canonical))
+            {
+                __0 = canonical;
+            }
         }
     }
 
@@ -389,11 +482,11 @@ namespace TABCoopMod.Patches
             if (!CoopSessionManager.IsMultiFactionActive || __instance == null || __0 == null)
                 return;
 
-            byte owner = FactionOwnershipTracker.GetOwner(__instance.ID);
+            byte owner = FactionOwnershipTracker.ResolveOrAssignOwner(__instance);
             if (owner == 0) owner = CommandExecutor.ActiveCommandPlayerId;
             if (owner != 0)
             {
-                FactionOwnershipTracker.SetOwner(__0.ID, owner);
+                FactionOwnershipTracker.BindEntityInstanceOwner(__0, owner);
             }
         }
     }
@@ -418,19 +511,35 @@ namespace TABCoopMod.Patches
             if (GameBridge.IsPlayerEntity(ent))
                 return;
 
-            // Deterministically find the lowest-ID owned unit touching the neutral entity.
+            // Match vanilla CNeutralJoinable (.OfType<Unit>().Any()): strictly consider alive player Units
+            // within Enlarge(1), and award control deterministically to the closest touching Unit's owner
+            // (tie-breaking by lowest Unit Entity.ID) so nearby player walls/towers never hijack ownership.
             var nearby = DXWorldGrid.EntitiesAtCellArea(ent.CellArea.Enlarge(1), 32u);
             if (nearby == null || nearby.Count == 0) return;
 
+            Type tUnit = GameBridge.TypeUnit;
+            PointF center = ent.Position;
+            float bestDistSq = float.MaxValue;
             ulong bestId = ulong.MaxValue;
             byte bestOwner = 0;
             for (int i = 0; i < nearby.Count; i++)
             {
                 var u = nearby[i];
                 if (u == null || u.Disposed) continue;
-                byte owner = FactionOwnershipTracker.GetOwner(u.ID);
-                if (owner != 0 && u.ID < bestId)
+                if (tUnit != null && !tUnit.IsInstanceOfType(u)) continue;
+                if (!GameBridge.IsPlayerEntity(u) || !GameBridge.IsEntityAlive(u)) continue;
+
+                byte owner = FactionOwnershipTracker.ResolveOrAssignOwner(u);
+                if (owner == 0) continue;
+
+                float dx = u.Position.X - center.X;
+                float dy = u.Position.Y - center.Y;
+                float distSq = dx * dx + dy * dy;
+                bool better = distSq < bestDistSq - 0.0001f
+                    || (Math.Abs(distSq - bestDistSq) <= 0.0001f && u.ID < bestId);
+                if (better)
                 {
+                    bestDistSq = distSq;
                     bestId = u.ID;
                     bestOwner = owner;
                 }
@@ -448,7 +557,17 @@ namespace TABCoopMod.Patches
             if (GameBridge.IsPlayerEntity(ent))
             {
                 FactionOwnershipTracker.SetOwner(ent.ID, __state);
-                ModLogger.Info($"[FactionOwnership] Neutral entity {ent.GetType().Name} (ID={ent.ID}) joined P{__state}.");
+                GameBridge.EnsureCanonicalCommandableCacheForType(ent.GetType());
+                GameBridge.RefreshEntityFactionColor(ent, FactionOwnershipTracker.GetPlayerColor(__state));
+                if (FactionContextManager.IsInitialized && !LockstepClock.LoadingLevel)
+                    FactionContextManager.RecalculateAllFactions();
+
+                string displayName = GameBridge.GetEntityTemplateDisplayName(ent.GetType());
+                CommandExecutor.ShowBannerOutsideDet(
+                    $"P{__state} 占领了野外建筑: {displayName}",
+                    FactionOwnershipTracker.GetPlayerColor(__state),
+                    3200);
+                ModLogger.Info($"[FactionOwnership] Neutral entity {ent.GetType().Name} (ID={ent.ID}) claimed by closest touching unit -> P{__state}.");
             }
         }
     }
@@ -506,6 +625,183 @@ namespace TABCoopMod.Patches
 
             GameBridge.InvalidateCommandCenterCache();
             FactionOwnershipTracker.HandleCommandCenterDestroyed(__0);
+        }
+
+        [HarmonyPostfix]
+        public static void Postfix(DXEntity __0)
+        {
+            if (!CoopSessionManager.IsMultiFactionActive || !FactionContextManager.IsInitialized || LockstepClock.LoadingLevel || __0 == null)
+                return;
+            if (!GameBridge.IsCommandCenter(__0) && GameBridge.IsPlayerEntity(__0))
+                FactionContextManager.RecalculateAllFactions();
+        }
+    }
+
+    /// <summary>
+    /// Intercepts zombie infection application (CInfected.#=zwFrxy9J7y13r) on CommandCenter:
+    /// - Under Multi-Faction AllBasesLost while at least one other uninfected CommandCenter survives,
+    ///   applies non-defeat repairable infection (halts 8-hour CommandCenter gold/tax settlement,
+    ///   retains all units & buildings of the player, and exposes ZX.Commands.Repair to restore the CC)
+    ///   without scheduling TriggerGameEnd(false).
+    /// - When the last uninfected CommandCenter is infected (or under AnyBaseLost), lets TriggerGameEnd(false)
+    ///   proceed to Host-authoritative team defeat.
+    /// Also isolates CInfected's visual InfectionSmokeRef entity allocation to VisualVfxContext so pool misses
+    /// never shift _syncedEntityIdCounter.
+    /// </summary>
+    [HarmonyPatch]
+    public static class Patch_CInfected_CommandCenterInfection
+    {
+        [ThreadStatic]
+        internal static bool InSceneAddedCall;
+
+        [ThreadStatic]
+        internal static bool EnteredSmokeVfxAfterApply;
+
+        public static MethodBase TargetMethod()
+        {
+            return GameBridge.TypeCInfected != null
+                ? AccessTools.Method(GameBridge.TypeCInfected, ObfuscatedSymbols.Method_CInfected_ApplyInfection, Type.EmptyTypes)
+                : null;
+        }
+
+        private static int CountOtherUninfectedCommandCenters(DXEntity currentCc)
+        {
+            var seenIds = new HashSet<ulong>();
+            int count = 0;
+
+            var allAlive = GameBridge.GetAllCommandCenters(aliveOnly: false);
+            for (int i = 0; i < allAlive.Count; i++)
+            {
+                var other = allAlive[i];
+                if (other == null || other.Disposed || other.ID == currentCc.ID) continue;
+                if (!GameBridge.IsEntityAlive(other) || GameBridge.IsBuildingInfected(other)) continue;
+                if (GameBridge.TypeCInfected != null && GameBridge.HasComponent(other, GameBridge.TypeCInfected)) continue;
+                if (seenIds.Add(other.ID))
+                    count++;
+            }
+
+            // During InitLevel save/snapshot deserialization, LevelEntities may not have called AddToScene()
+            // on every CommandCenter yet; also scan ZXLevelState.LevelEntities so deserialization order never
+            // mistakes an infected CC for the last CC.
+            if (LockstepClock.LoadingLevel || GameBridge.IsLoadingSaveLevel())
+            {
+                var levelEnts = GameBridge.GetLevelStateEntitiesList();
+                if (levelEnts != null)
+                {
+                    for (int i = 0; i < levelEnts.Count; i++)
+                    {
+                        if (!(levelEnts[i] is DXEntity other) || other.Disposed || other.ID == currentCc.ID) continue;
+                        if (!GameBridge.IsCommandCenter(other) || !GameBridge.IsPlayerEntity(other)) continue;
+                        if (!GameBridge.IsEntityAlive(other) || GameBridge.IsBuildingInfected(other)) continue;
+                        if (GameBridge.TypeCInfected != null && GameBridge.HasComponent(other, GameBridge.TypeCInfected)) continue;
+                        if (seenIds.Add(other.ID))
+                            count++;
+                    }
+                }
+            }
+
+            return count;
+        }
+
+        [HarmonyPrefix]
+        public static bool Prefix(DXComponent __instance)
+        {
+            var cc = __instance?.Entity;
+            if (cc == null || cc.Disposed || !CoopSessionManager.IsMultiFactionActive)
+                return true;
+            if (!GameBridge.IsCommandCenter(cc))
+                return true;
+
+            int otherSurvivingCcs = CountOtherUninfectedCommandCenters(cc);
+            if (CoopSessionManager.DefeatRule == MultiFactionDefeatRule.AllBasesLost && otherSurvivingCcs > 0)
+            {
+                ModLogger.InfoImmediate($"[FactionOwnership] CommandCenter ID={cc.ID} infected under AllBasesLost ({otherSurvivingCcs} uninfected CC(s) remain) -> preserving ownership & enabling Repair.");
+                GameBridge.ApplyRepairableCommandCenterInfection(cc);
+                return false;
+            }
+
+            ModLogger.InfoImmediate($"[FactionOwnership] Final CommandCenter ID={cc.ID} infected (rule={CoopSessionManager.DefeatRule}, otherHealthy={otherSurvivingCcs}) -> proceeding to team defeat.");
+            GameBridge.InvalidateCommandCenterCache();
+            return true;
+        }
+
+        [HarmonyPostfix]
+        public static void Postfix()
+        {
+            if (InSceneAddedCall && !EnteredSmokeVfxAfterApply)
+            {
+                LockstepClock.EnterVisualVfxContext();
+                EnteredSmokeVfxAfterApply = true;
+            }
+        }
+    }
+
+    [HarmonyPatch]
+    public static class Patch_CInfected_OnSceneAdded_SmokeIsolation
+    {
+        public static MethodBase TargetMethod()
+        {
+            return GameBridge.TypeCInfected != null
+                ? AccessTools.DeclaredMethod(GameBridge.TypeCInfected, "OnSceneAdded", Type.EmptyTypes)
+                : null;
+        }
+
+        [HarmonyPrefix]
+        public static void Prefix()
+        {
+            Patch_CInfected_CommandCenterInfection.InSceneAddedCall = true;
+            Patch_CInfected_CommandCenterInfection.EnteredSmokeVfxAfterApply = false;
+        }
+
+        [HarmonyFinalizer]
+        public static void Finalizer()
+        {
+            if (Patch_CInfected_CommandCenterInfection.EnteredSmokeVfxAfterApply)
+            {
+                LockstepClock.ExitVisualVfxContext();
+                Patch_CInfected_CommandCenterInfection.EnteredSmokeVfxAfterApply = false;
+            }
+            Patch_CInfected_CommandCenterInfection.InSceneAddedCall = false;
+        }
+    }
+
+    [HarmonyPatch]
+    public static class Patch_CInfected_OnSceneRemoved_SmokeIsolation
+    {
+        public static MethodBase TargetMethod()
+        {
+            return GameBridge.TypeCInfected != null
+                ? AccessTools.DeclaredMethod(GameBridge.TypeCInfected, "OnSceneRemoved", Type.EmptyTypes)
+                : null;
+        }
+
+        [HarmonyPrefix]
+        public static void Prefix() => LockstepClock.EnterVisualVfxContext();
+
+        [HarmonyFinalizer]
+        public static void Finalizer() => LockstepClock.ExitVisualVfxContext();
+    }
+
+    [HarmonyPatch]
+    public static class Patch_CInfected_OnEntityDetached_CommandCenterRestored
+    {
+        public static MethodBase TargetMethod()
+        {
+            return GameBridge.TypeCInfected != null
+                ? AccessTools.DeclaredMethod(GameBridge.TypeCInfected, "OnEntityDetached", Type.EmptyTypes)
+                : null;
+        }
+
+        [HarmonyPostfix]
+        public static void Postfix(DXComponent __instance)
+        {
+            var cc = __instance?.Entity;
+            if (cc == null || cc.Disposed || !CoopSessionManager.IsMultiFactionActive)
+                return;
+            if (!GameBridge.IsCommandCenter(cc))
+                return;
+
+            GameBridge.InvalidateCommandCenterCache();
         }
     }
 

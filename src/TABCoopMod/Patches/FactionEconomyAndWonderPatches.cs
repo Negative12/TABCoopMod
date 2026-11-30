@@ -136,23 +136,32 @@ namespace TABCoopMod.Patches
         }
 
         [HarmonyPrefix]
-        public static void Prefix(DXComponent __instance, out bool __state)
+        public static bool Prefix(DXComponent __instance, out bool __state)
         {
             __state = false;
-            if (!CoopSessionManager.IsMultiFactionActive || !FactionContextManager.IsInitialized)
-                return;
             var ent = __instance?.Entity;
+            if (ent != null && GameBridge.IsBuildingInfected(ent))
+            {
+                // An infected CommandCenter keeps Enabled=true solely to anchor the TeslaTower perimeter;
+                // block its CResourceGenerator so 8-hour base gold/tax settlement never runs while infected.
+                return false;
+            }
+            if (!CoopSessionManager.IsMultiFactionActive || !FactionContextManager.IsInitialized)
+                return true;
             if (ent == null || !GameBridge.IsEntityEnabled(ent))
-                return;
+                return true;
             if (!ShouldPushContextForGenerator(__instance))
-                return;
+                return true;
 
             byte owner = FactionOwnershipTracker.ResolveOrAssignOwner(ent);
             if (owner != 0)
             {
+                if (GameBridge.IsCommandCenter(ent) && !LockstepClock.LoadingLevel)
+                    FactionContextManager.RecalculateAllFactions();
                 FactionContextManager.PushContext(owner);
                 __state = true;
             }
+            return true;
         }
 
         [HarmonyFinalizer]
@@ -164,8 +173,8 @@ namespace TABCoopMod.Patches
 
     /// <summary>
     /// Ensures Building.UnderEnhancerBuilding cache stamps are invalidated deterministically before
-    /// single-faction ZXLevelState recalculation or 8-hour tax steps so local FPS differences never
-    /// skew Bank/Market/Warehouse aura refresh timing across peers.
+    /// single-faction ZXLevelState recalculation or 8-hour tax steps, and routes Multi-Faction 8-hour
+    /// upkeep / oil unit stock drain / negative-gold unit desertion strictly through Execute8HourStepForPlayer.
     /// </summary>
     [HarmonyPatch]
     public static class Patch_ZXLevelState_Determinism_EnhancerCacheReset
@@ -177,10 +186,19 @@ namespace TABCoopMod.Patches
         }
 
         [HarmonyPrefix]
-        public static void Prefix()
+        public static bool Prefix()
         {
             if (LockstepClock.IsDeterministicModeActive && !LockstepClock.LoadingLevel)
                 GameBridge.InvalidateAllBuildingsEnhancerCache();
+
+            if (CoopSessionManager.IsMultiFactionActive && FactionContextManager.IsInitialized && !LockstepClock.LoadingLevel)
+            {
+                byte pid = FactionContextManager.CurrentActiveOwner;
+                if (pid >= 1 && pid <= 3)
+                    FactionContextManager.Execute8HourStepForPlayer(pid);
+                return false;
+            }
+            return true;
         }
     }
 
@@ -202,11 +220,11 @@ namespace TABCoopMod.Patches
         public static void Prefix(object __instance, out bool __state)
         {
             __state = false;
-            if (!CoopSessionManager.IsMultiFactionActive || !FactionContextManager.IsInitialized || !(__instance is DXEntity ent))
+            if (!CoopSessionManager.IsMultiFactionActive || !FactionContextManager.IsInitialized || FactionContextManager.InRecalculateAll || !(__instance is DXEntity ent))
                 return;
 
             byte owner = FactionOwnershipTracker.ResolveOrAssignOwner(ent);
-            if (owner != 0)
+            if (owner != 0 && FactionContextManager.CurrentActiveOwner != owner)
             {
                 FactionContextManager.PushContext(owner);
                 __state = true;
@@ -233,11 +251,27 @@ namespace TABCoopMod.Patches
     }
 
     /// <summary>
-    /// Routes PickableItem pickup rewards (#=zmrUbwuk=) to the picking unit's owner ledger.
+    /// Synchronizes PickableItem pickup (#=zmrUbwuk=) via idempotent lockstep NetCommandType.PickupItem
+    /// in live multiplayer sessions so minor sub-cell unit position drift never causes AsyncEconAlign to
+    /// claw back picked-up resources, and swaps CurrentCommandCenter + ledger to the picker's faction.
     /// </summary>
     [HarmonyPatch]
     public static class Patch_PickableItem_Consume_Context
     {
+        public struct PickupScopeState
+        {
+            public bool PushedContext;
+            public bool SwappedCachedCc;
+            public DXEntity PrevCachedCc;
+            public Point? PrevCachedCell;
+            public DXEntity OwnerCc;
+            public MultiFactionCurrentCcScopeHelper.SwapState LevelSysCcScope;
+        }
+
+        private static readonly object _pickupDedupLock = new object();
+        private static readonly Dictionary<ulong, int> _recentPickupDispatches = new Dictionary<ulong, int>();
+        private static int _lastDispatchTick;
+
         public static MethodBase TargetMethod()
         {
             Type t = GameBridge.GameAssembly?.GetType(ObfuscatedSymbols.Type_PickableItem);
@@ -247,26 +281,101 @@ namespace TABCoopMod.Patches
         }
 
         [HarmonyPrefix]
-        public static void Prefix(object __0, out bool __state)
+        public static bool Prefix(object __instance, object __0, out PickupScopeState __state)
         {
-            __state = false;
-            if (!CoopSessionManager.IsMultiFactionActive || !FactionContextManager.IsInitialized)
-                return;
-            if (__0 is DXEntity picker)
+            __state = default;
+            if (__instance == null || __0 == null)
+                return true;
+
+            if (CommandInterceptor.IsInterceptionEnabled
+                && !CommandExecutor.IsReplayingCommand
+                && CoopSessionManager.IsSessionActive
+                && CoopSessionManager.IsInSyncedLevel
+                && !LockstepClock.LoadingLevel)
             {
-                byte owner = FactionOwnershipTracker.GetOwner(picker.ID);
+                if (!(__instance is DXEntity pickable) || !(__0 is DXEntity picker)
+                    || pickable.Disposed || picker.Disposed || GameBridge.IsPickableAlreadyPicked(pickable))
+                {
+                    return false;
+                }
+
+                int curTick = DXGame.Current?.IAIterationInt ?? 0;
+                lock (_pickupDedupLock)
+                {
+                    if (curTick < _lastDispatchTick || _recentPickupDispatches.Count > 256)
+                        _recentPickupDispatches.Clear();
+                    _lastDispatchTick = curTick;
+
+                    if (_recentPickupDispatches.TryGetValue(pickable.ID, out int prevTick) && curTick - prevTick < 45)
+                        return false;
+
+                    _recentPickupDispatches[pickable.ID] = curTick;
+                }
+
+                byte dispatchOwner = CoopSessionManager.IsMultiFactionActive && FactionOwnershipTracker.IsInitialized
+                    ? FactionOwnershipTracker.ResolveOrAssignOwner(picker)
+                    : CommandInterceptor.LocalPlayerId;
+                if (dispatchOwner == 0)
+                    dispatchOwner = CommandInterceptor.LocalPlayerId != 0 ? CommandInterceptor.LocalPlayerId : (byte)1;
+
+                var netCmd = new NetCommand
+                {
+                    Type = NetCommandType.PickupItem,
+                    PlayerId = dispatchOwner,
+                    TargetSimTick = curTick,
+                    ExecutorEntityIds = new[] { picker.ID },
+                    TargetEntityId = pickable.ID
+                };
+                CommandInterceptor.OnLocalCommandCaptured?.Invoke(netCmd);
+                return false;
+            }
+
+            if (!CoopSessionManager.IsMultiFactionActive || !FactionContextManager.IsInitialized)
+                return true;
+
+            if (__0 is DXEntity pickerEnt)
+            {
+                byte owner = FactionOwnershipTracker.ResolveOrAssignOwner(pickerEnt);
                 if (owner != 0)
                 {
-                    FactionContextManager.PushContext(owner);
-                    __state = true;
+                    if (FactionContextManager.CurrentActiveOwner != owner)
+                    {
+                        FactionContextManager.PushContext(owner);
+                        __state.PushedContext = true;
+                    }
+                    MultiFactionCurrentCcScopeHelper.EnterForOwner(owner, out __state.LevelSysCcScope);
+                    DXEntity ownerCc = FactionOwnershipTracker.GetPrimaryCommandCenterForPlayer(owner);
+                    if (ownerCc != null && !ownerCc.Disposed)
+                    {
+                        __state.OwnerCc = ownerCc;
+                        __state.SwappedCachedCc = GameBridge.SwapLevelStateCachedCC(
+                            ownerCc, out __state.PrevCachedCc, out __state.PrevCachedCell);
+                    }
                 }
             }
+            return true;
         }
 
         [HarmonyFinalizer]
-        public static void Finalizer(bool __state)
+        public static void Finalizer(PickupScopeState __state)
         {
-            if (__state) FactionContextManager.PopContext();
+            try
+            {
+                if (__state.OwnerCc != null && !__state.OwnerCc.Disposed)
+                    GameBridge.CallBuildingRecalculateNear(__state.OwnerCc);
+            }
+            finally
+            {
+                if (__state.SwappedCachedCc)
+                    GameBridge.RestoreLevelStateCachedCC(__state.PrevCachedCc, __state.PrevCachedCell);
+                MultiFactionCurrentCcScopeHelper.Exit(in __state.LevelSysCcScope);
+                if (__state.PushedContext)
+                {
+                    FactionContextManager.PopContext();
+                    if (!LockstepClock.LoadingLevel)
+                        FactionContextManager.RecalculateAllFactions();
+                }
+            }
         }
     }
 
@@ -401,7 +510,9 @@ namespace TABCoopMod.Patches
                 ObfuscatedSymbols.Type_Technology,
                 ObfuscatedSymbols.Type_UndoBuilding,
                 ObfuscatedSymbols.Type_Destroy,
-                ObfuscatedSymbols.Type_Upgrade
+                ObfuscatedSymbols.Type_Upgrade,
+                ObfuscatedSymbols.Type_Repair,
+                "ZX.Commands.Train"
             };
 
             foreach (string name in typeNames)
@@ -419,6 +530,12 @@ namespace TABCoopMod.Patches
 
                 var mRef = AccessTools.Method(t, ObfuscatedSymbols.Method_ZXCommand_CancelRefund, new[] { GameBridge.TypeZXEntity });
                 if (mRef != null && mRef.DeclaringType == t) yield return mRef;
+
+                var mQueued = AccessTools.Method(t, "#=z2HSlEXo=", new[] { GameBridge.TypeZXEntity });
+                if (mQueued != null && mQueued.DeclaringType == t) yield return mQueued;
+
+                var mUnqueued = AccessTools.Method(t, "#=zpp4L3hE=", new[] { GameBridge.TypeZXEntity });
+                if (mUnqueued != null && mUnqueued.DeclaringType == t) yield return mUnqueued;
             }
 
             if (GameBridge.TypeZXCommand != null)
@@ -467,6 +584,22 @@ namespace TABCoopMod.Patches
                     FactionContextManager.PushContext(owner);
                     __state = true;
                 }
+            }
+        }
+
+        [HarmonyPostfix]
+        public static void Postfix(object __instance, object __0, MethodBase __originalMethod)
+        {
+            if (CoopSessionManager.IsMultiFactionActive
+                && __originalMethod != null
+                && __originalMethod.Name == ObfuscatedSymbols.Method_Command_OnComplete
+                && GameBridge.TypeRepair != null
+                && GameBridge.TypeRepair.IsInstanceOfType(__instance)
+                && __0 is DXEntity repairedEnt
+                && GameBridge.IsCommandCenter(repairedEnt))
+            {
+                ModLogger.InfoImmediate($"[FactionOwnership] CommandCenter ID={repairedEnt.ID} repair completed -> restoring base economic settlement.");
+                GameBridge.HandleCommandCenterRepaired(repairedEnt);
             }
         }
 
@@ -679,6 +812,32 @@ namespace TABCoopMod.Patches
             if (engReq > 0 && engAvail < engReq) parts.Add($"Energy {engAvail}/{engReq}");
             string baseMsg = GetNotEnoughResourcesError(cmd);
             return parts.Count > 0 ? $"{baseMsg} ({string.Join(", ", parts)})" : baseMsg;
+        }
+
+        public static string FormatBuildingRequisiteError(Type buildingReq, byte owner)
+        {
+            string name = GameBridge.GetEntityTemplateDisplayName(buildingReq);
+            var game = DXGame.Current;
+            if (game != null && buildingReq != null && owner > 0)
+            {
+                bool hasUnderConstruction = false;
+                bool hasDisabled = false;
+                foreach (var ent in game.EntitiesOfType(buildingReq))
+                {
+                    if (ent == null || ent.Disposed || !GameBridge.IsPlayerEntity(ent)) continue;
+                    if (FactionOwnershipTracker.ResolveOrAssignOwner(ent) != owner) continue;
+                    if (!GameBridge.IsEntityAlive(ent) || GameBridge.IsBuildingInfected(ent)) continue;
+                    if (GameBridge.IsBuildingBeingBuilt(ent))
+                        hasUnderConstruction = true;
+                    else if (!GameBridge.IsEntityEnabled(ent))
+                        hasDisabled = true;
+                }
+                if (hasUnderConstruction)
+                    return $"Requires {name} (under construction)";
+                if (hasDisabled)
+                    return $"Requires powered & active {name}";
+            }
+            return $"Requires {name}";
         }
     }
 
@@ -1055,7 +1214,7 @@ namespace TABCoopMod.Patches
 
             if (buildingReq != null && !MultiFactionTechAndLimitHelpers.HasOwnedEnabledEntityOfType(buildingReq, owner))
             {
-                GameBridge.SetCommandErrorMessage(__instance, $"Requires {GameBridge.GetEntityTemplateDisplayName(buildingReq)}");
+                GameBridge.SetCommandErrorMessage(__instance, MultiFactionTechAndLimitHelpers.FormatBuildingRequisiteError(buildingReq, owner));
                 __result = false;
                 return false;
             }
@@ -1105,7 +1264,7 @@ namespace TABCoopMod.Patches
 
             if (!MultiFactionTechAndLimitHelpers.HasOwnedEnabledEntityOfType(buildingReq, owner))
             {
-                GameBridge.SetCommandErrorMessage(__instance, $"Requires {GameBridge.GetEntityTemplateDisplayName(buildingReq)}");
+                GameBridge.SetCommandErrorMessage(__instance, MultiFactionTechAndLimitHelpers.FormatBuildingRequisiteError(buildingReq, owner));
                 __result = false;
                 return false;
             }
@@ -1222,13 +1381,13 @@ namespace TABCoopMod.Patches
         public static void Prefix(object __instance, out bool __state)
         {
             __state = false;
-            if (!CoopSessionManager.IsMultiFactionActive || !FactionContextManager.IsInitialized || !(__instance is DXEntity ent))
+            if (!CoopSessionManager.IsMultiFactionActive || !FactionContextManager.IsInitialized || FactionContextManager.InRecalculateAll || !(__instance is DXEntity ent))
                 return;
-            if (!GameBridge.HasBuildingOnlyOnceCommandsExecuted(ent))
+            if (!GameBridge.IsPlayerEntity(ent))
                 return;
 
             byte owner = FactionOwnershipTracker.ResolveOrAssignOwner(ent);
-            if (owner != 0)
+            if (owner != 0 && FactionContextManager.CurrentActiveOwner != owner)
             {
                 FactionContextManager.PushContext(owner);
                 __state = true;
@@ -1236,9 +1395,17 @@ namespace TABCoopMod.Patches
         }
 
         [HarmonyFinalizer]
-        public static void Finalizer(bool __state)
+        public static void Finalizer(object __instance, bool __state)
         {
             if (__state) FactionContextManager.PopContext();
+            if (CoopSessionManager.IsMultiFactionActive
+                && FactionContextManager.IsInitialized
+                && !LockstepClock.LoadingLevel
+                && __instance is DXEntity ent
+                && GameBridge.IsPlayerEntity(ent))
+            {
+                FactionContextManager.RecalculateAllFactions();
+            }
         }
     }
 
@@ -1539,6 +1706,34 @@ namespace TABCoopMod.Patches
         }
     }
 
+    /// <summary>
+    /// Guarantees every serialization of ZXLevelState (manual save, Save&Exit, autosave, backup save,
+    /// and snapshot export) writes the latest Multi-Faction ownership, slot-player bindings, ledgers,
+    /// and Wonder state into ZXLevelState.ScriptVariables right before serialization.
+    /// </summary>
+    [HarmonyPatch]
+    public static class Patch_ZXLevelState_SaveTimeState_MultiFaction
+    {
+        public static MethodBase TargetMethod()
+        {
+            Type t = GameBridge.LevelStateType ?? GameBridge.GameAssembly?.GetType("ZX.ZXLevelState");
+            return t != null
+                ? AccessTools.Method(t, ObfuscatedSymbols.Method_ZXLevelState_SaveTimeState, Type.EmptyTypes)
+                : null;
+        }
+
+        [HarmonyPrefix]
+        public static void Prefix(object __instance)
+        {
+            if (__instance == null || !ReferenceEquals(__instance, GameBridge.CurrentLevelState))
+                return;
+            if (CoopSessionManager.IsMultiFactionActive || FactionOwnershipTracker.IsInitialized)
+            {
+                FactionOwnershipTracker.SaveToLevelScriptVariables();
+            }
+        }
+    }
+
     // ========================================================================
     // 5. Multi-Faction Deterministic CurrentCommandCenter Scoping
     //    (Resource overflow PickableItem spawns & Building placement path check)
@@ -1627,23 +1822,515 @@ namespace TABCoopMod.Patches
             return AccessTools.Method(GameBridge.TypeZXEntity, ObfuscatedSymbols.Method_ZXEntity_CanPlaceAtCenter, new[] { typeof(int), typeof(int) });
         }
 
+        private static byte ResolvePlacingOwner()
+        {
+            if (CommandExecutor.ActiveCommandPlayerId > 0)
+                return CommandExecutor.ActiveCommandPlayerId;
+            if (FactionContextManager.ContextDepth > 0)
+                return FactionContextManager.CurrentActiveOwner;
+            return FactionOwnershipTracker.LocalPlayerId;
+        }
+
         [HarmonyPrefix]
         public static void Prefix(out MultiFactionCurrentCcScopeHelper.SwapState __state)
         {
             __state = default;
             if (!CoopSessionManager.IsMultiFactionActive || !FactionContextManager.IsInitialized)
                 return;
-            byte owner = CommandExecutor.ActiveCommandPlayerId > 0
-                ? CommandExecutor.ActiveCommandPlayerId
-                : (FactionContextManager.ContextDepth > 0 ? FactionContextManager.CurrentActiveOwner : (byte)0);
+            byte owner = ResolvePlacingOwner();
             if (owner > 0)
                 MultiFactionCurrentCcScopeHelper.EnterForOwner(owner, out __state);
+        }
+
+        [HarmonyPostfix]
+        public static void Postfix(DXEntity __instance, ref bool __result)
+        {
+            if (!__result || __instance == null || !CoopSessionManager.IsMultiFactionActive || !FactionOwnershipTracker.IsInitialized)
+                return;
+            byte owner = ResolvePlacingOwner();
+            if (owner == 0) return;
+
+            Rectangle area = __instance.CellArea;
+            if (area.Width <= 0 || area.Height <= 0) return;
+
+            foreach (var trapEnt in DXWorldGrid.EntitiesAtCellArea(area, 2048u))
+            {
+                if (trapEnt == null || trapEnt.Disposed) continue;
+                byte trapOwner = FactionOwnershipTracker.ResolveOrAssignOwner(trapEnt);
+                if (trapOwner != 0 && trapOwner != owner)
+                {
+                    __result = false;
+                    break;
+                }
+            }
         }
 
         [HarmonyFinalizer]
         public static void Finalizer(MultiFactionCurrentCcScopeHelper.SwapState __state)
         {
             MultiFactionCurrentCcScopeHelper.Exit(in __state);
+        }
+    }
+
+    /// <summary>
+    /// Ensures Train.CanExecute (#=zKc8Kpc_EaFhf) pushes the training building owner's context BEFORE
+    /// checking Oil/Iron/Stone/Wood per-tick production (#=z$HW1u2avGI2so0TLg6a61YZoudmtV6$W8A==),
+    /// preventing teammates' OilProduction from unlocking or blocking oil unit training.
+    /// </summary>
+    [HarmonyPatch]
+    public static class Patch_Train_CanExecute_Context
+    {
+        public static MethodBase TargetMethod()
+        {
+            return GameBridge.TypeTrain != null && GameBridge.TypeZXEntity != null
+                ? AccessTools.DeclaredMethod(GameBridge.TypeTrain, ObfuscatedSymbols.Method_ZXCommand_CanExecute, new[] { GameBridge.TypeZXEntity })
+                : null;
+        }
+
+        [HarmonyPrefix]
+        public static void Prefix(object __0, out bool __state)
+        {
+            __state = false;
+            if (!CoopSessionManager.IsMultiFactionActive || !FactionContextManager.IsInitialized)
+                return;
+            byte owner = MultiFactionTechAndLimitHelpers.ResolveActivePlayer(__0);
+            if (owner != 0 && FactionContextManager.CurrentActiveOwner != owner)
+            {
+                FactionContextManager.PushContext(owner);
+                __state = true;
+            }
+        }
+
+        [HarmonyFinalizer]
+        public static void Finalizer(bool __state)
+        {
+            if (__state) FactionContextManager.PopContext();
+        }
+    }
+
+    /// <summary>
+    /// Isolates SystemForBuildings.#=zODytuS1LHM4E_N3DvA== (negative-energy building shutdown) per faction
+    /// with deterministic (EnergyNeeded desc, ID asc) tie-breaking, and blocks local render-thread runs
+    /// during multiplayer sessions so negative energy on Client never shuts down Host's StoneWorkshop/Foundry.
+    /// </summary>
+    [HarmonyPatch]
+    public static class Patch_SystemForBuildings_EnergyDisable_MultiFaction
+    {
+        public static MethodBase TargetMethod()
+        {
+            return GameBridge.TypeSystemForBuildings != null
+                ? AccessTools.Method(GameBridge.TypeSystemForBuildings, ObfuscatedSymbols.Method_SystemForBuildings_RefreshEnergyDisable, Type.EmptyTypes)
+                : null;
+        }
+
+        private static bool ApplyEnergyBudgetToGroup(List<(DXEntity Bldg, int EngNeed, bool SkipBudget)> group, int freeEnergy)
+        {
+            if (group == null || group.Count == 0) return false;
+            group.Sort((a, b) =>
+            {
+                int c = b.EngNeed.CompareTo(a.EngNeed);
+                return c != 0 ? c : a.Bldg.ID.CompareTo(b.Bldg.ID);
+            });
+
+            bool anyChanged = false;
+            int num = freeEnergy;
+            for (int i = 0; i < group.Count; i++)
+            {
+                var item = group[i];
+                bool prev = GameBridge.GetBuildingDisabledByNoEnergy(item.Bldg);
+                bool next;
+                if (item.SkipBudget)
+                {
+                    next = false;
+                }
+                else if (num < 0)
+                {
+                    next = true;
+                    num += item.EngNeed;
+                }
+                else
+                {
+                    next = false;
+                }
+
+                if (prev != next)
+                {
+                    GameBridge.SetBuildingDisabledByNoEnergy(item.Bldg, next);
+                    GameBridge.InvokeStructureUpdateEnabled(item.Bldg);
+                    anyChanged = true;
+                }
+                else
+                {
+                    GameBridge.InvokeStructureUpdateEnabled(item.Bldg);
+                }
+            }
+            return anyChanged;
+        }
+
+        [HarmonyPrefix]
+        public static bool Prefix()
+        {
+            if (!LockstepClock.IsDeterministicModeActive)
+                return true;
+            if (LockstepClock.LoadingLevel || GameBridge.CurrentLevelState == null)
+                return false;
+
+            // Block render-thread invocations during multiplayer sessions so simulation state (Enabled)
+            // only mutates deterministically on lockstep simulation ticks (_TaskLogic or sync MainThread).
+            if (!LockstepClock.IsSimulationThreadActive)
+            {
+                if (CoopSessionManager.IsSessionActive)
+                    return false;
+                if (DXGame.Current != null && !DXGame.Current.Paused)
+                    return false;
+            }
+
+            var game = DXGame.Current;
+            if (game == null || GameBridge.TypeBuilding == null)
+                return false;
+
+            try
+            {
+                if (CoopSessionManager.IsMultiFactionActive && FactionContextManager.IsInitialized)
+                {
+                    // Compute per-faction energy supply & demand directly without mutating ZXLevelState on _TaskLogic worker thread.
+                    var supplyByOwner = new int[4];
+                    var neededByOwner = new int[4];
+                    var byOwner = new List<(DXEntity Bldg, int EngNeed, bool SkipBudget)>[4];
+                    var sharedGroup = new List<(DXEntity Bldg, int EngNeed, bool SkipBudget)>(64);
+                    bool spireAliveEnabled = false;
+                    Type tSpire = GameBridge.TypeTheSpire;
+
+                    for (byte p = 1; p <= 3; p++)
+                    {
+                        byOwner[p] = new List<(DXEntity, int, bool)>(32);
+                        var ledger = FactionContextManager.GetLedger(p);
+                        if (ledger != null)
+                            supplyByOwner[p] += ledger.TestExtraEnergy;
+                    }
+
+                    if (GameBridge.TypeStructure != null)
+                    {
+                        foreach (var st in game.EntitiesOfType(GameBridge.TypeStructure))
+                        {
+                            if (st == null || st.Disposed || !GameBridge.IsPlayerEntity(st) || !GameBridge.IsEntityAlive(st) || GameBridge.IsBuildingInfected(st))
+                                continue;
+                            byte sOwner = FactionOwnershipTracker.ResolveOrAssignOwner(st);
+                            if (sOwner < 1 || sOwner > 3) continue;
+                            int fr = 0, wr = 0, er = 0, wpr = 0, spr = 0, ipr = 0, opr = 0;
+                            GameBridge.AccumulateStructureActiveReservations(st, ref fr, ref wr, ref er, ref wpr, ref spr, ref ipr, ref opr);
+                            neededByOwner[sOwner] += er;
+                        }
+                    }
+
+                    foreach (var b in game.EntitiesOfType(GameBridge.TypeBuilding))
+                    {
+                        if (b == null || b.Disposed || !GameBridge.IsPlayerEntity(b)) continue;
+                        byte bOwner = FactionOwnershipTracker.ResolveOrAssignOwner(b);
+                        if (bOwner < 1 || bOwner > 3) continue;
+
+                        object dp = GameBridge.GetEntityDefaultParamsBoxed(b);
+                        if (dp == null) continue;
+
+                        if (tSpire != null && tSpire.IsInstanceOfType(b)
+                            && GameBridge.IsEntityEnabled(b) && !GameBridge.IsBuildingBeingBuilt(b) && !GameBridge.IsBuildingInfected(b))
+                        {
+                            spireAliveEnabled = true;
+                        }
+
+                        bool skip = GameBridge.GetBuildingDisabledManually(b) || GameBridge.IsBuildingInfected(b);
+                        GameBridge.ReadDefaultParamsStats(dp, out _, out _, out _, out _, out _, out _, out _, out _, out _, out int engNeed,
+                            out _, out _, out _, out _, out _, out _, out _, out _, out _);
+
+                        if (!skip)
+                        {
+                            neededByOwner[bOwner] += engNeed;
+                            if (GameBridge.GetBuildingCanSupplyResources(b))
+                            {
+                                GameBridge.ReadBuildingTotals(b, out _, out _, out int totalEngSup, out _, out _, out _, out _, out _, out _);
+                                supplyByOwner[bOwner] += totalEngSup;
+                                if (tSpire != null && tSpire.IsInstanceOfType(b) && WonderCrowdfundManager.IsInitialized)
+                                {
+                                    int scaledSpire = WonderCrowdfundManager.GetScaledSpireEnergy(totalEngSup > 0 ? totalEngSup : 800);
+                                    if (scaledSpire > totalEngSup)
+                                        supplyByOwner[bOwner] += (scaledSpire - totalEngSup);
+                                }
+                            }
+                        }
+
+                        if (GameBridge.CanBuildingDisableWithoutEnergy(dp))
+                        {
+                            byOwner[bOwner].Add((b, engNeed, skip));
+                            if (!FactionOwnershipTracker.IsExiled(bOwner))
+                                sharedGroup.Add((b, engNeed, skip));
+                        }
+                    }
+
+                    if (spireAliveEnabled)
+                    {
+                        int totalSup = 0, totalNeed = 0;
+                        for (byte pid = 1; pid <= 3; pid++)
+                        {
+                            if (FactionContextManager.GetLedger(pid) == null || FactionOwnershipTracker.IsExiled(pid)) continue;
+                            totalSup += supplyByOwner[pid];
+                            totalNeed += neededByOwner[pid];
+                        }
+                        ApplyEnergyBudgetToGroup(sharedGroup, totalSup - totalNeed);
+                    }
+                    else
+                    {
+                        for (byte pid = 1; pid <= 3; pid++)
+                        {
+                            if (FactionContextManager.GetLedger(pid) == null || FactionOwnershipTracker.IsExiled(pid)) continue;
+                            ApplyEnergyBudgetToGroup(byOwner[pid], supplyByOwner[pid] - neededByOwner[pid]);
+                        }
+                    }
+                    return false;
+                }
+
+                // Single-faction / Archon deterministic tie-break by (EnergyNeeded desc, ID asc)
+                GameBridge.CallLevelStateRecalculate();
+                if (!GameBridge.ReadRawLevelEconomyState(out var archonEco))
+                    return false;
+
+                var allGroup = new List<(DXEntity Bldg, int EngNeed, bool SkipBudget)>(64);
+                foreach (var b in game.EntitiesOfType(GameBridge.TypeBuilding))
+                {
+                    if (b == null || b.Disposed || !GameBridge.IsPlayerEntity(b)) continue;
+                    object dp = GameBridge.GetEntityDefaultParamsBoxed(b);
+                    if (dp == null || !GameBridge.CanBuildingDisableWithoutEnergy(dp)) continue;
+                    GameBridge.ReadDefaultParamsStats(dp, out _, out _, out _, out _, out _, out _, out _, out _, out _, out int engNeed,
+                        out _, out _, out _, out _, out _, out _, out _, out _, out _);
+                    bool skip = GameBridge.GetBuildingDisabledManually(b) || GameBridge.IsBuildingInfected(b);
+                    allGroup.Add((b, engNeed, skip));
+                }
+                ApplyEnergyBudgetToGroup(allGroup, archonEco.EnergySupply - archonEco.EnergyNeeded);
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[EnergyDisable] Refresh failed: {ex.Message}");
+            }
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Preserves deserialized CResourceGenerator.Counter across Structure.OnSceneAdded -> UpdateEnabled ->
+    /// OnEnabledChanged during save/snapshot loads so snapshot reloads neither reset production progress bars
+    /// to 0% nor desync Client's generator phase relative to Host.
+    /// </summary>
+    [HarmonyPatch]
+    public static class Patch_CResourceGenerator_PreserveCounterOnLoad
+    {
+        public struct CounterRestoreState
+        {
+            public bool Restore;
+            public double SavedCounter;
+        }
+
+        public static MethodBase TargetMethod()
+        {
+            return GameBridge.TypeCResourceGenerator != null
+                ? AccessTools.DeclaredMethod(GameBridge.TypeCResourceGenerator, ObfuscatedSymbols.Method_ZXComponent_OnEnabledChanged, new[] { typeof(bool) })
+                : null;
+        }
+
+        [HarmonyPrefix]
+        public static void Prefix(object __instance, out CounterRestoreState __state)
+        {
+            __state = default;
+            if (__instance == null || !LockstepClock.IsDeterministicModeActive)
+                return;
+            if (!LockstepClock.LoadingLevel && !GameBridge.IsLoadingSaveLevel())
+                return;
+
+            double c = GameBridge.GetResourceGeneratorCounter(__instance);
+            if (c > 0.0)
+                __state = new CounterRestoreState { Restore = true, SavedCounter = c };
+        }
+
+        [HarmonyPostfix]
+        public static void Postfix(object __instance, CounterRestoreState __state)
+        {
+            if (__state.Restore)
+                GameBridge.SetResourceGeneratorCounter(__instance, __state.SavedCounter);
+        }
+    }
+
+    /// <summary>
+    /// Fixes right-side army unit portrait HUD (#=zrzf6zLNtxR3U) flickering every frame on tied counts
+    /// (due to unstable IntroSort over >16 HumanArmyUnit templates) and scopes unit counts to LocalPlayerId
+    /// in Multi-Faction mode. Discovers clip child IDs from DXObject_ProjectClip._ObjectsIDs without calling
+    /// Eazfuscator's StackTrace-checked string decryptor.
+    /// </summary>
+    [HarmonyPatch]
+    public static class Patch_LevelSys_ArmyUnitPortraits_StableAndOwned
+    {
+        private struct PortraitEntry
+        {
+            public DXEntity TemplateEntity;
+            public Type UnitType;
+            public ulong TemplateId;
+            public int Count;
+        }
+
+        private static FieldInfo _fClipObjectsIds;
+        private static string _imgChildId;
+        private static string _txtChildId;
+        private static List<PortraitEntry> _entries;
+
+        public static MethodBase TargetMethod()
+        {
+            return GameBridge.TypeZXSystemGameLevel != null
+                ? AccessTools.Method(GameBridge.TypeZXSystemGameLevel, ObfuscatedSymbols.Method_LevelSys_UpdateArmyUnitPortraits, Type.EmptyTypes)
+                : null;
+        }
+
+        private static bool EnsureChildIdsFromVisibleSlot(IList slots)
+        {
+            if (_imgChildId != null && _txtChildId != null)
+                return true;
+            if (slots == null || slots.Count == 0)
+                return false;
+
+            if (_fClipObjectsIds == null)
+                _fClipObjectsIds = typeof(DXObject_ProjectClip).GetField("_ObjectsIDs", BindingFlags.NonPublic | BindingFlags.Instance);
+            if (_fClipObjectsIds == null)
+                return false;
+
+            for (int i = 0; i < slots.Count; i++)
+            {
+                if (!(slots[i] is DXObject_ProjectClip clip) || !clip.Visible)
+                    continue;
+                if (!(_fClipObjectsIds.GetValue(clip) is Dictionary<string, DXObject> map) || map.Count < 2)
+                    continue;
+
+                string foundImg = null;
+                string foundTxt = null;
+                foreach (var kv in map)
+                {
+                    if (kv.Value == null) continue;
+                    if (kv.Value.Tag != null)
+                        foundImg = kv.Key;
+                    else
+                        foundTxt = kv.Key;
+                }
+                if (!string.IsNullOrEmpty(foundImg) && !string.IsNullOrEmpty(foundTxt))
+                {
+                    _imgChildId = foundImg;
+                    _txtChildId = foundTxt;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static void EnsureTemplateEntries(DXGame game)
+        {
+            if (_entries != null && _entries.Count > 0)
+                return;
+            if (game?.EntitiesOfTemplates == null || GameBridge.TypeHumanArmyUnit == null)
+                return;
+
+            var list = new List<PortraitEntry>(24);
+            foreach (var ent in game.EntitiesOfTemplates)
+            {
+                if (ent == null || !GameBridge.TypeHumanArmyUnit.IsInstanceOfType(ent))
+                    continue;
+                ulong tid = ent.Template != null ? ent.Template.ID : (ulong)list.Count;
+                list.Add(new PortraitEntry
+                {
+                    TemplateEntity = ent,
+                    UnitType = ent.GetType(),
+                    TemplateId = tid,
+                    Count = 0
+                });
+            }
+            _entries = list;
+        }
+
+        private static void RenderSortedOwnedPortraits(IList slots)
+        {
+            var game = DXGame.Current;
+            if (game == null || slots == null || _imgChildId == null || _txtChildId == null)
+                return;
+
+            EnsureTemplateEntries(game);
+            if (_entries == null || _entries.Count == 0)
+                return;
+
+            bool filterByLocalOwner = CoopSessionManager.IsMultiFactionActive && FactionOwnershipTracker.IsInitialized;
+            byte localOwner = CommandInterceptor.LocalPlayerId;
+
+            lock (DXGame.SyncLogic)
+            {
+                for (int i = 0; i < _entries.Count; i++)
+                {
+                    var entry = _entries[i];
+                    int count = 0;
+                    foreach (var dXEntity in game.EntitiesOfType(entry.UnitType))
+                    {
+                        if (dXEntity == null || dXEntity.Disposed) continue;
+                        if (!GameBridge.IsPlayerEntity(dXEntity) || !GameBridge.IsEntityAlive(dXEntity)) continue;
+                        if (filterByLocalOwner && FactionOwnershipTracker.GetOwner(dXEntity.ID) != localOwner) continue;
+                        count++;
+                    }
+                    entry.Count = count;
+                    _entries[i] = entry;
+                }
+            }
+
+            _entries.Sort((a, b) =>
+            {
+                int c = b.Count.CompareTo(a.Count);
+                return c != 0 ? c : a.TemplateId.CompareTo(b.TemplateId);
+            });
+
+            int limit = Math.Min(slots.Count, _entries.Count);
+            for (int i = 0; i < slots.Count; i++)
+            {
+                if (!(slots[i] is DXObject_ProjectClip slot))
+                    continue;
+
+                if (i >= limit || _entries[i].Count < 1)
+                {
+                    slot.Visible = false;
+                    continue;
+                }
+
+                var entry = _entries[i];
+                slot.Visible = true;
+                slot.ChangeObjectImage(_imgChildId, GameBridge.GetEntityPortraitImage(entry.TemplateEntity));
+                slot.ChangeObjectText(_txtChildId, entry.Count.ToString());
+                DXObject imgObj = slot.GetObjectFromID(_imgChildId, false);
+                if (imgObj != null)
+                    imgObj.Tag = entry.TemplateEntity;
+            }
+        }
+
+        [HarmonyPrefix]
+        public static bool Prefix(object __instance)
+        {
+            if (_imgChildId == null || _txtChildId == null)
+                return true;
+
+            IList slots = GameBridge.GetArmyUnitPortraitSlots(__instance);
+            if (slots == null)
+                return true;
+
+            RenderSortedOwnedPortraits(slots);
+            return false;
+        }
+
+        [HarmonyPostfix]
+        public static void Postfix(object __instance)
+        {
+            if (_imgChildId != null && _txtChildId != null)
+                return;
+
+            IList slots = GameBridge.GetArmyUnitPortraitSlots(__instance);
+            if (EnsureChildIdsFromVisibleSlot(slots))
+                RenderSortedOwnedPortraits(slots);
         }
     }
 }

@@ -137,6 +137,7 @@ namespace TABCoopMod.Networking
         private readonly Dictionary<ulong, Queue<PendingReliableFrame>> _reliableSendQueues = new Dictionary<ulong, Queue<PendingReliableFrame>>();
         private readonly Dictionary<ulong, long> _lastSendFailWarnTs = new Dictionary<ulong, long>();
         private readonly Dictionary<byte, SteamPeerBwState> _peerSteamBw = new Dictionary<byte, SteamPeerBwState>();
+        private readonly Dictionary<byte, bool> _pinnedSnapshotBypassDirect = new Dictionary<byte, bool>();
 
         public bool IsActive { get; private set; }
         public bool IsHost { get; private set; }
@@ -293,18 +294,25 @@ namespace TABCoopMod.Networking
             if (steamId.IsValid())
             {
                 found = true;
+                long queuedOrderedFramesBytes = 0;
                 if (_reliableSendQueues.TryGetValue(steamId.m_SteamID, out var q) && q != null && q.Count > 0)
                 {
                     foreach (var item in q)
                     {
                         if (item.Channel == SendChannel.ReliableOrdered && item.Frame != null)
-                            pendingBytes += item.Frame.Length;
+                            queuedOrderedFramesBytes += item.Frame.Length;
                     }
                 }
+                pendingBytes += queuedOrderedFramesBytes;
                 try
                 {
                     if (SteamNetworking.GetP2PSessionState(steamId, out P2PSessionState_t st) && st.m_nBytesQueuedForSend > 0)
-                        pendingBytes += st.m_nBytesQueuedForSend;
+                    {
+                        // Ignore tiny (< 2 KB) control/keepalive frames lingering in Steam's socket buffer once
+                        // ReliableOrdered snapshot frames have drained so Host progress UI never hangs at 99%.
+                        if (queuedOrderedFramesBytes > 0 || st.m_nBytesQueuedForSend >= 2048)
+                            pendingBytes += st.m_nBytesQueuedForSend;
+                    }
                 }
                 catch { }
             }
@@ -392,6 +400,7 @@ namespace TABCoopMod.Networking
             _peers.Clear();
             _playerToSteamId.Clear();
             _peerSteamBw.Clear();
+            _pinnedSnapshotBypassDirect.Clear();
             ClearAllReliableQueues();
 
             var mySteamId = SteamUser.GetSteamID();
@@ -427,6 +436,7 @@ namespace TABCoopMod.Networking
             _peers.Clear();
             _playerToSteamId.Clear();
             _peerSteamBw.Clear();
+            _pinnedSnapshotBypassDirect.Clear();
             ClearAllReliableQueues();
             InitializeDirectFastPath(false);
             SteamNetworking.AllowP2PPacketRelay(true);
@@ -594,6 +604,8 @@ namespace TABCoopMod.Networking
                 _peers.RemoveAll(p => p.PlayerId == disconnectedPlayerId || (leftSteamId.IsValid() && p.SteamId64 == leftSteamId.m_SteamID));
                 _cutoverPendingTs.Remove(disconnectedPlayerId);
                 _cutoverHoldQueue.Remove(disconnectedPlayerId);
+                _peerSteamBw.Remove(disconnectedPlayerId);
+                _pinnedSnapshotBypassDirect.Remove(disconnectedPlayerId);
                 _direct?.RemovePeer(disconnectedPlayerId);
                 ClearReliableQueue(leftSteamId.m_SteamID);
                 ModLogger.Info($"[SteamP2PTransport] Steam lobby member left: SteamID={leftSteamId.m_SteamID} -> PlayerId={disconnectedPlayerId}");
@@ -631,6 +643,8 @@ namespace TABCoopMod.Networking
                     _peers.RemoveAll(p => p.PlayerId == deadId || (param.m_steamIDRemote.IsValid() && p.SteamId64 == param.m_steamIDRemote.m_SteamID));
                     _cutoverPendingTs.Remove(deadId);
                     _cutoverHoldQueue.Remove(deadId);
+                    _peerSteamBw.Remove(deadId);
+                    _pinnedSnapshotBypassDirect.Remove(deadId);
                     _direct?.RemovePeer(deadId);
                     ClearReliableQueue(param.m_steamIDRemote.m_SteamID);
                     OnPeerDisconnected?.Invoke(deadId);
@@ -645,7 +659,9 @@ namespace TABCoopMod.Networking
             if (_playerToSteamId.TryGetValue(targetPlayerId, out var remoteSteamId))
             {
                 byte[] payload = SerializePayload(writePayload);
-                SendToPlayerWithRouting(targetPlayerId, remoteSteamId, channel, type, payload);
+                // Targeted SendToPeer for SnapshotBegin/SnapshotChunk is only invoked on SnapshotChunkRequest
+                // stall recovery; bypass Direct UDP so retransmitted chunks are guaranteed to arrive over Steam.
+                SendToPlayerWithRouting(targetPlayerId, remoteSteamId, channel, type, payload, forceSteamForSnapshot: true);
             }
         }
 
@@ -659,13 +675,13 @@ namespace TABCoopMod.Networking
                 {
                     if (kv.Key != LocalPlayerId)
                     {
-                        SendToPlayerWithRouting(kv.Key, kv.Value, channel, type, payload);
+                        SendToPlayerWithRouting(kv.Key, kv.Value, channel, type, payload, forceSteamForSnapshot: false);
                     }
                 }
             }
             else if (_hostSteamId.IsValid())
             {
-                SendToPlayerWithRouting(1, _hostSteamId, channel, type, payload);
+                SendToPlayerWithRouting(1, _hostSteamId, channel, type, payload, forceSteamForSnapshot: false);
             }
         }
 
@@ -693,7 +709,7 @@ namespace TABCoopMod.Networking
             return frame;
         }
 
-        private void SendToPlayerWithRouting(byte targetPlayerId, CSteamID targetSteamId, SendChannel channel, PacketType type, byte[] payload)
+        private void SendToPlayerWithRouting(byte targetPlayerId, CSteamID targetSteamId, SendChannel channel, PacketType type, byte[] payload, bool forceSteamForSnapshot = false)
         {
             // Transport signaling/fallback/probe packets always travel on Steam control plane.
             bool isSignaling =
@@ -706,16 +722,22 @@ namespace TABCoopMod.Networking
                 type == PacketType.BandwidthProbeAck;
 
             bool isSnapshotBulk = type == PacketType.SnapshotBegin || type == PacketType.SnapshotChunk;
-            bool bypassDirectForBulk = false;
-            if (isSnapshotBulk && !isSignaling)
+            bool bypassDirectForBulk = forceSteamForSnapshot && isSnapshotBulk;
+            if (isSnapshotBulk && !isSignaling && !forceSteamForSnapshot)
             {
-                ResolvePeerSnapshotRoute(targetPlayerId, out bypassDirectForBulk, out string chosenBulk, out uint chosenKbps);
-                if (type == PacketType.SnapshotBegin)
+                // Pin route selection at SnapshotBegin so SnapshotBegin and all SnapshotChunks of a single
+                // broadcast stay on the same transport path even if background probes update mid-loop.
+                if (type == PacketType.SnapshotBegin || !_pinnedSnapshotBypassDirect.TryGetValue(targetPlayerId, out bypassDirectForBulk))
                 {
-                    string cmdPath = (_direct != null && _direct.TryGetPeerSummary(targetPlayerId, out string ds, out _, out bool da) && da)
-                        ? ds
-                        : GetSteamPeerPathLabel(targetPlayerId, out _);
-                    ModLogger.Info($"[SteamP2PTransport] Snapshot route for P{targetPlayerId}: BulkPath=\"{chosenBulk}\" ({chosenKbps:N0} KB/s) | MatchCmdPath=\"{cmdPath}\"");
+                    ResolvePeerSnapshotRoute(targetPlayerId, out bypassDirectForBulk, out string chosenBulk, out uint chosenKbps);
+                    _pinnedSnapshotBypassDirect[targetPlayerId] = bypassDirectForBulk;
+                    if (type == PacketType.SnapshotBegin)
+                    {
+                        string cmdPath = (_direct != null && _direct.TryGetPeerSummary(targetPlayerId, out string ds, out _, out bool da) && da)
+                            ? ds
+                            : GetSteamPeerPathLabel(targetPlayerId, out _);
+                        ModLogger.Info($"[SteamP2PTransport] Snapshot route for P{targetPlayerId}: BulkPath=\"{chosenBulk}\" ({chosenKbps:N0} KB/s) | MatchCmdPath=\"{cmdPath}\"");
+                    }
                 }
             }
 
@@ -1204,6 +1226,7 @@ namespace TABCoopMod.Networking
             _cutoverPendingTs.Remove(playerId);
             _cutoverHoldQueue.Remove(playerId);
             _peerSteamBw.Remove(playerId);
+            _pinnedSnapshotBypassDirect.Remove(playerId);
             _direct?.RemovePeer(playerId);
         }
 
@@ -1781,6 +1804,7 @@ namespace TABCoopMod.Networking
             _peers.Clear();
             _playerToSteamId.Clear();
             _peerSteamBw.Clear();
+            _pinnedSnapshotBypassDirect.Clear();
             ClearAllReliableQueues();
         }
     }

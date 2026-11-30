@@ -56,7 +56,8 @@ namespace TABCoopMod.Networking
 
         private const int ChunkPayloadBytes = 1080;
         private const int CommandWindowChunks = 48;
-        private const int BulkWindowChunks = 64;
+        private const int BulkWindowChunks = 48;
+        private const int BulkBurstChunksPerPump = 16;
         private const int BwProbePacketCount = 24;
         private const int BwProbePacketBytes = 1100;
         private const double BwProbeInitialDelayMs = 800.0;
@@ -86,6 +87,7 @@ namespace TABCoopMod.Networking
             public byte[] Data;
             public long LastSentTs;
             public int Retransmits;
+            public bool FastRetransmitted;
         }
 
         private sealed class UnackedMessage
@@ -102,6 +104,8 @@ namespace TABCoopMod.Networking
             public uint NextSeq = 1;
             public uint NextMsgId = 1;
             public uint AckBase;
+            public long LastAckAdvanceTs;
+            public int HeadSackAheadCount;
             public readonly Dictionary<uint, OutChunk> InFlight = new Dictionary<uint, OutChunk>();
             public readonly Queue<OutChunk> PendingChunks = new Queue<OutChunk>();
             public readonly Queue<UnackedMessage> UnackedMessages = new Queue<UnackedMessage>();
@@ -232,6 +236,8 @@ namespace TABCoopMod.Networking
 
         private int _stunRefreshInFlight;
         private IPEndPoint[] _cachedStunEndpoints;
+        private readonly int _testLossPermille;
+        private long _testSendSeq;
 
         public ulong SessionToken => _sessionToken;
         public int LocalUdpPort => _localUdpPort;
@@ -239,6 +245,13 @@ namespace TABCoopMod.Networking
         public DirectFastPathManager(bool isHost)
         {
             _isHost = isHost;
+            string lossEnv = Environment.GetEnvironmentVariable("TABCOOP_TEST_DIRECT_LOSS");
+            if (!string.IsNullOrEmpty(lossEnv)
+                && double.TryParse(lossEnv, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double lossFrac)
+                && lossFrac > 0.0)
+            {
+                _testLossPermille = Math.Max(1, Math.Min(500, (int)Math.Round(lossFrac * 1000.0)));
+            }
             if (isHost)
             {
                 var rng = new byte[8];
@@ -455,6 +468,8 @@ namespace TABCoopMod.Networking
                                 peer.ActivatedTs = nowTs;
                                 peer.LastAnyPacketRecvTs = nowTs;
                                 peer.LastDataProgressTs = nowTs;
+                                peer.CmdTx.LastAckAdvanceTs = nowTs;
+                                peer.BulkTx.LastAckAdvanceTs = nowTs;
                                 ModLogger.Info($"[DirectFastPath] Direct Fast-Path ACTIVATED for P{peerPlayerId} via {peer.ActiveCandidate.Candidate} (RTT={peer.ActiveCandidate.SmoothedRttMs:F1}ms)!");
                             }
                         }
@@ -545,12 +560,17 @@ namespace TABCoopMod.Networking
                 }
                 else
                 {
+                    long nowSendTs = Stopwatch.GetTimestamp();
                     if (peer.CmdTx.InFlight.Count == 0 && peer.CmdTx.PendingChunks.Count == 0
                         && peer.BulkTx.InFlight.Count == 0 && peer.BulkTx.PendingChunks.Count == 0)
                     {
-                        peer.LastDataProgressTs = Stopwatch.GetTimestamp();
+                        peer.LastDataProgressTs = nowSendTs;
                     }
                     var tx = channel == SendChannel.ReliableCommand ? peer.CmdTx : peer.BulkTx;
+                    if (tx.InFlight.Count == 0 && tx.PendingChunks.Count == 0)
+                    {
+                        tx.LastAckAdvanceTs = nowSendTs;
+                    }
                     uint msgId = tx.NextMsgId++;
                     int len = payload.Length;
                     int numChunks = Math.Max(1, (len + ChunkPayloadBytes - 1) / ChunkPayloadBytes);
@@ -1422,8 +1442,8 @@ namespace TABCoopMod.Networking
                     uint cmdAck = BitConverter.ToUInt32(buf, 27);
                     ulong cmdSack = BitConverter.ToUInt64(buf, 31);
                     uint prevBulkAck = peer.BulkTx.AckBase;
-                    bool progBulk = ApplyAckToTx(peer.BulkTx, bulkAck, bulkSack);
-                    bool progCmd = ApplyAckToTx(peer.CmdTx, cmdAck, cmdSack);
+                    bool progBulk = ApplyAckToTx(peer.BulkTx, bulkAck, bulkSack, nowTs);
+                    bool progCmd = ApplyAckToTx(peer.CmdTx, cmdAck, cmdSack, nowTs);
                     if (progBulk)
                         ObserveLiveBulkAckProgress(peer, prevBulkAck, nowTs);
                     if (progBulk || progCmd)
@@ -1456,8 +1476,8 @@ namespace TABCoopMod.Networking
                     // Process piggybacked ACK for our outbound stream on the matching channel
                     uint prevBulkAck = peer.BulkTx.AckBase;
                     bool prog = kind == KindCommand
-                        ? ApplyAckToTx(peer.CmdTx, peerAckBase, peerSackMask)
-                        : ApplyAckToTx(peer.BulkTx, peerAckBase, peerSackMask);
+                        ? ApplyAckToTx(peer.CmdTx, peerAckBase, peerSackMask, nowTs)
+                        : ApplyAckToTx(peer.BulkTx, peerAckBase, peerSackMask, nowTs);
                     if (prog)
                     {
                         if (kind == KindBulk)
@@ -1748,7 +1768,7 @@ namespace TABCoopMod.Networking
             else
             {
                 uint diff = streamSeq - rx.ExpectedSeq;
-                if (diff < 64 && !rx.Buffered.ContainsKey(streamSeq))
+                if (diff <= 64 && !rx.Buffered.ContainsKey(streamSeq))
                 {
                     rx.Buffered[streamSeq] = new RxChunk
                     {
@@ -1798,17 +1818,40 @@ namespace TABCoopMod.Networking
             }
         }
 
-        private static bool ApplyAckToTx(ChannelTxState tx, uint ackBase, ulong sackMask)
+        private static int CountBits64(ulong v)
         {
-            bool progressed = false;
+            int count = 0;
+            while (v != 0)
+            {
+                v &= v - 1;
+                count++;
+            }
+            return count;
+        }
+
+        private static bool ApplyAckToTx(ChannelTxState tx, uint ackBase, ulong sackMask, long nowTs)
+        {
+            bool ackAdvanced = false;
             if (ackBase > tx.AckBase)
             {
                 tx.AckBase = ackBase;
-                progressed = true;
+                tx.LastAckAdvanceTs = nowTs;
+                tx.HeadSackAheadCount = sackMask != 0 ? CountBits64(sackMask) : 0;
+                ackAdvanced = true;
+            }
+            else if (ackBase == tx.AckBase && sackMask != 0)
+            {
+                int sackBits = CountBits64(sackMask);
+                if (sackBits > tx.HeadSackAheadCount)
+                    tx.HeadSackAheadCount = sackBits;
             }
 
             if (tx.InFlight.Count > 0)
             {
+                // Receiver sets ackBase = ExpectedSeq - 1, and bit k of sackMask represents
+                // streamSeq = ExpectedSeq + 1 + k = ackBase + 2 + k. Never mark ExpectedSeq (ackBase + 1)
+                // as SACKed, because ackBase explicitly reports ExpectedSeq is still missing!
+                ulong pktExpectedSeq = (ulong)ackBase + 1UL;
                 var acked = new List<uint>();
                 foreach (var seq in tx.InFlight.Keys)
                 {
@@ -1816,34 +1859,40 @@ namespace TABCoopMod.Networking
                     {
                         acked.Add(seq);
                     }
-                    else
+                    else if (sackMask != 0 && seq > pktExpectedSeq)
                     {
-                        uint diff = seq - tx.AckBase;
-                        if (diff <= 64 && (sackMask & (1UL << (int)(diff - 1))) != 0)
+                        ulong sackOffset = (ulong)seq - (pktExpectedSeq + 1UL);
+                        if (sackOffset < 64UL && (sackMask & (1UL << (int)sackOffset)) != 0)
                             acked.Add(seq);
                     }
                 }
                 for (int i = 0; i < acked.Count; i++)
                     tx.InFlight.Remove(acked[i]);
-                if (acked.Count > 0)
-                    progressed = true;
             }
 
             while (tx.UnackedMessages.Count > 0 && tx.UnackedMessages.Peek().EndSeq <= tx.AckBase)
                 tx.UnackedMessages.Dequeue();
 
-            return progressed;
+            if (tx.InFlight.Count == 0 && tx.PendingChunks.Count == 0)
+            {
+                tx.LastAckAdvanceTs = nowTs;
+                tx.HeadSackAheadCount = 0;
+            }
+
+            return ackAdvanced;
         }
 
         private void PumpLoop()
         {
             double swToMs = 1000.0 / Stopwatch.Frequency;
             var snapshotPeers = new List<PeerDirectState>(4);
+            bool hasMoreBulkReadyToSend = false;
 
             while (!_disposed)
             {
-                _pumpWake.WaitOne(10);
+                _pumpWake.WaitOne(hasMoreBulkReadyToSend ? 2 : 10);
                 if (_disposed) break;
+                hasMoreBulkReadyToSend = false;
 
                 long nowTs = Stopwatch.GetTimestamp();
                 snapshotPeers.Clear();
@@ -1880,25 +1929,33 @@ namespace TABCoopMod.Networking
                             }
                         }
 
-                        // 2. Check liveness & reliable data-channel stall timeout -> seamless lossless Steam fallback
+                        // 2. Check liveness & per-channel reliable stall timeout -> seamless lossless fallback
                         if (peer.TxEnabled && peer.LastAnyPacketRecvTs > 0)
                         {
-                            bool hasInFlightData = peer.CmdTx.InFlight.Count > 0 || peer.BulkTx.InFlight.Count > 0;
-                            if (!hasInFlightData)
+                            if (peer.CmdTx.InFlight.Count == 0 && peer.CmdTx.PendingChunks.Count == 0)
+                                peer.CmdTx.LastAckAdvanceTs = nowTs;
+                            if (peer.BulkTx.InFlight.Count == 0 && peer.BulkTx.PendingChunks.Count == 0)
+                                peer.BulkTx.LastAckAdvanceTs = nowTs;
+                            if (peer.CmdTx.InFlight.Count == 0 && peer.BulkTx.InFlight.Count == 0)
                                 peer.LastDataProgressTs = nowTs;
 
                             double silentMs = (nowTs - peer.LastAnyPacketRecvTs) * swToMs;
-                            double dataStallMs = (hasInFlightData && peer.LastDataProgressTs > 0)
-                                ? (nowTs - peer.LastDataProgressTs) * swToMs
+                            double cmdStallMs = (peer.CmdTx.InFlight.Count > 0 && peer.CmdTx.LastAckAdvanceTs > 0)
+                                ? (nowTs - peer.CmdTx.LastAckAdvanceTs) * swToMs
                                 : 0.0;
-                            bool onlyBulkStalled = hasInFlightData && peer.CmdTx.InFlight.Count == 0 && silentMs < 2500.0;
-                            double effectiveDataStallMs = onlyBulkStalled ? DirectBulkStallFallbackMs : DirectDataStallFallbackMs;
+                            double bulkStallMs = (peer.BulkTx.InFlight.Count > 0 && peer.BulkTx.LastAckAdvanceTs > 0)
+                                ? (nowTs - peer.BulkTx.LastAckAdvanceTs) * swToMs
+                                : 0.0;
 
-                            if (silentMs >= DirectTimeoutMs || dataStallMs >= effectiveDataStallMs)
+                            if (silentMs >= DirectTimeoutMs || cmdStallMs >= DirectDataStallFallbackMs || bulkStallMs >= DirectBulkStallFallbackMs)
                             {
                                 string reason = silentMs >= DirectTimeoutMs
                                     ? $"path timeout ({silentMs:F0}ms silent)"
-                                    : $"data channel stalled ({dataStallMs:F0}ms unacked, cmdFly={peer.CmdTx.InFlight.Count}, bulkFly={peer.BulkTx.InFlight.Count})";
+                                    : (cmdStallMs >= DirectDataStallFallbackMs
+                                        ? $"cmd channel stalled ({cmdStallMs:F0}ms unacked, cmdFly={peer.CmdTx.InFlight.Count}, bulkFly={peer.BulkTx.InFlight.Count})"
+                                        : $"bulk channel stalled ({bulkStallMs:F0}ms unacked, cmdFly={peer.CmdTx.InFlight.Count}, bulkFly={peer.BulkTx.InFlight.Count})");
+                                if (bulkStallMs >= DirectBulkStallFallbackMs && peer.BulkCandidate != null)
+                                    peer.BulkCandidate.MeasuredBulkKbps = 16;
                                 peer.ConsecutiveDataStalls++;
                                 if (peer.ConsecutiveDataStalls >= 3)
                                 {
@@ -1984,8 +2041,10 @@ namespace TABCoopMod.Networking
                             double bulkRtt = bulkCand.SmoothedRttMs > 0 ? bulkCand.SmoothedRttMs : cmdRtt;
                             double bulkRtoMs = Math.Max(45.0, Math.Min(450.0, bulkRtt * 1.6 + 15.0));
 
-                            PumpReliableChannel(peer, peer.CmdTx, KindCommand, cmdDest, CommandWindowChunks, nowTs, swToMs, cmdRtoMs);
-                            PumpReliableChannel(peer, peer.BulkTx, KindBulk, bulkDest, BulkWindowChunks, nowTs, swToMs, bulkRtoMs);
+                            PumpReliableChannel(peer, peer.CmdTx, KindCommand, cmdDest, CommandWindowChunks, nowTs, swToMs, cmdRtoMs, out _);
+                            PumpReliableChannel(peer, peer.BulkTx, KindBulk, bulkDest, BulkWindowChunks, nowTs, swToMs, bulkRtoMs, out bool moreBulk);
+                            if (moreBulk)
+                                hasMoreBulkReadyToSend = true;
 
                             if (peer.CmdRx.AckDirty || peer.BulkRx.AckDirty)
                             {
@@ -2021,39 +2080,63 @@ namespace TABCoopMod.Networking
             peer.CmdTx.InFlight.Clear();
             peer.CmdTx.PendingChunks.Clear();
             peer.CmdTx.AckBase = peer.CmdTx.NextSeq > 0 ? peer.CmdTx.NextSeq - 1 : 0;
+            peer.CmdTx.HeadSackAheadCount = 0;
             peer.BulkTx.InFlight.Clear();
             peer.BulkTx.PendingChunks.Clear();
             peer.BulkTx.AckBase = peer.BulkTx.NextSeq > 0 ? peer.BulkTx.NextSeq - 1 : 0;
+            peer.BulkTx.HeadSackAheadCount = 0;
             return list;
         }
 
         private void PumpReliableChannel(
             PeerDirectState peer, ChannelTxState tx, byte kind, IPEndPoint dest, int maxWindow,
-            long nowTs, double swToMs, double rtoMs)
+            long nowTs, double swToMs, double rtoMs, out bool hasMoreWithinWindow)
         {
-            // Retransmit timed-out chunks first
+            hasMoreWithinWindow = false;
+
+            // Retransmit timed-out (or SACK fast-retransmit) chunks first
             if (tx.InFlight.Count > 0)
             {
+                uint expectedMissingSeq = tx.AckBase + 1U;
                 foreach (var ch in tx.InFlight.Values)
                 {
                     double ageMs = (nowTs - ch.LastSentTs) * swToMs;
                     double chunkRto = Math.Min(800.0, rtoMs * Math.Pow(1.4, Math.Min(4, ch.Retransmits)));
-                    if (ageMs >= chunkRto)
+                    bool fastRtx = !ch.FastRetransmitted
+                        && ch.Seq == expectedMissingSeq
+                        && tx.HeadSackAheadCount >= 4
+                        && ageMs >= Math.Max(12.0, rtoMs * 0.35);
+                    if (ageMs >= chunkRto || fastRtx)
                     {
                         ch.LastSentTs = nowTs;
-                        ch.Retransmits++;
+                        if (fastRtx && ageMs < chunkRto)
+                            ch.FastRetransmitted = true;
+                        else
+                            ch.Retransmits++;
                         SendReliableChunkDatagram(dest, peer, kind, ch);
                     }
                 }
             }
 
-            // Send fresh chunks up to window limit
-            while (tx.PendingChunks.Count > 0 && tx.InFlight.Count < maxWindow)
+            // Send fresh chunks up to both receiver contiguous SACK window (AckBase + maxWindow) and per-cycle burst cap
+            int burstCap = kind == KindBulk ? BulkBurstChunksPerPump : maxWindow;
+            int sentFresh = 0;
+            ulong maxSeqAllowed = (ulong)tx.AckBase + (ulong)maxWindow;
+            while (sentFresh < burstCap && tx.PendingChunks.Count > 0 && tx.InFlight.Count < maxWindow)
             {
+                var next = tx.PendingChunks.Peek();
+                if (next.Seq > maxSeqAllowed)
+                    break;
                 var ch = tx.PendingChunks.Dequeue();
                 ch.LastSentTs = nowTs;
                 tx.InFlight[ch.Seq] = ch;
                 SendReliableChunkDatagram(dest, peer, kind, ch);
+                sentFresh++;
+            }
+
+            if (tx.PendingChunks.Count > 0 && tx.InFlight.Count < maxWindow && tx.PendingChunks.Peek().Seq <= maxSeqAllowed)
+            {
+                hasMoreWithinWindow = true;
             }
         }
 
@@ -2150,6 +2233,15 @@ namespace TABCoopMod.Networking
 
         private void SendRaw(IPEndPoint dest, byte[] data, int length)
         {
+            if (_testLossPermille > 0 && length >= 39 && (data[12] == KindBulk || data[12] == KindCommand))
+            {
+                ulong x = (ulong)Interlocked.Increment(ref _testSendSeq) * 0x9E3779B97F4A7C15UL;
+                x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9UL;
+                x = (x ^ (x >> 27)) * 0x94D049BB133111EBUL;
+                x ^= x >> 31;
+                if ((int)(x % 1000UL) < _testLossPermille)
+                    return;
+            }
             try
             {
                 _udpSocket?.SendTo(data, 0, length, SocketFlags.None, dest);

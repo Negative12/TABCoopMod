@@ -392,7 +392,7 @@ namespace TABCoopMod.UI
                 "[F7] 盟友贸易 & 奇观", () => Toggle(), ZBase);
             grid.AddObject(_badgeBtn);
 
-            float pw = 524f * u;
+            float pw = 548f * u;
             float ph = 404f * u;
             float px = (sw - pw) * 0.5f;
             float py = 48f * u;
@@ -407,10 +407,10 @@ namespace TABCoopMod.UI
             _btnClose = AddPanelWidget(grid, _allPanelWidgets, MakeClickableBox(px + pw - 36f * u, py + 6f * u, 28f * u, 24f * u, 10f * u, BgBtn, BorderDim, Color.Silver,
                 "X", () => SetOpen(false), ZBase + 10));
 
-            _btnTabMarket = AddPanelWidget(grid, _allPanelWidgets, MakeClickableBox(px + 12f * u, py + 38f * u, 244f * u, 28f * u, 10f * u, BgBtn, BorderGold, Color.Gold,
+            _btnTabMarket = AddPanelWidget(grid, _allPanelWidgets, MakeClickableBox(px + 12f * u, py + 38f * u, 256f * u, 28f * u, 10f * u, BgBtn, BorderGold, Color.Gold,
                 "1. 盟友贸易传输 (Market)", () => { ActiveTab = 0; RefreshNow(); }, ZBase + 10));
 
-            _btnTabWonder = AddPanelWidget(grid, _allPanelWidgets, MakeClickableBox(px + 268f * u, py + 38f * u, 244f * u, 28f * u, 10f * u, BgBtn, BorderDim, Color.Silver,
+            _btnTabWonder = AddPanelWidget(grid, _allPanelWidgets, MakeClickableBox(px + 280f * u, py + 38f * u, 256f * u, 28f * u, 10f * u, BgBtn, BorderDim, Color.Silver,
                 "2. 功能奇观众筹 (Wonders)", () => { ActiveTab = 1; RefreshNow(); }, ZBase + 10));
 
             // Tab 0 widgets
@@ -431,19 +431,21 @@ namespace TABCoopMod.UI
                 ResourceTransferKind.Gold, ResourceTransferKind.Wood, ResourceTransferKind.Stone,
                 ResourceTransferKind.Iron, ResourceTransferKind.Oil
             };
-            int[] sendAmounts = { 50, 200, 500 };
+            int[] sendGoldAmounts = { 50, 100, 200, 500 };
+            int[] sendMaterialAmounts = { 10, 50, 100, 200 };
             for (int row = 0; row < 5; row++)
             {
                 var rKind = rKinds[row];
+                int[] rowSendAmounts = rKind == ResourceTransferKind.Gold ? sendGoldAmounts : sendMaterialAmounts;
                 float ry = ty + 68f * u + row * 46f * u;
-                _resRowLabels[row] = AddPanelWidget(grid, _marketWidgets, MakeTextBox(px + 12f * u, ry, 258f * u, 38f * u, 9.5f * u, FontStyle.Bold, Color.WhiteSmoke,
+                _resRowLabels[row] = AddPanelWidget(grid, _marketWidgets, MakeTextBox(px + 12f * u, ry, 244f * u, 38f * u, 9.5f * u, FontStyle.Bold, Color.WhiteSmoke,
                     ContentAlignment.MiddleLeft, BgRow, BorderDim, 1f, ZBase + 15));
 
-                for (int b = 0; b < 3; b++)
+                for (int b = 0; b < rowSendAmounts.Length; b++)
                 {
-                    int amt = sendAmounts[b];
+                    int amt = rowSendAmounts[b];
                     AddPanelWidget(grid, _marketWidgets, MakeClickableBox(
-                        px + 276f * u + b * 76f * u, ry + 5f * u, 70f * u, 28f * u, 9f * u, BgBtn, BorderDim, Color.LightSkyBlue,
+                        px + 262f * u + b * 69f * u, ry + 5f * u, 64f * u, 28f * u, 9f * u, BgBtn, BorderDim, Color.LightSkyBlue,
                         $"+{amt}", () => DispatchTransfer(rKind, amt), ZBase + 20));
                 }
             }
@@ -453,35 +455,35 @@ namespace TABCoopMod.UI
             {
                 var k = (FunctionalWonderType)i;
                 _wonderSubTabs[i] = AddPanelWidget(grid, _wonderWidgets, MakeClickableBox(
-                    px + 12f * u + i * 168f * u, ty + 2f * u, 162f * u, 26f * u, 9f * u, BgBtn, BorderDim, Color.White,
+                    px + 12f * u + i * 177f * u, ty + 2f * u, 170f * u, 26f * u, 9f * u, BgBtn, BorderDim, Color.White,
                     k.ToString(), () => { SelectedWonder = k; RefreshNow(); }, ZBase + 20));
             }
 
             _wonderPhaseLabel = AddPanelWidget(grid, _wonderWidgets, MakeTextBox(px + 12f * u, ty + 34f * u, pw - 24f * u, 28f * u, 9f * u, FontStyle.Bold, Color.Gold,
                 ContentAlignment.MiddleLeft, BgRow, BorderDim, 1f, ZBase + 15));
 
-            int[] goldAmounts = { 500, 1000 };
-            int[] resourceAmounts = { 50, 100 };
+            int[] goldAmounts = { 50, 200, 500 };
+            int[] resourceAmounts = { 10, 50, 100 };
             for (int row = 0; row < 5; row++)
             {
                 var rKind = rKinds[row];
                 int[] rowAmounts = rKind == ResourceTransferKind.Gold ? goldAmounts : resourceAmounts;
                 float ry = ty + 68f * u + row * 40f * u;
-                _wonderResLabels[row] = AddPanelWidget(grid, _wonderWidgets, MakeTextBox(px + 12f * u, ry, 240f * u, 34f * u, 9.5f * u, FontStyle.Bold, Color.WhiteSmoke,
+                _wonderResLabels[row] = AddPanelWidget(grid, _wonderWidgets, MakeTextBox(px + 12f * u, ry, 244f * u, 34f * u, 9.5f * u, FontStyle.Bold, Color.WhiteSmoke,
                     ContentAlignment.MiddleLeft, BgRow, BorderDim, 1f, ZBase + 15));
 
-                float btnX = px + 258f * u;
-                for (int b = 0; b < 2; b++)
+                float btnX = px + 262f * u;
+                for (int b = 0; b < rowAmounts.Length; b++)
                 {
                     int amt = rowAmounts[b];
-                    float btnW = b == 0 ? 78f * u : 88f * u;
+                    float btnW = 64f * u;
                     AddPanelWidget(grid, _wonderWidgets, MakeClickableBox(
-                        btnX, ry + 3f * u, btnW, 28f * u, 9f * u, BgBtn, BorderDim, Color.Gold,
+                        btnX, ry + 3f * u, btnW, 28f * u, 8.5f * u, BgBtn, BorderDim, Color.Gold,
                         $"投+{amt}", () => DispatchWonderContribute(rKind, amt), ZBase + 20));
-                    btnX += btnW + 6f * u;
+                    btnX += btnW + 5f * u;
                 }
                 AddPanelWidget(grid, _wonderWidgets, MakeClickableBox(
-                    btnX, ry + 3f * u, pw - (btnX - px) - 12f * u, 28f * u, 9f * u, BgBtn, BorderDim, Color.LightGreen,
+                    btnX, ry + 3f * u, pw - (btnX - px) - 12f * u, 28f * u, 8.5f * u, BgBtn, BorderDim, Color.LightGreen,
                     "投满", () => DispatchWonderContribute(rKind, 100000), ZBase + 20));
             }
 
