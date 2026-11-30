@@ -7652,7 +7652,6 @@ namespace TABCoopMod.Determinism
         internal static void ClearTypeBreakdown() => _typeStats.Clear();
     }
 
-    [HarmonyPatch]
     public static class EntityOnUpdateProfilePatch
     {
         private const int SampleMask = 15;
@@ -7676,9 +7675,6 @@ namespace TABCoopMod.Determinism
 
         public static IEnumerable<MethodBase> TargetMethods()
         {
-            if (!Testing.TestHarnessConfig.UpdateProfile)
-                yield break;
-
             var asm = Core.GameBridge.GameAssembly;
             if (asm == null)
                 yield break;
@@ -7722,6 +7718,36 @@ namespace TABCoopMod.Determinism
                 if (method != null && !method.IsAbstract)
                     yield return method;
             }
+        }
+
+        internal static void ApplyManual(HarmonyLib.Harmony harmony)
+        {
+            if (harmony == null || !string.Equals(
+                    Environment.GetEnvironmentVariable("TABCOOP_UPDATE_PROFILE"), "1",
+                    StringComparison.Ordinal))
+                return;
+
+            int applied = 0;
+            int failed = 0;
+            var prefix = new HarmonyMethod(typeof(EntityOnUpdateProfilePatch), nameof(Prefix));
+            var finalizer = new HarmonyMethod(typeof(EntityOnUpdateProfilePatch), nameof(Finalizer));
+
+            foreach (MethodBase method in TargetMethods())
+            {
+                try
+                {
+                    harmony.Patch(method, prefix: prefix, finalizer: finalizer);
+                    applied++;
+                }
+                catch (Exception ex)
+                {
+                    failed++;
+                    if (failed <= 5)
+                        ModLogger.Warn($"[UpdateProfile] Failed to patch {method.DeclaringType?.Name}.{method.Name}: {ex.Message}");
+                }
+            }
+
+            ModLogger.Info($"[UpdateProfile] OnUpdate patches: applied={applied}, failed={failed}.");
         }
 
         [HarmonyPrefix]

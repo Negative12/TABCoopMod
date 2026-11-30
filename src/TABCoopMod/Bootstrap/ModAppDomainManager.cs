@@ -109,6 +109,8 @@ namespace TABCoopMod.Bootstrap
                     }
                 }
 
+                TABCoopMod.Determinism.EntityOnUpdateProfilePatch.ApplyManual(HarmonyInstance);
+
                 ModLogger.InfoImmediate($"All Harmony patches applied. Classes OK={applied}, failed-tolerant={failed}.");
             }
             catch (Exception ex)
