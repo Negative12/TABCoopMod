@@ -3488,6 +3488,10 @@ namespace TABCoopMod.Determinism
                 if (!string.IsNullOrEmpty(branchTop))
                     ModLogger.Info($"[ZombieBranchTop] tick={game.IAIterationInt} {branchTop}");
 
+                string behaviourLod = BehaviourLodPatch.TakeStats(tc);
+                if (!string.IsNullOrEmpty(behaviourLod))
+                    ModLogger.Info($"[BehaviourLod] tick={game.IAIterationInt} {behaviourLod}");
+
                 if (!Testing.TestHarnessConfig.Enabled && !Testing.TestHarnessConfig.ForcePerfDiag)
                 {
                     DiagPerfSamplingActive = false;
@@ -3520,6 +3524,7 @@ namespace TABCoopMod.Determinism
             ScopedEntityAndComponentRngPatch.ClearTypeBreakdown();
             EntityOnUpdateProfilePatch.ClearTypeBreakdown();
             ZombieBranchProfilePatch.Clear();
+            BehaviourLodPatch.Clear();
             DiagPhysExitTicks = 0;
             DiagTickWindowCount = 0; DiagPhysStepWindowCount = 0;
         }
@@ -3544,6 +3549,7 @@ namespace TABCoopMod.Determinism
         ScopedEntityAndComponentRngPatch.ClearTypeBreakdown();
         EntityOnUpdateProfilePatch.ClearTypeBreakdown();
         ZombieBranchProfilePatch.Clear();
+        BehaviourLodPatch.Clear();
         DiagPhysExitTicks = 0;
         DiagActiveUpdateEntitiesCount = 0; DiagTotalEntitiesCount = 0;
             DiagTickWindowCount = 0; DiagPhysStepWindowCount = 0;
@@ -7910,6 +7916,73 @@ namespace TABCoopMod.Determinism
         {
             Array.Clear(_ticks, 0, _ticks.Length);
             Array.Clear(_calls, 0, _calls.Length);
+        }
+    }
+
+    [HarmonyPatch]
+    public static class BehaviourLodPatch
+    {
+        private const float ActiveWatchRadius = 15.0f;
+        private const int LazyFrameInterval = 12;
+
+        private static long _lazySkips;
+        private static long _lazyRuns;
+
+        public static MethodBase TargetMethod()
+        {
+            if (!string.Equals(Environment.GetEnvironmentVariable("TABCOOP_BEHAVIOUR_LOD"), "1",
+                    StringComparison.Ordinal))
+                return null;
+
+            Type t = Core.GameBridge.GameAssembly?.GetType("ZX.Components.CBehaviour");
+            return t != null ? AccessTools.Method(t, "#=z5GPRaBw=", Type.EmptyTypes) : null;
+        }
+
+        [HarmonyPrefix]
+        public static bool Prefix(object __instance)
+        {
+            if (!LockstepClock.IsDeterministicModeActive || LockstepClock.LoadingLevel
+                || !(__instance is DXComponent component))
+                return true;
+
+            DXEntity entity = component.Entity;
+            if (entity == null || entity.Disposed || !Core.GameBridge.IsZombieType(entity.GetType()))
+                return true;
+
+            if (!entity.IsIAFrameModule(4))
+                return true;
+
+            if (!ZombieWatcherCoarseGrid.IsReadyForCurrentTick()
+                || !ZombieWatcherCoarseGrid.IsAreaEmptyAroundZombie(
+                    entity.Cell.X, entity.Cell.Y, ActiveWatchRadius))
+                return true;
+
+            if (Core.GameBridge.GetUnitAttackCommandCenter(entity))
+                return true;
+
+            if (entity.IsIAFrameModule(LazyFrameInterval))
+            {
+                Interlocked.Increment(ref _lazyRuns);
+                return true;
+            }
+
+            Interlocked.Increment(ref _lazySkips);
+            return false;
+        }
+
+        internal static string TakeStats(int tickWindow)
+        {
+            long skips = Interlocked.Exchange(ref _lazySkips, 0);
+            long runs = Interlocked.Exchange(ref _lazyRuns, 0);
+            if (skips == 0 && runs == 0)
+                return null;
+            return $"lazySkip={skips / Math.Max(1, tickWindow)}/t lazyRun={runs / Math.Max(1, tickWindow)}/t";
+        }
+
+        internal static void Clear()
+        {
+            Interlocked.Exchange(ref _lazySkips, 0);
+            Interlocked.Exchange(ref _lazyRuns, 0);
         }
     }
 
