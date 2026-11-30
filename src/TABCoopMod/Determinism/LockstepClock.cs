@@ -3,7 +3,6 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
-using System.Linq.Expressions;
 using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
@@ -7779,6 +7778,7 @@ namespace TABCoopMod.Determinism
         private static readonly List<string> _branchNames = new List<string>(8);
         private static readonly long[] _ticks = new long[16];
         private static readonly int[] _calls = new int[16];
+        private static readonly Delegate[] _originals = new Delegate[16];
         private static bool _wrapped;
 
         internal static void ApplyManual(HarmonyLib.Harmony harmony)
@@ -7840,16 +7840,21 @@ namespace TABCoopMod.Determinism
                     _branchNames[index] = string.IsNullOrEmpty(name) ? $"Branch{index}" : name;
 
                     int branchIndex = index;
-                    ParameterExpression dataParam = Expression.Parameter(bdata, "data");
+                    if ((uint)branchIndex >= (uint)_originals.Length)
+                        break;
+                    _originals[branchIndex] = original;
                     MethodInfo wrapMethod = typeof(ZombieBranchProfilePatch).GetMethod(
-                        nameof(WrapDelegate), BindingFlags.Static | BindingFlags.Public);
-                    Expression body = Expression.Convert(
-                        Expression.Call(wrapMethod,
-                            Expression.Constant(original, typeof(Delegate)),
-                            Expression.Convert(dataParam, typeof(object)),
-                            Expression.Constant(branchIndex)),
-                        onExecuteProp.PropertyType.GetGenericArguments()[1]);
-                    Delegate wrapper = Expression.Lambda(onExecuteProp.PropertyType, body, dataParam).Compile();
+                        nameof(WrapTyped), BindingFlags.Static | BindingFlags.Public);
+                    MethodInfo typedWrap = wrapMethod.MakeGenericMethod(bdata);
+                    Type resultType = onExecuteProp.PropertyType.GetGenericArguments()[1];
+                    var dm = new DynamicMethod("TABCoop_ZombieBranchWrap",
+                        resultType, new[] { bdata }, typeof(ZombieBranchProfilePatch).Module, true);
+                    var il = dm.GetILGenerator();
+                    il.Emit(OpCodes.Ldc_I4, branchIndex);
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Call, typedWrap);
+                    il.Emit(OpCodes.Ret);
+                    Delegate wrapper = dm.CreateDelegate(onExecuteProp.PropertyType);
                     onExecuteProp.SetValue(child, wrapper, null);
                     index++;
                 }
@@ -7864,12 +7869,13 @@ namespace TABCoopMod.Determinism
             }
         }
 
-        public static object WrapDelegate(Delegate original, object data, int index)
+        public static IARes WrapTyped<TData>(int index, TData data)
         {
             long start = System.Diagnostics.Stopwatch.GetTimestamp();
             try
             {
-                return original.DynamicInvoke(new object[] { data });
+                Delegate original = _originals[index];
+                return ((Func<TData, IARes>)original)(data);
             }
             finally
             {
