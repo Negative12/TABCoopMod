@@ -7956,15 +7956,23 @@ namespace TABCoopMod.Determinism
                 Type t = asm.GetType("ZX.Behaviours.ZXBehaviour");
                 FieldInfo roamField = t?.GetField("#=zxLay8zPafKGD",
                     BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
-                object roamNode = roamField?.GetValue(null);
-                if (bdata == null || roamNode == null)
+                FieldInfo rootField = t?.GetField("#=z3WFD$4wsbSYv",
+                    BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+                object sourceNode = roamField?.GetValue(null);
+                object root = rootField?.GetValue(null);
+                if (bdata == null || sourceNode == null || root == null)
                     return;
 
                 const BindingFlags memberFlags =
                     BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.FlattenHierarchy;
-                Type nodeType = roamNode.GetType();
-                PropertyInfo onOpenProp = nodeType.GetProperty("OnOpen", memberFlags);
-                Delegate original = onOpenProp?.GetValue(roamNode, null) as Delegate;
+                Type nodeType = sourceNode.GetType();
+                PropertyInfo sourceOnOpenProp = nodeType.GetProperty("OnOpen", memberFlags);
+                Delegate original = sourceOnOpenProp?.GetValue(sourceNode, null) as Delegate;
+                object roamNode = original != null ? FindNodeByOnOpen(root, original) : null;
+                if (roamNode == null)
+                    roamNode = sourceNode;
+
+                PropertyInfo onOpenProp = roamNode.GetType().GetProperty("OnOpen", memberFlags);
                 _targetPositionProp = bdata.GetProperty("TargetPosition", memberFlags);
                 if (original == null || _targetPositionProp == null || onOpenProp == null)
                 {
@@ -7985,12 +7993,37 @@ namespace TABCoopMod.Determinism
                 Delegate wrapper = dm.CreateDelegate(onOpenProp.PropertyType);
                 onOpenProp.SetValue(roamNode, wrapper, null);
                 _wrapped = true;
-                ModLogger.Info("[RoamOpt] zxLay roam target reuse enabled.");
+                ModLogger.Info($"[RoamOpt] zxLay roam target reuse enabled (treeNode={!ReferenceEquals(roamNode, sourceNode)}).");
             }
             catch (Exception ex)
             {
                 ModLogger.Warn($"[RoamOpt] Failed to wrap roam node: {ex.Message}");
             }
+        }
+
+        private static object FindNodeByOnOpen(object node, Delegate target)
+        {
+            if (node == null || target == null)
+                return null;
+
+            const BindingFlags memberFlags =
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.FlattenHierarchy;
+            PropertyInfo onOpenProp = node.GetType().GetProperty("OnOpen", memberFlags);
+            if (onOpenProp?.GetValue(node, null) is Delegate onOpen && ReferenceEquals(onOpen, target))
+                return node;
+
+            PropertyInfo childrenProp = node.GetType().GetProperty("Children",
+                BindingFlags.Instance | BindingFlags.Public);
+            var children = childrenProp?.GetValue(node, null) as System.Collections.IEnumerable;
+            if (children == null)
+                return null;
+            foreach (object child in children)
+            {
+                object found = FindNodeByOnOpen(child, target);
+                if (found != null)
+                    return found;
+            }
+            return null;
         }
 
         private static object FindNode(object node, string namePart)
