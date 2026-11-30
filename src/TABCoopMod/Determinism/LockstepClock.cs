@@ -2791,6 +2791,8 @@ namespace TABCoopMod.Determinism
         internal static long DiagTickPrepGridTicks;
         internal static long DiagTickPrepPhysics1uTicks;
         internal static long DiagTickPrepActiveTicks;
+        internal static long DiagTickBehaviourTicks;
+        internal static long DiagTickBehaviourCalls;
         internal static long DiagPhysExitTicks;
         internal static long DiagTickPath1uBypassed;
         internal static int DiagActiveUpdateEntitiesCount;
@@ -3456,11 +3458,14 @@ namespace TABCoopMod.Determinism
                 double pcCoarseMs = DiagTickPrecompCoarseTicks * _swTickToMs / tc;
                 double logicKnownMs = preMs + watchMs + pathMs + movMs + prepGridMs + prepPhysics1uMs + prepActiveMs;
                 double logicOtherMs = Math.Max(0.0, DiagAvgTickLogicMs - logicKnownMs);
+                double behaviourMs = DiagTickBehaviourTicks * _swTickToMs / tc;
+                double logicOtherExBehaviourMs = Math.Max(0.0, logicOtherMs - behaviourMs);
                 double physExitMs = DiagPhysExitTicks * _swTickToMs / Math.Max(1, DiagPhysStepWindowCount);
                 double physExitOtherMs = Math.Max(0.0, physExitMs - pullMs);
                 double physNativeOtherMs = Math.Max(0.0, DiagAvgPhysicsMs - pFor1Ms - pFor2Ms - physExitMs);
                 double physPerTickMs = DiagAvgPhysicsMs * DiagPhysStepWindowCount / Math.Max(1, tc);
                 ModLogger.Info($"[PerfSplit] tick={game.IAIterationInt} logic={DiagAvgTickLogicMs:F1}ms known={logicKnownMs:F1} other={logicOtherMs:F1} " +
+                    $"| behaviour={behaviourMs:F2}({DiagTickBehaviourCalls / tc}/t) otherExBehaviour={logicOtherExBehaviourMs:F1} " +
                     $"| prep grid={prepGridMs:F2} phys1u={prepPhysics1uMs:F2} active={prepActiveMs:F2} precomp={preMs:F2} " +
                     $"| pcSum watch={pcWatchMs:F2} action={pcActionMs:F2} coarse={pcCoarseMs:F2} built={DiagTickPrecompBuilt / tc}/t prevIds={PrecomputedPerceptionManager.LastWatcherCallIdCount} " +
                     $"| phys step={DiagAvgPhysicsMs:F1}ms perTick={physPerTickMs:F1}ms for1={pFor1Ms:F2} for2={pFor2Ms:F2} exit={physExitMs:F2} exitOther={physExitOtherMs:F2} quant={pQuantMs:F2} pull={pullMs:F2} nativeOther={physNativeOtherMs:F2} " +
@@ -3492,6 +3497,7 @@ namespace TABCoopMod.Determinism
             DiagTickPrecompTicks = 0; DiagTickPrecompBuilt = 0;
             DiagTickPrecompWatchTicks = 0; DiagTickPrecompActionTicks = 0; DiagTickPrecompCoarseTicks = 0;
             DiagTickPrepGridTicks = 0; DiagTickPrepPhysics1uTicks = 0; DiagTickPrepActiveTicks = 0;
+            DiagTickBehaviourTicks = 0; DiagTickBehaviourCalls = 0;
             DiagPhysExitTicks = 0;
             DiagTickWindowCount = 0; DiagPhysStepWindowCount = 0;
         }
@@ -3510,9 +3516,10 @@ namespace TABCoopMod.Determinism
             DiagTickWatcherTicks = 0; DiagTickWatcherCalls = 0; DiagTickWatcherPrecompHits = 0;
             DiagTickPrecompTicks = 0; DiagTickPrecompBuilt = 0;
             DiagTickPrecompWatchTicks = 0; DiagTickPrecompActionTicks = 0; DiagTickPrecompCoarseTicks = 0;
-            DiagTickPrepGridTicks = 0; DiagTickPrepPhysics1uTicks = 0; DiagTickPrepActiveTicks = 0;
-            DiagPhysExitTicks = 0;
-            DiagActiveUpdateEntitiesCount = 0; DiagTotalEntitiesCount = 0;
+        DiagTickPrepGridTicks = 0; DiagTickPrepPhysics1uTicks = 0; DiagTickPrepActiveTicks = 0;
+        DiagTickBehaviourTicks = 0; DiagTickBehaviourCalls = 0;
+        DiagPhysExitTicks = 0;
+        DiagActiveUpdateEntitiesCount = 0; DiagTotalEntitiesCount = 0;
             DiagTickWindowCount = 0; DiagPhysStepWindowCount = 0;
             DiagPerfSamplingActive = enableSampling;
         }
@@ -7409,28 +7416,39 @@ namespace TABCoopMod.Determinism
             return owner != null ? owner.ID : 0UL;
         }
 
-        [HarmonyPrefix]
-        public static void Prefix(object __instance, out bool __state)
+        public struct BehaviourRunPerfState
         {
+            public bool Pushed;
+            public long StartTs;
+        }
+
+        [HarmonyPrefix]
+        public static void Prefix(object __instance, out BehaviourRunPerfState __state)
+        {
+            __state = default;
             if (!LockstepClock.IsDeterministicModeActive)
-            {
-                __state = false;
                 return;
-            }
+
+            if (DeterministicSandboxPatches.DiagPerfSamplingActive)
+                __state.StartTs = System.Diagnostics.Stopwatch.GetTimestamp();
+
             ulong id = ResolveEntityId(__instance);
             if (id == 0UL || (id & 0x8000000000000000UL) != 0UL)
-            {
-                __state = false;
                 return;
-            }
+
             LockstepClock.PushRngScope(id, LockstepClock.RngDomainTag.BehaviourRun);
-            __state = true;
+            __state.Pushed = true;
         }
 
         [HarmonyFinalizer]
-        public static void Finalizer(bool __state)
+        public static void Finalizer(BehaviourRunPerfState __state)
         {
-            if (__state)
+            if (__state.StartTs != 0L)
+            {
+                DeterministicSandboxPatches.DiagTickBehaviourTicks += System.Diagnostics.Stopwatch.GetTimestamp() - __state.StartTs;
+                DeterministicSandboxPatches.DiagTickBehaviourCalls++;
+            }
+            if (__state.Pushed)
                 LockstepClock.PopRngScope();
         }
     }
