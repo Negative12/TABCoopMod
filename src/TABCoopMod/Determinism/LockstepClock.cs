@@ -7930,7 +7930,7 @@ namespace TABCoopMod.Determinism
 
         public static MethodBase TargetMethod()
         {
-            if (!string.Equals(Environment.GetEnvironmentVariable("TABCOOP_BEHAVIOUR_LOD"), "1",
+            if (string.Equals(Environment.GetEnvironmentVariable("TABCOOP_BEHAVIOUR_LOD"), "0",
                     StringComparison.Ordinal))
                 return null;
 
