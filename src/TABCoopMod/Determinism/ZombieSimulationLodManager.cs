@@ -48,6 +48,10 @@ namespace TABCoopMod.Determinism
         private const int StateBit_HasGoalOrTarget   = 1 << 3; // Watcher target, BData target/noise/dest, or CMovable path/target
         private const int StateBit_MovableMarchFar   = 1 << 4; // CMovable.TargetPosition.HasValue && distSq > 4.0f && no pending path
 
+        // Keep far-field idle zombies periodically active so wilderness random roaming still exists.
+        // Refresh slots are spread by entity HashCode, so roughly 1/60 of dormant zombies wake each tick.
+        private const int DormantRefreshTicks = 60;
+
         private delegate int InspectZombieDel(DXEntity entity, bool checkDormantGoals, out int cellX, out int cellY, out int rawIndex);
 
         private static readonly object _metaLock = new object();
@@ -1022,6 +1026,8 @@ namespace TABCoopMod.Determinism
                 StampNextTickSwarmPresence(cellX, cellY);
 
             int simTick = _builtSimTick;
+            uint dormantPhase = unchecked((uint)(simTick + entity.HashCode));
+            bool dormantRefreshTick = (dormantPhase % DormantRefreshTicks) == 0u;
 
             // Custom-map InfectedDisabledUntilWatched: only evaluate every 30 ticks (IsIAFrameModule(60))
             if ((stateMask & StateBit_Disabled) != 0)
@@ -1043,7 +1049,7 @@ namespace TABCoopMod.Determinism
                         bodyAtRest = false;
                 }
 
-                if (bodyAtRest)
+                if (bodyAtRest && !dormantRefreshTick)
                 {
                     _curTickDormantCount++;
                     if (rawIndex >= 0)
@@ -1141,6 +1147,7 @@ namespace TABCoopMod.Determinism
 
             bool wantDormantCheck = EffectiveDormancyEnabled && inBounds && flags == 0;
             uint phase = unchecked((uint)(simTick + entity.HashCode));
+            bool dormantRefreshTick = (phase % DormantRefreshTicks) == 0u;
             bool wantLodSkip = EffectiveBehaviourLodEnabled
                 && ((flags & TileFlag_Zone1Crowd) != 0 ? (phase % 6u) != 0u : (phase & 7u) != 0u);
             if (!wantDormantCheck && !wantLodSkip)
@@ -1149,7 +1156,8 @@ namespace TABCoopMod.Determinism
             int stateMask = _fastInspectZombie(entity, wantDormantCheck, out _, out _, out _);
             if ((stateMask & StateBit_Disabled) != 0 && (phase % 30u) != 0u)
                 return true;
-            if (wantDormantCheck && (stateMask & (StateBit_UrgentActive | StateBit_AttackCC | StateBit_HasGoalOrTarget)) == 0)
+            if (wantDormantCheck && !dormantRefreshTick
+                && (stateMask & (StateBit_UrgentActive | StateBit_AttackCC | StateBit_HasGoalOrTarget)) == 0)
                 return true;
             if (wantLodSkip && (stateMask & StateBit_UrgentActive) == 0 && (stateMask & StateBit_MovableMarchFar) != 0)
                 return true;
