@@ -30,6 +30,7 @@ namespace TABCoopMod.Determinism
         private const byte FlagProjectile = 2;
         private const byte FlagZombie = 4;
         private const byte FlagStructure = 8;
+        private const byte FlagBuilding = 16;
         private static readonly Dictionary<Type, byte> _entityTypeFlags = new Dictionary<Type, byte>();
 
         public struct EntityPosSample
@@ -40,6 +41,7 @@ namespace TABCoopMod.Determinism
             public int Life;
             public bool IsDynamic;
             public bool IsStructure;
+            public bool IsInfected;
             public bool HasTargetMeta;
             public bool IsZombie;
             public ulong TargetEntityId;
@@ -275,7 +277,11 @@ namespace TABCoopMod.Determinism
                 else if (GameBridge.IsZombieType(entityType))
                     flags = FlagZombie;
                 else if (GameBridge.IsStructureType(entityType))
+                {
                     flags = FlagStructure;
+                    if (GameBridge.TypeBuilding != null && GameBridge.TypeBuilding.IsAssignableFrom(entityType))
+                        flags |= FlagBuilding;
+                }
                 _entityTypeFlags[entityType] = flags;
             }
             return flags;
@@ -303,18 +309,18 @@ namespace TABCoopMod.Determinism
                 return;
             }
 
-            // Projectiles are transient combat effects and tracked strictly via ProjectileCount /
-            // ProjectileChecksum above so a +-1 arrow flight never triggers EntityCount divergence.
-            acc.EntityCount++;
-
             bool isDynamic = entity.PhysicalType == DXBodyType.Dynamic;
             bool isStructure = (flags & FlagStructure) != 0;
             bool isZombie = (flags & FlagZombie) != 0;
+            bool isInfected = (flags & FlagBuilding) != 0 && GameBridge.IsBuildingInfected(entity);
             // Dynamic bodies carry position + HP (and amortized host target metadata) for async alignment;
             // static structures / HP entities are sampled too so host-authoritative HP and static structure correction cover them.
+            // Dead zombie corpses (lifeValue <= 0) are still included in DynamicPositions so AsyncPosAlign can
+            // propagate immediate death/favor-kill fixes, but excluded from EntityCount and checksums below so
+            // 6-second corpse fade-out timing differences never inflate entityDelta or trigger false reloads.
             if (acc.DynamicPositions != null && (isDynamic || isStructure || lifeValue > 0))
             {
-                bool hasTgt = isDynamic && acc.SampleTargetMeta;
+                bool hasTgt = isDynamic && acc.SampleTargetMeta && (!isZombie || lifeValue > 0);
                 ulong targetId = 0UL;
                 float moveX = float.NaN;
                 float moveY = float.NaN;
@@ -328,6 +334,7 @@ namespace TABCoopMod.Determinism
                     Life = lifeValue,
                     IsDynamic = isDynamic,
                     IsStructure = isStructure,
+                    IsInfected = isInfected,
                     HasTargetMeta = hasTgt,
                     IsZombie = isZombie,
                     TargetEntityId = targetId,
@@ -335,6 +342,13 @@ namespace TABCoopMod.Determinism
                     MoveY = moveY
                 });
             }
+
+            if (isZombie && lifeValue <= 0)
+                return;
+
+            // Projectiles and fading dead zombie corpses are transient effects and excluded from EntityCount
+            // so arrow flight or 6s corpse pool-return timing never triggers structural EntityCount reloads.
+            acc.EntityCount++;
 
             int bucketIdx = (int)(entity.ID & (ulong)(BucketCount - 1));
             long posMix = (long)entity.ID ^ (qx * 73856093L) ^ (qy * 19349663L);
@@ -345,7 +359,7 @@ namespace TABCoopMod.Determinism
             long cx = (long)Math.Floor(px * 0.5f);
             long cy = (long)Math.Floor(py * 0.5f);
             acc.CoarsePosChecksum += (long)entity.ID ^ (cx * 73856093L) ^ (cy * 19349663L);
-            long lifeMix = (long)entity.ID ^ (lifeValue * 83492791L);
+            long lifeMix = (long)entity.ID ^ (lifeValue * 83492791L) ^ (isInfected ? 0x517CC1B727220A95L : 0L);
             acc.LifeChecksum += lifeMix;
             if (acc.LifeBuckets != null)
                 acc.LifeBuckets[bucketIdx] += unchecked((ulong)lifeMix);
@@ -390,11 +404,19 @@ namespace TABCoopMod.Determinism
             {
                 digest.SimTick = simTick;
                 digest.GameTimeMs = game.GameTimeInt;
-                digest.Gold = GameBridge.GetLevelInt("Gold");
-                digest.Wood = GameBridge.GetLevelInt("Wood");
-                digest.Stone = GameBridge.GetLevelInt("Stone");
-                digest.Iron = GameBridge.GetLevelInt("Iron");
-                digest.Oil = GameBridge.GetLevelInt("Oil");
+                if (swappedToP1)
+                {
+                    TABCoopMod.Sync.FactionContextManager.GetTotalResourceStocks(
+                        out digest.Gold, out digest.Wood, out digest.Stone, out digest.Iron, out digest.Oil);
+                }
+                else
+                {
+                    digest.Gold = GameBridge.GetLevelInt("Gold");
+                    digest.Wood = GameBridge.GetLevelInt("Wood");
+                    digest.Stone = GameBridge.GetLevelInt("Stone");
+                    digest.Iron = GameBridge.GetLevelInt("Iron");
+                    digest.Oil = GameBridge.GetLevelInt("Oil");
+                }
 
                 Mix(HashVersion);
                 Mix(digest.SimTick);
@@ -415,10 +437,12 @@ namespace TABCoopMod.Determinism
             ulong mfEconHash = 0UL;
             if (TABCoopMod.Sync.CoopSessionManager.IsMultiFactionActive)
             {
-                mfEconHash = TABCoopMod.Sync.FactionContextManager.ComputeEconomyHash();
-                // Fold all factions' economy + reservations into ReservationChecksum so VerifyTickChecksum
-                // immediately detects P2/P3 economy divergence as Econ=True instead of only checking P1.
-                reservationChecksum ^= unchecked((long)mfEconHash);
+                mfEconHash = TABCoopMod.Sync.FactionContextManager.ComputeEconomyHash(includeStock: true);
+                ulong mfResvHash = TABCoopMod.Sync.FactionContextManager.ComputeEconomyHash(includeStock: false);
+                // Fold all factions' supply/reservations/tech into ReservationChecksum while keeping raw
+                // resource stocks in digest.Gold..Oil + mfEconHash so small auto-repair stock ticks never
+                // masquerade as structural reservation divergence.
+                reservationChecksum ^= unchecked((long)mfResvHash);
             }
             digest.ReservationChecksum = reservationChecksum;
             digest.EntityCount = acc.EntityCount;

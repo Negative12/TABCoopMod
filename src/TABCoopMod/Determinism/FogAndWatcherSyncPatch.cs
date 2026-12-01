@@ -201,6 +201,12 @@ namespace TABCoopMod.Determinism
 
     internal static class DeterministicFogWatchHelpers
     {
+        internal static readonly bool InvisibleFogFixEnabled = string.Equals(
+            Environment.GetEnvironmentVariable("TABCOOP_INVISIBLE_FOG_FIX"),
+            "1",
+            StringComparison.OrdinalIgnoreCase);
+
+        private static int _fixStateLogged;
         private static bool _init;
         private static MethodInfo _mIsExploredPoint;
         private static MethodInfo _mIsWatchedPoint;
@@ -214,6 +220,17 @@ namespace TABCoopMod.Determinism
         private static long _diagZombieWatchCalls;
         private static long _diagZombieWatch1x;
         private static long _diagZombieWatch5x;
+
+        internal static bool IsInvisibleFogFixEnabled()
+        {
+            if (Interlocked.Exchange(ref _fixStateLogged, 1) == 0)
+            {
+                ModLogger.Info(InvisibleFogFixEnabled
+                    ? "[LockstepClock] CInvisibleWhenNotWatched visual fix ENABLED (TABCOOP_INVISIBLE_FOG_FIX=1)."
+                    : "[LockstepClock] CInvisibleWhenNotWatched visual fix DISABLED (default; set TABCOOP_INVISIBLE_FOG_FIX=1 to enable).");
+            }
+            return InvisibleFogFixEnabled;
+        }
 
         internal static string TakeZombieWatchStats()
         {
@@ -414,6 +431,9 @@ namespace TABCoopMod.Determinism
     [HarmonyPatch]
     public static class CInvisibleWhenNotWatchedTickTranspiler
     {
+        [HarmonyPrepare]
+        public static bool Prepare() => DeterministicFogWatchHelpers.IsInvisibleFogFixEnabled();
+
         public static MethodBase TargetMethod()
         {
             Type t = GameBridge.TypeCInvisibleWhenNotWatched ?? GameBridge.GameAssembly?.GetType(ObfuscatedSymbols.Type_CInvisibleWhenNotWatched);
@@ -496,6 +516,9 @@ namespace TABCoopMod.Determinism
     [HarmonyPatch]
     public static class CInvisibleWhenNotWatchedInitPatches
     {
+        [HarmonyPrepare]
+        public static bool Prepare() => DeterministicFogWatchHelpers.IsInvisibleFogFixEnabled();
+
         public static MethodBase TargetMethod()
         {
             Type t = GameBridge.TypeCInvisibleWhenNotWatched ?? GameBridge.GameAssembly?.GetType(ObfuscatedSymbols.Type_CInvisibleWhenNotWatched);
@@ -534,6 +557,9 @@ namespace TABCoopMod.Determinism
     [HarmonyPatch]
     public static class CInvisibleWhenNotWatchedSceneAddedPatch
     {
+        [HarmonyPrepare]
+        public static bool Prepare() => DeterministicFogWatchHelpers.IsInvisibleFogFixEnabled();
+
         public static MethodBase TargetMethod()
         {
             Type t = GameBridge.TypeCInvisibleWhenNotWatched ?? GameBridge.GameAssembly?.GetType(ObfuscatedSymbols.Type_CInvisibleWhenNotWatched);

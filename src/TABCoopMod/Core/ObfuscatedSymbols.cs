@@ -338,6 +338,8 @@ namespace TABCoopMod.Core
         public const string Type_CEnergyTransferer                 = "ZX.Components.CEnergyTransferer";
         public const string Method_CEnergyTransferer_CheckDisconnected = "#=zeJrYi6vVVMO8Q25qqH7ixNY=";
         public const string Method_CEnergyTransferer_UpdateGrid    = "#=zB_XAZFXeOC5f5keLMg==";
+        public const string Field_CEnergyTransferer_LastCell       = "#=z95s71LzNbcbs";
+        public const string Field_CEnergyTransferer_IsActive       = "#=zT0D_49hLOLfZ2wrX2w==";
         public const string Field_Building_HasEnergyConnection     = "#=zPWtiBZDTAwpyLcsK2w==";
         public const string Method_Building_RefreshEnergy          = "#=zDGe0WvyHfDUGJ1AUiA==";
         public const string Method_LevelSys_IsCellPlayableForEnergy = "#=z9OggxN$iWkcVshXOAQ==";
@@ -483,5 +485,16 @@ namespace TABCoopMod.Core
         public const string Type_Repair                            = "ZX.Commands.Repair";
         public const string Method_CCommandable_BuildAvailableCmds = "#=zRhI5xDfzIk02";
         public const string Field_CCommandable_StaticCmdCache      = "#=zLGijJIRgCor_hMppCw==";
+        public const string Method_SystemBuilder_NotifyEntityComplete   = "#=zIwycfxEZxdY3";
+        public const string Method_SystemBuilder_NotifyResearchComplete = "#=zalinkamoakzVjdmD2zQ3iqw=";
+
+        // ====================================================================
+        // 24. Stage 5 Zombie Dormancy & Tiered Simulation LOD Symbols
+        // ====================================================================
+        public const string Field_CLife_CurrentLife                = "#=zhHfykfs=";
+        public const string Field_CLife_PendingDelta               = "#=zVVJ6r$Bt0NyK";
+        public const string Field_BData_OwnerEntity                = "#=zIuCqHApzmkOGXXyxMg==";
+        public const string Field_CMovable_TargetPosition          = "#=zx1L3mWRqDcT7";
+        public const string Method_ZXEntity_GetWatcher             = "#=zFSiAQxYFx7B9";
     }
 }

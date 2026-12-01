@@ -110,9 +110,10 @@ namespace TABCoopMod.Determinism
                 }
 
                 // Physics Loop 1 (StartUpdatePhysics) invokes cpBodyActivate on Chipmunk2D cpSpace via
-                // Body_SetMass/Velocity/Force/Position; execute sequentially on the physics thread to keep
-                // island wakeups and body ordering strictly deterministic across Host and Client.
-                __2(__0, __1);
+                // Body_SetMass/Velocity/Force/Position; execute sequentially on the physics thread while
+                // bypassing verified resting dormant zombies so island wakeups stay strictly deterministic.
+                if (!ZombieSimulationLodManager.TryRunFilteredStartUpdatePhysics(__0, __1))
+                    __2(__0, __1);
 
                 if (samplePerf)
                 {

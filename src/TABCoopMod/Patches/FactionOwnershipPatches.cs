@@ -594,6 +594,7 @@ namespace TABCoopMod.Patches
                     return;
             }
 
+            FactionOwnershipTracker.RememberInstanceOwnerBeforeDispose(__instance);
             FactionOwnershipTracker.RemoveEntity(__instance.ID);
             if (GameBridge.IsCommandCenter(__instance))
                 GameBridge.InvalidateCommandCenterCache();

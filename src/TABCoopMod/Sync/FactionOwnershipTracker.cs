@@ -431,6 +431,66 @@ namespace TABCoopMod.Sync
         }
 
         /// <summary>
+        /// Preserves the entity's authoritative owner in the weak per-instance table before ID removal
+        /// so deferred post-Dispose callbacks (such as InvokeOnStartFrame -> RemoveFromScene ->
+        /// Building.OnSceneRemoved decrementing researched technologies) still resolve the exact owner
+        /// even after Disposed == true and _entityOwners[entity.ID] has been cleaned up.
+        /// </summary>
+        public static void RememberInstanceOwnerBeforeDispose(DXEntity entity)
+        {
+            if (entity == null) return;
+            byte owner = GetOwner(entity.ID);
+            if (owner == 0) return;
+            lock (_sync)
+            {
+                if (_pendingInstanceOwners.TryGetValue(entity, out var box))
+                    box.Owner = owner;
+                else
+                    _pendingInstanceOwners.Add(entity, new OwnerBox { Owner = owner });
+            }
+        }
+
+        /// <summary>
+        /// Resolves faction ownership for callbacks that legitimately fire while entity.Disposed == true
+        /// (notably Building.OnSceneRemoved queued on PostMethods_OnStartFrame by DXEntity.Dispose).
+        /// </summary>
+        public static byte ResolveOwnerAllowingDisposed(DXEntity entity)
+        {
+            if (entity == null) return 0;
+            byte owner = GetOwner(entity.ID);
+            if (owner != 0) return owner;
+
+            owner = GetBoundInstanceOwner(entity);
+            if (owner != 0) return owner;
+
+            if (!entity.Disposed)
+                return ResolveOrAssignOwner(entity);
+
+            if (IsInitialized && GameBridge.IsPlayerEntity(entity))
+            {
+                var ccs = GameBridge.GetAllCommandCenters(aliveOnly: true);
+                byte bestPid = 0;
+                long bestDistSq = long.MaxValue;
+                for (int i = 0; i < ccs.Count; i++)
+                {
+                    var cc = ccs[i];
+                    byte ccPid = GetOwner(cc.ID);
+                    if (ccPid == 0) continue;
+                    long dx = entity.CellX - cc.CellX;
+                    long dy = entity.CellY - cc.CellY;
+                    long distSq = dx * dx + dy * dy;
+                    if (distSq < bestDistSq || (distSq == bestDistSq && ccPid < bestPid))
+                    {
+                        bestDistSq = distSq;
+                        bestPid = ccPid;
+                    }
+                }
+                return bestPid;
+            }
+            return 0;
+        }
+
+        /// <summary>
         /// Resolves the authoritative faction owner for an entity, falling back to bound instance
         /// ownership, active spawn/command context, or nearest alive CommandCenter and persisting
         /// that ownership for player entities so an unattributed entity never mutates another player's ledger.
@@ -776,6 +836,7 @@ namespace TABCoopMod.Sync
                 return;
 
             byte deadOwner = GetOwner(destroyedCc.ID);
+            RememberInstanceOwnerBeforeDispose(destroyedCc);
             RemoveEntity(destroyedCc.ID);
 
             var allCcs = GameBridge.GetAllCommandCenters(aliveOnly: true);
@@ -1283,8 +1344,24 @@ namespace TABCoopMod.Sync
 
                     if (ver >= 2 && r.BaseStream.Position < r.BaseStream.Length)
                     {
-                        FactionContextManager.ReadState(r);
-                        WonderCrowdfundManager.ReadState(r);
+                        try
+                        {
+                            FactionContextManager.ReadState(r);
+                            WonderCrowdfundManager.ReadState(r);
+                        }
+                        catch (Exception innerEx)
+                        {
+                            // Older pre-v0.2.16 Multi-Faction saves had fewer fields in FactionContextManager;
+                            // preserve the restored EntityOwnerMap above and rebuild clean symmetric ledgers!
+                            ModLogger.Warn($"[FactionOwnership] Legacy FactionContext stream in v{ver} save ({innerEx.Message}); rebuilding ledgers from live level.");
+                            FactionContextManager.Reset();
+                            if (mode == CoopGameMode.MultiFaction && initialized)
+                            {
+                                FactionContextManager.InitializeFromCurrentLevelState(playerCount);
+                                WonderCrowdfundManager.Initialize(playerCount);
+                            }
+                            r.BaseStream.Position = r.BaseStream.Length;
+                        }
                     }
                     else if (mode == CoopGameMode.MultiFaction && initialized)
                     {

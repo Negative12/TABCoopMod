@@ -26,8 +26,10 @@ namespace TABCoopMod.Commands
         WonderWithdraw = 11,       // Functional Wonder 2-phase crowdfunding withdrawal (while funding phase open)
         TestTriggerFinalSwarm = 12,// Test-harness synced FinalSwarm wave trigger for multiplayer benchmarks
         TestForcePlaceBuilding = 13,// Test-harness synced instant building placement bypassing tech/upkeep gates
-        SetShowFullMap = 14,      // Deterministic full-map visibility (The Silent Beholder / FinalSwarm)
-        PickupItem = 15           // Idempotent lockstep PickableItem consumption across peers
+        PickupItem = 14,           // Idempotent lockstep PickableItem consumption across peers
+        SyncEntityIdCounter = 15,  // Lockstep forward-alignment of _syncedEntityIdCounter across all peers
+        SyncPhysicsIterations = 16, // Host-authoritative lockstep cpSpace->iterations tier sync (10/7/6)
+        SetShowFullMap = 17       // 6P: deterministic full-map visibility (The Silent Beholder / FinalSwarm)
     }
 
     /// <summary>
@@ -372,6 +374,11 @@ namespace TABCoopMod.Commands
 
         private static volatile bool _pendingCommandPanelRefresh;
 
+        public static void RequestCommandPanelRefresh()
+        {
+            _pendingCommandPanelRefresh = true;
+        }
+
         internal static bool ConsumePendingCommandPanelRefresh()
         {
             if (!_pendingCommandPanelRefresh) return false;
@@ -541,6 +548,8 @@ namespace TABCoopMod.Commands
                             if (TABCoopMod.Sync.CoopSessionManager.IsMultiFactionActive && TABCoopMod.Sync.FactionContextManager.IsInitialized)
                                 GameBridge.GrantMayorRewardsToOtherFactions(netCmd.MayorId, netCmd.PlayerId);
 
+                            _pendingCommandPanelRefresh = true;
+
                             string mayorName = GameBridge.GetMayorNameById(netCmd.MayorId);
                             string mfSuffix = (TABCoopMod.Sync.CoopSessionManager.IsMultiFactionActive
                                 && netCmd.MayorId != TABCoopMod.Sync.FactionContextManager.CoopMayorZeroFeeId)
@@ -620,6 +629,22 @@ namespace TABCoopMod.Commands
                     case NetCommandType.PickupItem:
                         ExecutePickupItem(netCmd);
                         if (swappedContext) TABCoopMod.Sync.FactionContextManager.RecalculateAllFactions();
+                        break;
+
+                    case NetCommandType.SyncEntityIdCounter:
+                        if (netCmd.TargetEntityId > 0UL
+                            && (netCmd.TargetEntityId & 0xC000000000000000UL) == 0UL
+                            && netCmd.TargetEntityId < 0x3FFFFFFFFFFFFFFFUL - 1024UL
+                            && (long)netCmd.TargetEntityId > LockstepClock.CurrentSyncedEntityIdCounter)
+                        {
+                            long prevIdCounter = LockstepClock.CurrentSyncedEntityIdCounter;
+                            LockstepClock.SetSyncedEntityIdCounter((long)netCmd.TargetEntityId);
+                            ModLogger.Info($"[LockstepClock] SyncedEntityIdCounter aligned at Tick={netCmd.TargetSimTick}: {prevIdCounter} -> {(long)netCmd.TargetEntityId}");
+                        }
+                        break;
+
+                    case NetCommandType.SyncPhysicsIterations:
+                        AdaptivePhysicsStepPatch.ApplySyncedIterationsFromCommand(netCmd.MayorOptionIndex, netCmd.TargetSimTick);
                         break;
                 }
             }

@@ -1287,6 +1287,17 @@ namespace TABCoopMod.Testing
                 {
                     if (kv.Value > 0) bonusEntityTotal += kv.Value;
                 }
+                int onlyOneRefSum = 0;
+                var onlyOneList = new List<string>();
+                foreach (var kv in l.OnlyOneExecutedCommands)
+                {
+                    if (kv.Value <= 0) continue;
+                    onlyOneRefSum += kv.Value;
+                    object cmdObj = GameBridge.GetCommandById(kv.Key);
+                    string cName = cmdObj != null ? cmdObj.GetType().FullName : kv.Key.ToString(CultureInfo.InvariantCulture);
+                    onlyOneList.Add($"{cName}:{kv.Value}");
+                }
+                onlyOneList.Sort(StringComparer.Ordinal);
                 players.Add(new Dictionary<string, object>
                 {
                     ["playerId"] = pid,
@@ -1308,7 +1319,9 @@ namespace TABCoopMod.Testing
                     ["ownEnergyNeeded"] = l.OwnEnergyNeeded,
                     ["nMarkets"] = e.NMarkets,
                     ["showFullMap"] = l.ShowFullMap,
-                    ["onlyOneCmdCount"] = l.OnlyOneExecutedCommands.Count,
+                    ["onlyOneCmdCount"] = onlyOneList.Count,
+                    ["onlyOneCmdRefSum"] = onlyOneRefSum,
+                    ["onlyOneCmds"] = onlyOneList,
                     ["bonusEntityTotal"] = bonusEntityTotal
                 });
             }

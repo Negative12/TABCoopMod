@@ -49,9 +49,9 @@ namespace TABCoopMod.Determinism
 
         // Keep every datagram safely under DirectFastPath's 1150B unreliable UDP MTU threshold.
         private const int MaxPacketPayloadBytes = 1050;
-        private const int MaxPacketsPerPhysicsStep = 3;
-        private const int MaxRingSlots = 8;
-        private const int MaxDelayedPhysicsSteps = 6; // ~500ms at 12Hz
+        private const int MaxPacketsPerPhysicsStep = 8;
+        private const int MaxRingSlots = 16;
+        private const int MaxDelayedPhysicsSteps = 10; // ~833ms at 12Hz
         private const float PhysicsStepDtSec = 1.0f / 12.0f;
         private const double LogSummaryIntervalMs = 30000.0;
 
@@ -202,19 +202,24 @@ namespace TABCoopMod.Determinism
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static bool IsZombieFast(DXEntity ent)
+        private static bool IsEligibleUnitFast(DXEntity ent)
         {
+            // Cover both Zombies and Player Combat/Worker Units (Sniper/Soldier/Ranger/Titan/etc.),
+            // excluding Projectiles (0x4000... prefix with bit 61 == 0) and purely visual Colonists/Ravens.
+            if ((ent.ID & 0xE000000000000000UL) == 0x4000000000000000UL)
+                return false;
             Type t = ent.GetType();
             if (_zombieTypeCache.TryGetValue(t, out bool cached))
                 return cached;
-            bool isZ = GameBridge.IsZombieType(t);
-            _zombieTypeCache[t] = isZ;
-            return isZ;
+            bool eligible = GameBridge.IsZombieType(t)
+                || (GameBridge.TypeUnit != null && GameBridge.TypeUnit.IsAssignableFrom(t) && !GameBridge.IsColonistType(t));
+            _zombieTypeCache[t] = eligible;
+            return eligible;
         }
 
         /// <summary>
         /// Thread-safe per-worker hook called right alongside quantization for each active dynamic body.
-        /// Immediately exits for non-zombie entities (player units are never touched).
+        /// Covers both Zombies and Player Units (0.00097-cell IEEE midpoint tie-breaking has zero visual impact).
         /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static void ObserveBody(
@@ -228,7 +233,7 @@ namespace TABCoopMod.Determinism
             double posScale,
             double velScale)
         {
-            if (mode == ModeOff || !IsZombieFast(ent))
+            if (mode == ModeOff || !IsEligibleUnitFast(ent))
                 return;
 
             if (mode == ModeHostCollect)
@@ -390,7 +395,7 @@ namespace TABCoopMod.Determinism
                     payload[countPos + 1] = (byte)((written >> 8) & 0xFF);
 
                     // Bound queue depth so a paused/stalled main thread never accumulates old datagrams.
-                    if (_hostOutgoingQueue.Count >= 16)
+                    if (_hostOutgoingQueue.Count >= 32)
                         _hostOutgoingQueue.TryDequeue(out _);
                     _hostOutgoingQueue.Enqueue((gen, payload));
 
@@ -453,7 +458,7 @@ namespace TABCoopMod.Determinism
             if (actual < count)
                 Array.Resize(ref entries, actual);
 
-            if (_clientIncomingQueue.Count >= 24)
+            if (_clientIncomingQueue.Count >= 48)
                 _clientIncomingQueue.TryDequeue(out _);
             _clientIncomingQueue.Enqueue(new IncomingMidpointBatch
             {
@@ -620,7 +625,7 @@ namespace TABCoopMod.Determinism
                     continue;
 
                 DXEntity ent = game.GetEntityByID(h.EntityId);
-                if (ent == null || ent.Disposed || ent.PhysicalType != DXBodyType.Dynamic || !IsZombieFast(ent))
+                if (ent == null || ent.Disposed || ent.PhysicalType != DXBodyType.Dynamic || !IsEligibleUnitFast(ent))
                     continue;
                 DXPhysicBody body = ent.Body;
                 if (body == null || body.Handle == IntPtr.Zero)

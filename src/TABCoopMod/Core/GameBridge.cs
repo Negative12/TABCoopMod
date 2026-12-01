@@ -313,6 +313,7 @@ namespace TABCoopMod.Core
         private static MethodInfo _mEntityGetPortraitImage;
         private static PropertyInfo _pTrainEntity;
         public static Type TypeCInfected { get; private set; }
+        private static PropertyInfo _propCInfectedZombiesRaised;
         public static Type TypeRepair { get; private set; }
         private static MethodInfo _mCCommandableBuildCmds;
         private static MethodInfo _mCCommandableClearQueue;
@@ -321,6 +322,10 @@ namespace TABCoopMod.Core
         private static PropertyInfo _pDefCanBeRepaired;
         private static PropertyInfo _pDefBuildingTimeFactor;
         private static PropertyInfo _pDefLife;
+        internal static MethodInfo MethodDXComponentSetEntityDetachLambda { get; private set; }
+        internal static MethodInfo MethodDXComponentSetEntityAttachLambda { get; private set; }
+        internal static FieldInfo FieldDXComponentEntity { get; private set; }
+        internal static MethodInfo MethodDXGameRemoveComponentFromList { get; private set; }
         private static PropertyInfo _pMayorBonusEntities, _pMayorBonusTechs, _pMayorExtraGold, _pMayorExtraWood, _pMayorExtraStone, _pMayorExtraIron, _pMayorExtraOil;
         private static PropertyInfo _pMayorNameProp, _pMayorIdProp, _pMayorLevelProp, _pMayorQuoteProp, _pMayorActiveProp, _pMayorCustomProp;
 
@@ -868,6 +873,12 @@ namespace TABCoopMod.Core
                 _methodEnergyTransfererUpdateGrid = TypeCEnergyTransferer != null
                     ? AccessTools.Method(TypeCEnergyTransferer, ObfuscatedSymbols.Method_CEnergyTransferer_UpdateGrid, Type.EmptyTypes)
                     : null;
+                _fieldEnergyTransfererLastCell = TypeCEnergyTransferer != null
+                    ? AccessTools.Field(TypeCEnergyTransferer, ObfuscatedSymbols.Field_CEnergyTransferer_LastCell)
+                    : null;
+                _fieldEnergyTransfererIsActive = TypeCEnergyTransferer != null
+                    ? AccessTools.Field(TypeCEnergyTransferer, ObfuscatedSymbols.Field_CEnergyTransferer_IsActive)
+                    : null;
                 _fieldBuildingHasEnergyConn = TypeBuilding != null
                     ? AccessTools.Field(TypeBuilding, ObfuscatedSymbols.Field_Building_HasEnergyConnection)
                     : null;
@@ -1092,7 +1103,14 @@ namespace TABCoopMod.Core
                     _pDefLife = dpType.GetProperty("Life", BindingFlags.Public | BindingFlags.Instance);
                 }
                 TypeCInfected = GameAssembly.GetType(ObfuscatedSymbols.Type_CInfected);
+                _propCInfectedZombiesRaised = TypeCInfected != null
+                    ? AccessTools.Property(TypeCInfected, "ZombiesRaised")
+                    : null;
                 TypeRepair = GameAssembly.GetType(ObfuscatedSymbols.Type_Repair);
+                MethodDXComponentSetEntityDetachLambda = AccessTools.Method(typeof(DXComponent), "<set_Entity>b__40_0", Type.EmptyTypes);
+                MethodDXComponentSetEntityAttachLambda = AccessTools.Method(typeof(DXComponent), "<set_Entity>b__40_1", Type.EmptyTypes);
+                FieldDXComponentEntity = AccessTools.Field(typeof(DXComponent), "_Entity");
+                MethodDXGameRemoveComponentFromList = AccessTools.Method(typeof(DXGame), "RemoveComponentFromList", new[] { typeof(DXComponent) });
                 var tCmdComp = GameAssembly.GetType("ZX.Components.CCommandable");
                 if (tCmdComp != null && TypeZXEntity != null)
                 {
@@ -1256,6 +1274,8 @@ namespace TABCoopMod.Core
                 Check(_methodMapLayersHasPathBetween, "ZXSystemMapLayers.HasPathBetween");
                 Check(TypeCEnergyTransferer, "Type CEnergyTransferer");
                 Check(_methodEnergyTransfererUpdateGrid, "CEnergyTransferer.UpdateGrid");
+                Check(_fieldEnergyTransfererLastCell, "CEnergyTransferer.LastCell");
+                Check(_fieldEnergyTransfererIsActive, "CEnergyTransferer.IsActive");
                 Check(_fieldBuildingHasEnergyConn, "Building.HasEnergyConnection");
                 Check(_methodBuildingRefreshEnergy, "Building.RefreshEnergy");
                 Check(_methodLevelSysIsCellPlayableForEnergy, "ZXSystemGameLevel.IsCellPlayableForEnergy");
@@ -1298,6 +1318,8 @@ namespace TABCoopMod.Core
                 Check(_fLsGold, "ZXLevelState.Gold field");
                 Check(_fLsStorage, "ZXLevelState.ResourceStorage field");
                 Check(_pLsOnlyOneCmds, "ZXLevelState.OnlyOneExecutedCommandsFinished");
+                Check(_mLsAddOnlyOne, "ZXLevelState.AddOnlyOneExecuted");
+                Check(_mLsHasOnlyOne, "ZXLevelState.HasOnlyOneExecuted");
                 Check(_mLsRecalculate, "ZXLevelState.Recalculate");
                 Check(_mLsAddWoodMarket, "ZXLevelState.AddWoodWithMarket");
                 Check(_mLsAddGoldDirect, "ZXLevelState.AddGoldDirect");
@@ -1357,6 +1379,7 @@ namespace TABCoopMod.Core
                 Check(_mEntityGetPortraitImage, "ZXEntity.GetPortraitImage");
                 Check(_pTrainEntity, "Train.Entity");
                 Check(TypeCInfected, "Type ZX.Components.CInfected");
+                Check(_propCInfectedZombiesRaised, "CInfected.ZombiesRaised");
                 Check(TypeRepair, "Type ZX.Commands.Repair");
                 Check(_mCCommandableBuildCmds, "CCommandable.BuildAvailableCommands");
                 Check(_mCCommandableClearQueue, "CCommandable.ClearQueue");
@@ -1365,6 +1388,10 @@ namespace TABCoopMod.Core
                 Check(_pDefCanBeRepaired, "ZXEntityDefaultParams.CanBeRepaired");
                 Check(_pDefBuildingTimeFactor, "ZXEntityDefaultParams.BuildingTimeFactor");
                 Check(_pDefLife, "ZXEntityDefaultParams.Life");
+                Check(MethodDXComponentSetEntityDetachLambda, "DXComponent.<set_Entity>b__40_0");
+                Check(MethodDXComponentSetEntityAttachLambda, "DXComponent.<set_Entity>b__40_1");
+                Check(FieldDXComponentEntity, "DXComponent._Entity");
+                Check(MethodDXGameRemoveComponentFromList, "DXGame.RemoveComponentFromList");
 
                 if (missingCount == 0)
                 {
@@ -1415,7 +1442,7 @@ namespace TABCoopMod.Core
         /// ZXLevelState is an internal type; a direct cast fails at runtime with TypeAccessException.
         /// Everything touching it must go through reflection, so it is returned as object.
         /// </summary>
-        public static object CurrentLevelState => _mLevelStateCurrent?.Invoke(null, null);
+        public static object CurrentLevelState => _fastCurrentLevelState != null ? _fastCurrentLevelState() : _mLevelStateCurrent?.Invoke(null, null);
         public static Type LevelStateType => _mLevelStateCurrent?.ReturnType;
 
         private static readonly Dictionary<string, PropertyInfo> _levelPropCache = new Dictionary<string, PropertyInfo>();
@@ -1481,8 +1508,6 @@ namespace TABCoopMod.Core
         private static FieldInfo _mapLayersCurrentField;
         private static PropertyInfo _fogEnabledProp;
         private static PropertyInfo _shadowEnabledProp;
-        private static FieldInfo _exploredCellsField;
-        private static FieldInfo _visibleCellsField;
 
         private static bool SetMapLayersBoolProperty(ref PropertyInfo propCache, string propName, bool on)
         {
@@ -1513,6 +1538,9 @@ namespace TABCoopMod.Core
         public static bool GetFogEnabled() => GetMapLayersBoolProperty(ref _fogEnabledProp, "FogEnabled");
         public static bool GetShadowEnabled() => GetMapLayersBoolProperty(ref _shadowEnabledProp, "ShadowEnabled");
 
+        private static FieldInfo _exploredCellsField;
+        private static FieldInfo _visibleCellsField;
+
         public static ulong GetExploredCellsHash(out int nonZeroCount)
             => GetMapLayerHash(ref _exploredCellsField, ObfuscatedSymbols.Field_MapLayers_ExploredCells, -16777216, out nonZeroCount);
 
@@ -1526,7 +1554,7 @@ namespace TABCoopMod.Core
             if (inst == null || _mapLayersType == null) return 0UL;
             if (cache == null)
                 cache = _mapLayersType.GetField(fieldName, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-            if (cache?.GetValue(inst) is not int[] values) return 0UL;
+            if (!(cache?.GetValue(inst) is int[] values)) return 0UL;
 
             ulong hash = 14695981039346656037UL;
             for (int i = 0; i < values.Length; i++)
@@ -2019,14 +2047,22 @@ namespace TABCoopMod.Core
         private static Action<object, object, object> _fastCmdExec;
         private static Action<object, List<DXEntity>, object, PointF> _fastAssignGroupMove;
         private static Func<object, object> _fastGetCmdable;
+        private static Func<object, object> _fastGetCurCmd;
         private static Type _fastGetCmdTargetDeclType;
         private static Func<object, object> _fastGetCmdTarget;
         private static Func<DXGame, List<DXEntity>> _fastGetGameEntities;
         private static Func<object, object> _fastGetLifeObj;
         private static Type _fastGetLifeIntDeclType;
         private static Func<object, int> _fastGetLifeInt;
+        private static Func<DXEntity, bool> _fastIsEntityAlive;
         private static Type _fastGetOrdersQueuedDeclType;
         private static Func<object, IList> _fastGetOrdersQueued;
+        private static Func<object> _fastCurrentLevelState;
+        private static Func<bool> _fastGetShowFullMap;
+        private static Action<bool> _fastSetShowFullMap;
+        private static Func<int> _fastGetEnergyFree;
+        private static Func<DXEntity, DXProjectImage> _fastGetPortraitImage;
+        private static Action<object> _fastInvokeStructUpdateEnabled;
         private delegate void FastGetCombatAndMoveTargetsDelegate(object entity, out ulong targetEntityId, out float moveX, out float moveY);
         private static FastGetCombatAndMoveTargetsDelegate _fastGetCombatAndMoveTargets;
 
@@ -2072,11 +2108,33 @@ namespace TABCoopMod.Core
                     var dmCmdable = new DynamicMethod("TABCoop_FastGetCommandable", typeof(object),
                         new[] { typeof(object) }, typeof(GameBridge).Module, skipVisibility: true);
                     var il = dmCmdable.GetILGenerator();
+                    var lblNull = il.DefineLabel();
                     il.Emit(OpCodes.Ldarg_0);
-                    il.Emit(OpCodes.Castclass, _mGetEntityCmd.DeclaringType);
+                    il.Emit(OpCodes.Isinst, _mGetEntityCmd.DeclaringType);
+                    il.Emit(OpCodes.Dup);
+                    il.Emit(OpCodes.Brfalse_S, lblNull);
                     il.Emit(OpCodes.Callvirt, _mGetEntityCmd);
                     il.Emit(OpCodes.Ret);
+                    il.MarkLabel(lblNull);
+                    il.Emit(OpCodes.Ret);
                     _fastGetCmdable = (Func<object, object>)dmCmdable.CreateDelegate(typeof(Func<object, object>));
+                }
+
+                if (_mCurCmd != null && _mCurCmd.DeclaringType != null)
+                {
+                    var dmCurCmd = new DynamicMethod("TABCoop_FastGetCurrentCommand", typeof(object),
+                        new[] { typeof(object) }, typeof(GameBridge).Module, skipVisibility: true);
+                    var il = dmCurCmd.GetILGenerator();
+                    var lblNull = il.DefineLabel();
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Isinst, _mCurCmd.DeclaringType);
+                    il.Emit(OpCodes.Dup);
+                    il.Emit(OpCodes.Brfalse_S, lblNull);
+                    il.Emit(OpCodes.Callvirt, _mCurCmd);
+                    il.Emit(OpCodes.Ret);
+                    il.MarkLabel(lblNull);
+                    il.Emit(OpCodes.Ret);
+                    _fastGetCurCmd = (Func<object, object>)dmCurCmd.CreateDelegate(typeof(Func<object, object>));
                 }
 
                 Type ccmd = TypeCCommandable;
@@ -2133,6 +2191,29 @@ namespace TABCoopMod.Core
                         ilI.Emit(OpCodes.Ret);
                         _fastGetLifeInt = (Func<object, int>)dmLifeInt.CreateDelegate(typeof(Func<object, int>));
                     }
+
+                    var aliveGetter = _mGetEntityLife.ReturnType?.GetProperty("IsAlive", BindingFlags.Public | BindingFlags.Instance)?.GetGetMethod(true);
+                    if (aliveGetter != null && aliveGetter.ReturnType == typeof(bool))
+                    {
+                        var dmAlive = new DynamicMethod("TABCoop_FastIsEntityAlive", typeof(bool),
+                            new[] { typeof(DXEntity) }, typeof(GameBridge).Module, skipVisibility: true);
+                        var ilA = dmAlive.GetILGenerator();
+                        var lblAliveTrue = ilA.DefineLabel();
+                        ilA.Emit(OpCodes.Ldarg_0);
+                        ilA.Emit(OpCodes.Isinst, _mGetEntityLife.DeclaringType);
+                        ilA.Emit(OpCodes.Dup);
+                        ilA.Emit(OpCodes.Brfalse_S, lblAliveTrue);
+                        ilA.Emit(OpCodes.Callvirt, _mGetEntityLife);
+                        ilA.Emit(OpCodes.Dup);
+                        ilA.Emit(OpCodes.Brfalse_S, lblAliveTrue);
+                        ilA.Emit(OpCodes.Callvirt, aliveGetter);
+                        ilA.Emit(OpCodes.Ret);
+                        ilA.MarkLabel(lblAliveTrue);
+                        ilA.Emit(OpCodes.Pop);
+                        ilA.Emit(OpCodes.Ldc_I4_1);
+                        ilA.Emit(OpCodes.Ret);
+                        _fastIsEntityAlive = (Func<DXEntity, bool>)dmAlive.CreateDelegate(typeof(Func<DXEntity, bool>));
+                    }
                 }
 
                 var ordersGetter = ccmd?.GetProperty("OrdersQueued", BindingFlags.Public | BindingFlags.Instance)?.GetGetMethod(true);
@@ -2142,11 +2223,120 @@ namespace TABCoopMod.Core
                     var dmOrders = new DynamicMethod("TABCoop_FastGetOrdersQueued", typeof(IList),
                         new[] { typeof(object) }, typeof(GameBridge).Module, skipVisibility: true);
                     var il = dmOrders.GetILGenerator();
+                    var lblNull = il.DefineLabel();
                     il.Emit(OpCodes.Ldarg_0);
-                    il.Emit(OpCodes.Castclass, _fastGetOrdersQueuedDeclType);
+                    il.Emit(OpCodes.Isinst, _fastGetOrdersQueuedDeclType);
+                    il.Emit(OpCodes.Dup);
+                    il.Emit(OpCodes.Brfalse_S, lblNull);
                     il.Emit(OpCodes.Callvirt, ordersGetter);
                     il.Emit(OpCodes.Ret);
+                    il.MarkLabel(lblNull);
+                    il.Emit(OpCodes.Ret);
                     _fastGetOrdersQueued = (Func<object, IList>)dmOrders.CreateDelegate(typeof(Func<object, IList>));
+                }
+
+                if (_mLevelStateCurrent != null)
+                {
+                    var dmLsCur = new DynamicMethod("TABCoop_FastCurrentLevelState", typeof(object),
+                        Type.EmptyTypes, typeof(GameBridge).Module, skipVisibility: true);
+                    var ilLs = dmLsCur.GetILGenerator();
+                    ilLs.Emit(OpCodes.Call, _mLevelStateCurrent);
+                    ilLs.Emit(OpCodes.Ret);
+                    _fastCurrentLevelState = (Func<object>)dmLsCur.CreateDelegate(typeof(Func<object>));
+
+                    var getShowFullMap = _pLsShowFullMap?.GetGetMethod(true);
+                    if (getShowFullMap != null && getShowFullMap.ReturnType == typeof(bool))
+                    {
+                        var dmGetShow = new DynamicMethod("TABCoop_FastGetShowFullMap", typeof(bool),
+                            Type.EmptyTypes, typeof(GameBridge).Module, skipVisibility: true);
+                        var ilG = dmGetShow.GetILGenerator();
+                        var lblNull = ilG.DefineLabel();
+                        ilG.Emit(OpCodes.Call, _mLevelStateCurrent);
+                        ilG.Emit(OpCodes.Dup);
+                        ilG.Emit(OpCodes.Brfalse_S, lblNull);
+                        ilG.Emit(OpCodes.Callvirt, getShowFullMap);
+                        ilG.Emit(OpCodes.Ret);
+                        ilG.MarkLabel(lblNull);
+                        ilG.Emit(OpCodes.Pop);
+                        ilG.Emit(OpCodes.Ldc_I4_0);
+                        ilG.Emit(OpCodes.Ret);
+                        _fastGetShowFullMap = (Func<bool>)dmGetShow.CreateDelegate(typeof(Func<bool>));
+                    }
+
+                    var setShowFullMap = _pLsShowFullMap?.GetSetMethod(true);
+                    if (setShowFullMap != null)
+                    {
+                        var dmSetShow = new DynamicMethod("TABCoop_FastSetShowFullMap", typeof(void),
+                            new[] { typeof(bool) }, typeof(GameBridge).Module, skipVisibility: true);
+                        var ilS = dmSetShow.GetILGenerator();
+                        var lblNull = ilS.DefineLabel();
+                        ilS.Emit(OpCodes.Call, _mLevelStateCurrent);
+                        ilS.Emit(OpCodes.Dup);
+                        ilS.Emit(OpCodes.Brfalse_S, lblNull);
+                        ilS.Emit(OpCodes.Ldarg_0);
+                        ilS.Emit(OpCodes.Callvirt, setShowFullMap);
+                        ilS.Emit(OpCodes.Ret);
+                        ilS.MarkLabel(lblNull);
+                        ilS.Emit(OpCodes.Pop);
+                        ilS.Emit(OpCodes.Ret);
+                        _fastSetShowFullMap = (Action<bool>)dmSetShow.CreateDelegate(typeof(Action<bool>));
+                    }
+
+                    Type lsRetType = _mLevelStateCurrent.ReturnType;
+                    var mEnergyFree = lsRetType != null ? AccessTools.Method(lsRetType, "#=zkqSYgCu1efoDkViT0w==", Type.EmptyTypes) : null;
+                    if (mEnergyFree != null && mEnergyFree.ReturnType == typeof(int))
+                    {
+                        var dmEf = new DynamicMethod("TABCoop_FastGetEnergyFree", typeof(int),
+                            Type.EmptyTypes, typeof(GameBridge).Module, skipVisibility: true);
+                        var ilE = dmEf.GetILGenerator();
+                        var lblNull = ilE.DefineLabel();
+                        ilE.Emit(OpCodes.Call, _mLevelStateCurrent);
+                        ilE.Emit(OpCodes.Dup);
+                        ilE.Emit(OpCodes.Brfalse_S, lblNull);
+                        ilE.Emit(OpCodes.Callvirt, mEnergyFree);
+                        ilE.Emit(OpCodes.Ret);
+                        ilE.MarkLabel(lblNull);
+                        ilE.Emit(OpCodes.Pop);
+                        ilE.Emit(OpCodes.Ldc_I4_0);
+                        ilE.Emit(OpCodes.Ret);
+                        _fastGetEnergyFree = (Func<int>)dmEf.CreateDelegate(typeof(Func<int>));
+                    }
+                }
+
+                if (_mEntityGetPortraitImage != null && _mEntityGetPortraitImage.DeclaringType != null
+                    && typeof(DXProjectImage).IsAssignableFrom(_mEntityGetPortraitImage.ReturnType))
+                {
+                    var dmPort = new DynamicMethod("TABCoop_FastGetPortraitImage", typeof(DXProjectImage),
+                        new[] { typeof(DXEntity) }, typeof(GameBridge).Module, skipVisibility: true);
+                    var ilP = dmPort.GetILGenerator();
+                    var lblNull = ilP.DefineLabel();
+                    ilP.Emit(OpCodes.Ldarg_0);
+                    ilP.Emit(OpCodes.Isinst, _mEntityGetPortraitImage.DeclaringType);
+                    ilP.Emit(OpCodes.Dup);
+                    ilP.Emit(OpCodes.Brfalse_S, lblNull);
+                    ilP.Emit(OpCodes.Callvirt, _mEntityGetPortraitImage);
+                    ilP.Emit(OpCodes.Ret);
+                    ilP.MarkLabel(lblNull);
+                    ilP.Emit(OpCodes.Ret);
+                    _fastGetPortraitImage = (Func<DXEntity, DXProjectImage>)dmPort.CreateDelegate(typeof(Func<DXEntity, DXProjectImage>));
+                }
+
+                if (_methodStructureUpdateEnabled != null && _methodStructureUpdateEnabled.DeclaringType != null)
+                {
+                    var dmUpd = new DynamicMethod("TABCoop_FastInvokeStructUpdateEnabled", typeof(void),
+                        new[] { typeof(object) }, typeof(GameBridge).Module, skipVisibility: true);
+                    var ilU = dmUpd.GetILGenerator();
+                    var lblNull = ilU.DefineLabel();
+                    ilU.Emit(OpCodes.Ldarg_0);
+                    ilU.Emit(OpCodes.Isinst, _methodStructureUpdateEnabled.DeclaringType);
+                    ilU.Emit(OpCodes.Dup);
+                    ilU.Emit(OpCodes.Brfalse_S, lblNull);
+                    ilU.Emit(OpCodes.Callvirt, _methodStructureUpdateEnabled);
+                    ilU.Emit(OpCodes.Ret);
+                    ilU.MarkLabel(lblNull);
+                    ilU.Emit(OpCodes.Pop);
+                    ilU.Emit(OpCodes.Ret);
+                    _fastInvokeStructUpdateEnabled = (Action<object>)dmUpd.CreateDelegate(typeof(Action<object>));
                 }
 
                 if (_mGetEntityBehaviour != null && _mGetEntityMovable != null && _typeBData != null && _fieldBDataTargetRef != null && _propMovableTargetPosProp != null)
@@ -2272,14 +2462,22 @@ namespace TABCoopMod.Core
                 _fastCmdExec = null;
                 _fastAssignGroupMove = null;
                 _fastGetCmdable = null;
+                _fastGetCurCmd = null;
                 _fastGetCmdTarget = null;
                 _fastGetCmdTargetDeclType = null;
                 _fastGetGameEntities = null;
                 _fastGetLifeObj = null;
                 _fastGetLifeIntDeclType = null;
                 _fastGetLifeInt = null;
+                _fastIsEntityAlive = null;
                 _fastGetOrdersQueuedDeclType = null;
                 _fastGetOrdersQueued = null;
+                _fastCurrentLevelState = null;
+                _fastGetShowFullMap = null;
+                _fastSetShowFullMap = null;
+                _fastGetEnergyFree = null;
+                _fastGetPortraitImage = null;
+                _fastInvokeStructUpdateEnabled = null;
                 _fastGetCombatAndMoveTargets = null;
                 ModLogger.Warn($"[Perf] TryCompileFastCommandDelegates failed (falling back to reflection): {ex.Message}");
             }
@@ -2329,7 +2527,12 @@ namespace TABCoopMod.Core
         public static CSelectable GetSelectable(this ZXEntity entity) => (CSelectable)_mGetEntitySel.Invoke(entity, null);
         public static CLife GetLife(this ZXEntity entity) => (CLife)_mGetEntityLife.Invoke(entity, null);
 
-        public static object GetCurrentCommandObject(object commandable) => _mCurCmd?.Invoke(commandable, null);
+        public static object GetCurrentCommandObject(object commandable)
+        {
+            if (commandable == null) return null;
+            if (_fastGetCurCmd != null) return _fastGetCurCmd(commandable);
+            return _mCurCmd?.Invoke(commandable, null);
+        }
         public static void CancelCurrentOrderObject(object commandable) => _mCancelCur?.Invoke(commandable, null);
         public static void CancelQueueSlotObject(object commandable, int slotIndex) => _mCancelSlot?.Invoke(commandable, new object[] { slotIndex });
 
@@ -3490,19 +3693,19 @@ namespace TABCoopMod.Core
 
         public static object GetCommandableObject(object entity)
         {
-            if (entity == null || _mGetEntityCmd == null) return null;
-            if (!_mGetEntityCmd.DeclaringType.IsInstanceOfType(entity)) return null;
+            if (entity == null) return null;
             if (_fastGetCmdable != null)
             {
                 try { return _fastGetCmdable(entity); } catch { return null; }
             }
+            if (_mGetEntityCmd == null || !_mGetEntityCmd.DeclaringType.IsInstanceOfType(entity)) return null;
             try { return _mGetEntityCmd.Invoke(entity, null); } catch { return null; }
         }
 
         public static IList GetOrdersQueued(object cmdComp)
         {
             if (cmdComp == null) return null;
-            if (_fastGetOrdersQueued != null && _fastGetOrdersQueuedDeclType != null && _fastGetOrdersQueuedDeclType.IsInstanceOfType(cmdComp))
+            if (_fastGetOrdersQueued != null)
             {
                 try { return _fastGetOrdersQueued(cmdComp); } catch { return null; }
             }
@@ -4494,7 +4697,13 @@ namespace TABCoopMod.Core
                     TrySetEntityLifeAbsolute(ent, life);
 
                 if (TypeBuilding != null && TypeBuilding.IsInstanceOfType(ent))
+                {
                     _methodBuildingRecalcResources?.Invoke(ent, null);
+                    InvokeBuildingRefreshEnergy(ent, true);
+                    InvokeStructureUpdateEnabled(ent);
+                    if (!isBeingBuilt && HasEnergyTransferer(ent))
+                        RebuildEnergyGridNow();
+                }
 
                 if (ent.SceneObject != null && ent.SceneObject.Animation != null)
                 {
@@ -4901,6 +5110,25 @@ namespace TABCoopMod.Core
             }
         }
 
+        internal static void ClearComponentEntityFieldOnly(DXComponent comp)
+        {
+            if (comp == null || FieldDXComponentEntity == null) return;
+            try { FieldDXComponentEntity.SetValue(comp, null); } catch { }
+        }
+
+        internal static void ClearComponentDetachedSafely(DXComponent comp)
+        {
+            if (comp == null) return;
+            try
+            {
+                var game = DXGame.Current;
+                if (game != null && MethodDXGameRemoveComponentFromList != null)
+                    MethodDXGameRemoveComponentFromList.Invoke(game, new object[] { comp });
+            }
+            catch { }
+            ClearComponentEntityFieldOnly(comp);
+        }
+
         public static void ShowGroundIndicatorForCommand(object command, PointF worldPos, float scale = 1f)
         {
             if (command == null || _methodShowGroundIndicator == null) return;
@@ -5137,12 +5365,21 @@ namespace TABCoopMod.Core
                 if (mayor == null) continue;
                 int lvl = _mayorLevelProp != null ? Convert.ToInt32(_mayorLevelProp.GetValue(mayor)) : 0;
                 if (levelFilter > 0 && lvl != levelFilter) continue;
+                var techNames = new List<string>();
+                if (_pMayorBonusTechs?.GetValue(mayor) is IEnumerable bTechs)
+                {
+                    foreach (object tc in bTechs)
+                    {
+                        if (tc != null) techNames.Add(tc.GetType().FullName);
+                    }
+                }
                 result.Add(new Dictionary<string, object>
                 {
                     ["id"] = _mayorIdProp != null ? Convert.ToString(_mayorIdProp.GetValue(mayor)) : Convert.ToString(kv.Key),
                     ["name"] = _mayorNameProp != null ? Convert.ToString(_mayorNameProp.GetValue(mayor)) : "?",
                     ["level"] = lvl,
                     ["bonusEntities"] = _mayorBonusEntitiesProp != null ? (Convert.ToString(_mayorBonusEntitiesProp.GetValue(mayor)) ?? string.Empty) : string.Empty,
+                    ["bonusTechs"] = techNames,
                     ["extraGold"] = _pMayorExtraGold != null ? (int)_pMayorExtraGold.GetValue(mayor) : 0,
                     ["extraWood"] = _pMayorExtraWood != null ? (int)_pMayorExtraWood.GetValue(mayor) : 0,
                     ["extraStone"] = _pMayorExtraStone != null ? (int)_pMayorExtraStone.GetValue(mayor) : 0,
@@ -5227,6 +5464,8 @@ namespace TABCoopMod.Core
         private static MethodInfo _methodMapLayersHasPathToAnyCC;
         private static MethodInfo _methodMapLayersHasPathBetween;
         private static MethodInfo _methodEnergyTransfererUpdateGrid;
+        private static FieldInfo _fieldEnergyTransfererLastCell;
+        private static FieldInfo _fieldEnergyTransfererIsActive;
         private static FieldInfo _fieldBuildingHasEnergyConn;
         private static MethodInfo _methodBuildingRefreshEnergy;
         private static MethodInfo _methodLevelSysIsCellPlayableForEnergy;
@@ -5459,6 +5698,8 @@ namespace TABCoopMod.Core
             }
         }
 
+        public static bool ShowFallbackGameEnd(bool won) => ShowSyncedGameEnd(won);
+
         public static bool ShowSyncedGameEnd(bool won)
         {
             try
@@ -5483,16 +5724,7 @@ namespace TABCoopMod.Core
                 }
                 catch { }
 
-                // Campaign's end screen is tied to the local campaign/mission state. A co-op
-                // Client is running a snapshot of the Host's campaign level and does not own that
-                // campaign state, so invoking ShowCampaignEnd there can null-reference while
-                // resolving the mission/reward panel. Keep the Host's native campaign flow, but
-                // use the generic survival end panel on Clients.
-                bool isHost = Sync.CoopSessionManager.Transport != null
-                    && Sync.CoopSessionManager.Transport.IsHost;
-                MethodInfo showMethod = isCampaign && isHost
-                    ? _methodLevelSysShowCampaignEnd
-                    : _methodLevelSysShowSurvivalEnd;
+                MethodInfo showMethod = isCampaign ? _methodLevelSysShowCampaignEnd : _methodLevelSysShowSurvivalEnd;
                 if (showMethod == null) return false;
                 showMethod.Invoke(lvlSys, new object[] { won, true });
                 return true;
@@ -5500,43 +5732,6 @@ namespace TABCoopMod.Core
             catch (Exception ex)
             {
                 ModLogger.Error("[GameBridge] ShowSyncedGameEnd failed", ex);
-                return false;
-            }
-        }
-
-        /// <summary>
-        /// Fallback for campaign end when the campaign-specific end screen throws. Keeps the
-        /// generic end modal available instead of letting the exception terminate the process.
-        /// </summary>
-        public static bool ShowFallbackGameEnd(bool won)
-        {
-            try
-            {
-                object ls = CurrentLevelState;
-                object lvlSys = LevelSystemInstance;
-                if (ls == null || lvlSys == null || _methodLevelSysShowSurvivalEnd == null)
-                    return false;
-
-                if (_propLevelStateEndStatus != null)
-                {
-                    object endVal = Enum.ToObject(_propLevelStateEndStatus.PropertyType, won ? 1 : 2);
-                    _propLevelStateEndStatus.SetValue(ls, endVal);
-                }
-                _fieldLevelSysGameEnded?.SetValue(lvlSys, true);
-
-                try
-                {
-                    if (DXModalScreen.IsInModal)
-                        DXModalScreen.CloseAll();
-                }
-                catch { }
-
-                _methodLevelSysShowSurvivalEnd.Invoke(lvlSys, new object[] { won, true });
-                return true;
-            }
-            catch (Exception ex)
-            {
-                ModLogger.Error("[GameBridge] ShowFallbackGameEnd failed", ex);
                 return false;
             }
         }
@@ -6986,6 +7181,8 @@ namespace TABCoopMod.Core
         public static bool IsEntityAlive(DXEntity entity)
         {
             if (entity == null || entity.Disposed) return false;
+            var fast = _fastIsEntityAlive;
+            if (fast != null) return fast(entity);
             object life = GetLifeObject(entity);
             if (life == null) return true;
             try
@@ -7338,14 +7535,22 @@ namespace TABCoopMod.Core
 
         public static bool InvokeMapLayersHasPathToAnyCC(object mapLayers, Point cell)
         {
-            if (mapLayers == null || _methodMapLayersHasPathToAnyCC == null) return true;
+            if (mapLayers == null) return true;
+            EnsureFastEconomyPerfDelegates();
+            var fast = _fastMapLayersHasPathToAnyCC;
+            if (fast != null) return fast(mapLayers, cell);
+            if (_methodMapLayersHasPathToAnyCC == null) return true;
             try { return (bool)_methodMapLayersHasPathToAnyCC.Invoke(mapLayers, new object[] { cell }); }
             catch { return true; }
         }
 
         public static bool InvokeMapLayersHasPathBetween(object mapLayers, Point a, Point b)
         {
-            if (mapLayers == null || _methodMapLayersHasPathBetween == null) return false;
+            if (mapLayers == null) return false;
+            EnsureFastEconomyPerfDelegates();
+            var fast = _fastMapLayersHasPathBetween;
+            if (fast != null) return fast(mapLayers, a, b);
+            if (_methodMapLayersHasPathBetween == null) return false;
             try { return (bool)_methodMapLayersHasPathBetween.Invoke(mapLayers, new object[] { a, b }); }
             catch { return false; }
         }
@@ -7364,6 +7569,51 @@ namespace TABCoopMod.Core
             try { _methodEnergyTransfererUpdateGrid.Invoke(component, null); } catch { }
         }
 
+        public static void ResetCEnergyTransfererState(object component, Point currentCell)
+        {
+            if (component == null) return;
+            try
+            {
+                _fieldEnergyTransfererIsActive?.SetValue(component, false);
+                _fieldEnergyTransfererLastCell?.SetValue(component, currentCell);
+            }
+            catch { }
+        }
+
+        public static bool IsCEnergyTransfererActive(object component)
+        {
+            if (component == null || _fieldEnergyTransfererIsActive == null) return false;
+            try { return (bool)_fieldEnergyTransfererIsActive.GetValue(component); }
+            catch { return false; }
+        }
+
+        public static bool HasEnergyTransferer(DXEntity entity)
+        {
+            return entity != null && TypeCEnergyTransferer != null && FindComponent(entity, TypeCEnergyTransferer) != null;
+        }
+
+        public static void ClearCursorEnergyPreviewFlagOnly()
+        {
+            if (_fieldLevelSysBuildAreaCursor == null || _fieldCursorLastEnergyCell == null)
+                return;
+            try
+            {
+                object levelSys = LevelSystemInstance;
+                if (levelSys == null) return;
+                object cursor = _fieldLevelSysBuildAreaCursor.GetValue(levelSys);
+                if (cursor != null && _fieldCursorLastEnergyCell.GetValue(cursor) != null)
+                    _fieldCursorLastEnergyCell.SetValue(cursor, null);
+            }
+            catch { }
+        }
+
+        public static bool GetBuildingHasEnergyConnection(object building)
+        {
+            if (building == null || _fieldBuildingHasEnergyConn == null) return false;
+            try { return (bool)_fieldBuildingHasEnergyConn.GetValue(building); }
+            catch { return false; }
+        }
+
         public static void SetBuildingHasEnergyConnection(object building, bool value)
         {
             if (building == null || _fieldBuildingHasEnergyConn == null) return;
@@ -7378,7 +7628,14 @@ namespace TABCoopMod.Core
 
         public static void InvokeStructureUpdateEnabled(object structure)
         {
-            if (structure == null || _methodStructureUpdateEnabled == null) return;
+            if (structure == null) return;
+            var fast = _fastInvokeStructUpdateEnabled;
+            if (fast != null)
+            {
+                try { fast(structure); } catch { }
+                return;
+            }
+            if (_methodStructureUpdateEnabled == null) return;
             try { _methodStructureUpdateEnabled.Invoke(structure, null); } catch { }
         }
 
@@ -7550,6 +7807,13 @@ namespace TABCoopMod.Core
         private static Func<object, bool> _fastGetBldgDisabledManual;
         private static Func<object, bool> _fastGetBldgCanSupply;
         private static Func<object, bool> _fastGetBldgInfected;
+        private static Func<object, bool> _fastGetBldgDisabledNoEnergy;
+        private static Action<object, bool> _fastSetBldgDisabledNoEnergy;
+        private static Func<object, bool> _fastCanDisableWithoutEnergy;
+        private static Func<object, bool> _fastGetCcTelescopeEnabled;
+        private static Func<bool> _fastIsLoadingSaveLevel;
+        private static Func<object, Point, bool> _fastMapLayersHasPathToAnyCC;
+        private static Func<object, Point, Point, bool> _fastMapLayersHasPathBetween;
         private static bool _fastEconPerfCompiled;
 
         private static void EnsureFastEconomyPerfDelegates()
@@ -7719,6 +7983,75 @@ namespace TABCoopMod.Core
                     _fastGetBldgDisabledManual = CompileBoolPropGetter(TypeBuilding, _pBldgDisabledManual, "TABCoop_FastBldgDisabledManual");
                     _fastGetBldgCanSupply = CompileBoolPropGetter(TypeBuilding, _pBldgCanSupply, "TABCoop_FastBldgCanSupply");
                     _fastGetBldgInfected = CompileBoolPropGetter(TypeBuilding, _propBuildingInfected, "TABCoop_FastBldgInfected");
+                    _fastGetBldgDisabledNoEnergy = CompileBoolPropGetter(TypeBuilding, _pBldgDisabledNoEnergy, "TABCoop_FastBldgDisabledNoEnergy");
+                    if (TypeCommandCenter != null && _pCcTelescopeEnabled != null)
+                        _fastGetCcTelescopeEnabled = CompileBoolPropGetter(TypeCommandCenter, _pCcTelescopeEnabled, "TABCoop_FastCcTelescopeEnabled");
+                    if (_fLevelSysIsLoadingSave != null && _fLevelSysIsLoadingSave.IsStatic && _fLevelSysIsLoadingSave.FieldType == typeof(bool))
+                    {
+                        var dmLoad = new DynamicMethod("TABCoop_FastIsLoadingSaveLevel", typeof(bool), Type.EmptyTypes, typeof(GameBridge).Module, skipVisibility: true);
+                        var ilLoad = dmLoad.GetILGenerator();
+                        ilLoad.Emit(OpCodes.Ldsfld, _fLevelSysIsLoadingSave);
+                        ilLoad.Emit(OpCodes.Ret);
+                        _fastIsLoadingSaveLevel = (Func<bool>)dmLoad.CreateDelegate(typeof(Func<bool>));
+                    }
+                    if (_typeZXSystemMapLayers != null && _methodMapLayersHasPathToAnyCC != null)
+                    {
+                        var dmAny = new DynamicMethod("TABCoop_FastMapLayersHasPathToAnyCC", typeof(bool),
+                            new[] { typeof(object), typeof(Point) }, typeof(GameBridge).Module, skipVisibility: true);
+                        var ilAny = dmAny.GetILGenerator();
+                        var lblTrue = ilAny.DefineLabel();
+                        ilAny.Emit(OpCodes.Ldarg_0);
+                        ilAny.Emit(OpCodes.Isinst, _typeZXSystemMapLayers);
+                        ilAny.Emit(OpCodes.Dup);
+                        ilAny.Emit(OpCodes.Brfalse_S, lblTrue);
+                        ilAny.Emit(OpCodes.Ldarg_1);
+                        ilAny.Emit(OpCodes.Callvirt, _methodMapLayersHasPathToAnyCC);
+                        ilAny.Emit(OpCodes.Ret);
+                        ilAny.MarkLabel(lblTrue);
+                        ilAny.Emit(OpCodes.Pop);
+                        ilAny.Emit(OpCodes.Ldc_I4_1);
+                        ilAny.Emit(OpCodes.Ret);
+                        _fastMapLayersHasPathToAnyCC = (Func<object, Point, bool>)dmAny.CreateDelegate(typeof(Func<object, Point, bool>));
+                    }
+                    if (_typeZXSystemMapLayers != null && _methodMapLayersHasPathBetween != null)
+                    {
+                        var dmBtw = new DynamicMethod("TABCoop_FastMapLayersHasPathBetween", typeof(bool),
+                            new[] { typeof(object), typeof(Point), typeof(Point) }, typeof(GameBridge).Module, skipVisibility: true);
+                        var ilBtw = dmBtw.GetILGenerator();
+                        var lblFalse = ilBtw.DefineLabel();
+                        ilBtw.Emit(OpCodes.Ldarg_0);
+                        ilBtw.Emit(OpCodes.Isinst, _typeZXSystemMapLayers);
+                        ilBtw.Emit(OpCodes.Dup);
+                        ilBtw.Emit(OpCodes.Brfalse_S, lblFalse);
+                        ilBtw.Emit(OpCodes.Ldarg_1);
+                        ilBtw.Emit(OpCodes.Ldarg_2);
+                        ilBtw.Emit(OpCodes.Callvirt, _methodMapLayersHasPathBetween);
+                        ilBtw.Emit(OpCodes.Ret);
+                        ilBtw.MarkLabel(lblFalse);
+                        ilBtw.Emit(OpCodes.Pop);
+                        ilBtw.Emit(OpCodes.Ldc_I4_0);
+                        ilBtw.Emit(OpCodes.Ret);
+                        _fastMapLayersHasPathBetween = (Func<object, Point, Point, bool>)dmBtw.CreateDelegate(typeof(Func<object, Point, Point, bool>));
+                    }
+                    var setNoEnergy = _pBldgDisabledNoEnergy?.GetSetMethod(true);
+                    if (setNoEnergy != null && _pBldgDisabledNoEnergy.PropertyType == typeof(bool))
+                    {
+                        var dmSetNoEng = new DynamicMethod("TABCoop_FastSetBldgDisabledNoEnergy", typeof(void),
+                            new[] { typeof(object), typeof(bool) }, typeof(GameBridge).Module, skipVisibility: true);
+                        var ilSet = dmSetNoEng.GetILGenerator();
+                        var lblSkip = ilSet.DefineLabel();
+                        ilSet.Emit(OpCodes.Ldarg_0);
+                        ilSet.Emit(OpCodes.Isinst, TypeBuilding);
+                        ilSet.Emit(OpCodes.Dup);
+                        ilSet.Emit(OpCodes.Brfalse_S, lblSkip);
+                        ilSet.Emit(OpCodes.Ldarg_1);
+                        ilSet.Emit(OpCodes.Callvirt, setNoEnergy);
+                        ilSet.Emit(OpCodes.Ret);
+                        ilSet.MarkLabel(lblSkip);
+                        ilSet.Emit(OpCodes.Pop);
+                        ilSet.Emit(OpCodes.Ret);
+                        _fastSetBldgDisabledNoEnergy = (Action<object, bool>)dmSetNoEng.CreateDelegate(typeof(Action<object, bool>));
+                    }
 
                     var bldgProps = new[]
                     {
@@ -7755,6 +8088,7 @@ namespace TABCoopMod.Core
                 var dpType = _methodEntityGetDefaultParams?.ReturnType;
                 if (dpType != null)
                 {
+                    _fastCanDisableWithoutEnergy = CompileBoolPropGetter(dpType, _pDefDisableWithoutEnergy, "TABCoop_FastDefCanDisableNoEnergy", defaultOnNull: true);
                     var dpProps = new (PropertyInfo p, Type expected)[]
                     {
                         (_pDefCanEnhance, typeof(bool)),
@@ -7819,22 +8153,22 @@ namespace TABCoopMod.Core
             }
         }
 
-        private static Func<object, bool> CompileBoolPropGetter(Type targetType, PropertyInfo prop, string dmName)
+        private static Func<object, bool> CompileBoolPropGetter(Type targetType, PropertyInfo prop, string dmName, bool defaultOnNull = false)
         {
             var getter = prop?.GetGetMethod(true);
             if (targetType == null || getter == null || prop.PropertyType != typeof(bool)) return null;
             var dm = new DynamicMethod(dmName, typeof(bool), new[] { typeof(object) }, typeof(GameBridge).Module, skipVisibility: true);
             var il = dm.GetILGenerator();
-            var lblFalse = il.DefineLabel();
+            var lblFallback = il.DefineLabel();
             il.Emit(OpCodes.Ldarg_0);
             il.Emit(OpCodes.Isinst, targetType);
             il.Emit(OpCodes.Dup);
-            il.Emit(OpCodes.Brfalse_S, lblFalse);
+            il.Emit(OpCodes.Brfalse_S, lblFallback);
             il.Emit(OpCodes.Callvirt, getter);
             il.Emit(OpCodes.Ret);
-            il.MarkLabel(lblFalse);
+            il.MarkLabel(lblFallback);
             il.Emit(OpCodes.Pop);
-            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(defaultOnNull ? OpCodes.Ldc_I4_1 : OpCodes.Ldc_I4_0);
             il.Emit(OpCodes.Ret);
             return (Func<object, bool>)dm.CreateDelegate(typeof(Func<object, bool>));
         }
@@ -8016,15 +8350,36 @@ namespace TABCoopMod.Core
 
         public static void SetLevelStateShowFullMap(bool show)
         {
+            var fast = _fastSetShowFullMap;
+            if (fast != null)
+            {
+                fast(show);
+                return;
+            }
             object ls = CurrentLevelState;
             if (ls != null && _pLsShowFullMap != null)
                 _pLsShowFullMap.SetValue(ls, show);
         }
 
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
         public static bool GetLevelStateShowFullMap()
         {
+            var fast = _fastGetShowFullMap;
+            if (fast != null) return fast();
             object ls = CurrentLevelState;
             return ls != null && _pLsShowFullMap != null && (bool)_pLsShowFullMap.GetValue(ls);
+        }
+
+        public static bool TryGetLevelStateEnergyFree(out int freeEnergy)
+        {
+            var fast = _fastGetEnergyFree;
+            if (fast != null && CurrentLevelState != null)
+            {
+                freeEnergy = fast();
+                return true;
+            }
+            freeEnergy = 0;
+            return false;
         }
 
         public static void CallLevelStateRecalculate()
@@ -8155,13 +8510,39 @@ namespace TABCoopMod.Core
             }
         }
 
-        public static void UnlockOnlyOneCommandById(int commandId)
+        public static void UnlockOnlyOneCommandById(int commandId, bool incrementIfPresent = false)
         {
             object ls = CurrentLevelState;
             if (ls == null || commandId == 0) return;
             var dict = GetLevelOnlyOneCommandsDict();
-            if (dict != null && !dict.ContainsKey(commandId))
+            if (dict == null) return;
+            if (incrementIfPresent)
+            {
+                dict.TryGetValue(commandId, out int cur);
+                dict[commandId] = Math.Max(0, cur) + 1;
+            }
+            else if (!dict.ContainsKey(commandId))
+            {
                 dict[commandId] = 1;
+            }
+        }
+
+        public static void AddOnlyOneCommandExecuted(object techCmd)
+        {
+            object ls = CurrentLevelState;
+            if (ls == null || techCmd == null) return;
+            if (_mLsAddOnlyOne != null)
+            {
+                try
+                {
+                    _mLsAddOnlyOne.Invoke(ls, new object[] { techCmd, true });
+                    return;
+                }
+                catch { }
+            }
+            int cmdId = GetCommandId(techCmd);
+            if (cmdId != 0)
+                UnlockOnlyOneCommandById(cmdId, incrementIfPresent: true);
         }
 
         public static bool IsOnlyOneCommandUnlocked(object cmd)
@@ -8571,7 +8952,11 @@ namespace TABCoopMod.Core
 
         public static bool GetCommandCenterTelescopeEnabled(object cc)
         {
-            if (cc == null || _pCcTelescopeEnabled == null) return false;
+            if (cc == null) return false;
+            EnsureFastEconomyPerfDelegates();
+            var fast = _fastGetCcTelescopeEnabled;
+            if (fast != null) return fast(cc);
+            if (_pCcTelescopeEnabled == null) return false;
             try { return (bool)_pCcTelescopeEnabled.GetValue(cc); }
             catch { return false; }
         }
@@ -9168,6 +9553,16 @@ namespace TABCoopMod.Core
             if (oilGen < 0) oilProdRes += -oilGen;
         }
 
+        public static bool HasActiveOrQueuedOrders(DXEntity structure)
+        {
+            if (structure == null || structure.Disposed) return false;
+            object cmdable = GetCommandableObject(structure);
+            if (cmdable == null) return false;
+            if (GetCurrentCommandObject(cmdable) != null) return true;
+            IList orders = GetOrdersQueued(cmdable);
+            return orders != null && orders.Count > 0;
+        }
+
         public static void AccumulateStructureActiveReservations(
             DXEntity structure,
             ref int foodRes, ref int workRes, ref int engRes,
@@ -9175,11 +9570,15 @@ namespace TABCoopMod.Core
         {
             if (structure == null || structure.Disposed) return;
             object cmdable = GetCommandableObject(structure);
-            if (cmdable == null || _mCurCmd == null) return;
+            if (cmdable == null) return;
 
             try
             {
-                object curCmd = _mCurCmd.Invoke(cmdable, null);
+                object curCmd = GetCurrentCommandObject(cmdable);
+                IList orders = GetOrdersQueued(cmdable);
+                if (curCmd == null && (orders == null || orders.Count == 0))
+                    return;
+
                 if (curCmd != null)
                 {
                     if (TypeTrain != null && TypeTrain.IsInstanceOfType(curCmd))
@@ -9208,7 +9607,6 @@ namespace TABCoopMod.Core
                     }
                 }
 
-                IList orders = GetOrdersQueued(cmdable);
                 if (orders != null && orders.Count > 0 && TypeTrain != null)
                 {
                     for (int i = 0; i < orders.Count; i++)
@@ -9235,21 +9633,37 @@ namespace TABCoopMod.Core
 
         public static bool GetBuildingDisabledByNoEnergy(DXEntity bldg)
         {
-            if (bldg == null || _pBldgDisabledNoEnergy == null) return false;
+            if (bldg == null) return false;
+            EnsureFastEconomyPerfDelegates();
+            var fast = _fastGetBldgDisabledNoEnergy;
+            if (fast != null) return fast(bldg);
+            if (_pBldgDisabledNoEnergy == null) return false;
             try { return (bool)_pBldgDisabledNoEnergy.GetValue(bldg); }
             catch { return false; }
         }
 
         public static void SetBuildingDisabledByNoEnergy(DXEntity bldg, bool value)
         {
-            if (bldg == null || _pBldgDisabledNoEnergy == null) return;
+            if (bldg == null) return;
+            EnsureFastEconomyPerfDelegates();
+            var fast = _fastSetBldgDisabledNoEnergy;
+            if (fast != null)
+            {
+                fast(bldg, value);
+                return;
+            }
+            if (_pBldgDisabledNoEnergy == null) return;
             try { _pBldgDisabledNoEnergy.SetValue(bldg, value); }
             catch { }
         }
 
         public static bool CanBuildingDisableWithoutEnergy(object dp)
         {
-            if (dp == null || _pDefDisableWithoutEnergy == null) return true;
+            if (dp == null) return true;
+            EnsureFastEconomyPerfDelegates();
+            var fast = _fastCanDisableWithoutEnergy;
+            if (fast != null) return fast(dp);
+            if (_pDefDisableWithoutEnergy == null) return true;
             try { return (bool)_pDefDisableWithoutEnergy.GetValue(dp); }
             catch { return true; }
         }
@@ -9300,6 +9714,9 @@ namespace TABCoopMod.Core
 
         public static bool IsLoadingSaveLevel()
         {
+            EnsureFastEconomyPerfDelegates();
+            var fast = _fastIsLoadingSaveLevel;
+            if (fast != null) return fast();
             if (_fLevelSysIsLoadingSave == null) return false;
             try { return (bool)_fLevelSysIsLoadingSave.GetValue(null); }
             catch { return false; }
@@ -9348,7 +9765,13 @@ namespace TABCoopMod.Core
 
         public static DXProjectImage GetEntityPortraitImage(DXEntity ent)
         {
-            if (ent == null || _mEntityGetPortraitImage == null) return null;
+            if (ent == null) return null;
+            var fast = _fastGetPortraitImage;
+            if (fast != null)
+            {
+                try { return fast(ent); } catch { return null; }
+            }
+            if (_mEntityGetPortraitImage == null) return null;
             try { return _mEntityGetPortraitImage.Invoke(ent, null) as DXProjectImage; }
             catch { return null; }
         }
@@ -9401,9 +9824,7 @@ namespace TABCoopMod.Core
                             foreach (object techCmd in bonusTechs)
                             {
                                 if (techCmd == null) continue;
-                                int cmdId = GetCommandId(techCmd);
-                                if (cmdId != 0)
-                                    UnlockOnlyOneCommandById(cmdId);
+                                AddOnlyOneCommandExecuted(techCmd);
                             }
                         }
 
@@ -9753,6 +10174,100 @@ namespace TABCoopMod.Core
             }
         }
 
+        /// <summary>
+        /// Aligns a surviving Building's CInfected / Infected state on Client to match Host without
+        /// shifting _syncedEntityIdCounter or spawning duplicate infected colonists.
+        /// </summary>
+        public static bool TrySetSyncedBuildingInfectionState(DXEntity building, bool targetInfected)
+        {
+            if (building == null || building.Disposed || TypeBuilding == null || !TypeBuilding.IsInstanceOfType(building))
+                return false;
+            bool curInfected = IsBuildingInfected(building);
+            bool hasInfComp = TypeCInfected != null && FindComponent(building, TypeCInfected) != null;
+            if (curInfected == targetInfected && (targetInfected ? hasInfComp : !hasInfComp))
+                return false;
+
+            Determinism.LockstepClock.EnterVisualVfxContext();
+            try
+            {
+                if (!targetInfected)
+                {
+                    if (TypeCInfected != null && building.Components != null)
+                    {
+                        for (int ci = building.Components.Count - 1; ci >= 0; ci--)
+                        {
+                            var comp = building.Components[ci];
+                            if (comp != null && TypeCInfected.IsInstanceOfType(comp))
+                                building.RemoveComponent(comp);
+                        }
+                    }
+                    FlushStartFramePostMethods();
+
+                    SetBuildingInfected(building, false);
+                    building.PhysicsDisabled = false;
+                    building.UpdateWorldGrid(add: true);
+                    if (building.Body == null)
+                    {
+                        DXEntity targetEnt = building;
+                        DXPhysicWorld.Invoke(() =>
+                        {
+                            if (targetEnt != null && !targetEnt.Disposed && targetEnt.Body == null)
+                                targetEnt.CreateBody();
+                        });
+                    }
+
+                    if (IsCommandCenter(building))
+                        InvalidateCommandCenterCache();
+
+                    InvokeBuildingRefreshEnergy(building, true);
+                    InvokeStructureUpdateEnabled(building);
+                    return true;
+                }
+                else
+                {
+                    if (TypeCInfected == null) return false;
+                    if (IsCommandCenter(building))
+                    {
+                        if (!Sync.CoopSessionManager.IsMultiFactionActive
+                            || Sync.CoopSessionManager.DefeatRule != Sync.MultiFactionDefeatRule.AllBasesLost
+                            || GetAllCommandCenters(aliveOnly: true).Count <= 1)
+                        {
+                            return false;
+                        }
+                    }
+
+                    if (!hasInfComp)
+                    {
+                        var comp = Activator.CreateInstance(TypeCInfected) as DXComponent;
+                        if (comp == null) return false;
+                        // Host already spawned any raised zombies on its synced ID stream; suppress local duplicate spawns.
+                        _propCInfectedZombiesRaised?.SetValue(comp, true);
+                        building.AddComponent(comp);
+                        FlushStartFramePostMethods();
+                    }
+                    else
+                    {
+                        SetBuildingInfected(building, true);
+                    }
+
+                    if (IsCommandCenter(building))
+                        InvalidateCommandCenterCache();
+
+                    InvokeStructureUpdateEnabled(building);
+                    return true;
+                }
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[GameBridge] TrySetSyncedBuildingInfectionState(ID={building.ID}, target={targetInfected}) failed: {ex.Message}");
+                return false;
+            }
+            finally
+            {
+                Determinism.LockstepClock.ExitVisualVfxContext();
+            }
+        }
+
         public static Dictionary<string, object> InspectEntityCommandsDiagnostic(DXEntity entity)
         {
             var res = new Dictionary<string, object>();
@@ -9817,6 +10332,7 @@ namespace TABCoopMod.Core
                     {
                         ["id"] = cid,
                         ["type"] = cType,
+                        ["entityType"] = GetBuildingTypeFromCommand(cmd)?.FullName ?? string.Empty,
                         ["visible"] = vis,
                         ["canExecute"] = exec
                     });

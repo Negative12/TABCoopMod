@@ -258,9 +258,9 @@ namespace TABCoopMod.Sync
         {
             kind = FunctionalWonderType.Telescope;
             if (entityType == null) return false;
-            if (entityType == GameBridge.TypeTheGreatTelescope || entityType.FullName == "ZX.Entities.TheGreatTelescope") { kind = FunctionalWonderType.Telescope; return true; }
-            if (entityType == GameBridge.TypeTheAcademy || entityType.FullName == "ZX.Entities.TheAcademy") { kind = FunctionalWonderType.Academy; return true; }
-            if (entityType == GameBridge.TypeTheSpire || entityType.FullName == "ZX.Entities.TheSpire") { kind = FunctionalWonderType.Spire; return true; }
+            if (GameBridge.TypeTheGreatTelescope != null ? entityType == GameBridge.TypeTheGreatTelescope : entityType.FullName == "ZX.Entities.TheGreatTelescope") { kind = FunctionalWonderType.Telescope; return true; }
+            if (GameBridge.TypeTheAcademy != null ? entityType == GameBridge.TypeTheAcademy : entityType.FullName == "ZX.Entities.TheAcademy") { kind = FunctionalWonderType.Academy; return true; }
+            if (GameBridge.TypeTheSpire != null ? entityType == GameBridge.TypeTheSpire : entityType.FullName == "ZX.Entities.TheSpire") { kind = FunctionalWonderType.Spire; return true; }
             return false;
         }
 
@@ -269,9 +269,9 @@ namespace TABCoopMod.Sync
             kind = FunctionalWonderType.Telescope;
             if (cmd == null) return false;
             Type t = cmd.GetType();
-            if (t == GameBridge.TypeTechGreatTelescope || t.FullName == "ZX.Commands.TechTheGreatTelescope") { kind = FunctionalWonderType.Telescope; return true; }
-            if (t == GameBridge.TypeTechSoldierAcademy || t.FullName == "ZX.Commands.TechTheSoldierAcademy") { kind = FunctionalWonderType.Academy; return true; }
-            if (t == GameBridge.TypeTechElectricSpire || t.FullName == "ZX.Commands.TechTheElectricSpire") { kind = FunctionalWonderType.Spire; return true; }
+            if (GameBridge.TypeTechGreatTelescope != null ? t == GameBridge.TypeTechGreatTelescope : t.FullName == "ZX.Commands.TechTheGreatTelescope") { kind = FunctionalWonderType.Telescope; return true; }
+            if (GameBridge.TypeTechSoldierAcademy != null ? t == GameBridge.TypeTechSoldierAcademy : t.FullName == "ZX.Commands.TechTheSoldierAcademy") { kind = FunctionalWonderType.Academy; return true; }
+            if (GameBridge.TypeTechElectricSpire != null ? t == GameBridge.TypeTechElectricSpire : t.FullName == "ZX.Commands.TechTheElectricSpire") { kind = FunctionalWonderType.Spire; return true; }
             return false;
         }
 

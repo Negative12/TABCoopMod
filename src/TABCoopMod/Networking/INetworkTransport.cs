@@ -364,8 +364,12 @@ namespace TABCoopMod.Networking
         private readonly List<PeerInfo> _peers = new List<PeerInfo>();
         private int _maxPlayers = CoopLimits.MaxPlayers;
 
+        private static bool DirectSidecarDisabled =>
+            string.Equals(Environment.GetEnvironmentVariable("TABCOOP_DISABLE_DIRECT_SIDECAR"), "1", StringComparison.OrdinalIgnoreCase);
+
         private bool ShouldEnableDirectSidecar =>
-            IsLanMode || string.Equals(Environment.GetEnvironmentVariable("TABCOOP_ENABLE_LOOPBACK_MP_PROBE"), "1", StringComparison.Ordinal);
+            !DirectSidecarDisabled &&
+            (IsLanMode || string.Equals(Environment.GetEnvironmentVariable("TABCOOP_ENABLE_LOOPBACK_MP_PROBE"), "1", StringComparison.Ordinal));
 
         /// <summary>
         /// When true, this transport is used as a plain LAN TCP transport (bind 0.0.0.0 / join IP:port)
@@ -625,7 +629,30 @@ namespace TABCoopMod.Networking
 
             try
             {
-                _clientToHost = ConnectTcpFastest(host, port, timeoutMs, out string connectedAddress);
+                bool useLegacyConnect = string.Equals(
+                    Environment.GetEnvironmentVariable("TABCOOP_LEGACY_CONNECT"),
+                    "1",
+                    StringComparison.OrdinalIgnoreCase);
+                string connectedAddress;
+
+                if (useLegacyConnect)
+                {
+                    ModLogger.Info("[LAN] TABCOOP_LEGACY_CONNECT=1; using legacy TcpClient.BeginConnect(host, port).");
+                    _clientToHost = ConnectTcpLegacy(host, port, timeoutMs, out connectedAddress);
+                }
+                else
+                {
+                    try
+                    {
+                        _clientToHost = ConnectTcpFastest(host, port, timeoutMs, out connectedAddress);
+                    }
+                    catch (Exception fastEx)
+                    {
+                        ModLogger.Warn($"[LAN] Fastest connect failed; falling back to legacy TcpClient.BeginConnect({host}, {port}): {fastEx.Message}");
+                        _clientToHost = ConnectTcpLegacy(host, port, timeoutMs, out connectedAddress);
+                    }
+                }
+
                 ConnectedRemoteAddress = connectedAddress;
             }
             catch
@@ -1051,6 +1078,48 @@ namespace TABCoopMod.Networking
             if (winner == null)
                 throw new TimeoutException($"Connect timed out for {host}:{port} after {timeoutMs}ms");
             return winner;
+        }
+
+        /// <summary>
+        /// Compatibility path for launchers/network stacks that reject the multi-address parallel
+        /// socket path. Let TcpClient resolve the hostname and open exactly one connection.
+        /// Keep this fallback: some players only succeed through this path.
+        /// </summary>
+        private static TcpClient ConnectTcpLegacy(string host, int port, int timeoutMs, out string connectedAddress)
+        {
+            connectedAddress = string.Empty;
+            var client = new TcpClient
+            {
+                NoDelay = true,
+                ReceiveTimeout = timeoutMs,
+                SendTimeout = timeoutMs
+            };
+            try
+            {
+                var iar = client.BeginConnect(host, port, null, null);
+                if (!iar.AsyncWaitHandle.WaitOne(timeoutMs))
+                {
+                    try { client.Close(); } catch { }
+                    throw new TimeoutException($"Legacy connect timed out for {host}:{port} after {timeoutMs}ms");
+                }
+
+                client.EndConnect(iar);
+                try
+                {
+                    connectedAddress = client.Client?.RemoteEndPoint?.ToString() ?? host;
+                }
+                catch
+                {
+                    connectedAddress = host;
+                }
+                ModLogger.Info($"[LAN] Legacy connect succeeded to {host}:{port} ({connectedAddress}).");
+                return client;
+            }
+            catch
+            {
+                try { client.Close(); } catch { }
+                throw;
+            }
         }
 
         private static bool IsLoopbackOrPrivateAddress(string host)

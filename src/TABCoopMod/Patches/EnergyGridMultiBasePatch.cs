@@ -12,9 +12,11 @@ using ZX;
 namespace TABCoopMod.Patches
 {
     /// <summary>
-    /// Phase 4 M1: Replaces ZXSystemMapLayers.#=zK$nELVArHhqXXa$0lA==() single-CommandCenter
-    /// energy grid BFS with a multi-CommandCenter BFS whenever multiple alive CommandCenters
-    /// exist (or Multi-Faction mode is active), implementing the locked Shared Energy Perimeter rule.
+    /// Phase 4 M1: Replaces ZXSystemMapLayers.#=zK$nELVArHhqXXa$0lA==() broken non-reference-counted
+    /// energy grid rebuild with a reference-counted multi-CommandCenter topological propagation.
+    /// Vanilla #=zK$nELVArHhqXXa$0lA==() wrote energyGrid=1 per cell without resetting active
+    /// CEnergyTransferer state, causing connected TeslaTowers (which require energyGrid >= 2 while
+    /// active so they cannot self-power) to cascade-disconnect within 30 ticks.
     /// </summary>
     [HarmonyPatch]
     public static class EnergyGridMultiBasePatch
@@ -31,120 +33,183 @@ namespace TABCoopMod.Patches
         public static bool Prefix(object __instance)
         {
             var ccs = GameBridge.GetEnergyAnchorCommandCenters();
-            if (!CoopSessionManager.IsMultiFactionActive && ccs.Count <= 1)
-                return true;
             if (ccs.Count == 0)
                 return false;
 
-            if (!GameBridge.TryGetEnergyGridState(
-                    __instance,
-                    out uint[,] energyGrid,
-                    out List<Point> frontier,
-                    out IList sources,
-                    out int lastIdx))
-            {
+            var game = DXGame.Current;
+            var level = DXLevel.Current;
+            var terrain = GameBridge.GetTerrainResourceCells();
+            var energyGrid = GameBridge.GetMapLayersEnergyGrid(__instance);
+            var energyLock = GameBridge.GetMapLayersEnergyLock(__instance);
+            Type tEt = GameBridge.TypeCEnergyTransferer;
+            Type tBldg = GameBridge.TypeBuilding;
+            if (game == null || level == null || terrain == null || energyGrid == null || tEt == null || tBldg == null)
                 return true;
+
+            GameBridge.SetMapLayersEnergyInitDone(__instance, false);
+
+            // Clear grid & local build-cursor preview flag atomically before releasing non-reentrant DXSimpleLock.
+            energyLock?.Enter();
+            try
+            {
+                Array.Clear(energyGrid, 0, (int)energyGrid.LongLength);
+                GameBridge.ClearCursorEnergyPreviewFlagOnly();
+            }
+            finally
+            {
+                energyLock?.Exit();
             }
 
-            var terrain = GameBridge.GetTerrainResourceCells();
-            if (terrain == null)
-                return true;
+            var transferers = new List<DXComponent>(64);
+            foreach (var comp in game.ComponentsOfType(tEt))
+            {
+                if (comp != null && comp.Entity != null && !comp.Entity.Disposed)
+                {
+                    GameBridge.ResetCEnergyTransfererState(comp, comp.Entity.Cell);
+                    transferers.Add(comp);
+                }
+            }
+            if (transferers.Count > 1)
+                transferers.Sort((a, b) => GameBridge.CompareEntitiesDeterministically(a.Entity, b.Entity));
 
-            var game = DXGame.Current;
-            if (game == null)
-                return true;
+            var buildings = new List<DXEntity>(128);
+            foreach (var ent in game.EntitiesOfType(tBldg))
+            {
+                if (ent == null || ent.Disposed) continue;
+                buildings.Add(ent);
+                bool isCc = GameBridge.IsCommandCenter(ent);
+                GameBridge.SetBuildingHasEnergyConnection(ent, isCc);
+                GameBridge.InvokeStructureUpdateEnabled(ent);
+            }
+            if (buildings.Count > 1)
+                buildings.Sort(GameBridge.CompareEntitiesDeterministically);
 
-            Array.Clear(energyGrid, 0, (int)energyGrid.LongLength);
-            frontier.Clear();
-            sources.Clear();
+            // 1. Stamp +1 energy radius from every anchor CommandCenter first.
+            int nCells = level.NCells;
+            int minScanX = nCells, maxScanX = -1, minScanY = nCells, maxScanY = -1;
+            void ExpandBounds(DXEntity src)
+            {
+                if (src == null) return;
+                int r = GameBridge.GetEntityEnergyTransferRadius(src) + 2;
+                Point c = src.Cell;
+                if (c.X - r < minScanX) minScanX = c.X - r;
+                if (c.X + r > maxScanX) maxScanX = c.X + r;
+                if (c.Y - r < minScanY) minScanY = c.Y - r;
+                if (c.Y + r > maxScanY) maxScanY = c.Y + r;
+            }
 
             for (int i = 0; i < ccs.Count; i++)
             {
-                frontier.Add(ccs[i].Cell);
-                sources.Add(ccs[i]);
-            }
-            lastIdx = 0;
-
-            var transfererList = new List<DXEntity>(64);
-            if (GameBridge.TypeCEnergyTransferer != null)
-            {
-                foreach (var comp in game.ComponentsOfType(GameBridge.TypeCEnergyTransferer))
+                var ccComp = GameBridge.FindComponent(ccs[i], tEt) as DXComponent;
+                if (ccComp != null)
                 {
-                    var e = comp?.Entity;
-                    if (e != null && !e.Disposed)
-                        transfererList.Add(e);
+                    GameBridge.InvokeCEnergyTransfererUpdateGrid(ccComp);
+                    ExpandBounds(ccs[i]);
                 }
-                if (transfererList.Count > 1)
-                    transfererList.Sort(GameBridge.CompareEntitiesDeterministically);
             }
 
-            int maxX = energyGrid.GetLength(0) - 1;
-            int maxY = energyGrid.GetLength(1) - 1;
-
-            while (frontier.Count > 0)
+            // 2. Propagate outward hop-by-hop across connected TeslaTowers so each connected tower
+            // stamps its own +1 (making its own cell >= 2) while truly disconnected towers stay off.
+            bool progress = true;
+            while (progress)
             {
-                int tail = frontier.Count - 1;
-                Point pt = frontier[tail];
-                frontier.RemoveAt(tail);
-
-                bool covered = false;
-                int srcCount = sources.Count;
-                for (int i = 0; i < srcCount; i++)
+                progress = false;
+                for (int i = 0; i < transferers.Count; i++)
                 {
-                    int idx = (i + lastIdx) % srcCount;
-                    var srcEnt = sources[idx] as DXEntity;
-                    if (srcEnt == null) continue;
-                    int radius = GameBridge.GetEntityEnergyTransferRadius(srcEnt);
-                    if (srcEnt.Cell.InRange(pt, radius))
+                    var comp = transferers[i];
+                    if (GameBridge.IsCEnergyTransfererActive(comp))
+                        continue;
+
+                    var ent = comp.Entity;
+                    if (ent == null || ent.Disposed || GameBridge.IsCommandCenter(ent))
+                        continue;
+
+                    Point cell = ent.Cell;
+                    if ((uint)cell.X >= (uint)nCells || (uint)cell.Y >= (uint)nCells)
+                        continue;
+                    if (energyGrid[cell.X, cell.Y] == 0u)
+                        continue;
+
+                    GameBridge.SetBuildingHasEnergyConnection(ent, true);
+                    GameBridge.InvokeStructureUpdateEnabled(ent);
+                    if (GameBridge.IsEntityEnabled(ent))
                     {
-                        covered = true;
-                        lastIdx = i;
-                        break;
+                        GameBridge.InvokeCEnergyTransfererUpdateGrid(comp);
+                        if (GameBridge.IsCEnergyTransfererActive(comp))
+                        {
+                            progress = true;
+                            ExpandBounds(ent);
+                        }
+                    }
+                    else
+                    {
+                        // Keep ConnectedToEnergy accurate even if tower is disabled manually / under construction.
+                        GameBridge.SetBuildingHasEnergyConnection(ent, true);
+                    }
+                }
+            }
+
+            // 3. Prune any orphan cells separated by walls/mountains/water with no path to any CommandCenter,
+            // bounded strictly to the active energy AABB instead of scanning empty outer map regions.
+            int loX = Math.Max(0, minScanX);
+            int hiX = Math.Min(nCells - 1, maxScanX);
+            int loY = Math.Max(0, minScanY);
+            int hiY = Math.Min(nCells - 1, maxScanY);
+            energyLock?.Enter();
+            try
+            {
+                Point lastValid = new Point(-10, -10);
+                for (int i = loX; i <= hiX; i++)
+                {
+                    for (int j = loY; j <= hiY; j++)
+                    {
+                        if (energyGrid[i, j] == 0u)
+                            continue;
+
+                        var terr = terrain[i, j];
+                        if (terr == ZXTerrainResourceType.Sea || terr == ZXTerrainResourceType.Mountain)
+                        {
+                            energyGrid[i, j] = 0u;
+                            continue;
+                        }
+
+                        Point pt = new Point(i, j);
+                        if (lastValid.DistanceManhattan(pt) <= 1)
+                        {
+                            lastValid = pt;
+                            continue;
+                        }
+
+                        if (lastValid.X >= 0 && GameBridge.InvokeMapLayersHasPathBetween(__instance, pt, lastValid))
+                        {
+                            lastValid = pt;
+                            continue;
+                        }
+
+                        if (GameBridge.InvokeMapLayersHasPathToAnyCC(__instance, pt))
+                        {
+                            lastValid = pt;
+                            continue;
+                        }
+
+                        energyGrid[i, j] = 0u;
                     }
                 }
 
-                if (!covered)
-                    continue;
-
-                energyGrid[pt.X, pt.Y]++;
-
-                for (int j = 0; j < transfererList.Count; j++)
-                {
-                    var tEnt = transfererList[j];
-                    if (tEnt.Cell == pt && !sources.Contains(tEnt))
-                    {
-                        sources.Add(tEnt);
-                        lastIdx = sources.Count - 1;
-                    }
-                }
-
-                if (pt.X > 1)
-                {
-                    var terr = terrain[pt.X - 1, pt.Y];
-                    if (terr != ZXTerrainResourceType.Sea && terr != ZXTerrainResourceType.Mountain && energyGrid[pt.X - 1, pt.Y] == 0)
-                        frontier.Add(new Point(pt.X - 1, pt.Y));
-                }
-                if (pt.X < maxX)
-                {
-                    var terr = terrain[pt.X + 1, pt.Y];
-                    if (terr != ZXTerrainResourceType.Sea && terr != ZXTerrainResourceType.Mountain && energyGrid[pt.X + 1, pt.Y] == 0)
-                        frontier.Add(new Point(pt.X + 1, pt.Y));
-                }
-                if (pt.Y < maxY)
-                {
-                    var terr = terrain[pt.X, pt.Y + 1];
-                    if (terr != ZXTerrainResourceType.Sea && terr != ZXTerrainResourceType.Mountain && energyGrid[pt.X, pt.Y + 1] == 0)
-                        frontier.Add(new Point(pt.X, pt.Y + 1));
-                }
-                if (pt.Y > 1)
-                {
-                    var terr = terrain[pt.X, pt.Y - 1];
-                    if (terr != ZXTerrainResourceType.Sea && terr != ZXTerrainResourceType.Mountain && energyGrid[pt.X, pt.Y - 1] == 0)
-                        frontier.Add(new Point(pt.X, pt.Y - 1));
-                }
+                GameBridge.SetMapLayersEnergyInitDone(__instance, true);
+                GameBridge.NotifyMapLayersEnergyChanged(__instance, false);
+            }
+            finally
+            {
+                energyLock?.Exit();
             }
 
-            GameBridge.SetEnergyLastIdx(__instance, lastIdx);
+            // 4. Refresh ConnectedToEnergy and Enabled across all buildings immediately on this tick.
+            for (int i = 0; i < buildings.Count; i++)
+                GameBridge.InvokeBuildingRefreshEnergy(buildings[i], true);
+            for (int i = 0; i < buildings.Count; i++)
+                GameBridge.InvokeStructureUpdateEnabled(buildings[i]);
+
             return false;
         }
     }

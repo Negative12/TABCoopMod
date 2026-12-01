@@ -66,9 +66,9 @@ namespace TABCoopMod.Networking
         private const double BwProbeMinGapPerPeerMs = 400.0;
         private const double KeepaliveHeartbeatMs = 1000.0;
         private const double DiscoveryProbeIntervalMs = 120.0;
-        private const double DirectTimeoutMs = 5500.0;
-        private const double DirectDataStallFallbackMs = 3000.0;
-        private const double DirectBulkStallFallbackMs = 6000.0;
+        private static double DirectTimeoutMs => 5500.0 * Testing.TestHarnessConfig.TimeoutScale;
+        private static double DirectDataStallFallbackMs => 3000.0 * Testing.TestHarnessConfig.TimeoutScale;
+        private static double DirectBulkStallFallbackMs => 6000.0 * Testing.TestHarnessConfig.TimeoutScale;
         private const int SIO_UDP_CONNRESET = -1744830452;
 
         private static readonly string[] StunHosts =
