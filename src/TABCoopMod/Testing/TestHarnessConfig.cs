@@ -95,12 +95,6 @@ namespace TABCoopMod.Testing
         /// <summary>Keeps watcher/demand counters but skips precompute queries and cached-target application.</summary>
         public static bool PerceptionStatsOnly { get; private set; }
 
-        /// <summary>Enables sampled DXEntity.OnUpdate profiling (default on; TABCOOP_UPDATE_PROFILE=0 disables).</summary>
-        public static bool UpdateProfile { get; private set; }
-
-        internal static bool UpdateProfileRequested =>
-            EnvBool("TABCOOP_UPDATE_PROFILE", true);
-
         /// <summary>Disables Stage 5A far-field silent zombie dormancy (TABCOOP_DISABLE_ZOMBIE_DORMANCY=1).</summary>
         public static bool DisableZombieDormancy { get; private set; }
 
@@ -179,7 +173,6 @@ namespace TABCoopMod.Testing
             AdaptivePhysicsIterations = Env("TABCOOP_ADAPTIVE_PHYS_ITER") != "0";
             DisablePerceptionPrecompute = Env("TABCOOP_DISABLE_PERCEPTION") == "1";
             PerceptionStatsOnly = EnvBool("TABCOOP_PERCEPTION_STATS_ONLY", false);
-            UpdateProfile = UpdateProfileRequested;
             DisableZombieDormancy = Env("TABCOOP_DISABLE_ZOMBIE_DORMANCY") == "1";
             DisableBehaviourLod = Env("TABCOOP_DISABLE_BEHAVIOUR_LOD") == "1";
             DisablePhys1Bypass = Env("TABCOOP_DISABLE_PHYS1_BYPASS") == "1";
@@ -206,7 +199,7 @@ namespace TABCoopMod.Testing
                 TimeoutScale = ts;
             }
 
-            ModLogger.Info($"[PerfDiag] ForcePerfDiag={ForcePerfDiag} UpdateProfile={UpdateProfile} (defaults on; set TABCOOP_PERF_DIAG=0 / TABCOOP_UPDATE_PROFILE=0 to disable).");
+            ModLogger.Info($"[PerfDiag] ForcePerfDiag={ForcePerfDiag} (default on; set TABCOOP_PERF_DIAG=0 to disable).");
             ModLogger.Info($"[Perception] StatsOnly={PerceptionStatsOnly} Disabled={DisablePerceptionPrecompute} (upstream v0.2.18 quad-gating default; set TABCOOP_PERCEPTION_STATS_ONLY=1 for stats-only).");
 
             string logDir = null;
