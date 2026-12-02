@@ -11007,7 +11007,8 @@ namespace TABCoopMod.Determinism
             _allMidTickDirty = false;
             _watchWindowActive = false;
 
-            if (!_demandPrecomputeActive
+            if (!Testing.TestHarnessConfig.EnablePerceptionPrecompute
+                || !_demandPrecomputeActive
                 || Testing.TestHarnessConfig.DisablePerceptionPrecompute
                 || Testing.TestHarnessConfig.PerceptionStatsOnly
                 || game == null
