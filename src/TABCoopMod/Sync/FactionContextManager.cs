@@ -360,7 +360,11 @@ namespace TABCoopMod.Sync
 
         internal static void OnNativeShowFullMapSet(bool value)
         {
-            if (IsLoadingOwnerState || Determinism.LockstepClock.LoadingLevel || !value)
+            if (IsLoadingOwnerState || Determinism.LockstepClock.LoadingLevel)
+                return;
+
+            ModLogger.Info($"[FogSync] Native ShowFullMap set to {value} (role={(CoopSessionManager.Transport != null && CoopSessionManager.Transport.IsHost ? "Host" : "Client")}, tick={DXVision.DXGame.Current?.IAIterationInt ?? 0}, multi={CoopSessionManager.IsMultiFactionActive}, initialized={IsInitialized}).");
+            if (!value)
                 return;
 
             if (CoopSessionManager.IsMultiFactionActive && IsInitialized)
@@ -1085,6 +1089,7 @@ namespace TABCoopMod.Sync
         public static void SetShowFullMapForAllPlayers(bool show)
         {
             if (!IsInitialized) return;
+            ModLogger.Info($"[FogSync] SetShowFullMapForAllPlayers({show}) (tick={DXVision.DXGame.Current?.IAIterationInt ?? 0}).");
             FlushActiveOwnerFromLevelState();
             for (byte p = 1; p <= 3; p++)
             {

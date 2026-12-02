@@ -68,6 +68,15 @@ namespace TABCoopMod.Testing
         /// <summary>Worker count for Two-Phase deterministic parallel physics/pathfinding (TABCOOP_PARALLEL_WORKERS).</summary>
         public static int ParallelWorkers { get; private set; } = 1;
 
+        public static void SetParallelWorkersFromNetwork(int workers)
+        {
+            workers = Math.Max(1, Math.Min(8, workers));
+            if (workers == ParallelWorkers) return;
+            int previous = ParallelWorkers;
+            ParallelWorkers = workers;
+            ModLogger.Info($"[TestHarness] ParallelWorkers {previous} -> {workers} (from Host SessionStart).");
+        }
+
         /// <summary>Makes all CommandCenters immune to damage/infection for FinalSwarm stress tests (TABCOOP_CC_INVULN=1).</summary>
         public static bool InvulnerableCommandCenters { get; private set; }
 
@@ -82,6 +91,12 @@ namespace TABCoopMod.Testing
 
         /// <summary>Disables Stage 4D two-phase CEntityWatcher perception precomputation (TABCOOP_DISABLE_PERCEPTION=1).</summary>
         public static bool DisablePerceptionPrecompute { get; private set; }
+
+        /// <summary>Keeps watcher/demand counters but skips precompute queries and cached-target application.</summary>
+        public static bool PerceptionStatsOnly { get; private set; }
+
+        /// <summary>Enables Stage 4D two-phase CEntityWatcher perception precompute (default OFF; TABCOOP_ENABLE_PERCEPTION_PRECOMPUTE=1 re-enables). Watcher/demand counters and logs still run while precompute is short-circuited.</summary>
+        public static bool EnablePerceptionPrecompute { get; private set; }
 
         /// <summary>Disables Stage 5A far-field silent zombie dormancy (TABCOOP_DISABLE_ZOMBIE_DORMANCY=1).</summary>
         public static bool DisableZombieDormancy { get; private set; }
@@ -162,10 +177,12 @@ namespace TABCoopMod.Testing
             int defaultWorkers = Math.Min(4, Math.Max(1, Environment.ProcessorCount));
             ParallelWorkers = Math.Max(1, Math.Min(8, ParseInt(Env("TABCOOP_PARALLEL_WORKERS"), defaultWorkers)));
             InvulnerableCommandCenters = Env("TABCOOP_CC_INVULN") == "1";
-            ForcePerfDiag = Env("TABCOOP_PERF_DIAG") == "1";
+            ForcePerfDiag = EnvBool("TABCOOP_PERF_DIAG", true);
             SoloDeterministicMode = Env("TABCOOP_DET_SOLO") == "1";
             AdaptivePhysicsIterations = Env("TABCOOP_ADAPTIVE_PHYS_ITER") != "0";
             DisablePerceptionPrecompute = Env("TABCOOP_DISABLE_PERCEPTION") == "1";
+            PerceptionStatsOnly = EnvBool("TABCOOP_PERCEPTION_STATS_ONLY", false);
+            EnablePerceptionPrecompute = Env("TABCOOP_ENABLE_PERCEPTION_PRECOMPUTE") == "1";
             DisableZombieDormancy = Env("TABCOOP_DISABLE_ZOMBIE_DORMANCY") == "1";
             DisableBehaviourLod = Env("TABCOOP_DISABLE_BEHAVIOUR_LOD") == "1";
             DisablePhys1Bypass = Env("TABCOOP_DISABLE_PHYS1_BYPASS") == "1";
@@ -193,6 +210,9 @@ namespace TABCoopMod.Testing
                 TimeoutScale = ts;
             }
 
+            ModLogger.Info($"[PerfDiag] ForcePerfDiag={ForcePerfDiag} (default on; set TABCOOP_PERF_DIAG=0 to disable).");
+            ModLogger.Info($"[Perception] StatsOnly={PerceptionStatsOnly} Disabled={DisablePerceptionPrecompute} PrecomputeEnabled={EnablePerceptionPrecompute} (default off: precompute short-circuited, watcher/demand logs kept; set TABCOOP_ENABLE_PERCEPTION_PRECOMPUTE=1 to re-enable).");
+
             string logDir = null;
             try { logDir = Path.GetDirectoryName(ModLogger.LogFilePath); } catch { }
             OutputDirectory = !string.IsNullOrEmpty(logDir) ? logDir : AppDomain.CurrentDomain.BaseDirectory;
@@ -213,6 +233,16 @@ namespace TABCoopMod.Testing
         {
             string v = Environment.GetEnvironmentVariable(name);
             return string.IsNullOrWhiteSpace(v) ? null : v.Trim();
+        }
+
+        private static bool EnvBool(string name, bool fallback)
+        {
+            string v = Env(name);
+            if (v == null) return fallback;
+            return v == "1"
+                || v.Equals("true", StringComparison.OrdinalIgnoreCase)
+                || v.Equals("on", StringComparison.OrdinalIgnoreCase)
+                || v.Equals("yes", StringComparison.OrdinalIgnoreCase);
         }
 
         private static int ParseInt(string s, int fallback)

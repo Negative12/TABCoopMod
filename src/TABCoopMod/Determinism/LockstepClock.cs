@@ -68,6 +68,69 @@ namespace TABCoopMod.Determinism
         private static DXRandom _syncedGlobalRandom;
         private static DXRandom _auxGlobalRandom;
         private static DXRandom _renderGlobalRandom;
+        private static FieldInfo _rngStateField;
+        private static FieldInfo _rngIndexField;
+        private static bool _rngFingerprintInit;
+
+        public static ulong SyncedRngFingerprint => ComputeRngFingerprint(_syncedGlobalRandom);
+        public static ulong AuxRngFingerprint => ComputeRngFingerprint(_auxGlobalRandom);
+        public static ulong RenderRngFingerprint => ComputeRngFingerprint(_renderGlobalRandom);
+
+        private static void EnsureRngFingerprintMeta()
+        {
+            if (_rngFingerprintInit) return;
+            _rngFingerprintInit = true;
+            try
+            {
+                foreach (var f in typeof(DXRandom).GetFields(BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public))
+                {
+                    if (_rngStateField == null && (f.FieldType == typeof(int[]) || f.FieldType == typeof(uint[])))
+                        _rngStateField = f;
+                    if (_rngIndexField == null && f.FieldType == typeof(int)
+                        && f.Name.IndexOf("mti", StringComparison.OrdinalIgnoreCase) >= 0)
+                        _rngIndexField = f;
+                }
+            }
+            catch
+            {
+                _rngStateField = null;
+                _rngIndexField = null;
+            }
+        }
+
+        private static ulong ComputeRngFingerprint(DXRandom rng)
+        {
+            if (rng == null) return 0UL;
+            EnsureRngFingerprintMeta();
+            try
+            {
+                ulong hash = 14695981039346656037UL;
+                object state = _rngStateField?.GetValue(rng);
+                if (state is int[] ia)
+                {
+                    for (int i = 0; i < ia.Length; i++)
+                    {
+                        hash ^= unchecked((uint)ia[i]);
+                        hash *= 1099511628211UL;
+                    }
+                }
+                else if (state is uint[] ua)
+                {
+                    for (int i = 0; i < ua.Length; i++)
+                    {
+                        hash ^= ua[i];
+                        hash *= 1099511628211UL;
+                    }
+                }
+                if (_rngIndexField != null)
+                {
+                    hash ^= unchecked((uint)Convert.ToInt32(_rngIndexField.GetValue(rng)));
+                    hash *= 1099511628211UL;
+                }
+                return hash;
+            }
+            catch { return 0UL; }
+        }
 
         /// <summary>Managed thread ID executing DXGame._TaskLogic (captured in OnStartUpdate).</summary>
         public static volatile int LogicThreadId;
@@ -10944,7 +11007,12 @@ namespace TABCoopMod.Determinism
             _allMidTickDirty = false;
             _watchWindowActive = false;
 
-            if (!_demandPrecomputeActive || Testing.TestHarnessConfig.DisablePerceptionPrecompute || game == null || LockstepClock.LoadingLevel)
+            if (!Testing.TestHarnessConfig.EnablePerceptionPrecompute
+                || !_demandPrecomputeActive
+                || Testing.TestHarnessConfig.DisablePerceptionPrecompute
+                || Testing.TestHarnessConfig.PerceptionStatsOnly
+                || game == null
+                || LockstepClock.LoadingLevel)
             {
                 _builtSimTick = -1;
                 return;
@@ -11140,7 +11208,7 @@ namespace TABCoopMod.Determinism
 
         internal static bool TryApplyPrecomputed(object watcher, bool onlyActionRange)
         {
-            if (!_watchWindowActive || _getCompEntity == null || _tZombie == null)
+            if (!_watchWindowActive || Testing.TestHarnessConfig.PerceptionStatsOnly || _getCompEntity == null || _tZombie == null)
                 return false;
 
             var game = DXGame.Current;

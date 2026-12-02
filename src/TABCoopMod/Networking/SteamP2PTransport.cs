@@ -128,7 +128,7 @@ namespace TABCoopMod.Networking
         private bool _lobbyCreateTimedOut;
         private readonly List<PeerInfo> _peers = new List<PeerInfo>();
         private readonly Dictionary<byte, CSteamID> _playerToSteamId = new Dictionary<byte, CSteamID>();
-        private int _maxPlayers = 3;
+        private int _maxPlayers = CoopLimits.MaxPlayers;
 
         private const byte SnapshotRouteLanTcp = 0;
         private const byte SnapshotRouteDirectUdp = 1;
@@ -448,7 +448,7 @@ namespace TABCoopMod.Networking
             _cbP2PConnectFail = null;
         }
 
-        public void StartHost(int maxPlayers = 3)
+        public void StartHost(int maxPlayers = CoopLimits.MaxPlayers)
         {
             if (_disposed) return;
             if (!SteamAPI.IsSteamRunning())
@@ -1303,7 +1303,7 @@ namespace TABCoopMod.Networking
                     for (int i = 0; i < slotCount && reader.BaseStream.Position < reader.BaseStream.Length; i++)
                     {
                         byte slot = reader.ReadByte();
-                        if (i < acceptedPeers.Count && slot >= 1 && slot <= 3)
+                        if (i < acceptedPeers.Count && slot >= 1 && slot <= CoopLimits.MaxPlayers)
                             acceptedPeers[i].FactionSlot = slot;
                     }
                 }
@@ -2066,6 +2066,11 @@ namespace TABCoopMod.Networking
         private void InitializeDirectFastPath(bool isHost)
         {
             DisposeDirectOnly();
+            if (string.Equals(Environment.GetEnvironmentVariable("TABCOOP_DISABLE_DIRECT_SIDECAR"), "1", StringComparison.OrdinalIgnoreCase))
+            {
+                ModLogger.Info("[SteamP2PTransport] DirectFastPath disabled by TABCOOP_DISABLE_DIRECT_SIDECAR=1.");
+                return;
+            }
             try
             {
                 _direct = new DirectFastPathManager(isHost);

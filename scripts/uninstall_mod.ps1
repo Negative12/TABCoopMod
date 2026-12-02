@@ -12,32 +12,30 @@ $ErrorActionPreference = "Stop"
 $GameDir = Resolve-TabGameDir $GameDir
 
 $configPath = "$GameDir\TheyAreBillions.exe.config"
-$backupPath = "$GameDir\TABCoopMod_Logs\ConfigBackup\TheyAreBillions.exe.config.vanilla"
-$legacyBakPath = "$GameDir\TheyAreBillions.exe.config.bak"
+$backupDir = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'TABCoopMod_Config_Backup'
+$backupPath = Join-Path $backupDir 'TheyAreBillions.exe.config.original'
+$legacyBackupPath = "$GameDir\TheyAreBillions.exe.config.bak"
 
 if (Test-Path $backupPath) {
     Copy-Item $backupPath $configPath -Force
     Remove-Item $backupPath -Force
-    Write-Host "Restored original TheyAreBillions.exe.config from TABCoopMod_Logs\ConfigBackup."
-} elseif (Test-Path $legacyBakPath) {
-    Copy-Item $legacyBakPath $configPath -Force
-    Write-Host "Restored original TheyAreBillions.exe.config from legacy backup."
-} elseif ((Test-Path $configPath) -and ([System.IO.File]::ReadAllText($configPath) -match "ModAppDomainManager")) {
-    $vanillaXml = @"
-<?xml version="1.0" encoding="utf-8"?>
-<configuration>
-<startup><supportedRuntime version="v4.0" sku=".NETFramework,Version=v4.6"/></startup></configuration>
-"@
-    [System.IO.File]::WriteAllText($configPath, $vanillaXml, [System.Text.Encoding]::UTF8)
-    Write-Host "Restored default vanilla TheyAreBillions.exe.config."
+    Write-Host "Restored original TheyAreBillions.exe.config from $backupDir."
+}
+elseif (Test-Path $legacyBackupPath) {
+    Copy-Item $legacyBackupPath $configPath -Force
+    Remove-Item $legacyBackupPath -Force
+    Write-Host "Restored original TheyAreBillions.exe.config from legacy .bak; removed it from game root."
+}
+else {
+    Write-Host "No external config backup found; use Steam 'Verify integrity of game files' if the config needs restoring."
 }
 
-if (Test-Path $legacyBakPath) {
-    Remove-Item $legacyBakPath -Force
-    Write-Host "Removed legacy TheyAreBillions.exe.config.bak"
+# Never leave a .bak in the game directory; it can trigger the retail anti-piracy check.
+if (Test-Path $legacyBackupPath) {
+    Remove-Item $legacyBackupPath -Force
 }
 
-foreach ($f in @("TABCoopMod.dll", "TABCoopMod.dll.old", "TABCoopMod.pdb", "0Harmony.dll", "TABCoopMod.log")) {
+foreach ($f in @("TABCoopMod.dll", "TABCoopMod.pdb", "0Harmony.dll", "TABCoopMod.log")) {
     $p = Join-Path $GameDir $f
     if (Test-Path $p) {
         Remove-Item $p -Force

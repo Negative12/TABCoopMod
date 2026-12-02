@@ -60,7 +60,8 @@ namespace TABCoopMod.Networking
         AllyCursorAndCamera = 0x40,
         TacticalPing = 0x41,
         RttPing = 0x42,
-        RttPong = 0x43
+        RttPong = 0x43,
+        DiagnosticDumpRequest = 0x50
     }
 
     public struct PeerConnectionDiag
@@ -118,7 +119,7 @@ namespace TABCoopMod.Networking
         event Action<byte> OnPeerDisconnected;
         event Action<string, string, string> OnVersionMismatch;
 
-        void StartHost(int maxPlayers = 3);
+        void StartHost(int maxPlayers = CoopLimits.MaxPlayers);
         void ConnectToHost(string targetAddressOrSteamId);
         void SendToPeer(byte targetPlayerId, SendChannel channel, PacketType type, Action<BinaryWriter> writePayload);
         void Broadcast(SendChannel channel, PacketType type, Action<BinaryWriter> writePayload);
@@ -363,10 +364,14 @@ namespace TABCoopMod.Networking
         private readonly Dictionary<byte, bool> _pinnedSnapshotUseSidecar = new Dictionary<byte, bool>();
         private long _nextDirectRetryTs;
         private readonly List<PeerInfo> _peers = new List<PeerInfo>();
-        private int _maxPlayers = 3;
+        private int _maxPlayers = CoopLimits.MaxPlayers;
+
+        private static bool DirectSidecarDisabled =>
+            string.Equals(Environment.GetEnvironmentVariable("TABCOOP_DISABLE_DIRECT_SIDECAR"), "1", StringComparison.OrdinalIgnoreCase);
 
         private bool ShouldEnableDirectSidecar =>
-            IsLanMode || string.Equals(Environment.GetEnvironmentVariable("TABCOOP_ENABLE_LOOPBACK_MP_PROBE"), "1", StringComparison.Ordinal);
+            !DirectSidecarDisabled &&
+            (IsLanMode || string.Equals(Environment.GetEnvironmentVariable("TABCOOP_ENABLE_LOOPBACK_MP_PROBE"), "1", StringComparison.Ordinal));
 
         /// <summary>
         /// When true, this transport is used as a plain LAN TCP transport (bind 0.0.0.0 / join IP:port)
@@ -509,7 +514,7 @@ namespace TABCoopMod.Networking
         public event Action<byte> OnPeerDisconnected;
         public event Action<string, string, string> OnVersionMismatch;
 
-        public void StartHost(int maxPlayers = 3)
+        public void StartHost(int maxPlayers = CoopLimits.MaxPlayers)
         {
             Dispose();
             IsHost = true;
@@ -626,7 +631,30 @@ namespace TABCoopMod.Networking
 
             try
             {
-                _clientToHost = ConnectTcpFastest(host, port, timeoutMs, out string connectedAddress);
+                bool useLegacyConnect = string.Equals(
+                    Environment.GetEnvironmentVariable("TABCOOP_LEGACY_CONNECT"),
+                    "1",
+                    StringComparison.OrdinalIgnoreCase);
+                string connectedAddress;
+
+                if (useLegacyConnect)
+                {
+                    ModLogger.Info("[LAN] TABCOOP_LEGACY_CONNECT=1; using legacy TcpClient.BeginConnect(host, port).");
+                    _clientToHost = ConnectTcpLegacy(host, port, timeoutMs, out connectedAddress);
+                }
+                else
+                {
+                    try
+                    {
+                        _clientToHost = ConnectTcpFastest(host, port, timeoutMs, out connectedAddress);
+                    }
+                    catch (Exception fastEx)
+                    {
+                        ModLogger.Warn($"[LAN] Fastest connect failed; falling back to legacy TcpClient.BeginConnect({host}, {port}): {fastEx.Message}");
+                        _clientToHost = ConnectTcpLegacy(host, port, timeoutMs, out connectedAddress);
+                    }
+                }
+
                 ConnectedRemoteAddress = connectedAddress;
             }
             catch
@@ -822,7 +850,7 @@ namespace TABCoopMod.Networking
                             if (_peers.Count >= _maxPlayers || assignedId == 0)
                             {
                                 byte[] reject = BuildFrame(1, PacketType.JoinRejected,
-                                    w => w.Write("房间已满（最多 3 人）"));
+                                    w => w.Write($"Room full (max {_maxPlayers})."));
                                 TryWriteFrame(pending.Stream, reject);
                                 ModLogger.Info($"[LocalTcpLoopbackTransport] Rejected client: room full ({_peers.Count}/{_maxPlayers}).");
                                 ClosePending(i);
@@ -977,7 +1005,7 @@ namespace TABCoopMod.Networking
             }
             catch (Exception ex)
             {
-                throw new InvalidOperationException($"解析 {host} 失败。", ex);
+                throw new InvalidOperationException($"DNS resolve failed for {host}", ex);
             }
 
             const int maxWaitHandles = 64;
@@ -1003,7 +1031,7 @@ namespace TABCoopMod.Networking
             }
 
             if (pending.Count == 0)
-                throw new TimeoutException($"连接 {host}:{port} 失败：没有可用地址。");
+                throw new TimeoutException($"Connect failed for {host}:{port}; no usable address");
 
             var started = System.Diagnostics.Stopwatch.StartNew();
             TcpClient winner = null;
@@ -1050,8 +1078,50 @@ namespace TABCoopMod.Networking
             }
 
             if (winner == null)
-                throw new TimeoutException($"连接 {host}:{port} 超时（{timeoutMs}ms）。");
+                throw new TimeoutException($"Connect timed out for {host}:{port} after {timeoutMs}ms");
             return winner;
+        }
+
+        /// <summary>
+        /// Compatibility path for launchers/network stacks that reject the multi-address parallel
+        /// socket path. Let TcpClient resolve the hostname and open exactly one connection.
+        /// Keep this fallback: some players only succeed through this path.
+        /// </summary>
+        private static TcpClient ConnectTcpLegacy(string host, int port, int timeoutMs, out string connectedAddress)
+        {
+            connectedAddress = string.Empty;
+            var client = new TcpClient
+            {
+                NoDelay = true,
+                ReceiveTimeout = timeoutMs,
+                SendTimeout = timeoutMs
+            };
+            try
+            {
+                var iar = client.BeginConnect(host, port, null, null);
+                if (!iar.AsyncWaitHandle.WaitOne(timeoutMs))
+                {
+                    try { client.Close(); } catch { }
+                    throw new TimeoutException($"Legacy connect timed out for {host}:{port} after {timeoutMs}ms");
+                }
+
+                client.EndConnect(iar);
+                try
+                {
+                    connectedAddress = client.Client?.RemoteEndPoint?.ToString() ?? host;
+                }
+                catch
+                {
+                    connectedAddress = host;
+                }
+                ModLogger.Info($"[LAN] Legacy connect succeeded to {host}:{port} ({connectedAddress}).");
+                return client;
+            }
+            catch
+            {
+                try { client.Close(); } catch { }
+                throw;
+            }
         }
 
         internal static bool IsLoopbackOrPrivateAddress(string host)
@@ -1313,7 +1383,7 @@ namespace TABCoopMod.Networking
                     for (int i = 0; i < slotCount && reader.BaseStream.Position < reader.BaseStream.Length; i++)
                     {
                         byte slot = reader.ReadByte();
-                        if (i < _peers.Count && slot >= 1 && slot <= 3)
+                        if (i < _peers.Count && slot >= 1 && slot <= CoopLimits.MaxPlayers)
                             _peers[i].FactionSlot = slot;
                     }
                 }
@@ -1822,3 +1892,4 @@ namespace TABCoopMod.Networking
         }
     }
 }
+

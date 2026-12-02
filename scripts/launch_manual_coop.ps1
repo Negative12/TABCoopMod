@@ -7,7 +7,8 @@
 param(
     [string]$SavePath = "",
     [string]$GameDir = "",
-    [switch]$TileSideBySide
+    [switch]$TileSideBySide,
+    [switch]$DisableDirectSidecar
 )
 
 $ErrorActionPreference = "Stop"
@@ -34,6 +35,7 @@ $env:TABCOOP_AUTO_LOAD_SAVE = $SavePath
 $env:TABCOOP_REPLAY_SAVE = ""
 $env:TABCOOP_CONTROL_PORT = "27901"
 $env:TABCOOP_AUTO_SHOT = "0"
+if ($DisableDirectSidecar) { $env:TABCOOP_DISABLE_DIRECT_SIDECAR = "1" } else { Remove-Item Env:TABCOOP_DISABLE_DIRECT_SIDECAR -ErrorAction SilentlyContinue }
 $hostProc = Start-Process -FilePath $exe -WorkingDirectory $GameDir -PassThru
 
 Start-Sleep -Seconds 2
@@ -47,6 +49,7 @@ $env:TABCOOP_AUTO_LOAD_SAVE = ""
 $env:TABCOOP_REPLAY_SAVE = ""
 $env:TABCOOP_CONTROL_PORT = "27902"
 $env:TABCOOP_AUTO_SHOT = "0"
+if ($DisableDirectSidecar) { $env:TABCOOP_DISABLE_DIRECT_SIDECAR = "1" } else { Remove-Item Env:TABCOOP_DISABLE_DIRECT_SIDECAR -ErrorAction SilentlyContinue }
 $clientProc = Start-Process -FilePath $exe -WorkingDirectory $GameDir -PassThru
 
 Write-Host "[manual-coop] Waiting for Host + Client to sync into level..."

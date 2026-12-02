@@ -117,5 +117,30 @@ namespace TABCoopMod.Patches
         {
             return LevelEndSyncHelper.HandleShowGameEndPrefix(__0, __1, "ShowCampaignEnd");
         }
+
+        [HarmonyFinalizer]
+        public static Exception Finalizer(Exception __exception, bool __0)
+        {
+            if (__exception == null)
+                return null;
+
+            if (!CoopSessionManager.IsSessionActive || !CoopSessionManager.IsInSyncedLevel)
+                return __exception;
+
+            try
+            {
+                ModLogger.Error("[LevelEndSyncPatch] ShowCampaignEnd failed; falling back to generic end panel.", __exception);
+                GameBridge.ShowFallbackGameEnd(__0);
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[LevelEndSyncPatch] fallback end panel failed: {ex.Message}");
+            }
+
+            // Campaign end is a UI transition; do not let a campaign-state null reference
+            // terminate the whole co-op session. The fallback above has already marked the
+            // level as ended and shown a generic end panel when possible.
+            return null;
+        }
     }
 }

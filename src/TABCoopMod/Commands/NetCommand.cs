@@ -29,7 +29,8 @@ namespace TABCoopMod.Commands
         PickupItem = 14,              // Idempotent lockstep PickableItem consumption across peers
         SyncEntityIdCounter = 15,     // Lockstep forward-alignment of _syncedEntityIdCounter across all peers
         SyncPhysicsIterations = 16,   // Host-authoritative lockstep cpSpace->iterations tier sync (10/7/6)
-        SyncCommandCenterState = 17   // Host-authoritative CommandCenter infection/destruction/repair state sync
+        SyncCommandCenterState = 17,  // Host-authoritative CommandCenter infection/destruction/repair state sync
+        SetShowFullMap = 18           // 6P: deterministic full-map visibility (The Silent Beholder / FinalSwarm)
     }
 
     /// <summary>
@@ -494,7 +495,7 @@ namespace TABCoopMod.Commands
             bool swappedContext = false;
             if (TABCoopMod.Sync.CoopSessionManager.IsMultiFactionActive
                 && TABCoopMod.Sync.FactionContextManager.IsInitialized
-                && netCmd.PlayerId >= 1 && netCmd.PlayerId <= 3)
+                && netCmd.PlayerId >= 1 && netCmd.PlayerId <= TABCoopMod.Core.CoopLimits.MaxFactionPlayers)
             {
                 TABCoopMod.Sync.FactionContextManager.PushContext(netCmd.PlayerId);
                 swappedContext = true;
@@ -543,6 +544,10 @@ namespace TABCoopMod.Commands
                                     Color.Gold, netCmd.TargetPausedState ? 0 : 1500);
                             }
                         }
+                        break;
+
+                    case NetCommandType.SetShowFullMap:
+                        TABCoopMod.Sync.CoopSessionManager.ApplyShowFullMap(netCmd.TargetPausedState, netCmd.PlayerId);
                         break;
 
                     case NetCommandType.SetGameSpeed:

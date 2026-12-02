@@ -4,7 +4,7 @@
 
 param(
     [string]$WorkspaceDir = "",
-    [string]$Version = "v0.2.22"
+    [string]$Version = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -12,6 +12,21 @@ $ErrorActionPreference = "Stop"
 
 if ([string]::IsNullOrWhiteSpace($WorkspaceDir)) {
     $WorkspaceDir = Split-Path -Parent $PSScriptRoot
+}
+
+# Keep the zip name / config version in sync with ModInfo.cs unless -Version is passed explicitly.
+$modInfoPath = Join-Path $WorkspaceDir "src\TABCoopMod\Core\ModInfo.cs"
+$asmVersion = "0.2.14.0"
+$modVersion = "0.2.14-6p"
+if (Test-Path $modInfoPath) {
+    $modInfoText = Get-Content $modInfoPath -Raw
+    $mv = [regex]::Match($modInfoText, 'Version\s*=\s*"([^"]+)"')
+    if ($mv.Success) { $modVersion = $mv.Groups[1].Value }
+    $av = [regex]::Match($modInfoText, 'AssemblyVersion\s*=\s*"([^"]+)"')
+    if ($av.Success) { $asmVersion = $av.Groups[1].Value }
+}
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $Version = "v$modVersion"
 }
 
 Write-Host "[1/3] Building TABCoopMod (Release)..."
@@ -32,9 +47,19 @@ if (Test-Path $stageDir) {
 }
 New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
 
-Copy-Item (Join-Path $binDir "TABCoopMod.dll") (Join-Path $stageDir "TABCoopMod.dll") -Force
-Copy-Item (Join-Path $binDir "TABCoopMod.pdb") (Join-Path $stageDir "TABCoopMod.pdb") -Force
-Copy-Item (Join-Path $binDir "0Harmony.dll") (Join-Path $stageDir "0Harmony.dll") -Force
+$requiredFiles = @("TABCoopMod.dll", "0Harmony.dll")
+foreach ($file in $requiredFiles) {
+    $src = Join-Path $binDir $file
+    if (-not (Test-Path $src)) {
+        throw "Required build output missing: $src"
+    }
+    Copy-Item $src (Join-Path $stageDir $file) -Force
+}
+
+$pdbPath = Join-Path $binDir "TABCoopMod.pdb"
+if (Test-Path $pdbPath) {
+    Copy-Item $pdbPath (Join-Path $stageDir "TABCoopMod.pdb") -Force
+}
 
 [System.IO.File]::WriteAllText((Join-Path $stageDir "steam_appid.txt"), "644930")
 
@@ -59,7 +84,7 @@ $configXml = @"
 
 $guideText = @"
 ====================================================================
-  TABCoopMod ($Version) — 《亿万僵尸》2~3人合作联机 Mod 使用说明
+  TABCoopMod ($Version) — 《亿万僵尸》2~6人合作联机 Mod 使用说明
 ====================================================================
 
 【适用版本】
@@ -71,9 +96,11 @@ $guideText = @"
   1. 完全关闭正在运行的《They Are Billions》游戏。
   2. 打开 Steam 客户端 -> 右键《They Are Billions》-> 管理 -> 浏览本地文件，
      打开游戏根目录（即包含 TheyAreBillions.exe 的文件夹）。
-  3. 【可选备份（注意存放位置）】如需备份原有的 TheyAreBillions.exe.config，
-     请将其复制到【游戏目录以外】的其他文件夹（例如桌面）；切勿在游戏根目录下
-     保留 .bak / .ori 等后缀的备份文件，否则会触发游戏原版目录名校验异常！
+  3. 【强烈建议先备份】将游戏根目录中原有的 TheyAreBillions.exe.config
+     复制到游戏目录之外（例如 %USERPROFILE%\Documents\TABCoopMod_Config_Backup\
+     TheyAreBillions.exe.config.original）。
+     不要改名为 TheyAreBillions.exe.config.bak，也不要留在游戏根目录，
+     否则可能触发游戏反盗版检查。
   4. 将本压缩包内的所有文件直接解压复制到游戏根目录，提示替换
      TheyAreBillions.exe.config 时选择“替换/覆盖”。
 
@@ -99,14 +126,16 @@ $guideText = @"
        会自动通过隔离后的 Steam 多通道保底。
      - 同机双开本地测试：房主点击【创建本地测试房间】（127.0.0.1:27099），
        另一窗口点击【加入本地房间】即可。
+     - 局域网/内网穿透：房主点击【创建局域网房间】并输入监听端口（默认 27099）；
+       客机点击【加入局域网房间】，输入 房主IP:端口 或 域名:端口（如 SakuraFRP）。
   4. 房间准备与开局：
      - 客机点击【进入准备状态】后，房主即可点击【读取存档...】、【新建生存游戏...】
        或【自定义地图...】开启对局。
-     - 房主可在房间右侧切换新局预设：【联机均衡】（2P/3P 扩图与资源/尸潮配平）
-       或【原版】。
+      - 房主可在房间右侧切换新局预设：【联机均衡】（可选择 2P/3P 增强档位）
+        或【原版】。
   5. 局内协同功能：
-     - 2~3 名玩家共控同一基地与共享资源，但各自拥有独立视角、框选、编队与 UI。
-     - 小地图实时显示队友彩色视野框（P1 蓝 / P2 绿 / P3 橙）。
+      - 2~6 名玩家共控同一基地与共享资源，但各自拥有独立视角、框选、编队与 UI。
+      - 小地图实时显示队友彩色视野框（P1 蓝 / P2 绿 / P3 橙 / P4 紫 / P5 金 / P6 品红）。
      - 战术信号打点：按住 Alt + 鼠标左键 点击地面，可向队友同步发送地图信号。
      - 同步暂停：按空格或点击右上角暂停按钮可同步冻结对局（支持暂停期间微操），
        恢复时会有 3 秒顶居中倒计时提示。
@@ -123,12 +152,11 @@ $guideText = @"
        TABCoopMod_Logs\ 目录（如存在）
        TABCoopMod_使用说明.txt
   3. 还原 TheyAreBillions.exe.config：
-     - 若此前在游戏目录外（或 TABCoopMod_Logs\ConfigBackup\ 下）留有原版备份，
-       将其复制回游戏根目录覆盖 TheyAreBillions.exe.config 即可（注意不要在
-       游戏根目录下留下 .bak 文件）；
-     - 若未备份，可在 Steam 中右键游戏 -> 属性 -> 已安装文件 ->
-       “验证游戏文件的完整性”自动恢复原版文件，或将 TheyAreBillions.exe.config
-       内容改回以下 3 行原版内容：
+     - 从游戏目录外的备份复制回游戏根目录，例如：
+       %USERPROFILE%\Documents\TABCoopMod_Config_Backup\TheyAreBillions.exe.config.original
+     - 不要使用游戏根目录下的 .bak 文件；如果从未备份，可在 Steam 中
+       右键游戏 -> 属性 -> 已安装文件 -> “验证游戏文件的完整性”自动恢复原版，
+       或将 TheyAreBillions.exe.config 内容改回以下 3 行原版内容：
 
 <?xml version="1.0" encoding="utf-8"?>
 <configuration>
@@ -154,8 +182,27 @@ Write-Host "[3/3] Creating zip archive at $zipPath..."
 if (Test-Path $zipPath) {
     Remove-Item $zipPath -Force
 }
-Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $zipPath -CompressionLevel Optimal
+Add-Type -AssemblyName System.IO.Compression.FileSystem | Out-Null
+# Use the Encoding overload so non-ASCII filenames (e.g. the Chinese guide) are stored
+# as UTF-8 entries instead of being mangled by Compress-Archive on Windows PowerShell 5.1.
+[System.IO.Compression.ZipFile]::CreateFromDirectory(
+    $stageDir,
+    $zipPath,
+    [System.IO.Compression.CompressionLevel]::Optimal,
+    $false,
+    [System.Text.Encoding]::UTF8)
 
 Write-Host "Release package created successfully!"
-Get-ChildItem $stageDir | Select-Object Name, Length
+Write-Host "Zip contents:"
+$zip = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+try {
+    $zip.Entries | Select-Object FullName, Length | Format-Table -AutoSize
+}
+finally {
+    $zip.Dispose()
+}
 Get-Item $zipPath | Select-Object FullName, Length
+
+# Keep dist/ clean: only the zip remains.
+Remove-Item $stageDir -Recurse -Force
+Write-Host "Staging directory cleaned: $stageDir"

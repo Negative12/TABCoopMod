@@ -58,7 +58,7 @@ namespace TABCoopMod.Sync
     /// 3. Periodic 60-Tick StateHash verification & Auto-Resync trigger
     /// 4. 20Hz Unreliable Ally Cursor & Minimap Camera Viewport broadcast
     /// </summary>
-    public static class CoopSessionManager
+    public static partial class CoopSessionManager
     {
         public const int ChunkSizeBytes = 32768; // 32 KB per reliable packet
         public const int SyncSeed = 20261109;
@@ -75,6 +75,14 @@ namespace TABCoopMod.Sync
         public static int CurrentSessionSeed { get; private set; } = SyncSeed;
         public static LobbyRoomPhase RoomPhase { get; private set; } = LobbyRoomPhase.Idle;
         public static CoopBalancePreset BalancePreset { get; private set; } = CoopBalancePreset.Balanced;
+        // 0 = auto (actual player count, capped at MaxBalanceEnhancementPlayers); 2/3 = explicit scaling tier.
+        public static int BalanceEnhancementPlayers { get; private set; } = 0;
+        /// <summary>
+        /// Number of assignable faction/slot ids for the current mode.
+        /// Multi-faction caps at MaxFactionPlayers (3); Archon uses MaxPlayers (6).
+        /// </summary>
+        public static int MaxFactionSlots =>
+            GameMode == CoopGameMode.MultiFaction ? CoopLimits.MaxFactionPlayers : CoopLimits.MaxPlayers;
         public static CoopGameMode GameMode { get; private set; } = CoopGameMode.Archon;
         public static MultiFactionDefeatRule DefeatRule { get; private set; } = MultiFactionDefeatRule.AllBasesLost;
         public static MultiFactionSpawnMode SpawnMode { get; private set; } = MultiFactionSpawnMode.Separated;
@@ -458,6 +466,7 @@ namespace TABCoopMod.Sync
         private static byte _deferredSessionStartProtoFlags;
         private static ushort _deferredSessionStartPosQuant;
         private static ushort _deferredSessionStartVelQuant;
+        private static byte _deferredSessionStartParallelWorkers;
         private static CoopBalancePreset _deferredSessionStartBalancePreset;
         private static bool _hasEnteredSyncedLevelInMatch;
         private static ulong[][] _pendingResyncSelectionGroups;
@@ -1286,6 +1295,67 @@ namespace TABCoopMod.Sync
             BalancePreset = preset;
         }
 
+        public static void SetBalanceEnhancementPlayers(int value)
+        {
+            if (!IsSessionActive || !Transport.IsHost) return;
+            int clamped = Math.Max(0, Math.Min(CoopLimits.MaxBalanceEnhancementPlayers, value));
+            if (clamped == 1) clamped = 2; // 1P enhancement is not a supported tier.
+            if (BalanceEnhancementPlayers == clamped) return;
+            BalanceEnhancementPlayers = clamped;
+            ModLogger.Info($"[CoopSessionManager] BalanceEnhancementPlayers changed to {clamped} (0=auto).");
+            BroadcastLobbyRoster();
+            LobbyStateChanged?.Invoke();
+        }
+
+        public static int GetEffectiveBalanceEnhancementPlayers()
+        {
+            int actual = GetEffectivePeers().Count;
+            if (actual < 2) return 0;
+            int effective = BalanceEnhancementPlayers > 0
+                ? BalanceEnhancementPlayers
+                : Math.Min(actual, CoopLimits.MaxBalanceEnhancementPlayers);
+            return Math.Max(2, Math.Min(CoopLimits.MaxBalanceEnhancementPlayers, effective));
+        }
+
+        /// <summary>
+        /// Requests a deterministic ShowFullMap transition. In co-op this is a lockstep command
+        /// (target tick), so every peer changes fog/watch state on the same simulation tick.
+        /// Single-player/no-session applies immediately.
+        /// </summary>
+        public static void RequestShowFullMap(bool show)
+        {
+            bool localBefore = GameBridge.GetLevelStateShowFullMap();
+            if (!IsSessionActive || !IsInSyncedLevel || Transport == null)
+            {
+                ApplyShowFullMap(show, CommandInterceptor.LocalPlayerId);
+                return;
+            }
+
+            int currentTick = DXGame.Current?.IAIterationInt ?? 0;
+            int targetTick = currentTick + Math.Max(1, InputDelayTicks);
+            ModLogger.Info($"[FogSync] RequestShowFullMap({show}) role={(Transport.IsHost ? "Host" : "Client")} currentTick={currentTick} targetTick={targetTick} localBefore={localBefore}.");
+            CommandInterceptor.Dispatch(new NetCommand
+            {
+                Type = NetCommandType.SetShowFullMap,
+                PlayerId = CommandInterceptor.LocalPlayerId,
+                TargetSimTick = targetTick,
+                TargetPausedState = show
+            });
+        }
+
+        public static void ApplyShowFullMap(bool show, byte sourcePlayerId)
+        {
+            bool before = GameBridge.GetLevelStateShowFullMap();
+            GameBridge.SetLevelStateShowFullMap(show);
+            if (show)
+            {
+                // Keep the deterministic zombie-watch path and the local visual fog in agreement.
+                GameBridge.SetFogEnabled(false);
+                GameBridge.SetShadowEnabled(false);
+            }
+            ModLogger.Info($"[FogSync] ApplyShowFullMap({show}) role={(Transport != null && Transport.IsHost ? "Host" : "Client")} tick={DXGame.Current?.IAIterationInt ?? 0} source=P{sourcePlayerId} before={before} after={GameBridge.GetLevelStateShowFullMap()}.");
+        }
+
         public static void SetGameMode(CoopGameMode mode)
         {
             if (!IsSessionActive || !Transport.IsHost) return;
@@ -1421,6 +1491,7 @@ namespace TABCoopMod.Sync
                     w.Write(p.IsReady);
                 }
                 w.Write((byte)BalancePreset);
+                w.Write((byte)BalanceEnhancementPlayers);
                 bool hasChaos = IsLocalLoopbackSession && !TestHarnessConfig.HasChaos;
                 w.Write(hasChaos);
                 if (hasChaos)
@@ -3175,14 +3246,17 @@ namespace TABCoopMod.Sync
                 w.Write((ushort)SyncedPhysicsPosQuantScale);
                 w.Write((ushort)SyncedPhysicsVelQuantScale);
                 w.Write((byte)BalancePreset);
+                w.Write((byte)TABCoopMod.Testing.TestHarnessConfig.ParallelWorkers);
             });
             ModLogger.InfoImmediate($"[CoopSessionManager] Host+Client barrier satisfied; entered synced level and sent SessionStart at tick={startTick}, seed={CurrentSessionSeed}, inputDelay={InputDelayTicks}, physQuant={SyncedPhysicsPosQuantScale}/{SyncedPhysicsVelQuantScale}, preset={BalancePreset}!");
         }
 
-        private static void ApplySessionStart(int startTick, int seed, long idCounter, byte hostDelay, byte protoFlags, ushort posQuant, ushort velQuant, CoopBalancePreset balancePreset = CoopBalancePreset.Balanced)
+        private static void ApplySessionStart(int startTick, int seed, long idCounter, byte hostDelay, byte protoFlags, ushort posQuant, ushort velQuant, CoopBalancePreset balancePreset = CoopBalancePreset.Balanced, byte parallelWorkers = 0)
         {
             ResetSyncTrackingState();
             BalancePreset = balancePreset;
+            if (parallelWorkers >= 1)
+                TABCoopMod.Testing.TestHarnessConfig.SetParallelWorkersFromNetwork(parallelWorkers);
             _useCompactWireProtocol = (protoFlags & SessionStartProtoFlag_CompactBinary) != 0;
             SyncedAdaptivePhysicsIterations = (protoFlags & SessionStartProtoFlag_AdaptivePhysIter) != 0;
             SyncedZombieDormancy = (protoFlags & SessionStartProtoFlag_ZombieDormancy) != 0;
@@ -3867,7 +3941,8 @@ namespace TABCoopMod.Sync
                     _deferredSessionStartProtoFlags,
                     _deferredSessionStartPosQuant,
                     _deferredSessionStartVelQuant,
-                    _deferredSessionStartBalancePreset);
+                    _deferredSessionStartBalancePreset,
+                    _deferredSessionStartParallelWorkers);
             }
         }
 
@@ -5207,6 +5282,10 @@ namespace TABCoopMod.Sync
                     }
                     if (r.BaseStream.Position < r.BaseStream.Length)
                     {
+                        BalanceEnhancementPlayers = Math.Max(0, Math.Min(CoopLimits.MaxBalanceEnhancementPlayers, (int)r.ReadByte()));
+                    }
+                    if (r.BaseStream.Position < r.BaseStream.Length)
+                    {
                         bool hasChaos = r.ReadBoolean();
                         if (hasChaos && r.BaseStream.Position + 13 <= r.BaseStream.Length)
                         {
@@ -5505,6 +5584,9 @@ namespace TABCoopMod.Sync
                         if (rawPreset <= (byte)CoopBalancePreset.BalancedPlus)
                             syncedPreset = (CoopBalancePreset)rawPreset;
                     }
+                    byte parallelWorkers = 0;
+                    if (r.BaseStream.Position < r.BaseStream.Length)
+                        parallelWorkers = r.ReadByte();
                     if (_awaitingSnapshotLoad || LockstepClock.LoadingLevel || !string.IsNullOrEmpty(_pendingClientSnapshotLoadPath))
                     {
                         _deferredSessionStartPending = true;
@@ -5515,11 +5597,12 @@ namespace TABCoopMod.Sync
                         _deferredSessionStartProtoFlags = protoFlags;
                         _deferredSessionStartPosQuant = posQuant;
                         _deferredSessionStartVelQuant = velQuant;
+                        _deferredSessionStartParallelWorkers = parallelWorkers;
                         _deferredSessionStartBalancePreset = syncedPreset;
                         ModLogger.InfoImmediate($"[CoopSessionManager] Deferred SessionStart from Host (tick={startTick}, localTick={DXGame.Current?.IAIterationInt ?? 0}) while local snapshot load completes.");
                         break;
                     }
-                    ApplySessionStart(startTick, seed, idCounter, hostDelay, protoFlags, posQuant, velQuant, syncedPreset);
+                    ApplySessionStart(startTick, seed, idCounter, hostDelay, protoFlags, posQuant, velQuant, syncedPreset, parallelWorkers);
                     break;
                 }
 
