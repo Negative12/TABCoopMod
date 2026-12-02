@@ -278,6 +278,10 @@ namespace TABCoopMod.Core
         public const string Method_ZXMapTheme_GetThemes        = "#=z4k5FO$EclQhr";
         public const string Type_ZXLevelExtension              = "ZX.GameSystems.ZXLevelExtension";
         public const string Type_ZXMapDrawer                   = "ZX.GameSystems.ZXMapDrawer";
+        public const string Method_ZXMapDrawer_Apply           = "#=zl2XxwLg=";
+        public const string Method_ZXMapDrawer_GetTheme        = "#=zdOGPDkb1HWU5";
+        public const string Type_ZXGameConfiguration           = "ZX.ZXGameConfiguration";
+        public const string Field_ZXGameConfig_GrassQuality    = "#=zPuWkRr5PFj8BYx6eOA==";
         public const string Type_ZXLevelEvent                  = "ZX.GameSystems.ZXLevelEvent";
         public const string Method_ZXLevelEvent_ScalePopulation = "#=z0XSLMcBEuHC4";
         public const string Type_CommandCenter                 = "ZX.Entities.CommandCenter";
@@ -349,6 +353,7 @@ namespace TABCoopMod.Core
         public const string Method_CSelectable_SetSelectedInternal = "#=zh0kwu2g=";
         public const string Type_Train                             = "ZX.Commands.Train";
         public const string Type_Upgrade                           = "ZX.Commands.Upgrade";
+        public const string Method_ZXCommand_OnFinishProgress      = "#=zThX9FxI=";
         public const string Method_Command_OnComplete              = "#=znpSJWcQ=";
         public const string Method_Command_ExecuteImpl             = "#=zfMM7feQ=";
         public const string Method_ZXEntity_TransferUpgradeState   = "#=z7k$1Q4oQNHe8";
@@ -449,8 +454,12 @@ namespace TABCoopMod.Core
         public const string Type_ZombieHarpy                       = "ZX.Entities.ZombieHarpy";
         public const string Type_ZombieDressedA                    = "ZX.Entities.ZombieDressedA";
         public const string Type_ZombieWeakA                       = "ZX.Entities.ZombieWeakA";
+        public const string Type_ZombieWeakB                       = "ZX.Entities.ZombieWeakB";
+        public const string Type_ZombieWeakC                       = "ZX.Entities.ZombieWeakC";
         public const string Type_ZombieMediumA                     = "ZX.Entities.ZombieMediumA";
+        public const string Type_ZombieMediumB                     = "ZX.Entities.ZombieMediumB";
         public const string Type_ZombieWorkerA                     = "ZX.Entities.ZombieWorkerA";
+        public const string Type_ZombieWorkerB                     = "ZX.Entities.ZombieWorkerB";
 
         // ====================================================================
         // 22. Deterministic Fog-of-War & Watcher Cadence Isolation

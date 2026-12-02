@@ -103,9 +103,9 @@ namespace TABCoopMod.Patches
         }
 
         [HarmonyPostfix]
-        public static void Postfix(DXLevel __result, object __0)
+        public static void Postfix(ref DXLevel __result, object __0)
         {
-            CoopBalanceManager.OnGeneratePostfix(__result, __0);
+            CoopBalanceManager.OnGeneratePostfix(ref __result, __0);
         }
 
         [HarmonyFinalizer]

@@ -61,8 +61,10 @@ namespace TABCoopMod.Determinism
             public int GameTimeMs;
             public int Gold, Wood, Stone, Iron, Oil;
             public int EntityCount;
+            public int NonZombieEntityCount;
             public long PosChecksum, CoarsePosChecksum, LifeChecksum, ZombieAggroChecksum, ProjectileChecksum, ProductionChecksum, ReservationChecksum;
             public int ProjectileCount, QueuedOrderCount, AggroZombieCount;
+            public ulong CommandCenterStateHash;
             public ulong[] PosBuckets;
             public ulong[] LifeBuckets;
             public ulong[] EntityBuckets;
@@ -71,7 +73,7 @@ namespace TABCoopMod.Determinism
 
             public override string ToString()
             {
-                return $"Tick={SimTick}, Time={GameTimeMs}ms, Res=({Gold}G/{Wood}W/{Stone}S/{Iron}I/{Oil}O), Entities={EntityCount}, " +
+                return $"Tick={SimTick}, Time={GameTimeMs}ms, Res=({Gold}G/{Wood}W/{Stone}S/{Iron}I/{Oil}O), Entities={EntityCount}(NonZ={NonZombieEntityCount}), " +
                        $"Aggro={AggroZombieCount}, Proj={ProjectileCount}, Queued={QueuedOrderCount}, Hard=0x{HardHash:X16}, Hash=0x{FullHash:X16}";
             }
         }
@@ -79,6 +81,7 @@ namespace TABCoopMod.Determinism
         private sealed class DigestAccumulators
         {
             public int EntityCount;
+            public int NonZombieEntityCount;
             public int ProjectileCount;
             public int QueuedOrderCount;
             public int AggroZombieCount;
@@ -98,6 +101,7 @@ namespace TABCoopMod.Determinism
             public void Reset(bool allocateBuckets, List<EntityPosSample> dynamicOut, List<ProdQueueSample> prodQueuesOut = null, bool sampleTargetMeta = false)
             {
                 EntityCount = 0;
+                NonZombieEntityCount = 0;
                 ProjectileCount = 0;
                 QueuedOrderCount = 0;
                 AggroZombieCount = 0;
@@ -349,6 +353,8 @@ namespace TABCoopMod.Determinism
             // Projectiles and fading dead zombie corpses are transient effects and excluded from EntityCount
             // so arrow flight or 6s corpse pool-return timing never triggers structural EntityCount reloads.
             acc.EntityCount++;
+            if (!isZombie)
+                acc.NonZombieEntityCount++;
 
             int bucketIdx = (int)(entity.ID & (ulong)(BucketCount - 1));
             long posMix = (long)entity.ID ^ (qx * 73856093L) ^ (qy * 19349663L);
@@ -446,6 +452,7 @@ namespace TABCoopMod.Determinism
             }
             digest.ReservationChecksum = reservationChecksum;
             digest.EntityCount = acc.EntityCount;
+            digest.NonZombieEntityCount = acc.NonZombieEntityCount;
             digest.ProjectileCount = acc.ProjectileCount;
             digest.QueuedOrderCount = acc.QueuedOrderCount;
             digest.AggroZombieCount = acc.AggroZombieCount;
@@ -455,6 +462,7 @@ namespace TABCoopMod.Determinism
             digest.ZombieAggroChecksum = acc.ZombieAggroChecksum;
             digest.ProjectileChecksum = acc.ProjectileChecksum;
             digest.ProductionChecksum = acc.ProductionChecksum;
+            digest.CommandCenterStateHash = ComputeCommandCenterStateHash();
             digest.PosBuckets = acc.PosBuckets;
             digest.LifeBuckets = acc.LifeBuckets;
             digest.EntityBuckets = acc.EntityBuckets;
@@ -468,6 +476,7 @@ namespace TABCoopMod.Determinism
             Mix(acc.ProjectileChecksum);
             Mix(acc.ProductionChecksum);
             Mix(reservationChecksum);
+            Mix(unchecked((long)digest.CommandCenterStateHash));
             if (TABCoopMod.Sync.CoopSessionManager.IsMultiFactionActive)
             {
                 Mix(unchecked((long)TABCoopMod.Sync.FactionOwnershipTracker.ComputeOwnershipHash()));
@@ -479,6 +488,52 @@ namespace TABCoopMod.Determinism
             Mix(acc.PosChecksum);
             digest.FullHash = hash;
             return digest;
+        }
+
+        private static ulong ComputeCommandCenterStateHash()
+        {
+            ulong h = 14695981039346656037UL;
+            try
+            {
+                var ccs = GameBridge.GetAllCommandCenters(aliveOnly: false);
+                if (ccs != null && ccs.Count > 0)
+                {
+                    var ordered = new List<DXEntity>(ccs.Count);
+                    for (int i = 0; i < ccs.Count; i++)
+                    {
+                        var cc = ccs[i];
+                        if (cc != null && !cc.Disposed)
+                            ordered.Add(cc);
+                    }
+                    ordered.Sort((a, b) => a.ID.CompareTo(b.ID));
+                    for (int i = 0; i < ordered.Count; i++)
+                    {
+                        var cc = ordered[i];
+                        bool alive = GameBridge.IsEntityAlive(cc);
+                        bool inf = GameBridge.IsBuildingInfected(cc);
+                        byte owner = TABCoopMod.Sync.CoopSessionManager.IsMultiFactionActive
+                            ? TABCoopMod.Sync.FactionOwnershipTracker.GetOwner(cc.ID)
+                            : (byte)1;
+                        h ^= cc.ID;
+                        h *= 1099511628211UL;
+                        h ^= (ulong)((alive ? 1 : 0) | (inf ? 2 : 0) | (owner << 4));
+                        h *= 1099511628211UL;
+                    }
+                }
+                if (TABCoopMod.Sync.CoopSessionManager.IsMultiFactionActive)
+                {
+                    int exiledMask = 0;
+                    for (byte pid = 1; pid <= 3; pid++)
+                    {
+                        if (TABCoopMod.Sync.FactionOwnershipTracker.IsExiled(pid))
+                            exiledMask |= 1 << pid;
+                    }
+                    h ^= (ulong)(uint)exiledMask;
+                    h *= 1099511628211UL;
+                }
+            }
+            catch { }
+            return h;
         }
 
         private static bool IsProjectileName(string typeName)

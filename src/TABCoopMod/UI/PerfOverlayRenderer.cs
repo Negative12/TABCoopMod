@@ -135,8 +135,11 @@ namespace TABCoopMod.UI
                     }
                 }
 
+                int speedPct = (int)Math.Round((tps / 30.0) * 100.0);
                 string msptStr = $"MSPT: {mspt:F1}ms";
-                string tpsStr = paused && tps < 0.05 ? "TPS: 0.0(暂停)" : $"TPS: {tps:F1}";
+                string tpsStr = paused && tps < 0.05
+                    ? "速度:暂停(0.0TPS)"
+                    : $"速度:{speedPct}%({tps:F1}TPS)";
                 string bottleneck = paused
                     ? string.Empty
                     : CoopSessionManager.ClassifyTpsBottleneck(
@@ -157,9 +160,9 @@ namespace TABCoopMod.UI
                     _bottleneckText.Visible = hasBottleneck;
                     if (hasBottleneck)
                     {
-                        Color bColor = bottleneck == "算力瓶颈"
+                        Color bColor = bottleneck.StartsWith("本机", StringComparison.Ordinal)
                             ? Color.OrangeRed
-                            : (bottleneck == "网络瓶颈" ? Color.Orange : Color.Gold);
+                            : (bottleneck.IndexOf("网络", StringComparison.Ordinal) >= 0 ? Color.Orange : Color.Gold);
                         SetDynamicText(_bottleneckText, $"[{bottleneck}]", bColor);
                     }
                 }
@@ -177,8 +180,8 @@ namespace TABCoopMod.UI
         private static void ResizeBgBox(float u, bool expanded)
         {
             if (_bgBox == null) return;
-            float baseW = (108f + 104f + 142f + 14f) * u;
-            float extraW = expanded ? 84f * u : 0f;
+            float baseW = (108f + 154f + 138f + 14f) * u;
+            float extraW = expanded ? 132f * u : 0f;
             _bgBox.State.Area = new RectangleF(10f * u, 8f * u, baseW + extraW, 24f * u);
             if (_bgBox.Image != null) { try { _bgBox.Image.Dispose(); } catch { } _bgBox.Image = null; }
             _bgBox.Text = expanded ? "  " : " ";
@@ -194,9 +197,9 @@ namespace TABCoopMod.UI
             float y = 8f * u;
             float h = 24f * u;
             float w1 = 108f * u;
-            float w2 = 104f * u;
-            float w3 = 142f * u;
-            float w4 = 84f * u;
+            float w2 = 154f * u;
+            float w3 = 138f * u;
+            float w4 = 132f * u;
             float totalW = w1 + w2 + w3 + 14f * u;
             float fontSize = Math.Max(8f, 9f * u);
 

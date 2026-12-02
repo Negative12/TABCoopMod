@@ -12,7 +12,8 @@ namespace TABCoopMod.Sync
     public enum CoopBalancePreset : byte
     {
         Balanced = 0,
-        Vanilla = 1
+        Vanilla = 1,
+        BalancedPlus = 2
     }
 
     public sealed class SurvivalBalanceProfile
@@ -22,6 +23,7 @@ namespace TABCoopMod.Sync
         public int ActualPlayerCount { get; set; }
         // Which enhancement tier (2 or 3) supplies map/unit/swarm scaling.
         public int BalanceScalePlayerCount { get; set; }
+        public CoopBalancePreset Preset { get; set; }
         public bool IsActive { get; set; }
         public int TargetNCells { get; set; }
         public float MapScale { get; set; }
@@ -65,24 +67,25 @@ namespace TABCoopMod.Sync
         public static SurvivalBalanceProfile GetMultiFactionProfileForPlayerCount(int playerCount, CoopBalancePreset preset)
         {
             int n = Math.Max(2, Math.Min(CoopLimits.MaxFactionPlayers, playerCount));
-            bool balanced = preset == CoopBalancePreset.Balanced;
+            bool scaleMapProps = preset != CoopBalancePreset.Vanilla;
             int targetNCells = n >= 3 ? 416 : 360;
             return new SurvivalBalanceProfile
             {
                 PlayerCount = n,
                 ActualPlayerCount = n,
                 BalanceScalePlayerCount = n,
+                Preset = preset,
                 IsActive = true,
                 TargetNCells = targetNCells,
                 MapScale = targetNCells / 256f,
-                AreaScale = balanced ? (n >= 3 ? 2.64f : 1.98f) : 1.0f,
+                AreaScale = scaleMapProps ? (n >= 3 ? 2.64f : 1.98f) : 1.0f,
                 ExtraRangers = 0,
                 ExtraSoldiers = 0,
                 ExtraWorkers = 0,
                 ExtraFood = 0,
                 RoamingDensityScale = 1.0,
-                EarlySwarmScale = n >= 3 ? 0.58f : 0.68f,
-                LateSwarmScale = n >= 3 ? 0.98f : 1.08f
+                EarlySwarmScale = preset == CoopBalancePreset.Vanilla ? (1.0f / n) : (n >= 3 ? 0.58f : 0.68f),
+                LateSwarmScale = preset == CoopBalancePreset.Vanilla ? (1.0f / n) : (n >= 3 ? 0.98f : 1.08f)
             };
         }
 
@@ -100,6 +103,7 @@ namespace TABCoopMod.Sync
                     PlayerCount = actual,
                     ActualPlayerCount = actual,
                     BalanceScalePlayerCount = actual,
+                    Preset = CoopBalancePreset.Vanilla,
                     IsActive = false,
                     TargetNCells = 256,
                     MapScale = 1.0f,
@@ -128,6 +132,7 @@ namespace TABCoopMod.Sync
                     PlayerCount = 2,
                     ActualPlayerCount = actual,
                     BalanceScalePlayerCount = 2,
+                    Preset = preset,
                     IsActive = true,
                     TargetNCells = 280,
                     MapScale = 280f / 256f,
@@ -147,6 +152,7 @@ namespace TABCoopMod.Sync
                 PlayerCount = 3,
                 ActualPlayerCount = actual,
                 BalanceScalePlayerCount = 3,
+                Preset = preset,
                 IsActive = true,
                 TargetNCells = 304,
                 MapScale = 304f / 256f,
@@ -161,11 +167,33 @@ namespace TABCoopMod.Sync
             };
         }
 
-        public static string DescribePreset(CoopBalancePreset preset)
+        public static string DescribePreset(CoopBalancePreset preset) =>
+            DescribePreset(preset, CoopSessionManager.GameMode);
+
+        public static string DescribePreset(CoopBalancePreset preset, CoopGameMode mode)
         {
-            return preset == CoopBalancePreset.Vanilla
-                ? "原版纯净 (100%原版参数)"
-                : "联机均衡 (适度扩图+分兵/人口补偿)";
+            if (mode == CoopGameMode.Archon)
+            {
+                switch (preset)
+                {
+                    case CoopBalancePreset.Vanilla:
+                        return "原版纯净 (100%原版尺寸与尸潮·零改动)";
+                    case CoopBalancePreset.BalancedPlus:
+                        return "联机均衡+ (单基地同规模·后期特感与Boss升格)";
+                    default:
+                        return "联机均衡 (默认·适度扩图与原版配比尸潮)";
+                }
+            }
+
+            switch (preset)
+            {
+                case CoopBalancePreset.Vanilla:
+                    return "原版纯净 (多基地原版配比·零升格)";
+                case CoopBalancePreset.BalancedPlus:
+                    return "联机均衡+ (高压尸潮·极限特感与Boss挑战)";
+                default:
+                    return "联机均衡 (默认·适度扩图与标准升格)";
+            }
         }
 
         private static bool ShouldApplyToCurrentGeneration(out SurvivalBalanceProfile profile)
@@ -178,12 +206,14 @@ namespace TABCoopMod.Sync
                 CoopBalancePreset preset = TestOverridePreset ?? CoopBalancePreset.Balanced;
                 if (TestOverrideMultiFaction == true)
                 {
+                    FactionOwnershipTracker.MarkPendingModCreatedGeneration(CoopGameMode.MultiFaction, preset);
                     profile = GetMultiFactionProfileForPlayerCount(overrideCount, preset);
                     return profile.IsActive;
                 }
-                if (preset != CoopBalancePreset.Balanced)
+                FactionOwnershipTracker.MarkPendingModCreatedGeneration(CoopGameMode.Archon, preset);
+                if (preset == CoopBalancePreset.Vanilla)
                     return false;
-                profile = GetProfileForPlayerCount(overrideCount, CoopBalancePreset.Balanced);
+                profile = GetProfileForPlayerCount(overrideCount, preset);
                 return profile.IsActive;
             }
 
@@ -193,24 +223,7 @@ namespace TABCoopMod.Sync
             if (TestHarnessConfig.Enabled)
                 return false;
 
-            if (CoopSessionManager.IsMultiFactionActive)
-            {
-                string mfGameMode = GameBridge.GetGameStateProperty("GameMode")?.ToString();
-                string mfChallenge = GameBridge.GetGameStateProperty("ChallengeType")?.ToString();
-                if (!string.Equals(mfGameMode, "Survival", StringComparison.Ordinal) ||
-                    !string.Equals(mfChallenge, "Default", StringComparison.Ordinal))
-                {
-                    return false;
-                }
-                int mfPlayers = CoopSessionManager.GetEffectivePeers().Count;
-                if (mfPlayers < 2)
-                    return false;
-
-                profile = GetMultiFactionProfileForPlayerCount(mfPlayers, CoopSessionManager.BalancePreset);
-                return true;
-            }
-
-            if (CoopSessionManager.BalancePreset != CoopBalancePreset.Balanced)
+            if (CoopSessionManager.HostLaunchIntent != HostLaunchKind.NewSurvival)
                 return false;
 
             string gameMode = GameBridge.GetGameStateProperty("GameMode")?.ToString();
@@ -223,6 +236,17 @@ namespace TABCoopMod.Sync
 
             int players = CoopSessionManager.GetEffectivePeers().Count;
             if (players < 2)
+                return false;
+
+            if (CoopSessionManager.IsMultiFactionActive)
+            {
+                FactionOwnershipTracker.MarkPendingModCreatedGeneration(CoopGameMode.MultiFaction, CoopSessionManager.BalancePreset);
+                profile = GetMultiFactionProfileForPlayerCount(players, CoopSessionManager.BalancePreset);
+                return true;
+            }
+
+            FactionOwnershipTracker.MarkPendingModCreatedGeneration(CoopGameMode.Archon, CoopSessionManager.BalancePreset);
+            if (CoopSessionManager.BalancePreset == CoopBalancePreset.Vanilla)
                 return false;
 
             profile = GetProfileForPlayerCount(
@@ -309,7 +333,7 @@ namespace TABCoopMod.Sync
             }
         }
 
-        public static void OnGeneratePostfix(DXLevel generatedLevel, object randomLevelParams)
+        public static void OnGeneratePostfix(ref DXLevel generatedLevel, object randomLevelParams)
         {
             if (_genDepth != 1) return;
 
@@ -318,42 +342,96 @@ namespace TABCoopMod.Sync
 
             try
             {
-                if (!GameBridge.TryGetGeneratedLevelContext(
-                        generatedLevel,
-                        out _,
-                        out var extraEntities,
-                        out var layerTerrain,
-                        out var layerObjects,
-                        out int gridNCells,
-                        out var levelEvents))
-                {
-                    ModLogger.Warn("[CoopBalance] Could not resolve ZXLevelExtension/MapDrawer on generated level.");
-                    return;
-                }
-
-                int scaledEvents = ScaleLevelEvents(levelEvents, randomLevelParams, profile);
+                const int maxMultiBaseRerolls = 3;
+                int rerollAttempt = 0;
+                int scaledEvents = 0;
                 int spawnedUnits = 0;
                 int multiBaseCount = 0;
-                if (IsMultiFactionGenerationActive)
+
+                while (true)
                 {
-                    var spawnMode = TestOverrideSpawnMode ?? CoopSessionManager.SpawnMode;
-                    MultiBaseMapGenerator.PostProcessGeneratedLevel(generatedLevel, randomLevelParams, profile, spawnMode);
-                    multiBaseCount = profile.PlayerCount;
+                    if (!GameBridge.TryGetGeneratedLevelContext(
+                            generatedLevel,
+                            out _,
+                            out var extraEntities,
+                            out var layerTerrain,
+                            out var layerObjects,
+                            out int gridNCells,
+                            out var levelEvents))
+                    {
+                        ModLogger.Warn("[CoopBalance] Could not resolve ZXLevelExtension/MapDrawer on generated level.");
+                        return;
+                    }
+
+                    scaledEvents = ScaleLevelEvents(levelEvents, randomLevelParams, profile);
+                    if (IsMultiFactionGenerationActive)
+                    {
+                        var spawnMode = TestOverrideSpawnMode ?? CoopSessionManager.SpawnMode;
+                        bool ok = MultiBaseMapGenerator.PostProcessGeneratedLevel(
+                            generatedLevel,
+                            randomLevelParams,
+                            profile,
+                            spawnMode,
+                            rerollAttempt);
+                        multiBaseCount = profile.PlayerCount;
+
+                        if (!ok && rerollAttempt < maxMultiBaseRerolls)
+                        {
+                            var genMethod = GameBridge.GetMapGeneratorMethod();
+                            var pSeed = randomLevelParams?.GetType().GetProperty("Seed");
+                            if (genMethod != null && pSeed != null)
+                            {
+                                int prevSeed = (int)pSeed.GetValue(randomLevelParams);
+                                int nextSeed = unchecked((int)(MultiBaseMapGenerator.Mix64((ulong)(uint)prevSeed ^ (0x5245524F4C4C3031UL + (ulong)rerollAttempt)) & 0x7FFFFFFFUL));
+                                if (nextSeed == 0) nextSeed = 1;
+                                pSeed.SetValue(randomLevelParams, nextSeed);
+                                rerollAttempt++;
+                                ModLogger.Warn($"[CoopBalance] Extreme shattered map on seed={prevSeed}; deterministic re-roll #{rerollAttempt} -> seed={nextSeed}.");
+                                if (genMethod.Invoke(null, new[] { randomLevelParams }) is DXLevel rerolled)
+                                {
+                                    generatedLevel = rerolled;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    else
+                    {
+                        int archonSeed = 0;
+                        float archonPop = 1.0f;
+                        try
+                        {
+                            var pSeed = randomLevelParams?.GetType().GetProperty("Seed");
+                            if (pSeed != null) archonSeed = (int)pSeed.GetValue(randomLevelParams);
+                            var pPop = randomLevelParams?.GetType().GetProperty("FactorZombiePopulation");
+                            if (pPop != null) archonPop = Convert.ToSingle(pPop.GetValue(randomLevelParams));
+                        }
+                        catch { }
+
+                        var archonTendency = (MutationTendency)(MultiBaseMapGenerator.Mix64((ulong)(uint)archonSeed ^ 0x54454E44454E4359UL) % 4UL);
+                        FactionOwnershipTracker.SetGeneratedMapMetadata(
+                            MultiFactionSpawnMode.Separated,
+                            archonTendency,
+                            archonSeed,
+                            balancePreset: profile.Preset,
+                            zombiePopPercent: (ushort)Math.Max(10, Math.Round(archonPop * 100f)),
+                            archonPlayerCount: (byte)profile.PlayerCount);
+
+                        spawnedUnits = SpawnExtraStartingUnits(
+                            extraEntities,
+                            layerTerrain,
+                            layerObjects,
+                            gridNCells,
+                            profile.ExtraRangers,
+                            profile.ExtraSoldiers);
+                    }
+                    break;
                 }
-                else
-                {
-                    spawnedUnits = SpawnExtraStartingUnits(
-                        extraEntities,
-                        layerTerrain,
-                        layerObjects,
-                        gridNCells,
-                        profile.ExtraRangers,
-                        profile.ExtraSoldiers);
-                }
+
                 bool extrasSet = GameBridge.AddLevelStateCommandCenterExtras(profile.ExtraWorkers, profile.ExtraFood);
 
                 ModLogger.Info(
-                    $"[CoopBalance] Post-gen complete: actualPlayers={profile.ActualPlayerCount}, scalePlayers={profile.BalanceScalePlayerCount}, multiBases={multiBaseCount}, NCells={GameBridge.GetRandomParamsNCells(randomLevelParams)}, " +
+                    $"[CoopBalance] Post-gen complete: actualPlayers={profile.ActualPlayerCount}, scalePlayers={profile.BalanceScalePlayerCount}, multiBases={multiBaseCount}, rerolls={rerollAttempt}, NCells={GameBridge.GetRandomParamsNCells(randomLevelParams)}, " +
                     $"scaledEvents={scaledEvents}, extraUnits={spawnedUnits} (+{profile.ExtraRangers} Ranger, +{profile.ExtraSoldiers} Soldier), " +
                     $"ccExtras=(+{profile.ExtraWorkers} workers, +{profile.ExtraFood} food, applied={extrasSet}).");
             }
@@ -424,44 +502,53 @@ namespace TABCoopMod.Sync
         {
             if (levelEvents == null || levelEvents.Count == 0) return 0;
 
-            float durationFactor = GameBridge.GetRandomParamsFactorGameDuration(randomLevelParams);
-            if (durationFactor <= 0f) durationFactor = 1f;
-            int earlyCutoffH = (int)Math.Round(35f * 24f * durationFactor);
             bool isMulti = IsMultiFactionGenerationActive;
-            int earlyMfCutoffH = (int)Math.Round(28f * 24f * durationFactor);
-            int midMfCutoffH = (int)Math.Round(55f * 24f * durationFactor);
-
             int count = 0;
             foreach (object ev in levelEvents)
             {
                 if (ev == null) continue;
-                GameBridge.GetLevelEventTiming(ev, out int startTimeH, out int gameTimeH, out bool isFinalSwarm);
-                int refTimeH = startTimeH > 0 ? startTimeH : gameTimeH;
+                GameBridge.IsLevelEventPeriodicSwarm(ev, out bool isFinalSwarm, out bool showCountdown, out bool attackCC, out int maxReps);
+                if (!attackCC && !isFinalSwarm)
+                    continue;
+
                 float mult;
                 if (isMulti)
                 {
-                    if (isFinalSwarm)
+                    if (profile.Preset == CoopBalancePreset.Vanilla)
                     {
-                        mult = profile.PlayerCount >= 3 ? 2.70f : 2.10f;
+                        if (isFinalSwarm)
+                            mult = 1.0f;
+                        else if (showCountdown && maxReps <= 5)
+                            mult = 1.0f / Math.Max(2, profile.PlayerCount);
+                        else
+                            mult = 1.0f;
                     }
-                    else if (refTimeH <= earlyMfCutoffH)
+                    else if (isFinalSwarm)
                     {
-                        mult = profile.PlayerCount >= 3 ? 0.58f : 0.68f;
+                        if (profile.Preset == CoopBalancePreset.BalancedPlus)
+                            mult = profile.PlayerCount >= 3 ? 2.70f : 2.10f;
+                        else
+                            mult = profile.PlayerCount >= 3 ? 1.55f : 1.25f;
                     }
-                    else if (refTimeH <= midMfCutoffH)
+                    else if (showCountdown && maxReps == 5)
                     {
+                        // "Swarm Hard" (Waves 5..9), gated purely by wave event structure instead of ColonyHours.
                         mult = profile.PlayerCount >= 3 ? 0.82f : 0.92f;
                     }
                     else
                     {
-                        mult = profile.PlayerCount >= 3 ? 0.98f : 1.08f;
+                        // "Swarm Easy" (Waves 1..4, maxReps == 4) and ambient mini-waves (maxReps > 5).
+                        mult = profile.PlayerCount >= 3 ? 0.58f : 0.68f;
                     }
                 }
                 else
                 {
-                    mult = (!isFinalSwarm && refTimeH <= earlyCutoffH) ? profile.EarlySwarmScale : profile.LateSwarmScale;
+                    bool isEarlyWaveEvent = !isFinalSwarm && maxReps == 4;
+                    mult = isEarlyWaveEvent ? profile.EarlySwarmScale : profile.LateSwarmScale;
                 }
-                GameBridge.ScaleLevelEventPopulation(ev, mult, 100);
+
+                if (Math.Abs(mult - 1.0f) > 0.0001f)
+                    GameBridge.ScaleLevelEventPopulation(ev, mult, 100);
                 count++;
             }
             return count;

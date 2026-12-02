@@ -467,6 +467,8 @@ namespace TABCoopMod.Testing
     internal static class CommandCenterLifeDamagePatch
     {
         private static Type _typeZombieDmgEnum;
+        private static FieldInfo _fCurLife;
+        private static FieldInfo _fPendingDelta;
 
         private static IEnumerable<MethodBase> TargetMethods()
         {
@@ -474,6 +476,8 @@ namespace TABCoopMod.Testing
             var tLife = asm?.GetType("ZX.Components.CLife");
             if (tLife == null) yield break;
             _typeZombieDmgEnum = asm.GetType("ZX.ZXDamageType");
+            _fCurLife = AccessTools.Field(tLife, ObfuscatedSymbols.Field_CLife_CurrentLife);
+            _fPendingDelta = AccessTools.Field(tLife, ObfuscatedSymbols.Field_CLife_PendingDelta);
 
             if (_typeZombieDmgEnum != null)
             {
@@ -485,15 +489,46 @@ namespace TABCoopMod.Testing
         }
 
         [HarmonyPrefix]
-        public static bool Prefix(DXComponent __instance, ref bool __result)
+        public static bool Prefix(DXComponent __instance, ref int __0, ref bool __result)
         {
-            if (!CommandCenterInvulnerability.IsActive || __instance == null)
+            if (__instance == null)
                 return true;
             var ent = __instance.Entity;
-            if (ent != null && GameBridge.TypeCommandCenter != null && GameBridge.TypeCommandCenter.IsInstanceOfType(ent))
+            if (ent == null || GameBridge.TypeCommandCenter == null || !GameBridge.TypeCommandCenter.IsInstanceOfType(ent))
+                return true;
+
+            if (CommandCenterInvulnerability.IsActive)
             {
                 __result = false;
                 return false;
+            }
+
+            // On multiplayer Clients, clamp non-authoritative combat hits on CommandCenters so
+            // Life + PendingDelta stays >= 1 until Host's lockstep SyncCommandCenterState or LevelEnd arrives.
+            if (__0 > 0
+                && Sync.CoopSessionManager.IsSessionActive
+                && Sync.CoopSessionManager.IsInSyncedLevel
+                && Sync.CoopSessionManager.Transport != null
+                && !Sync.CoopSessionManager.Transport.IsHost
+                && !Sync.FactionOwnershipTracker.IsApplyingSyncedCcState
+                && !Commands.CommandExecutor.IsReplayingCommand
+                && _fCurLife != null
+                && _fPendingDelta != null)
+            {
+                try
+                {
+                    int curLife = (int)_fCurLife.GetValue(__instance);
+                    int pendingDelta = (int)_fPendingDelta.GetValue(__instance);
+                    int maxNonLethal = (curLife + pendingDelta) - 1;
+                    if (maxNonLethal <= 0)
+                    {
+                        __result = false;
+                        return false;
+                    }
+                    if (__0 > maxNonLethal)
+                        __0 = maxNonLethal;
+                }
+                catch { }
             }
             return true;
         }

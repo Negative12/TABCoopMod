@@ -39,10 +39,11 @@ namespace TABCoopMod.Patches
             public int MergeFactor = 1;
             public bool IsMerged => MergeFactor > 1;
             public bool IsLateCompressed;
+            public byte AlivePidMask;
         }
 
         private static readonly object _sync = new object();
-        private static readonly ConditionalWeakTable<object, PlannedDispatch> _plannedByEvent =
+        private static ConditionalWeakTable<object, PlannedDispatch> _plannedByEvent =
             new ConditionalWeakTable<object, PlannedDispatch>();
 
         [ThreadStatic]
@@ -66,13 +67,24 @@ namespace TABCoopMod.Patches
         public static string LastDispatchSummary { get; private set; } = string.Empty;
 
         public static bool IsActive =>
-            CoopSessionManager.IsMultiFactionActive ||
-            (FactionOwnershipTracker.IsInitialized && FactionOwnershipTracker.ActivePlayerCount >= 2);
+            FactionOwnershipTracker.IsModCreatedLevel &&
+            (CoopSessionManager.IsMultiFactionActive ||
+             (FactionOwnershipTracker.IsInitialized && FactionOwnershipTracker.ActivePlayerCount >= 2));
+
+        public static bool IsArchonBalancedPlusActive =>
+            FactionOwnershipTracker.IsModCreatedLevel &&
+            !IsActive &&
+            ResolveEffectiveBalancePreset() == CoopBalancePreset.BalancedPlus;
+
+        internal static bool IsPeriodicWavePinningActive =>
+            IsActive ||
+            (FactionOwnershipTracker.IsModCreatedLevel && ResolveEffectiveBalancePreset() != CoopBalancePreset.Vanilla);
 
         public static void Reset()
         {
             lock (_sync)
             {
+                _plannedByEvent = new ConditionalWeakTable<object, PlannedDispatch>();
                 TotalStreamsDispatched = 0;
                 TotalMergedWaves = 0;
                 TotalCompressedWaves = 0;
@@ -84,6 +96,63 @@ namespace TABCoopMod.Patches
             _activeTriggerPlan = null;
             _activeBeforeRequestCounts = null;
             _activeLateCompressed = false;
+        }
+
+        internal static List<byte> CollectAlivePlayerSlots(out byte aliveMask)
+        {
+            var alivePids = new List<byte>(3);
+            byte mask = 0;
+            for (byte pid = 1; pid <= 3; pid++)
+            {
+                if (FactionOwnershipTracker.GetAliveCommandCentersForPlayer(pid).Count > 0)
+                {
+                    alivePids.Add(pid);
+                    mask |= (byte)(1 << pid);
+                }
+            }
+            if (alivePids.Count == 0)
+            {
+                alivePids.Add(1);
+                mask = (byte)(1 << 1);
+            }
+            aliveMask = mask;
+            return alivePids;
+        }
+
+        /// <summary>
+        /// Invalidates pre-cached single/multi-stream dispatch plans and ZXLevelEvent generator lists
+        /// whenever any CommandCenter is infected, repaired, or destroyed so upcoming waves immediately
+        /// reflect the live set of healthy player bases.
+        /// </summary>
+        public static void InvalidateCachedSwarmPlans()
+        {
+            lock (_sync)
+            {
+                _plannedByEvent = new ConditionalWeakTable<object, PlannedDispatch>();
+            }
+            try
+            {
+                var events = GameBridge.GetCurrentLevelEvents();
+                if (events == null) return;
+                foreach (object ev in events)
+                {
+                    if (ev == null) continue;
+                    bool isPeriodic = GameBridge.IsLevelEventPeriodicSwarm(ev, out bool isFinal, out _, out bool attackCc, out _);
+                    if (isPeriodic && !isFinal && attackCc)
+                        GameBridge.SetLevelEventCurrentGenerators(ev, null);
+                }
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[M4Swarm] InvalidateCachedSwarmPlans error: {ex.Message}");
+            }
+        }
+
+        internal static bool IsPickingCurrentTriggerWave(object levelEvent)
+        {
+            return levelEvent != null
+                && ReferenceEquals(_activeTriggerEvent, levelEvent)
+                && _activeTriggerPlan == null;
         }
 
         internal static void SetPlannedDispatch(object levelEvent, PlannedDispatch plan)
@@ -121,16 +190,233 @@ namespace TABCoopMod.Patches
             return _propUnitGenRequests?.GetValue(unitGen) as IList;
         }
 
+        internal const int CompactPeriodicDispersion = 2;
+
+        internal static Dictionary<object, int> SnapshotEdgeGeneratorRequestCounts()
+        {
+            var counts = new Dictionary<object, int>();
+            var allGens = GameBridge.GetAllEdgeUnitGenerators();
+            if (allGens == null) return counts;
+            foreach (object g in allGens)
+            {
+                if (g == null) continue;
+                var reqs = GetGeneratorRequests(g);
+                counts[g] = reqs != null ? reqs.Count : 0;
+            }
+            return counts;
+        }
+
+        private static bool IsBorderStripGenerator(object unitGen, out DXEntity genEntity, out string genName)
+        {
+            genEntity = (unitGen as DXComponent)?.Entity;
+            genName = GameBridge.GetUnitGeneratorName(unitGen) ?? string.Empty;
+            if (genEntity == null) return false;
+            if (genName == "N" || genName == "S" || genName == "E" || genName == "W"
+                || genName == "NE" || genName == "NW" || genName == "SE" || genName == "SW")
+            {
+                return true;
+            }
+            RectangleF area = genEntity.Area;
+            return area.Width > 6f || area.Height > 6f;
+        }
+
+        private static int MixPeriodicSpawnSeed(int baseSeed, int attempt)
+        {
+            uint z = unchecked((uint)baseSeed + (uint)attempt * 0x9E3779B9u);
+            z ^= z >> 16;
+            z *= 0x85EBCA6Bu;
+            z ^= z >> 13;
+            z *= 0xC2B2AE35u;
+            z ^= z >> 16;
+            return unchecked((int)z);
+        }
+
+        private static float DeterministicUnitFloat(int seed, uint salt)
+        {
+            uint z = unchecked((uint)seed ^ salt);
+            z ^= z >> 16;
+            z *= 0x85EBCA6Bu;
+            z ^= z >> 13;
+            z *= 0xC2B2AE35u;
+            z ^= z >> 16;
+            return (z >> 8) * (1.0f / 16777216.0f);
+        }
+
+        /// <summary>
+        /// Computes a deterministic compact spawn box inside <paramref name="area"/> purely from
+        /// <paramref name="seed"/> without invoking DXRandom (which ScopedEntityRngIsolationPatch
+        /// overrides per-tick inside CUnitGenerator.Update).
+        /// </summary>
+        internal static RectangleF ComputePinnedSceneBox(RectangleF area, int dispersion, int seed)
+        {
+            RectangleF box = area;
+            box.Width = Math.Min(box.Width, dispersion);
+            box.Height = Math.Min(box.Height, dispersion);
+            RectangleF r2 = area.Enlarge((0f - box.Width) / 2f, (0f - box.Height) / 2f);
+            r2.Width = Math.Max(0f, r2.Width);
+            r2.Height = Math.Max(0f, r2.Height);
+            float u = DeterministicUnitFloat(seed, 0xA341316Cu);
+            float v = DeterministicUnitFloat(seed, 0xC8013EA4u);
+            PointF sceneCenter = new PointF(r2.Left + u * r2.Width, r2.Top + v * r2.Height);
+            return box.SetCenter(sceneCenter);
+        }
+
+        private static bool IsArea3x3AvailableWithMask(Point center, uint blockMask)
+        {
+            if (!DXWorldGrid.ExistCell(center, 2))
+                return false;
+            for (int dx = -1; dx <= 1; dx++)
+            {
+                for (int dy = -1; dy <= 1; dy++)
+                {
+                    if (!DXWorldGrid.IsCellAvailable(center.X + dx, center.Y + dy, blockMask))
+                        return false;
+                }
+            }
+            return true;
+        }
+
+        private static int ScoreSpawnBoxForSeed(
+            RectangleF area,
+            bool isWorldCoords,
+            int dispersion,
+            uint blockMask,
+            int candidateSeed,
+            out bool centerClear3x3,
+            out PointF worldCenter)
+        {
+            RectangleF box = ComputePinnedSceneBox(area, dispersion, candidateSeed);
+            PointF sceneCenter = box.GetCenter();
+
+            worldCenter = isWorldCoords ? sceneCenter : DXWorldGrid.WorldPointFromScenePoint(sceneCenter);
+            Point centerCell = DXWorldGrid.CellFromPoint(worldCenter);
+            centerClear3x3 = IsArea3x3AvailableWithMask(centerCell, blockMask);
+
+            int openCount = 0;
+            for (int iu = 0; iu < 5; iu++)
+            {
+                float sx = box.Left + box.Width * ((iu + 0.5f) * 0.2f);
+                for (int iv = 0; iv < 5; iv++)
+                {
+                    float sy = box.Top + box.Height * ((iv + 0.5f) * 0.2f);
+                    PointF wp = isWorldCoords ? new PointF(sx, sy) : DXWorldGrid.WorldPointFromScenePoint(new PointF(sx, sy));
+                    Point wc = DXWorldGrid.CellFromPoint(wp);
+                    if (DXWorldGrid.ExistCell(wc, 1) && DXWorldGrid.IsCellAvailable(wc, blockMask))
+                        openCount++;
+                }
+            }
+            return openCount;
+        }
+
+        internal static int ResolveWalkablePeriodicSpawnSeed(
+            DXEntity genEntity,
+            int dispersion,
+            uint blockMask,
+            int baseSeed,
+            out PointF chosenWorldCenter,
+            out int bestOpenSamples)
+        {
+            bool isWorld = genEntity.Template != null
+                && genEntity.Template.DrawingLayer != DXEntityTemplate.TypeOfDrawingLayer.Object;
+            RectangleF area = genEntity.Area;
+            if (blockMask == 0u) blockMask = 1u;
+
+            int bestSeed = baseSeed;
+            int bestRank = -1;
+            bestOpenSamples = 0;
+            chosenWorldCenter = isWorld ? area.GetCenter() : DXWorldGrid.WorldPointFromScenePoint(area.GetCenter());
+
+            const int maxAttempts = 256;
+            for (int attempt = 0; attempt < maxAttempts; attempt++)
+            {
+                int candSeed = attempt == 0 ? baseSeed : MixPeriodicSpawnSeed(baseSeed, attempt);
+                int open = ScoreSpawnBoxForSeed(area, isWorld, dispersion, blockMask, candSeed, out bool clear3, out PointF wc);
+                int rank = (clear3 ? 100 : 0) + open;
+                if (rank > bestRank)
+                {
+                    bestRank = rank;
+                    bestSeed = candSeed;
+                    bestOpenSamples = open;
+                    chosenWorldCenter = wc;
+                }
+                if (clear3 && open >= 22)
+                    return candSeed;
+            }
+            return bestSeed;
+        }
+
+        /// <summary>
+        /// Pins all GenerationRequests queued onto each border generator during a single non-FinalSwarm
+        /// periodic wave trigger to one shared, verified-walkable compact spawn box (2x2 scene units).
+        /// Different waves draw fresh GenerationSeeds so the spawn point still varies wave-to-wave,
+        /// while within a single wave and single direction zombies never scatter across the border
+        /// or hit obstacle fallback (num7 &gt; 100 -&gt; full Entity.Area).
+        /// </summary>
+        internal static void PinPeriodicWaveSpawnPoints(object levelEvent, Dictionary<object, int> beforeCounts)
+        {
+            if (levelEvent == null || beforeCounts == null || beforeCounts.Count == 0)
+                return;
+            if (!GameBridge.IsLevelEventPeriodicSwarm(levelEvent, out bool isFinalSwarm, out _, out bool attackCC, out _)
+                || isFinalSwarm || !attackCC)
+            {
+                return;
+            }
+
+            foreach (var kv in beforeCounts)
+            {
+                object g = kv.Key;
+                int before = kv.Value;
+                var reqs = GetGeneratorRequests(g);
+                if (reqs == null || reqs.Count <= before)
+                    continue;
+                if (!IsBorderStripGenerator(g, out DXEntity genEntity, out string genName))
+                    continue;
+
+                uint combinedMask = 1u;
+                for (int idx = before; idx < reqs.Count; idx++)
+                {
+                    var tpl = GameBridge.GetGenerationRequestTemplate(reqs[idx]);
+                    if (tpl != null)
+                        combinedMask |= (tpl.BlockCellMask & ~(uint)ZXBlockMask.OutsideMap);
+                }
+
+                int baseSeed = GameBridge.GetGenerationRequestSeed(reqs[before]);
+                int pinnedSeed = ResolveWalkablePeriodicSpawnSeed(
+                    genEntity,
+                    CompactPeriodicDispersion,
+                    combinedMask,
+                    baseSeed,
+                    out PointF worldCenter,
+                    out int openSamples);
+
+                for (int idx = before; idx < reqs.Count; idx++)
+                {
+                    object r = reqs[idx];
+                    if (r == null) continue;
+                    GameBridge.SetGenerationRequestMaxDispersion(r, CompactPeriodicDispersion);
+                    GameBridge.SetGenerationRequestSeed(r, pinnedSeed);
+                }
+
+                ModLogger.Info($"[M4Swarm] Pinned periodic wave spawn on '{genName}' to ({worldCenter.X:F1},{worldCenter.Y:F1}) disp={CompactPeriodicDispersion} mask=0x{combinedMask:X} open={openSamples}/25 reqs={reqs.Count - before} (seedAdjusted={pinnedSeed != baseSeed}).");
+            }
+        }
+
         internal static void BeginTrigger(object levelEvent)
         {
             _activeTriggerEvent = levelEvent;
             _activeTriggerPlan = GetPlannedDispatch(levelEvent);
+            if (_activeTriggerPlan != null)
+            {
+                CollectAlivePlayerSlots(out byte liveMask);
+                if (_activeTriggerPlan.AlivePidMask != liveMask)
+                    _activeTriggerPlan = null;
+            }
             if (_activeTriggerPlan == null && levelEvent != null)
             {
                 bool isPeriodic = GameBridge.IsLevelEventPeriodicSwarm(levelEvent, out bool isFinal, out _, out bool attackCc, out _);
                 if (isPeriodic && !isFinal && attackCc)
                 {
-                    // Clear any pre-MultiFaction cached single generator so #=zrITPs$A= invokes #=zUMCW0sQ=().
+                    // Clear cached CurrentUnitGenerators AND serialized CurrentIDGenerators so #=zrITPs$A= invokes #=zUMCW0sQ=().
                     GameBridge.SetLevelEventCurrentGenerators(levelEvent, null);
                 }
             }
@@ -147,6 +433,494 @@ namespace TABCoopMod.Patches
                 }
             }
             _activeLateCompressed = false;
+        }
+
+        internal static CoopBalancePreset ResolveEffectiveBalancePreset()
+        {
+            if (CoopBalanceManager.TestOverridePreset.HasValue)
+                return CoopBalanceManager.TestOverridePreset.Value;
+            if (!FactionOwnershipTracker.IsModCreatedLevel)
+                return CoopBalancePreset.Vanilla;
+            if (FactionOwnershipTracker.IsInitialized)
+                return FactionOwnershipTracker.ActiveBalancePreset;
+            return FactionOwnershipTracker.ActiveBalancePreset;
+        }
+
+        /// <summary>
+        /// Strictly wave-index gated (W8, W9 = 4th &amp; 5th triggers of 5-repetition "Swarm Hard", plus FinalSwarm W10),
+        /// completely decoupled from ColonyHours / game duration (80d/100d/120d/150d).
+        /// </summary>
+        internal static bool IsWaveEligibleForCompression(object levelEvent, out bool isFinalSwarm)
+        {
+            isFinalSwarm = false;
+            if (levelEvent == null) return false;
+            GameBridge.IsLevelEventPeriodicSwarm(levelEvent, out isFinalSwarm, out bool showCountdown, out bool attackCC, out int maxReps);
+            if (!attackCC && !isFinalSwarm) return false;
+            if (isFinalSwarm) return true;
+            if (!showCountdown) return false;
+            int nTriggered = Math.Max(1, GameBridge.GetLevelEventNTimesTriggered(levelEvent));
+            return maxReps == 5 && nTriggered >= 4;
+        }
+
+        internal static bool IsAllLowTierSwarmTemplate(DXEntityTemplate tpl)
+        {
+            string id = tpl?.Entity?.GetType()?.FullName ?? string.Empty;
+            return id == ObfuscatedSymbols.Type_ZombieWeakA
+                || id == ObfuscatedSymbols.Type_ZombieWeakB
+                || id == ObfuscatedSymbols.Type_ZombieWeakC
+                || id == ObfuscatedSymbols.Type_ZombieWorkerA
+                || id == ObfuscatedSymbols.Type_ZombieWorkerB
+                || id == ObfuscatedSymbols.Type_ZombieMediumA
+                || id == ObfuscatedSymbols.Type_ZombieMediumB
+                || id == ObfuscatedSymbols.Type_ZombieDressedA;
+        }
+
+        internal static void GetTendencyWeights(MutationTendency tendency, out int chubby, out int venom, out int harpy)
+        {
+            switch (tendency)
+            {
+                case MutationTendency.HeavyArmor:
+                    chubby = 70; venom = 15; harpy = 15;
+                    break;
+                case MutationTendency.Caustic:
+                    chubby = 20; venom = 65; harpy = 15;
+                    break;
+                case MutationTendency.SwarmHunter:
+                    chubby = 20; venom = 20; harpy = 60;
+                    break;
+                default:
+                    chubby = 45; venom = 35; harpy = 20;
+                    break;
+            }
+        }
+
+        private sealed class QueuedSubSwarmBatch
+        {
+            public object Generator;
+            public IList Reqs;
+            public string GenName;
+            public ulong EventId;
+            public object PrototypeReq;
+        }
+
+        private static void AddOrIncrementBatchRequest(QueuedSubSwarmBatch batch, DXEntityTemplate tpl, int addCount)
+        {
+            if (batch == null || batch.Reqs == null || tpl == null || addCount <= 0)
+                return;
+
+            int lastBatchIdx = -1;
+            for (int i = 0; i < batch.Reqs.Count; i++)
+            {
+                object r = batch.Reqs[i];
+                if (r == null || GameBridge.GetGenerationRequestEventId(r) != batch.EventId)
+                    continue;
+                lastBatchIdx = i;
+                var curTpl = GameBridge.GetGenerationRequestTemplate(r);
+                if (ReferenceEquals(curTpl, tpl) || (curTpl != null && curTpl.ID == tpl.ID))
+                {
+                    GameBridge.SetGenerationRequestCount(r, GameBridge.GetGenerationRequestCount(r) + addCount);
+                    return;
+                }
+            }
+
+            object created = GameBridge.CloneGenerationRequestForTemplate(batch.PrototypeReq, tpl, addCount);
+            if (created == null) return;
+            if (lastBatchIdx >= 0 && lastBatchIdx + 1 <= batch.Reqs.Count)
+                batch.Reqs.Insert(lastBatchIdx + 1, created);
+            else
+                batch.Reqs.Add(created);
+        }
+
+        private static void CompressQueuedRequestsCleanBalanced(object levelEvent, Dictionary<object, int> beforeCounts)
+        {
+            if (levelEvent == null || beforeCounts == null) return;
+            if (ResolveEffectiveBalancePreset() != CoopBalancePreset.Balanced)
+                return;
+            if (!IsWaveEligibleForCompression(levelEvent, out bool isFinalSwarm))
+                return;
+
+            var batches = new List<QueuedSubSwarmBatch>(4);
+            foreach (var kv in beforeCounts)
+            {
+                object g = kv.Key;
+                if (g == null) continue;
+                var reqs = GetGeneratorRequests(g);
+                if (reqs == null || reqs.Count <= kv.Value) continue;
+
+                string gName = GameBridge.GetUnitGeneratorName(g);
+                ulong lastEvId = 0UL;
+                for (int idx = kv.Value; idx < reqs.Count; idx++)
+                {
+                    object r = reqs[idx];
+                    if (r == null) continue;
+                    ulong evId = GameBridge.GetGenerationRequestEventId(r);
+                    if (evId == 0UL || evId == lastEvId) continue;
+                    lastEvId = evId;
+                    batches.Add(new QueuedSubSwarmBatch
+                    {
+                        Generator = g,
+                        Reqs = reqs,
+                        GenName = gName,
+                        EventId = evId,
+                        PrototypeReq = r
+                    });
+                }
+            }
+
+            if (batches.Count == 0) return;
+
+            float popFactor = FactionOwnershipTracker.ActiveZombiePopPercent > 0
+                ? (FactionOwnershipTracker.ActiveZombiePopPercent / 100f)
+                : GameBridge.GetCurrentSurvivalZombiePopFactor();
+            if (popFactor <= 0.05f) popFactor = 1.0f;
+
+            int capPerBatch = isFinalSwarm
+                ? Math.Max(1850, (int)Math.Round(3500.0 * Math.Min(1.0, popFactor / 1.5)))
+                : 850;
+
+            var tendency = FactionOwnershipTracker.ActiveMutationTendency;
+            GetTendencyWeights(tendency, out int wChubby, out int wVenom, out int wHarpy);
+            int weightSum = Math.Max(1, wChubby + wVenom + wHarpy);
+            float mutantBoost = tendency == MutationTendency.SwarmHunter ? 1.5f : 1.0f;
+            int maxMutantsPerPlayer = tendency == MutationTendency.SwarmHunter ? 4 : 3;
+            int nTriggeredCur = Math.Max(1, GameBridge.GetLevelEventNTimesTriggered(levelEvent));
+            int periodicCapMutants = (!isFinalSwarm && nTriggeredCur <= 4)
+                ? Math.Max(1, maxMutantsPerPlayer - 1)
+                : maxMutantsPerPlayer;
+
+            var tplChubby = GameBridge.GetEntityTemplateByType(GameBridge.TypeZombieStrongA);
+            var tplVenom  = GameBridge.GetEntityTemplateByType(GameBridge.TypeZombieVenom);
+            var tplHarpy  = GameBridge.GetEntityTemplateByType(GameBridge.TypeZombieHarpy);
+            var tplMutant = GameBridge.GetEntityTemplateByType(GameBridge.TypeZombieMutant);
+            var tplGiant  = GameBridge.GetEntityTemplateByType(GameBridge.TypeZombieGiant);
+
+            int totalBeforeAll = 0;
+            int totalRemovedAll = 0;
+            int totalElitesAdded = 0;
+            int totalMutantsAdded = 0;
+            int totalGiantsAdded = 0;
+
+            for (int bIdx = 0; bIdx < batches.Count; bIdx++)
+            {
+                var batch = batches[bIdx];
+                int totEff = 0;
+                var lowReqs = new List<object>(6);
+                for (int i = 0; i < batch.Reqs.Count; i++)
+                {
+                    object r = batch.Reqs[i];
+                    if (r == null || GameBridge.GetGenerationRequestEventId(r) != batch.EventId)
+                        continue;
+                    int cnt = GameBridge.GetGenerationRequestCount(r);
+                    if (cnt <= 0) continue;
+                    totEff += cnt;
+                    if (IsAllLowTierSwarmTemplate(GameBridge.GetGenerationRequestTemplate(r)))
+                        lowReqs.Add(r);
+                }
+                totalBeforeAll += totEff;
+
+                if (totEff <= capPerBatch || lowReqs.Count == 0)
+                    continue;
+
+                int excess = totEff - capPerBatch;
+                int totLow = 0;
+                for (int i = 0; i < lowReqs.Count; i++)
+                    totLow += GameBridge.GetGenerationRequestCount(lowReqs[i]);
+                if (totLow <= 0) continue;
+
+                int removedBatch = 0;
+                int remExcess = excess;
+                for (int i = 0; i < lowReqs.Count && remExcess > 0; i++)
+                {
+                    object r = lowReqs[i];
+                    int orig = GameBridge.GetGenerationRequestCount(r);
+                    int share = (i == lowReqs.Count - 1)
+                        ? remExcess
+                        : (int)Math.Round(excess * (orig / (double)totLow));
+                    share = Math.Min(orig, Math.Max(0, share));
+                    if (share > 0)
+                    {
+                        GameBridge.SetGenerationRequestCount(r, orig - share);
+                        removedBatch += share;
+                        remExcess -= share;
+                    }
+                }
+
+                // Prune any request in this batch reduced to 0 count
+                for (int i = batch.Reqs.Count - 1; i >= 0; i--)
+                {
+                    object r = batch.Reqs[i];
+                    if (r != null
+                        && GameBridge.GetGenerationRequestEventId(r) == batch.EventId
+                        && GameBridge.GetGenerationRequestCount(r) <= 0)
+                    {
+                        batch.Reqs.RemoveAt(i);
+                    }
+                }
+
+                if (removedBatch <= 0) continue;
+                totalRemovedAll += removedBatch;
+
+                double eliteBudget = removedBatch * 0.75;
+                int cAdd = Math.Max(0, (int)Math.Round((eliteBudget * (wChubby / (double)weightSum)) / 8.0));
+                int vAdd = Math.Max(0, (int)Math.Round((eliteBudget * (wVenom / (double)weightSum)) / 5.0));
+                int hAdd = Math.Max(0, (int)Math.Round((eliteBudget * (wHarpy / (double)weightSum)) / 7.0));
+                if (cAdd + vAdd + hAdd == 0 && eliteBudget >= 5.0)
+                    vAdd = 1;
+
+                AddOrIncrementBatchRequest(batch, tplChubby, cAdd);
+                AddOrIncrementBatchRequest(batch, tplVenom, vAdd);
+                AddOrIncrementBatchRequest(batch, tplHarpy, hAdd);
+                totalElitesAdded += cAdd + vAdd + hAdd;
+
+                if (!isFinalSwarm)
+                {
+                    int mStream = Math.Min(periodicCapMutants, (int)Math.Round(removedBatch * 0.25 * mutantBoost / 200.0));
+                    if (mStream > 0)
+                    {
+                        AddOrIncrementBatchRequest(batch, tplMutant, mStream);
+                        totalMutantsAdded += mStream;
+                    }
+                }
+            }
+
+            if (totalRemovedAll <= 0)
+                return;
+
+            if (isFinalSwarm)
+            {
+                int nPlayers = FactionOwnershipTracker.ActivePlayerCount >= 2
+                    ? Math.Min(3, (int)FactionOwnershipTracker.ActivePlayerCount)
+                    : Math.Max(2, Math.Min(3, CoopBalanceManager.TestOverridePlayerCount ?? 2));
+
+                double remPerPlayer = totalRemovedAll / (double)nPlayers;
+                int mPerPlayer = Math.Min(maxMutantsPerPlayer, (int)Math.Round(remPerPlayer * 0.25 * mutantBoost / 200.0));
+                int finalMutants = mPerPlayer * nPlayers;
+                int finalGiants = mPerPlayer > 0 ? nPlayers : 0;
+
+                var sortedEdges = new List<QueuedSubSwarmBatch>(batches);
+                sortedEdges.Sort((a, b) => string.CompareOrdinal(a.GenName, b.GenName));
+                int seedOffset = Math.Abs(FactionOwnershipTracker.ActiveMapSeed) % sortedEdges.Count;
+
+                for (int m = 0; m < finalMutants; m++)
+                    AddOrIncrementBatchRequest(sortedEdges[(seedOffset + m) % sortedEdges.Count], tplMutant, 1);
+                totalMutantsAdded += finalMutants;
+
+                if (tplGiant != null)
+                {
+                    for (int g = 0; g < finalGiants; g++)
+                        AddOrIncrementBatchRequest(sortedEdges[(seedOffset + 2 + g) % sortedEdges.Count], tplGiant, 1);
+                    totalGiantsAdded += finalGiants;
+                }
+            }
+
+            MarkLateCompressed(totalMutantsAdded, totalGiantsAdded);
+            ModLogger.Info($"[M4Swarm] CleanBalanced compressed (final={isFinalSwarm}): batches={batches.Count} capPerBatch={capPerBatch} totalBefore={totalBeforeAll} removed={totalRemovedAll} -> elitesAdded={totalElitesAdded} mutants={totalMutantsAdded} giants={totalGiantsAdded} tendency={tendency}");
+        }
+
+        /// <summary>
+        /// Single-colony promotion for Archon Mode "BalancedPlus" (联机均衡+):
+        /// Operates strictly within the original Archon Balanced wave scale (2P 1.20x / 3P 1.40x)
+        /// without adding external multipliers, condensing late/FinalSwarm low-tier overflow at
+        /// siege-BTK equivalence (Chubby 8:1, Venom 5:1, Harpy 7:1) and capping Mutants/Giants
+        /// for ONE shared colony economy rather than N independent bases.
+        /// </summary>
+        internal static void CompressQueuedRequestsArchonBalancedPlus(object levelEvent, Dictionary<object, int> beforeCounts)
+        {
+            if (levelEvent == null || beforeCounts == null || !IsArchonBalancedPlusActive)
+                return;
+            if (!IsWaveEligibleForCompression(levelEvent, out bool isFinalSwarm))
+                return;
+
+            var batches = new List<QueuedSubSwarmBatch>(4);
+            foreach (var kv in beforeCounts)
+            {
+                object g = kv.Key;
+                if (g == null) continue;
+                var reqs = GetGeneratorRequests(g);
+                if (reqs == null || reqs.Count <= kv.Value) continue;
+
+                string gName = GameBridge.GetUnitGeneratorName(g);
+                ulong lastEvId = 0UL;
+                for (int idx = kv.Value; idx < reqs.Count; idx++)
+                {
+                    object r = reqs[idx];
+                    if (r == null) continue;
+                    ulong evId = GameBridge.GetGenerationRequestEventId(r);
+                    if (evId == 0UL || evId == lastEvId) continue;
+                    lastEvId = evId;
+                    batches.Add(new QueuedSubSwarmBatch
+                    {
+                        Generator = g,
+                        Reqs = reqs,
+                        GenName = gName,
+                        EventId = evId,
+                        PrototypeReq = r
+                    });
+                }
+            }
+
+            if (batches.Count == 0) return;
+
+            float popFactor = FactionOwnershipTracker.ActiveZombiePopPercent > 0
+                ? (FactionOwnershipTracker.ActiveZombiePopPercent / 100f)
+                : GameBridge.GetCurrentSurvivalZombiePopFactor();
+            if (popFactor <= 0.05f) popFactor = 1.0f;
+
+            int archonPlayers = Math.Max(2, Math.Min(3, (int)FactionOwnershipTracker.ArchonCreatedPlayerCount));
+            double popScale = popFactor / 1.5;
+            int capPerBatch = isFinalSwarm
+                ? Math.Max(900, (int)Math.Round(3600.0 * popScale))
+                : Math.Max(450, (int)Math.Round(2200.0 * popScale));
+
+            var tendency = FactionOwnershipTracker.ActiveMutationTendency;
+            GetTendencyWeights(tendency, out int wChubby, out int wVenom, out int wHarpy);
+            int weightSum = Math.Max(1, wChubby + wVenom + wHarpy);
+            float mutantBoost = tendency == MutationTendency.SwarmHunter ? 1.35f : 1.0f;
+            int nTriggeredCur = Math.Max(1, GameBridge.GetLevelEventNTimesTriggered(levelEvent));
+            int periodicCapMutants = nTriggeredCur <= 4
+                ? 1
+                : (archonPlayers >= 3 || tendency == MutationTendency.SwarmHunter ? 2 : 1);
+
+            var tplChubby = GameBridge.GetEntityTemplateByType(GameBridge.TypeZombieStrongA);
+            var tplVenom  = GameBridge.GetEntityTemplateByType(GameBridge.TypeZombieVenom);
+            var tplHarpy  = GameBridge.GetEntityTemplateByType(GameBridge.TypeZombieHarpy);
+            var tplMutant = GameBridge.GetEntityTemplateByType(GameBridge.TypeZombieMutant);
+            var tplGiant  = GameBridge.GetEntityTemplateByType(GameBridge.TypeZombieGiant);
+
+            int totalBeforeAll = 0;
+            int totalRemovedAll = 0;
+            int totalElitesAdded = 0;
+            int totalMutantsAdded = 0;
+            int totalGiantsAdded = 0;
+
+            for (int bIdx = 0; bIdx < batches.Count; bIdx++)
+            {
+                var batch = batches[bIdx];
+                int totEff = 0;
+                var lowReqs = new List<object>(6);
+                for (int i = 0; i < batch.Reqs.Count; i++)
+                {
+                    object r = batch.Reqs[i];
+                    if (r == null || GameBridge.GetGenerationRequestEventId(r) != batch.EventId)
+                        continue;
+                    int cnt = GameBridge.GetGenerationRequestCount(r);
+                    if (cnt <= 0) continue;
+                    totEff += cnt;
+                    if (IsAllLowTierSwarmTemplate(GameBridge.GetGenerationRequestTemplate(r)))
+                        lowReqs.Add(r);
+                }
+                totalBeforeAll += totEff;
+
+                if (totEff <= capPerBatch || lowReqs.Count == 0)
+                    continue;
+
+                int excess = totEff - capPerBatch;
+                int totLow = 0;
+                for (int i = 0; i < lowReqs.Count; i++)
+                    totLow += GameBridge.GetGenerationRequestCount(lowReqs[i]);
+                if (totLow <= 0) continue;
+
+                int removedBatch = 0;
+                int remExcess = excess;
+                for (int i = 0; i < lowReqs.Count && remExcess > 0; i++)
+                {
+                    object r = lowReqs[i];
+                    int orig = GameBridge.GetGenerationRequestCount(r);
+                    int share = (i == lowReqs.Count - 1)
+                        ? remExcess
+                        : (int)Math.Round(excess * (orig / (double)totLow));
+                    share = Math.Min(orig, Math.Max(0, share));
+                    if (share > 0)
+                    {
+                        GameBridge.SetGenerationRequestCount(r, orig - share);
+                        removedBatch += share;
+                        remExcess -= share;
+                    }
+                }
+
+                for (int i = batch.Reqs.Count - 1; i >= 0; i--)
+                {
+                    object r = batch.Reqs[i];
+                    if (r != null
+                        && GameBridge.GetGenerationRequestEventId(r) == batch.EventId
+                        && GameBridge.GetGenerationRequestCount(r) <= 0)
+                    {
+                        batch.Reqs.RemoveAt(i);
+                    }
+                }
+
+                if (removedBatch <= 0) continue;
+                totalRemovedAll += removedBatch;
+
+                double eliteBudget = removedBatch * 0.75;
+                int cAdd = Math.Max(0, (int)Math.Round((eliteBudget * (wChubby / (double)weightSum)) / 8.0));
+                int vAdd = Math.Max(0, (int)Math.Round((eliteBudget * (wVenom / (double)weightSum)) / 5.0));
+                int hAdd = Math.Max(0, (int)Math.Round((eliteBudget * (wHarpy / (double)weightSum)) / 7.0));
+                if (cAdd + vAdd + hAdd == 0 && eliteBudget >= 5.0)
+                    vAdd = 1;
+
+                AddOrIncrementBatchRequest(batch, tplChubby, cAdd);
+                AddOrIncrementBatchRequest(batch, tplVenom, vAdd);
+                AddOrIncrementBatchRequest(batch, tplHarpy, hAdd);
+                totalElitesAdded += cAdd + vAdd + hAdd;
+
+                if (!isFinalSwarm)
+                {
+                    int mStream = Math.Min(periodicCapMutants, (int)Math.Round(removedBatch * 0.25 * mutantBoost / 220.0));
+                    if (mStream > 0)
+                    {
+                        AddOrIncrementBatchRequest(batch, tplMutant, mStream);
+                        totalMutantsAdded += mStream;
+                    }
+                }
+            }
+
+            if (totalRemovedAll <= 0)
+                return;
+
+            if (isFinalSwarm)
+            {
+                int maxFinalMutants = (archonPlayers >= 3 ? 3 : 2) + (tendency == MutationTendency.SwarmHunter ? 1 : 0);
+                int minFinalMutants = popFactor >= 0.5f ? 1 : 0;
+                int finalMutants = Math.Min(
+                    maxFinalMutants,
+                    Math.Max(minFinalMutants, (int)Math.Round(totalRemovedAll * 0.25 * mutantBoost / 850.0)));
+                int finalGiants = popFactor < 0.8f
+                    ? 0
+                    : (archonPlayers >= 3 && totalRemovedAll >= 8000 ? 2 : 1);
+
+                var sortedEdges = new List<QueuedSubSwarmBatch>(batches);
+                sortedEdges.Sort((a, b) => string.CompareOrdinal(a.GenName, b.GenName));
+                int seedOffset = Math.Abs(FactionOwnershipTracker.ActiveMapSeed) % sortedEdges.Count;
+
+                for (int m = 0; m < finalMutants; m++)
+                    AddOrIncrementBatchRequest(sortedEdges[(seedOffset + m) % sortedEdges.Count], tplMutant, 1);
+                totalMutantsAdded += finalMutants;
+
+                if (tplGiant != null && finalGiants > 0)
+                {
+                    int step = sortedEdges.Count >= 4 ? 2 : 1;
+                    for (int g = 0; g < finalGiants; g++)
+                        AddOrIncrementBatchRequest(sortedEdges[(seedOffset + 2 + g * step) % sortedEdges.Count], tplGiant, 1);
+                    totalGiantsAdded += finalGiants;
+                }
+            }
+
+            foreach (var kv in beforeCounts)
+            {
+                var reqs = GetGeneratorRequests(kv.Key);
+                if (reqs == null) continue;
+                for (int idx = kv.Value; idx < reqs.Count; idx++)
+                {
+                    int curSpeed = GameBridge.GetGenerationRequestSpeed(reqs[idx]);
+                    if (curSpeed > 4)
+                        GameBridge.SetGenerationRequestSpeed(reqs[idx], 4);
+                }
+            }
+
+            MarkLateCompressed(totalMutantsAdded, totalGiantsAdded);
+            _activeLateCompressed = false;
+            ModLogger.Info($"[ArchonSwarm] BalancedPlus single-colony compressed (final={isFinalSwarm}, players={archonPlayers}): batches={batches.Count} capPerBatch={capPerBatch} totalBefore={totalBeforeAll} removed={totalRemovedAll} -> elitesAdded={totalElitesAdded} mutants={totalMutantsAdded} giants={totalGiantsAdded} tendency={tendency}");
         }
 
         internal static void MarkLateCompressed(int mutantsAdded, int giantsAdded)
@@ -172,6 +946,8 @@ namespace TABCoopMod.Patches
             {
                 if (beforeCounts != null)
                 {
+                    CompressQueuedRequestsCleanBalanced(levelEvent, beforeCounts);
+
                     if (plan != null && plan.TargetPids.Count > 0 && plan.Generators.Count > 0)
                     {
                         var cursors = new Dictionary<object, int>(beforeCounts);
@@ -396,12 +1172,15 @@ namespace TABCoopMod.Patches
             return plan;
         }
 
-        internal static Dictionary<string, object> RunSwarmAudit(bool triggerLive)
+        internal static Dictionary<string, object> RunSwarmAudit(bool triggerLive, bool fullSchedule = false)
         {
             var res = new Dictionary<string, object>
             {
                 ["ok"] = true,
                 ["multiFactionActive"] = IsActive,
+                ["archonBalancedPlusActive"] = IsArchonBalancedPlusActive,
+                ["archonCreatedPlayers"] = (int)FactionOwnershipTracker.ArchonCreatedPlayerCount,
+                ["balancePreset"] = ResolveEffectiveBalancePreset().ToString(),
                 ["spawnMode"] = FactionOwnershipTracker.ActiveSpawnMode.ToString(),
                 ["mutationTendency"] = FactionOwnershipTracker.ActiveMutationTendency.ToString()
             };
@@ -419,14 +1198,7 @@ namespace TABCoopMod.Patches
             }
             res["edgeGeneratorCount"] = byDir.Count;
 
-            int playerCount = Math.Max(2, (int)FactionOwnershipTracker.ActivePlayerCount);
-            var alivePids = new List<byte>();
-            for (byte pid = 1; pid <= playerCount; pid++)
-            {
-                if (FactionOwnershipTracker.GetAliveCommandCentersForPlayer(pid).Count > 0)
-                    alivePids.Add(pid);
-            }
-            if (alivePids.Count == 0) alivePids.Add(1);
+            var alivePids = CollectAlivePlayerSlots(out _);
             res["alivePlayers"] = alivePids.Count;
 
             int mapNCells = GameBridge.GridNCells > 0 ? GameBridge.GridNCells : 360;
@@ -544,6 +1316,97 @@ namespace TABCoopMod.Patches
                 res["taggedTargetPlayerCount"] = taggedTargetPids.Count;
             }
 
+            if (fullSchedule && events != null && allEdgeGens != null && allEdgeGens.Count > 0)
+            {
+                var tEvent = GameBridge.GameAssembly?.GetType(ObfuscatedSymbols.Type_ZXLevelEvent);
+                var mTrigger = tEvent != null ? AccessTools.Method(tEvent, ObfuscatedSymbols.Method_LevelEvent_Trigger, Type.EmptyTypes) : null;
+                var mClone = tEvent != null ? AccessTools.Method(tEvent, "Clone", Type.EmptyTypes) : null;
+                var propReqs = AccessTools.Property(allEdgeGens[0].GetType(), "Requests");
+
+                object easyEv = null, hardEv = null;
+                foreach (object ev in events)
+                {
+                    if (ev == null) continue;
+                    bool isPer = GameBridge.IsLevelEventPeriodicSwarm(ev, out bool isFin, out bool showCd, out bool atkCc, out int maxR);
+                    if (isPer && !isFin && showCd && atkCc)
+                    {
+                        if (maxR == 4 && easyEv == null) easyEv = ev;
+                        else if (maxR == 5 && hardEv == null) hardEv = ev;
+                    }
+                }
+
+                List<Dictionary<string, object>> schedule = new List<Dictionary<string, object>>(10);
+                void ClearAllGenRequests()
+                {
+                    foreach (object g in allEdgeGens)
+                        (propReqs?.GetValue(g) as IList)?.Clear();
+                }
+
+                Dictionary<string, object> TriggerAndSummarize(string waveLabel, object targetEv)
+                {
+                    ClearAllGenRequests();
+                    mTrigger?.Invoke(targetEv, null);
+                    int dressed = 0, medium = 0, worker = 0, weak = 0, chubby = 0, venom = 0, harpy = 0, mutant = 0, giant = 0, total = 0;
+                    foreach (object g in allEdgeGens)
+                    {
+                        if (!(propReqs?.GetValue(g) is IList reqs)) continue;
+                        foreach (object r in reqs)
+                        {
+                            int c = GameBridge.GetGenerationRequestCount(r);
+                            if (c <= 0) continue;
+                            total += c;
+                            string tn = GameBridge.GetGenerationRequestTemplate(r)?.Entity?.GetType()?.Name ?? string.Empty;
+                            if (tn.StartsWith("ZombieDressed", StringComparison.Ordinal)) dressed += c;
+                            else if (tn.StartsWith("ZombieMedium", StringComparison.Ordinal)) medium += c;
+                            else if (tn.StartsWith("ZombieWorker", StringComparison.Ordinal)) worker += c;
+                            else if (tn.StartsWith("ZombieWeak", StringComparison.Ordinal)) weak += c;
+                            else if (tn.StartsWith("ZombieStrong", StringComparison.Ordinal)) chubby += c;
+                            else if (tn == "ZombieVenom") venom += c;
+                            else if (tn == "ZombieHarpy") harpy += c;
+                            else if (tn == "ZombieMutant") mutant += c;
+                            else if (tn == "ZombieGiant") giant += c;
+                        }
+                    }
+                    ClearAllGenRequests();
+                    return new Dictionary<string, object>
+                    {
+                        ["wave"] = waveLabel,
+                        ["dressed"] = dressed,
+                        ["medium"] = medium,
+                        ["worker"] = worker,
+                        ["weak"] = weak,
+                        ["chubby"] = chubby,
+                        ["venom"] = venom,
+                        ["harpy"] = harpy,
+                        ["mutant"] = mutant,
+                        ["giant"] = giant,
+                        ["total"] = total
+                    };
+                }
+
+                if (mTrigger != null && mClone != null)
+                {
+                    if (easyEv != null)
+                    {
+                        object cEasy = mClone.Invoke(easyEv, null);
+                        for (int w = 1; w <= 4; w++)
+                            schedule.Add(TriggerAndSummarize($"W{w}", cEasy));
+                    }
+                    if (hardEv != null)
+                    {
+                        object cHard = mClone.Invoke(hardEv, null);
+                        for (int w = 5; w <= 9; w++)
+                            schedule.Add(TriggerAndSummarize($"W{w}", cHard));
+                    }
+                    if (finalEv != null)
+                    {
+                        object cFinal = mClone.Invoke(finalEv, null);
+                        schedule.Add(TriggerAndSummarize("W10", cFinal));
+                    }
+                }
+                res["waveSchedule"] = schedule;
+            }
+
             res["totalStreamsDispatched"] = TotalStreamsDispatched;
             res["totalMergedWaves"] = TotalMergedWaves;
             res["totalCompressedWaves"] = TotalCompressedWaves;
@@ -584,17 +1447,12 @@ namespace TABCoopMod.Patches
                 }
                 if (byDir.Count == 0) return;
 
-                int playerCount = Math.Max(2, (int)FactionOwnershipTracker.ActivePlayerCount);
-                var alivePids = new List<byte>(playerCount);
-                for (byte pid = 1; pid <= playerCount; pid++)
-                {
-                    if (FactionOwnershipTracker.GetAliveCommandCentersForPlayer(pid).Count > 0)
-                        alivePids.Add(pid);
-                }
-                if (alivePids.Count == 0)
-                    alivePids.Add(1);
+                var alivePids = MultiWaveSwarmContext.CollectAlivePlayerSlots(out byte aliveMask);
 
-                int nTriggered = GameBridge.GetLevelEventNTimesTriggered(__instance);
+                int rawTriggered = GameBridge.GetLevelEventNTimesTriggered(__instance);
+                int nTriggered = MultiWaveSwarmContext.IsPickingCurrentTriggerWave(__instance)
+                    ? Math.Max(0, rawTriggered - 1)
+                    : rawTriggered;
                 int eventId = MultiWaveSwarmContext.GetLevelEventId(__instance);
                 bool isMiniWave = maxReps > 5;
                 int mapNCells = GameBridge.GridNCells > 0 ? GameBridge.GridNCells : 360;
@@ -607,6 +1465,7 @@ namespace TABCoopMod.Patches
                     byDir,
                     mapNCells,
                     out var orderedGenerators);
+                plan.AlivePidMask = aliveMask;
 
                 if (orderedGenerators != null && orderedGenerators.Count > 0)
                 {
@@ -641,13 +1500,16 @@ namespace TABCoopMod.Patches
             if (!MultiWaveSwarmContext.IsActive || __instance == null || __result == null || __result.Count == 0)
                 return;
 
+            // Legacy high-multiplier pre-repMult compression is now strictly isolated to the opt-in
+            // "BalancedPlus" (联机均衡+) preset; default "Balanced" runs post-repMult in EndTrigger,
+            // and "Vanilla" skips wave compression completely.
+            if (MultiWaveSwarmContext.ResolveEffectiveBalancePreset() != CoopBalancePreset.BalancedPlus)
+                return;
+
             try
             {
-                GameBridge.IsLevelEventPeriodicSwarm(__instance, out bool isFinalSwarm, out _, out bool attackCC, out _);
-                if (!attackCC) return;
-
-                bool isLateOrFinal = isFinalSwarm || GameBridge.ColonyHours >= 55f * 24f;
-                if (!isLateOrFinal) return;
+                if (!MultiWaveSwarmContext.IsWaveEligibleForCompression(__instance, out bool isFinalSwarm))
+                    return;
 
                 int nTriggered = Math.Max(1, GameBridge.GetLevelEventNTimesTriggered(__instance));
                 GameBridge.GetLevelEventRepetitionScale(__instance, out float factorPerRep, out float maxFactor);
@@ -803,17 +1665,36 @@ namespace TABCoopMod.Patches
             return type != null ? AccessTools.Method(type, ObfuscatedSymbols.Method_LevelEvent_Trigger) : null;
         }
 
-        static void Prefix(object __instance)
+        static void Prefix(object __instance, out Dictionary<object, int> __state)
         {
-            if (!MultiWaveSwarmContext.IsActive || __instance == null) return;
-            MultiWaveSwarmContext.BeginTrigger(__instance);
+            __state = null;
+            if (__instance == null) return;
+
+            bool wantArchonPlus = MultiWaveSwarmContext.IsArchonBalancedPlusActive
+                && MultiWaveSwarmContext.IsWaveEligibleForCompression(__instance, out _);
+            bool wantPeriodicPin = MultiWaveSwarmContext.IsPeriodicWavePinningActive
+                && GameBridge.IsLevelEventPeriodicSwarm(__instance, out bool isFinal, out _, out bool attackCc, out _)
+                && !isFinal && attackCc;
+
+            if (wantArchonPlus || wantPeriodicPin)
+            {
+                __state = MultiWaveSwarmContext.SnapshotEdgeGeneratorRequestCounts();
+            }
+
+            if (MultiWaveSwarmContext.IsActive)
+                MultiWaveSwarmContext.BeginTrigger(__instance);
         }
 
-        static void Postfix(object __instance)
+        static void Postfix(object __instance, Dictionary<object, int> __state)
         {
             if (__instance == null) return;
             if (MultiWaveSwarmContext.IsActive)
                 MultiWaveSwarmContext.EndTrigger(__instance);
+            else if (__state != null && MultiWaveSwarmContext.IsArchonBalancedPlusActive)
+                MultiWaveSwarmContext.CompressQueuedRequestsArchonBalancedPlus(__instance, __state);
+
+            if (__state != null && MultiWaveSwarmContext.IsPeriodicWavePinningActive)
+                MultiWaveSwarmContext.PinPeriodicWaveSpawnPoints(__instance, __state);
             if (GameBridge.IsLevelEventAllInfectedToCC(__instance))
                 GameBridge.PrewarmFinalSwarmMapZombiesParallel();
         }
@@ -830,6 +1711,8 @@ namespace TABCoopMod.Patches
             public object Req;
             public ulong EventId;
             public int BeforeCount;
+            public int Dispersion;
+            public int Seed;
         }
 
         internal struct UpdateState
@@ -837,6 +1720,10 @@ namespace TABCoopMod.Patches
             public bool HasSpawnCheck;
             public int PrevBufCount;
             public List<ReqSnapshot> Snapshots;
+            public DXEntity GenEntity;
+            public RectangleF SavedArea;
+            public bool RestoresArea;
+            public bool NeedsPerReqPin;
         }
 
         static MethodBase TargetMethod()
@@ -851,34 +1738,96 @@ namespace TABCoopMod.Patches
         static void Prefix(object __instance, out UpdateState __state)
         {
             __state = default(UpdateState);
-            if (__instance == null || _fieldSpawnBuffer == null)
-                return;
-
-            bool multiWaveActive = MultiWaveSwarmContext.IsActive;
-            bool wantPrewarm = Determinism.LockstepClock.IsDeterministicModeActive;
-            if (!multiWaveActive && !wantPrewarm)
+            if (__instance == null || _fieldSpawnBuffer == null || _propRequests == null)
                 return;
 
             try
             {
+                var reqs = _propRequests.GetValue(__instance) as IList;
+                if (reqs == null || reqs.Count == 0)
+                    return;
+
+                bool multiWaveActive = MultiWaveSwarmContext.IsActive;
+                bool wantPrewarm = Determinism.LockstepClock.IsDeterministicModeActive;
+
+                DXEntity genEntity = (__instance as DXComponent)?.Entity;
+                RectangleF origArea = genEntity != null ? genEntity.Area : RectangleF.Empty;
+                bool isStrip = genEntity != null && (origArea.Width > 6f || origArea.Height > 6f);
+
+                bool anyPinnedPeriodic = false;
+                bool allSamePinnedBox = isStrip;
+                int commonSeed = 0;
+                bool hasFirstSeed = false;
+
+                for (int i = 0; i < reqs.Count; i++)
+                {
+                    object r = reqs[i];
+                    if (r == null) continue;
+                    int disp = GameBridge.GetGenerationRequestMaxDispersion(r);
+                    int seed = GameBridge.GetGenerationRequestSeed(r);
+                    if (disp == MultiWaveSwarmContext.CompactPeriodicDispersion && isStrip)
+                    {
+                        anyPinnedPeriodic = true;
+                        if (!hasFirstSeed)
+                        {
+                            commonSeed = seed;
+                            hasFirstSeed = true;
+                        }
+                        else if (seed != commonSeed)
+                        {
+                            allSamePinnedBox = false;
+                        }
+                    }
+                    else
+                    {
+                        allSamePinnedBox = false;
+                    }
+                }
+
+                if (!multiWaveActive && !wantPrewarm && !anyPinnedPeriodic)
+                    return;
+
                 var buf = _fieldSpawnBuffer.GetValue(__instance) as List<DXEntity>;
                 if (buf == null) return;
 
-                List<ReqSnapshot> snaps = null;
-                if (multiWaveActive && _propRequests != null)
+                bool restoresArea = false;
+                bool needsPerReqPin = false;
+                if (anyPinnedPeriodic && genEntity != null)
                 {
-                    var reqs = _propRequests.GetValue(__instance) as IList;
-                    if (reqs != null && reqs.Count > 0)
+                    if (allSamePinnedBox && hasFirstSeed)
                     {
-                        snaps = new List<ReqSnapshot>(reqs.Count);
-                        for (int i = reqs.Count - 1; i >= 0; i--)
+                        genEntity.Area = MultiWaveSwarmContext.ComputePinnedSceneBox(
+                            origArea,
+                            MultiWaveSwarmContext.CompactPeriodicDispersion,
+                            commonSeed);
+                        restoresArea = true;
+                    }
+                    else
+                    {
+                        needsPerReqPin = true;
+                    }
+                }
+
+                List<ReqSnapshot> snaps = null;
+                if (multiWaveActive || needsPerReqPin)
+                {
+                    snaps = new List<ReqSnapshot>(reqs.Count);
+                    for (int i = reqs.Count - 1; i >= 0; i--)
+                    {
+                        object r = reqs[i];
+                        if (r == null) continue;
+                        ulong evId = GameBridge.GetGenerationRequestEventId(r);
+                        int cnt = GameBridge.GetGenerationRequestCount(r);
+                        int disp = GameBridge.GetGenerationRequestMaxDispersion(r);
+                        int seed = GameBridge.GetGenerationRequestSeed(r);
+                        snaps.Add(new ReqSnapshot
                         {
-                            object r = reqs[i];
-                            if (r == null) continue;
-                            ulong evId = GameBridge.GetGenerationRequestEventId(r);
-                            int cnt = GameBridge.GetGenerationRequestCount(r);
-                            snaps.Add(new ReqSnapshot { Req = r, EventId = evId, BeforeCount = cnt });
-                        }
+                            Req = r,
+                            EventId = evId,
+                            BeforeCount = cnt,
+                            Dispersion = disp,
+                            Seed = seed
+                        });
                     }
                 }
 
@@ -886,14 +1835,32 @@ namespace TABCoopMod.Patches
                 {
                     HasSpawnCheck = true,
                     PrevBufCount = buf.Count,
-                    Snapshots = snaps
+                    Snapshots = snaps,
+                    GenEntity = genEntity,
+                    SavedArea = origArea,
+                    RestoresArea = restoresArea,
+                    NeedsPerReqPin = needsPerReqPin
                 };
             }
             catch { }
         }
 
+        static Exception Finalizer(Exception __exception, UpdateState __state)
+        {
+            if (__exception != null && __state.RestoresArea && __state.GenEntity != null)
+            {
+                try { __state.GenEntity.Area = __state.SavedArea; } catch { }
+            }
+            return __exception;
+        }
+
         static void Postfix(object __instance, UpdateState __state)
         {
+            if (__state.RestoresArea && __state.GenEntity != null)
+            {
+                try { __state.GenEntity.Area = __state.SavedArea; } catch { }
+            }
+
             if (!__state.HasSpawnCheck || __instance == null || _fieldSpawnBuffer == null)
                 return;
 
@@ -905,6 +1872,8 @@ namespace TABCoopMod.Patches
 
                 if (__state.Snapshots != null)
                 {
+                    bool isWorld = __state.GenEntity?.Template != null
+                        && __state.GenEntity.Template.DrawingLayer != DXEntityTemplate.TypeOfDrawingLayer.Object;
                     int cursor = __state.PrevBufCount;
                     for (int i = 0; i < __state.Snapshots.Count && cursor < buf.Count; i++)
                     {
@@ -915,6 +1884,39 @@ namespace TABCoopMod.Patches
 
                         byte targetPid = FactionOwnershipTracker.GetSubSwarmEventTarget(snap.EventId);
                         int end = Math.Min(buf.Count, cursor + spawned);
+
+                        if (__state.NeedsPerReqPin && __state.GenEntity != null
+                            && snap.Dispersion == MultiWaveSwarmContext.CompactPeriodicDispersion)
+                        {
+                            RectangleF box = MultiWaveSwarmContext.ComputePinnedSceneBox(
+                                __state.SavedArea,
+                                snap.Dispersion,
+                                snap.Seed);
+                            for (int k = cursor; k < end; k++)
+                            {
+                                var z = buf[k];
+                                if (z == null || z.Disposed) continue;
+                                for (int t = 0; t < 16; t++)
+                                {
+                                    int sMix = snap.Seed ^ (int)z.ID ^ (t * 0x45D9F3B);
+                                    float sx = box.Left + box.Width * (((uint)sMix & 0xFFFFu) / 65536f);
+                                    float sy = box.Top + box.Height * ((((uint)sMix >> 16) & 0xFFFFu) / 65536f);
+                                    PointF wp = isWorld ? new PointF(sx, sy) : DXWorldGrid.WorldPointFromScenePoint(new PointF(sx, sy));
+                                    Point wc = DXWorldGrid.CellFromPoint(wp);
+                                    if (DXWorldGrid.ExistCell(wc, 1) && DXWorldGrid.IsCellAvailable(wc, z.PathfindingBlockMask))
+                                    {
+                                        z.Position = wp;
+                                        if (z.SceneObject != null)
+                                        {
+                                            z.SceneObject.Area = z.Area;
+                                            z.SceneObject.Z = z.GetZ();
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+
                         if (targetPid != 0)
                         {
                             for (int k = cursor; k < end; k++)

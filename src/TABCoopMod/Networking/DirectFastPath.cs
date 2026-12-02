@@ -233,6 +233,7 @@ namespace TABCoopMod.Networking
         public Action<IReadOnlyList<DirectEndpointCandidate>, ulong> LocalCandidatesUpdated;
         public Action<byte, bool> PeerDirectCutoverNeeded;
         public Action<byte, List<FallbackMessage>> PeerFallbackTriggered;
+        public Func<byte, bool> ShouldHoldCutoverForHigherPriorityPath;
 
         private int _stunRefreshInFlight;
         private IPEndPoint[] _cachedStunEndpoints;
@@ -632,6 +633,29 @@ namespace TABCoopMod.Networking
             }
         }
 
+        /// <summary>
+        /// Suspends Direct UDP transmission for a peer once a higher-priority LAN/Virtual-LAN TCP
+        /// channel has taken over, draining any residual unacked messages cleanly for fallback if needed.
+        /// </summary>
+        public List<FallbackMessage> SuspendTxForHigherPriorityPath(byte playerId)
+        {
+            PeerDirectState peer;
+            lock (_stateLock)
+            {
+                if (!_peers.TryGetValue(playerId, out peer))
+                    return null;
+            }
+            lock (peer.Sync)
+            {
+                peer.TxEnabled = false;
+                peer.CutoverSignaled = false;
+                peer.CutoverAckedByPeer = false;
+                if (peer.CmdTx.UnackedMessages.Count > 0 || peer.BulkTx.UnackedMessages.Count > 0)
+                    return DrainUnackedMessagesForFallback(peer);
+                return null;
+            }
+        }
+
         private void StartSocketAndWorkers()
         {
             try
@@ -682,20 +706,74 @@ namespace TABCoopMod.Networking
             }
         }
 
-        private void CollectLocalNetworkCandidates()
+        internal static bool IsProxyTunAdapter(string nameDesc)
         {
-            _localCandidates.Clear();
+            if (string.IsNullOrEmpty(nameDesc)) return false;
+            return nameDesc.Contains("clash")
+                || nameDesc.Contains("mihomo")
+                || nameDesc.Contains("sing-box")
+                || nameDesc.Contains("singbox")
+                || nameDesc.Contains("v2ray")
+                || nameDesc.Contains("nekoray")
+                || nameDesc.Contains("nekobox")
+                || nameDesc.Contains("xray")
+                || nameDesc.Contains("hiddify")
+                || nameDesc.Contains("metacubex")
+                || nameDesc.Contains("flclash")
+                || nameDesc.Contains("clash verge");
+        }
+
+        internal static bool IsVirtualLanAdapter(string nameDesc)
+        {
+            if (string.IsNullOrEmpty(nameDesc)) return false;
+            if (nameDesc.Contains("wan miniport") || nameDesc.Contains("pppoe")
+                || nameDesc.Contains("isatap") || nameDesc.Contains("teredo") || nameDesc.Contains("6to4"))
+            {
+                return false;
+            }
+            return nameDesc.Contains("tailscale")
+                || nameDesc.Contains("zerotier")
+                || nameDesc.Contains("radmin")
+                || nameDesc.Contains("famatech")
+                || nameDesc.Contains("hamachi")
+                || nameDesc.Contains("logmein")
+                || nameDesc.Contains("wireguard")
+                || nameDesc.Contains("wintun")
+                || nameDesc.Contains("oray")
+                || nameDesc.Contains("pugongying")
+                || nameDesc.Contains("pgl")
+                || nameDesc.Contains("pgy")
+                || nameDesc.Contains("easytier")
+                || nameDesc.Contains("netbird")
+                || nameDesc.Contains("nebula")
+                || nameDesc.Contains("n2n")
+                || nameDesc.Contains("tap-windows")
+                || nameDesc.Contains("tap0901")
+                || nameDesc.Contains("wintap")
+                || nameDesc.Contains("openvpn")
+                || nameDesc.Contains("softether")
+                || nameDesc.Contains("vpn")
+                || nameDesc.Contains("gamevlan");
+        }
+
+        internal static List<DirectEndpointCandidate> EnumerateLocalNetworkCandidates(
+            int port,
+            bool includeDualStackIpv6,
+            bool lanAndVirtualLanOnly)
+        {
+            var result = new List<DirectEndpointCandidate>();
+            if (port <= 0 || port > 65535) return result;
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             if (string.Equals(Environment.GetEnvironmentVariable("TABCOOP_ENABLE_LOOPBACK_MP_PROBE"), "1", StringComparison.Ordinal))
             {
-                _localCandidates.Add(new DirectEndpointCandidate
+                result.Add(new DirectEndpointCandidate
                 {
                     Kind = DirectCandidateKind.LanIPv4,
                     Address = IPAddress.Loopback,
-                    Port = _localUdpPort
+                    Port = port
                 });
-                seen.Add($"127.0.0.1:{_localUdpPort}");
+                seen.Add($"127.0.0.1:{port}");
             }
 
             try
@@ -706,15 +784,10 @@ namespace TABCoopMod.Networking
                     if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
 
                     string nameDesc = ((ni.Name ?? string.Empty) + " " + (ni.Description ?? string.Empty)).ToLowerInvariant();
-                    if (nameDesc.Contains("clash") || nameDesc.Contains("mihomo") || nameDesc.Contains("sing-box")
-                        || nameDesc.Contains("v2ray") || nameDesc.Contains("nekoray") || nameDesc.Contains("meta"))
+                    if (IsProxyTunAdapter(nameDesc))
                         continue;
 
-                    bool isVirtualLanNic =
-                        nameDesc.Contains("tailscale") || nameDesc.Contains("zerotier") || nameDesc.Contains("radmin")
-                        || nameDesc.Contains("hamachi") || nameDesc.Contains("wireguard") || nameDesc.Contains("oray")
-                        || nameDesc.Contains("pugongying") || nameDesc.Contains("pgl") || nameDesc.Contains("wintun");
-
+                    bool isVirtualLanNic = IsVirtualLanAdapter(nameDesc);
                     var ipProps = ni.GetIPProperties();
                     if (ipProps == null) continue;
 
@@ -727,21 +800,25 @@ namespace TABCoopMod.Networking
                         {
                             byte[] b = addr.GetAddressBytes();
                             if (b[0] == 169 && b[1] == 254) continue; // APIPA
-                            if (b[0] == 198 && (b[1] == 18 || b[1] == 19)) continue; // Proxy benchmark TUN range
+                            if (!isVirtualLanNic && b[0] == 198 && (b[1] == 18 || b[1] == 19)) continue; // Proxy benchmark TUN range
 
                             bool isCgnatVpn = b[0] == 100 && b[1] >= 64 && b[1] <= 127;
+                            bool isKnownSquattedVpn = (b[0] == 26 || b[0] == 25) && isVirtualLanNic;
                             bool isRfc1918 = b[0] == 10
                                 || (b[0] == 172 && b[1] >= 16 && b[1] <= 31)
                                 || (b[0] == 192 && b[1] == 168);
 
-                            DirectCandidateKind kind = (isVirtualLanNic || isCgnatVpn)
+                            DirectCandidateKind kind = (isVirtualLanNic || isCgnatVpn || isKnownSquattedVpn)
                                 ? DirectCandidateKind.VirtualLan
                                 : (isRfc1918 ? DirectCandidateKind.LanIPv4 : DirectCandidateKind.PublicIPv4);
 
+                            if (lanAndVirtualLanOnly && kind != DirectCandidateKind.LanIPv4 && kind != DirectCandidateKind.VirtualLan)
+                                continue;
+
                             if (seen.Add(addr.ToString()))
-                                _localCandidates.Add(new DirectEndpointCandidate { Kind = kind, Address = addr, Port = _localUdpPort });
+                                result.Add(new DirectEndpointCandidate { Kind = kind, Address = addr, Port = port });
                         }
-                        else if (addr.AddressFamily == AddressFamily.InterNetworkV6 && _isDualMode)
+                        else if (addr.AddressFamily == AddressFamily.InterNetworkV6 && includeDualStackIpv6)
                         {
                             if (addr.IsIPv6LinkLocal || addr.IsIPv6Multicast || addr.IsIPv6SiteLocal) continue;
                             byte[] b = addr.GetAddressBytes();
@@ -750,27 +827,40 @@ namespace TABCoopMod.Networking
 
                             bool isGlobalV6 = (b[0] & 0xE0) == 0x20; // 2000::/3
                             bool isUla = (b[0] & 0xFE) == 0xFC;      // fc00::/7
-                            if (!isGlobalV6 && !(isUla && isVirtualLanNic)) continue;
+                            if (!isGlobalV6 && !isUla) continue;
+
+                            DirectCandidateKind kind;
+                            if (isVirtualLanNic)
+                                kind = DirectCandidateKind.VirtualLan;
+                            else if (isUla)
+                                kind = DirectCandidateKind.LanIPv4;
+                            else
+                                kind = DirectCandidateKind.PublicIPv6;
+
+                            if (lanAndVirtualLanOnly && kind != DirectCandidateKind.LanIPv4 && kind != DirectCandidateKind.VirtualLan)
+                                continue;
 
                             if (seen.Add(addr.ToString()))
-                            {
-                                _localCandidates.Add(new DirectEndpointCandidate
-                                {
-                                    Kind = isGlobalV6 ? DirectCandidateKind.PublicIPv6 : DirectCandidateKind.VirtualLan,
-                                    Address = addr,
-                                    Port = _localUdpPort
-                                });
-                            }
+                                result.Add(new DirectEndpointCandidate { Kind = kind, Address = addr, Port = port });
                         }
                     }
                 }
 
-                _localCandidates.Sort((a, b) => GetPriorityScore(a.Kind).CompareTo(GetPriorityScore(b.Kind)));
+                // Prefer VirtualLan before generic LanIPv4 when sorting? Keep LanIPv4 (0) then VirtualLan (1),
+                // both strictly ahead of Public WAN candidates.
+                result.Sort((a, b) => GetPriorityScore(a.Kind).CompareTo(GetPriorityScore(b.Kind)));
             }
             catch (Exception ex)
             {
                 ModLogger.Warn($"[DirectFastPath] NIC enumeration warning: {ex.Message}");
             }
+            return result;
+        }
+
+        private void CollectLocalNetworkCandidates()
+        {
+            _localCandidates.Clear();
+            _localCandidates.AddRange(EnumerateLocalNetworkCandidates(_localUdpPort, _isDualMode, lanAndVirtualLanOnly: false));
         }
 
         private void RunExternalNatDiscoveryAsync()
@@ -1555,7 +1645,10 @@ namespace TABCoopMod.Networking
                     if (bestBulk != null)
                         peer.BulkCandidate = bestBulk;
 
+                    bool holdForHigherPath = ShouldHoldCutoverForHigherPriorityPath != null
+                        && ShouldHoldCutoverForHigherPriorityPath(peer.PlayerId);
                     if (!peer.TxEnabled && !peer.CutoverSignaled && !peer.CircuitBroken
+                        && !holdForHigherPath
                         && nowTs >= peer.FallbackCooldownUntilTs
                         && peer.ActiveCandidate != null && match.PongCount >= 1)
                     {
@@ -1572,10 +1665,18 @@ namespace TABCoopMod.Networking
             }
         }
 
+        private static bool IsLanOrVirtualKind(DirectCandidateKind kind)
+        {
+            return kind == DirectCandidateKind.LanIPv4 || kind == DirectCandidateKind.VirtualLan;
+        }
+
         private static CandidateProbeState SelectBestCandidate(PeerDirectState peer, long nowTs)
         {
-            CandidateProbeState best = null;
-            double bestScore = double.MaxValue;
+            CandidateProbeState bestLanOrVpn = null;
+            double bestLanOrVpnScore = double.MaxValue;
+            CandidateProbeState bestAny = null;
+            double bestAnyScore = double.MaxValue;
+
             for (int i = 0; i < peer.Candidates.Count; i++)
             {
                 var c = peer.Candidates[i];
@@ -1585,21 +1686,34 @@ namespace TABCoopMod.Networking
 
                 double rtt = c.SmoothedRttMs >= 0 ? c.SmoothedRttMs : 50.0;
                 double score = rtt + GetPriorityScore(c.Candidate.Kind) * 6.0;
-                if (score < bestScore)
+                if (score < bestAnyScore)
                 {
-                    bestScore = score;
-                    best = c;
+                    bestAnyScore = score;
+                    bestAny = c;
+                }
+
+                // Always prefer a verified physical LAN or Virtual LAN candidate over raw public WAN
+                // UDP (PublicIPv6 / UPnP / STUN) as long as its RTT is healthy (<= 250ms), preventing
+                // lossy cross-ISP public UDP with slightly lower idle ping from stealing the command link.
+                if (IsLanOrVirtualKind(c.Candidate.Kind) && rtt <= 250.0)
+                {
+                    double lanScore = rtt + (c.Candidate.Kind == DirectCandidateKind.LanIPv4 ? 0.0 : 4.0);
+                    if (lanScore < bestLanOrVpnScore)
+                    {
+                        bestLanOrVpnScore = lanScore;
+                        bestLanOrVpn = c;
+                    }
                 }
             }
-            return best;
+            return bestLanOrVpn ?? bestAny;
         }
 
         private static CandidateProbeState SelectBestBulkCandidate(PeerDirectState peer, long nowTs)
         {
             CandidateProbeState bestMeasured = null;
             uint bestKbps = 0;
-            CandidateProbeState bestUnmeasuredNonVpn = null;
-            double bestNonVpnScore = double.MaxValue;
+            CandidateProbeState bestUnmeasured = null;
+            double bestUnmeasuredScore = double.MaxValue;
 
             for (int i = 0; i < peer.Candidates.Count; i++)
             {
@@ -1614,19 +1728,29 @@ namespace TABCoopMod.Networking
                     bestMeasured = c;
                 }
 
-                if (c.Candidate.Kind != DirectCandidateKind.VirtualLan)
+                double rtt = c.SmoothedRttMs >= 0 ? c.SmoothedRttMs : 50.0;
+                double score = rtt + GetPriorityScore(c.Candidate.Kind) * 6.0;
+                if (score < bestUnmeasuredScore)
                 {
-                    double rtt = c.SmoothedRttMs >= 0 ? c.SmoothedRttMs : 50.0;
-                    double score = rtt + GetPriorityScore(c.Candidate.Kind) * 6.0;
-                    if (score < bestNonVpnScore)
-                    {
-                        bestNonVpnScore = score;
-                        bestUnmeasuredNonVpn = c;
-                    }
+                    bestUnmeasuredScore = score;
+                    bestUnmeasured = c;
                 }
             }
 
             var cmdCand = peer.ActiveCandidate;
+            if (cmdCand != null && IsLanOrVirtualKind(cmdCand.Candidate.Kind))
+            {
+                // Keep Bulk unified on LAN / VirtualLan unless VirtualLan was explicitly measured to be
+                // bandwidth-throttled (< 2 MB/s) AND another verified path measured >= 1.5x faster.
+                if (bestMeasured != null && bestMeasured != cmdCand
+                    && cmdCand.MeasuredBulkKbps > 0 && cmdCand.MeasuredBulkKbps < 2048
+                    && bestKbps >= (uint)(cmdCand.MeasuredBulkKbps * 1.5))
+                {
+                    return bestMeasured;
+                }
+                return cmdCand;
+            }
+
             if (bestMeasured != null)
             {
                 // Require >= 25% throughput gain to split Bulk away from ActiveCandidate so equal NICs stay unified.
@@ -1638,11 +1762,7 @@ namespace TABCoopMod.Networking
                 return bestMeasured;
             }
 
-            // Before micro-burst completes, avoid defaulting Bulk onto VirtualLan if a real LAN/IPv6/STUN path is already live.
-            if (cmdCand != null && cmdCand.Candidate.Kind == DirectCandidateKind.VirtualLan && bestUnmeasuredNonVpn != null)
-                return bestUnmeasuredNonVpn;
-
-            return cmdCand ?? bestUnmeasuredNonVpn;
+            return cmdCand ?? bestUnmeasured;
         }
 
         private static uint ComputeDispersionKbps(PeerDirectState peer)
@@ -1949,34 +2069,54 @@ namespace TABCoopMod.Networking
 
                             if (silentMs >= DirectTimeoutMs || cmdStallMs >= DirectDataStallFallbackMs || bulkStallMs >= DirectBulkStallFallbackMs)
                             {
-                                string reason = silentMs >= DirectTimeoutMs
-                                    ? $"path timeout ({silentMs:F0}ms silent)"
-                                    : (cmdStallMs >= DirectDataStallFallbackMs
-                                        ? $"cmd channel stalled ({cmdStallMs:F0}ms unacked, cmdFly={peer.CmdTx.InFlight.Count}, bulkFly={peer.BulkTx.InFlight.Count})"
-                                        : $"bulk channel stalled ({bulkStallMs:F0}ms unacked, cmdFly={peer.CmdTx.InFlight.Count}, bulkFly={peer.BulkTx.InFlight.Count})");
-                                if (bulkStallMs >= DirectBulkStallFallbackMs && peer.BulkCandidate != null)
-                                    peer.BulkCandidate.MeasuredBulkKbps = 16;
-                                peer.ConsecutiveDataStalls++;
-                                if (peer.ConsecutiveDataStalls >= 3)
+                                bool isolatedSecondaryBulkStall =
+                                    silentMs < DirectTimeoutMs
+                                    && cmdStallMs < DirectDataStallFallbackMs
+                                    && bulkStallMs >= DirectBulkStallFallbackMs
+                                    && peer.ActiveCandidate != null
+                                    && peer.BulkCandidate != null
+                                    && peer.BulkCandidate != peer.ActiveCandidate;
+
+                                if (isolatedSecondaryBulkStall)
                                 {
-                                    peer.CircuitBroken = true;
-                                    ModLogger.Warn($"[DirectFastPath] Direct {reason} for P{peer.PlayerId} (#{peer.ConsecutiveDataStalls}); tripping circuit-breaker for this session (staying on Steam P2P).");
+                                    var failedBulkCand = peer.BulkCandidate;
+                                    failedBulkCand.MeasuredBulkKbps = 16;
+                                    peer.BulkCandidate = peer.ActiveCandidate;
+                                    ModLogger.Warn($"[DirectFastPath] Secondary bulk UDP path ({failedBulkCand.Candidate}) stalled ({bulkStallMs:F0}ms unacked) for P{peer.PlayerId}; demoting Bulk back to {peer.ActiveCandidate.Candidate} without interrupting active command channel.");
+                                    fallbackMsgs = DrainBulkOnlyForFallback(peer);
+                                    fallbackPeerId = peer.PlayerId;
                                 }
                                 else
                                 {
-                                    double cooldownSec = peer.ConsecutiveDataStalls == 1 ? 10.0 : 30.0;
-                                    peer.FallbackCooldownUntilTs = nowTs + (long)(cooldownSec * Stopwatch.Frequency);
-                                    ModLogger.Warn($"[DirectFastPath] Direct {reason} for P{peer.PlayerId} (#{peer.ConsecutiveDataStalls}); falling back cleanly to Steam P2P (cooldown {cooldownSec:F0}s).");
-                                }
-                                peer.TxEnabled = false;
-                                peer.CutoverSignaled = false;
-                                peer.CutoverAckedByPeer = false;
-                                peer.VerifiedBidirectional = false;
-                                peer.ActiveCandidate = null;
-                                peer.BulkCandidate = null;
+                                    string reason = silentMs >= DirectTimeoutMs
+                                        ? $"path timeout ({silentMs:F0}ms silent)"
+                                        : (cmdStallMs >= DirectDataStallFallbackMs
+                                            ? $"cmd channel stalled ({cmdStallMs:F0}ms unacked, cmdFly={peer.CmdTx.InFlight.Count}, bulkFly={peer.BulkTx.InFlight.Count})"
+                                            : $"bulk channel stalled ({bulkStallMs:F0}ms unacked, cmdFly={peer.CmdTx.InFlight.Count}, bulkFly={peer.BulkTx.InFlight.Count})");
+                                    if (bulkStallMs >= DirectBulkStallFallbackMs && peer.BulkCandidate != null)
+                                        peer.BulkCandidate.MeasuredBulkKbps = 16;
+                                    peer.ConsecutiveDataStalls++;
+                                    if (peer.ConsecutiveDataStalls >= 3)
+                                    {
+                                        peer.CircuitBroken = true;
+                                        ModLogger.Warn($"[DirectFastPath] Direct {reason} for P{peer.PlayerId} (#{peer.ConsecutiveDataStalls}); tripping circuit-breaker for this session (staying on Steam P2P).");
+                                    }
+                                    else
+                                    {
+                                        double cooldownSec = peer.ConsecutiveDataStalls == 1 ? 10.0 : 30.0;
+                                        peer.FallbackCooldownUntilTs = nowTs + (long)(cooldownSec * Stopwatch.Frequency);
+                                        ModLogger.Warn($"[DirectFastPath] Direct {reason} for P{peer.PlayerId} (#{peer.ConsecutiveDataStalls}); falling back cleanly to Steam P2P (cooldown {cooldownSec:F0}s).");
+                                    }
+                                    peer.TxEnabled = false;
+                                    peer.CutoverSignaled = false;
+                                    peer.CutoverAckedByPeer = false;
+                                    peer.VerifiedBidirectional = false;
+                                    peer.ActiveCandidate = null;
+                                    peer.BulkCandidate = null;
 
-                                fallbackMsgs = DrainUnackedMessagesForFallback(peer);
-                                fallbackPeerId = peer.PlayerId;
+                                    fallbackMsgs = DrainUnackedMessagesForFallback(peer);
+                                    fallbackPeerId = peer.PlayerId;
+                                }
                             }
                         }
 
@@ -2062,6 +2202,21 @@ namespace TABCoopMod.Networking
                         PeerFallbackTriggered?.Invoke(fallbackPeerId, fallbackMsgs);
                 }
             }
+        }
+
+        private List<FallbackMessage> DrainBulkOnlyForFallback(PeerDirectState peer)
+        {
+            var list = new List<FallbackMessage>();
+            while (peer.BulkTx.UnackedMessages.Count > 0)
+            {
+                var m = peer.BulkTx.UnackedMessages.Dequeue();
+                list.Add(new FallbackMessage { MsgId = m.MsgId, Channel = m.Channel, Type = m.PktType, Payload = m.Payload });
+            }
+            peer.BulkTx.InFlight.Clear();
+            peer.BulkTx.PendingChunks.Clear();
+            peer.BulkTx.AckBase = peer.BulkTx.NextSeq > 0 ? peer.BulkTx.NextSeq - 1 : 0;
+            peer.BulkTx.HeadSackAheadCount = 0;
+            return list;
         }
 
         private List<FallbackMessage> DrainUnackedMessagesForFallback(PeerDirectState peer)

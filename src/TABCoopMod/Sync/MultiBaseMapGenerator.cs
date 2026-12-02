@@ -31,14 +31,69 @@ namespace TABCoopMod.Sync
             public int F;
         }
 
-        public static void PostProcessGeneratedLevel(
+        private struct CandidateSpot
+        {
+            public Point Pos;
+            public double Angle;
+            public double BaseScore;
+            public int Stone24;
+            public double NearestNestDist;
+        }
+
+        private sealed class MinHeapAStar
+        {
+            private AStarNode[] _heap;
+            public int Count { get; private set; }
+
+            public MinHeapAStar(int capacity = 1024)
+            {
+                _heap = new AStarNode[Math.Max(16, capacity)];
+            }
+
+            public void Push(AStarNode node)
+            {
+                if (Count >= _heap.Length)
+                    Array.Resize(ref _heap, _heap.Length * 2);
+                int idx = Count++;
+                while (idx > 0)
+                {
+                    int parent = (idx - 1) >> 1;
+                    if (_heap[parent].F <= node.F) break;
+                    _heap[idx] = _heap[parent];
+                    idx = parent;
+                }
+                _heap[idx] = node;
+            }
+
+            public AStarNode Pop()
+            {
+                AStarNode top = _heap[0];
+                AStarNode last = _heap[--Count];
+                int idx = 0;
+                int half = Count >> 1;
+                while (idx < half)
+                {
+                    int left = (idx << 1) + 1;
+                    int right = left + 1;
+                    int best = (right < Count && _heap[right].F < _heap[left].F) ? right : left;
+                    if (last.F <= _heap[best].F) break;
+                    _heap[idx] = _heap[best];
+                    idx = best;
+                }
+                if (Count > 0) _heap[idx] = last;
+                return top;
+            }
+        }
+
+        public static bool PostProcessGeneratedLevel(
             DXLevel generatedLevel,
             object randomLevelParams,
             SurvivalBalanceProfile profile,
-            MultiFactionSpawnMode spawnMode)
+            MultiFactionSpawnMode spawnMode,
+            int rerollAttempt = 0)
         {
             if (generatedLevel == null || profile == null || profile.PlayerCount < 2)
-                return;
+                return true;
 
             if (!GameBridge.TryGetGeneratedLevelContext(
                     generatedLevel,
@@ -50,14 +105,14 @@ namespace TABCoopMod.Sync
                     out IList _))
             {
                 ModLogger.Warn("[MultiBaseMapGen] Missing MapDrawer context; skipping M4 post-processing.");
-                return;
+                return true;
             }
 
             var layerZombies = GameBridge.GetMapDrawerZombieLayer(mapDrawer);
             if (extraEntities == null || layerTerrain == null || layerObjects == null || layerZombies == null || gN <= 0)
             {
                 ModLogger.Warn("[MultiBaseMapGen] MapDrawer layers unavailable; skipping M4 post-processing.");
-                return;
+                return true;
             }
 
             int mapSeed = GetSeedFromParams(randomLevelParams);
@@ -65,10 +120,12 @@ namespace TABCoopMod.Sync
             ulong rngState = Mix64((ulong)(uint)mapSeed ^ 0x4D345F47454E5F31UL);
 
             MutationTendency tendency = PickMutationTendency(ref rngState);
-            FactionOwnershipTracker.SetGeneratedMapMetadata(spawnMode, tendency, mapSeed);
-
             RectangleF playable = generatedLevel.PlayableArea;
             int playerCount = Math.Max(2, Math.Min(3, profile.PlayerCount));
+
+            // Match-level quota gate for authentic vanilla [19, 34) close Doom Village experience (~10-15% effective hit rate, max 1 village).
+            bool allowCloseDoomQuota = (Mix64((ulong)(uint)mapSeed ^ 0x444F4F4D5F515441UL) % 100UL) < 22UL;
+            int closeDoomTargetSlot = (int)(Mix64((ulong)(uint)mapSeed ^ 0x444F4F4D5F534C54UL) % (uint)playerCount);
 
             // 1. Collect original CC1, starter units, Doom Village clusters, Giants/Mutants, Oil/Pickables.
             DXEntity cc1 = null;
@@ -100,33 +157,73 @@ namespace TABCoopMod.Sync
             if (cc1 == null)
             {
                 ModLogger.Warn("[MultiBaseMapGen] CC1 missing in ExtraEntities; aborting M4 post-processing.");
-                return;
+                return true;
             }
 
-            // 2. Build main walkable connected component mask around center.
-            bool[,] mainWalkable = BuildMainWalkableMask(layerTerrain, layerObjects, gN, cc1.Cell);
-            var blockedCells = BuildBlockedPropCells(nestEntities, propEntities, gN);
+            // 2. Build true largest playable walkable mainland mask across the entire map.
+            bool[,] mainWalkable = BuildLargestWalkableMask(layerTerrain, layerObjects, playable, gN, out int mainWalkableCount);
+            if (mainWalkableCount < playerCount * 900 && rerollAttempt < 3)
+            {
+                ModLogger.Warn($"[MultiBaseMapGen] Largest walkable mainland too small ({mainWalkableCount} cells) on seed={mapSeed}; requesting re-roll.");
+                return false;
+            }
 
-            // 3. Determine target CC spots for Clustered or Separated mode.
+            var blockedCells = BuildBlockedPropCells(propEntities, gN);
+            bool allowLastResortRelax = rerollAttempt >= 3;
+
+            // 3. Determine target CC spots for Clustered or Separated mode without altering terrain noise.
             List<Point> chosenSpots = spawnMode == MultiFactionSpawnMode.Clustered
-                ? PickClusteredBaseSpots(cc1.Cell, mainWalkable, blockedCells, layerTerrain, layerObjects, playable, gN, playerCount, ref rngState)
-                : PickSeparatedBaseSpots(cc1.Cell, mainWalkable, blockedCells, nestEntities, layerTerrain, layerObjects, playable, gN, playerCount, ref rngState);
+                ? PickClusteredBaseSpots(
+                    cc1.Cell,
+                    mainWalkable,
+                    blockedCells,
+                    nestEntities,
+                    layerTerrain,
+                    layerObjects,
+                    playable,
+                    gN,
+                    playerCount,
+                    allowCloseDoomQuota,
+                    closeDoomTargetSlot,
+                    allowLastResortRelax,
+                    ref rngState)
+                : PickSeparatedBaseSpots(
+                    new Point(gN / 2, gN / 2),
+                    mainWalkable,
+                    blockedCells,
+                    nestEntities,
+                    layerTerrain,
+                    layerObjects,
+                    playable,
+                    gN,
+                    playerCount,
+                    allowCloseDoomQuota,
+                    closeDoomTargetSlot,
+                    allowLastResortRelax,
+                    ref rngState);
 
-            // 4. Relocate CC1 + starter units and create CC2..CCN + their starter units.
+            if (chosenSpots == null || chosenSpots.Count < playerCount)
+            {
+                ModLogger.Warn($"[MultiBaseMapGen] Could not seat all {playerCount} bases naturally on seed={mapSeed} (mode={spawnMode}); requesting re-roll.");
+                return false;
+            }
+
+            // 4. Relocate CC1 + starter units and create CC2..CCN + their starter units (only clearing pad trees, never filling water/mountains).
             List<DXEntity> placedCcs = ApplyStarterBases(
                 cc1,
                 starterRangers,
                 starterSoldiers,
                 chosenSpots,
                 extraEntities,
+                mainWalkable,
                 layerTerrain,
                 layerObjects,
                 gN);
 
-            // 5. Ensure walkable corridors between adjacent bases (A* carving only where blocked or severe detour).
-            EnsureBaseCorridors(chosenSpots, layerTerrain, layerObjects, gN);
+            // 5. Ensure walkable connectivity between bases (only carving when genuinely disconnected or >5.5x detour, preserving natural narrow valleys).
+            int corridorsCarved = EnsureBaseCorridors(chosenSpots, layerTerrain, layerObjects, gN);
 
-            // 6. Relocate Doom Villages & props out of all starter safe zones, and top up village count if needed.
+            // 6. Relocate Doom Villages & props out of starter safe zones (honoring at most 1 vanilla [19, 34) close-village quota), and top up count.
             var clusters = ClusterInfectionNests(nestEntities);
             RelocateAndTopUpDoomVillages(
                 clusters,
@@ -139,6 +236,9 @@ namespace TABCoopMod.Sync
                 playerCount,
                 factorPop,
                 spawnMode,
+                allowCloseDoomQuota,
+                out bool closeDoomExempted,
+                out double exemptedDoomEdgeDist,
                 ref rngState);
             RelocateBlockedProps(propEntities, chosenSpots, layerTerrain, layerObjects, playable, gN);
 
@@ -162,12 +262,25 @@ namespace TABCoopMod.Sync
                 tendency,
                 ref rngState);
 
+            FactionOwnershipTracker.SetGeneratedMapMetadata(
+                spawnMode,
+                tendency,
+                mapSeed,
+                corridorsCarved,
+                allowCloseDoomQuota,
+                closeDoomExempted,
+                exemptedDoomEdgeDist,
+                rerollAttempt,
+                profile.Preset,
+                (ushort)Math.Max(10, Math.Round(factorPop * 100f)));
             FactionOwnershipTracker.RegisterPendingCcOwners(placedCcs, CoopSessionManager.GetOccupiedFactionSlotsSorted());
 
             string ccSummary = string.Join(" ", chosenSpots.ConvertAll(p => $"({p.X},{p.Y})"));
             ModLogger.Info(
                 $"[MultiBaseMapGen] M4 complete: players={playerCount}, NCells={profile.TargetNCells}, " +
-                $"spawnMode={spawnMode}, tendency={tendency}, CCs=[{ccSummary}], doomClusters={clusters.Count}.");
+                $"spawnMode={spawnMode}, tendency={tendency}, CCs=[{ccSummary}], doomClusters={clusters.Count}, " +
+                $"corridors={corridorsCarved}, closeDoomQuota={allowCloseDoomQuota}/{closeDoomExempted}({exemptedDoomEdgeDist:F1}), rerolls={rerollAttempt}.");
+            return true;
         }
 
         private static MutationTendency PickMutationTendency(ref ulong rng)
@@ -179,57 +292,80 @@ namespace TABCoopMod.Sync
             return MutationTendency.SwarmHunter;
         }
 
-        private static bool[,] BuildMainWalkableMask(
+        private static bool[,] BuildLargestWalkableMask(
             DXGridLayerEnum<ZXMapLayerTerrainType> layerTerrain,
             DXGridLayerEnum<ZXMapLayerObjectType> layerObjects,
+            RectangleF playable,
             int gN,
-            Point seedCell)
+            out int bestCount)
         {
-            var walkable = new bool[gN, gN];
-            Point start = seedCell;
-            if (!IsCellWalkable(layerTerrain, layerObjects, gN, start.X, start.Y))
+            bestCount = 0;
+            var compId = new int[gN, gN];
+            var qx = new int[Math.Max(1024, gN * gN / 2)];
+            var qy = new int[qx.Length];
+            int nextId = 0;
+            int bestId = 0;
+
+            for (int sx = 4; sx < gN - 4; sx++)
             {
-                bool found = false;
-                for (int r = 1; r <= 24 && !found; r++)
+                for (int sy = 4; sy < gN - 4; sy++)
                 {
-                    for (int dx = -r; dx <= r && !found; dx++)
+                    if (compId[sx, sy] != 0) continue;
+                    if (!IsCellInPlayableArea(sx, sy, playable, gN)) continue;
+                    if (!IsCellWalkable(layerTerrain, layerObjects, gN, sx, sy)) continue;
+
+                    int id = ++nextId;
+                    int head = 0, tail = 0;
+                    compId[sx, sy] = id;
+                    qx[tail] = sx;
+                    qy[tail] = sy;
+                    tail++;
+
+                    while (head < tail)
                     {
-                        for (int dy = -r; dy <= r && !found; dy++)
+                        int px = qx[head];
+                        int py = qy[head];
+                        head++;
+
+                        for (int d = 0; d < 4; d++)
                         {
-                            int tx = seedCell.X + dx;
-                            int ty = seedCell.Y + dy;
-                            if (IsCellWalkable(layerTerrain, layerObjects, gN, tx, ty))
+                            int nx = px + (d == 0 ? 1 : (d == 1 ? -1 : 0));
+                            int ny = py + (d == 2 ? 1 : (d == 3 ? -1 : 0));
+                            if (nx < 4 || ny < 4 || nx >= gN - 4 || ny >= gN - 4 || compId[nx, ny] != 0) continue;
+                            if (!IsCellInPlayableArea(nx, ny, playable, gN)) continue;
+                            if (!IsCellWalkable(layerTerrain, layerObjects, gN, nx, ny)) continue;
+                            compId[nx, ny] = id;
+                            if (tail >= qx.Length)
                             {
-                                start = new Point(tx, ty);
-                                found = true;
+                                Array.Resize(ref qx, qx.Length * 2);
+                                Array.Resize(ref qy, qy.Length * 2);
                             }
+                            qx[tail] = nx;
+                            qy[tail] = ny;
+                            tail++;
                         }
                     }
+
+                    if (tail > bestCount)
+                    {
+                        bestCount = tail;
+                        bestId = id;
+                    }
                 }
-                if (!found) return walkable;
             }
 
-            var q = new Queue<Point>(16384);
-            walkable[start.X, start.Y] = true;
-            q.Enqueue(start);
-
-            while (q.Count > 0)
+            var walkable = new bool[gN, gN];
+            if (bestId > 0)
             {
-                Point p = q.Dequeue();
-                for (int d = 0; d < 4; d++)
-                {
-                    int nx = p.X + (d == 0 ? 1 : (d == 1 ? -1 : 0));
-                    int ny = p.Y + (d == 2 ? 1 : (d == 3 ? -1 : 0));
-                    if (nx <= 2 || ny <= 2 || nx >= gN - 2 || ny >= gN - 2 || walkable[nx, ny]) continue;
-                    if (!IsCellWalkable(layerTerrain, layerObjects, gN, nx, ny)) continue;
-                    walkable[nx, ny] = true;
-                    q.Enqueue(new Point(nx, ny));
-                }
+                for (int x = 4; x < gN - 4; x++)
+                    for (int y = 4; y < gN - 4; y++)
+                        if (compId[x, y] == bestId)
+                            walkable[x, y] = true;
             }
             return walkable;
         }
 
-        private static HashSet<long> BuildBlockedPropCells(List<DXEntity> nests, List<DXEntity> props, int gN)
+        private static HashSet<long> BuildBlockedPropCells(List<DXEntity> props, int gN)
         {
             var blocked = new HashSet<long>();
             void MarkArea(DXEntity e, int pad)
@@ -240,84 +376,11 @@ namespace TABCoopMod.Sync
                     for (int y = Math.Max(0, a.Top - pad); y < Math.Min(gN, a.Bottom + pad); y++)
                         blocked.Add(PackCell(x, y));
             }
-            for (int i = 0; i < nests.Count; i++) MarkArea(nests[i], 6);
             for (int i = 0; i < props.Count; i++) MarkArea(props[i], 2);
             return blocked;
         }
 
         private static List<Point> PickClusteredBaseSpots(
-            Point centerAnchor,
-            bool[,] mainWalkable,
-            HashSet<long> blockedCells,
-            DXGridLayerEnum<ZXMapLayerTerrainType> layerTerrain,
-            DXGridLayerEnum<ZXMapLayerObjectType> layerObjects,
-            RectangleF playable,
-            int gN,
-            int playerCount,
-            ref ulong rng)
-        {
-            var spots = new List<Point>(playerCount);
-            double theta0 = NextDouble(ref rng) * Math.PI * 2.0;
-            double ringR = playerCount >= 3 ? 12.0 : 10.5;
-            int[] radiiOffsets = { 0, 2, -2, 4, 6 };
-
-            for (int p = 0; p < playerCount; p++)
-            {
-                double baseAng = theta0 + p * (2.0 * Math.PI / playerCount);
-                Point best = default(Point);
-                double bestScore = double.MinValue;
-
-                for (int ri = 0; ri < radiiOffsets.Length; ri++)
-                {
-                    double r = ringR + radiiOffsets[ri];
-                    for (int s = -6; s <= 6; s++)
-                    {
-                        double ang = baseAng + s * (Math.PI / 24.0);
-                        int cx = centerAnchor.X + (int)Math.Round(Math.Cos(ang) * r);
-                        int cy = centerAnchor.Y + (int)Math.Round(Math.Sin(ang) * r);
-                        if (!IsWithinSafePlayable(cx, cy, playable, gN, 22f)) continue;
-                        if (TooCloseToAny(cx, cy, spots, 16)) continue;
-                        if (!IsPadSuitableForBase(cx, cy, layerTerrain, layerObjects, blockedCells, gN, allowTrees: true)) continue;
-
-                        double sepPenalty = 0.0;
-                        for (int k = 0; k < spots.Count; k++)
-                        {
-                            double d = Math.Sqrt(DistSq(cx, cy, spots[k].X, spots[k].Y));
-                            if (d > 25.0) sepPenalty += (d - 25.0) * 5.0;
-                        }
-                        double score = (mainWalkable[cx, cy] ? 50.0 : 0.0) - Math.Abs(s) * 2.0 - Math.Abs(radiiOffsets[ri]) * 3.0 - sepPenalty;
-                        if (score > bestScore)
-                        {
-                            bestScore = score;
-                            best = new Point(cx, cy);
-                        }
-                    }
-                }
-
-                if (best.X == 0 && best.Y == 0)
-                {
-                    // Emergency fallback near center avoiding existing pads.
-                    for (int r = 16; r <= 30 && best.X == 0; r += 2)
-                    {
-                        for (int step = 0; step < 24 && best.X == 0; step++)
-                        {
-                            double ang = baseAng + step * (Math.PI / 12.0);
-                            int cx = centerAnchor.X + (int)Math.Round(Math.Cos(ang) * r);
-                            int cy = centerAnchor.Y + (int)Math.Round(Math.Sin(ang) * r);
-                            if (cx < 20 || cy < 20 || cx >= gN - 20 || cy >= gN - 20) continue;
-                            if (TooCloseToAny(cx, cy, spots, 14)) continue;
-                            best = new Point(cx, cy);
-                        }
-                    }
-                    if (best.X == 0) best = new Point(centerAnchor.X + p * 18, centerAnchor.Y);
-                }
-
-                spots.Add(best);
-            }
-            return spots;
-        }
-
-        private static List<Point> PickSeparatedBaseSpots(
             Point centerAnchor,
             bool[,] mainWalkable,
             HashSet<long> blockedCells,
@@ -327,146 +390,506 @@ namespace TABCoopMod.Sync
             RectangleF playable,
             int gN,
             int playerCount,
+            bool allowCloseDoomQuota,
+            int closeDoomTargetSlot,
+            bool allowLastResortRelax,
             ref ulong rng)
         {
-            double theta0 = NextDouble(ref rng) * Math.PI * 2.0;
-            double targetRing = playerCount >= 3 ? 50.0 : 44.0;
-            int minCcDist = playerCount >= 3 ? 72 : 76;
-            double[] rCandidates = { targetRing, targetRing - 4, targetRing + 4, targetRing - 8, targetRing + 8, targetRing - 12 };
-
-            var sectorCandidates = new List<List<(Point Pos, double Score, int Stone24)>>(playerCount);
             var spots = new List<Point>(playerCount);
+            double theta0 = NextDouble(ref rng) * Math.PI * 2.0;
 
-            for (int p = 0; p < playerCount; p++)
+            // Step 1: Anchor P1 near centerAnchor (or nudge slightly if vanilla CC1 sat within [-6..+5] of a mountain peak).
+            Point p1 = default(Point);
+            for (int relax = 0; relax <= (allowLastResortRelax ? 1 : 0) && p1.X == 0; relax++)
             {
-                double sectorAngle = theta0 + p * (2.0 * Math.PI / playerCount);
-                var list = new List<(Point Pos, double Score, int Stone24)>();
+                bool strictMtn = relax == 0;
+                int minLandR14 = relax == 0 ? 75 : 55;
+                int minReach45 = relax == 0 ? 420 : 220;
 
-                for (int ri = 0; ri < rCandidates.Length; ri++)
+                double bestP1Score = double.MinValue;
+                for (int r = 0; r <= 18; r++)
                 {
-                    double r = rCandidates[ri];
-                    for (int s = -5; s <= 5; s++)
+                    for (int dx = -r; dx <= r; dx++)
                     {
-                        double ang = sectorAngle + s * (Math.PI / 24.0);
-                        int cx = centerAnchor.X + (int)Math.Round(Math.Cos(ang) * r);
-                        int cy = centerAnchor.Y + (int)Math.Round(Math.Sin(ang) * r);
-                        if (!IsWithinSafePlayable(cx, cy, playable, gN, 30f)) continue;
-                        if (TooCloseToAny(cx, cy, spots, minCcDist)) continue;
-                        if (!IsPadSuitableForBase(cx, cy, layerTerrain, layerObjects, blockedCells, gN, allowTrees: true)) continue;
-
-                        EvaluateCandidateSpot(cx, cy, layerTerrain, layerObjects, gN, out int buildable16, out int trees16, out int grass16, out int stone24);
-                        double walkBonus = mainWalkable[cx, cy] ? 120.0 : 0.0;
-                        double nearestNestDist = MinDistanceToEntities(cx, cy, nestEntities);
-                        double nestPenalty = nearestNestDist < 38.0 ? (38.0 - nearestNestDist) * 18.0 : 0.0;
-                        double score = walkBonus + buildable16 * 0.4 + Math.Min(trees16, 120) * 1.8 + Math.Min(grass16, 300) * 0.25 + Math.Min(stone24, 24) * 6.5 - Math.Abs(s) * 3.0 - nestPenalty;
-                        list.Add((new Point(cx, cy), score, stone24));
-                    }
-                }
-
-                list.Sort((a, b) => b.Score.CompareTo(a.Score));
-                sectorCandidates.Add(list);
-
-                if (list.Count > 0)
-                {
-                    int topK = Math.Min(4, list.Count);
-                    // Weighted pick from Top-K (40%, 30%, 20%, 10% slice) so starts stay natural rather than robotic.
-                    int pickIdx = NextInt(ref rng, topK);
-                    if (pickIdx > 0 && NextInt(ref rng, 100) < 40) pickIdx = 0;
-                    spots.Add(list[pickIdx].Pos);
-                }
-                else
-                {
-                    // Fallback: relax Terrain check on Mountains/Water if an extreme AL/TM seed blocked the entire sector.
-                    Point fallback = FindRelaxedSectorSpot(centerAnchor, sectorAngle, targetRing, spots, minCcDist, playable, gN, mainWalkable);
-                    spots.Add(fallback);
-                }
-            }
-
-            // Team-wide stone guarantee: ensure sum(stone24) >= 4 across all N bases so teammates can share/enclave mine.
-            int totalStone = 0;
-            int minStoneIdx = 0;
-            int minStoneVal = int.MaxValue;
-            for (int p = 0; p < spots.Count; p++)
-            {
-                EvaluateCandidateSpot(spots[p].X, spots[p].Y, layerTerrain, layerObjects, gN, out _, out _, out _, out int st);
-                totalStone += st;
-                if (st < minStoneVal)
-                {
-                    minStoneVal = st;
-                    minStoneIdx = p;
-                }
-            }
-            if (totalStone < 4)
-            {
-                int bestBoost = -1;
-                Point bestSwap = default(Point);
-                int swapPlayer = minStoneIdx;
-                for (int p = 0; p < sectorCandidates.Count; p++)
-                {
-                    var list = sectorCandidates[p];
-                    for (int i = 0; i < list.Count; i++)
-                    {
-                        var cand = list[i];
-                        bool clash = false;
-                        for (int k = 0; k < spots.Count; k++)
+                        for (int dy = -r; dy <= r; dy++)
                         {
-                            if (k != p && DistSq(cand.Pos.X, cand.Pos.Y, spots[k].X, spots[k].Y) < (long)minCcDist * minCcDist)
+                            if (Math.Max(Math.Abs(dx), Math.Abs(dy)) != r) continue;
+                            int cx = centerAnchor.X + dx;
+                            int cy = centerAnchor.Y + dy;
+                            if (!IsWithinSafePlayable(cx, cy, playable, gN, 22f)) continue;
+                            if (!IsPadSuitableForBase(cx, cy, layerTerrain, layerObjects, blockedCells, gN, allowTrees: true, strictMountainOverhang: strictMtn)) continue;
+                            if (!TouchesMainWalkable(cx, cy, mainWalkable, layerTerrain, layerObjects, gN)) continue;
+
+                            double nestDist = MinDistanceToEntities(cx, cy, nestEntities);
+                            if (nestDist < 19.5) continue;
+
+                            if (!EvaluateCandidateFunnel(
+                                    cx, cy, layerTerrain, layerObjects, playable, gN,
+                                    out int landR14, out int walkOpen45, out int landReach45,
+                                    out int open16, out int trees16, out _, out _, out int mtnNear))
                             {
-                                clash = true;
-                                break;
+                                continue;
+                            }
+                            if (landR14 < minLandR14 || walkOpen45 < 110 || landReach45 < minReach45) continue;
+
+                            bool allowClose = allowCloseDoomQuota;
+                            double nestPen = (!allowClose && nestDist < 34.0) ? (34.0 - nestDist) * 14.0 : 0.0;
+                            double sc = 200.0 - r * 7.0 + open16 * 0.25 + Math.Min(trees16, 80) * 0.4 - mtnNear * 1.5 - nestPen;
+                            if (sc > bestP1Score)
+                            {
+                                bestP1Score = sc;
+                                p1 = new Point(cx, cy);
                             }
                         }
-                        if (!clash && cand.Stone24 > bestBoost)
+                    }
+                    if (p1.X != 0 && r >= 3) break;
+                }
+            }
+
+            if (p1.X == 0)
+                return null;
+
+            spots.Add(p1);
+
+            // Step 2: Place P2..PN in tight ring around P1; if center is a narrow pocket ("天谴葫芦坑") that only fits 1 CC,
+            // naturally extend outward along mainWalkable outside the valley mouth ("谷底主城 + 谷口卫城") instead of embedding into mountain walls.
+            for (int p = 1; p < playerCount; p++)
+            {
+                double prefAng = theta0 + p * (2.0 * Math.PI / playerCount);
+                Point best = default(Point);
+                double bestScore = double.MinValue;
+                bool anyExistingClose = false;
+                for (int sIdx = 0; sIdx < spots.Count; sIdx++)
+                {
+                    if (MinDistanceToEntities(spots[sIdx].X, spots[sIdx].Y, nestEntities) < 34.0)
+                        anyExistingClose = true;
+                }
+                bool allowClose = allowCloseDoomQuota && !anyExistingClose;
+
+                for (int r = 16; r <= 28; r += 2)
+                {
+                    for (int aStep = 0; aStep < 36; aStep++)
+                    {
+                        double ang = prefAng + aStep * (2.0 * Math.PI / 36.0);
+                        int cx = p1.X + (int)Math.Round(Math.Cos(ang) * r);
+                        int cy = p1.Y + (int)Math.Round(Math.Sin(ang) * r);
+                        if (!IsWithinSafePlayable(cx, cy, playable, gN, 22f)) continue;
+                        if (TooCloseToAny(cx, cy, spots, 16)) continue;
+                        if (!IsPadSuitableForBase(cx, cy, layerTerrain, layerObjects, blockedCells, gN, allowTrees: true, strictMountainOverhang: !allowLastResortRelax)) continue;
+                        if (!TouchesMainWalkable(cx, cy, mainWalkable, layerTerrain, layerObjects, gN)) continue;
+
+                        double nestDist = MinDistanceToEntities(cx, cy, nestEntities);
+                        if (nestDist < 19.5) continue;
+
+                        if (!EvaluateCandidateFunnel(
+                                cx, cy, layerTerrain, layerObjects, playable, gN,
+                                out int landR14, out int walkOpen45, out int landReach45,
+                                out int open16, out int trees16, out _, out int stone24, out int mtnNear))
                         {
-                            bestBoost = cand.Stone24;
-                            bestSwap = cand.Pos;
-                            swapPlayer = p;
+                            continue;
+                        }
+                        if (landR14 < (allowLastResortRelax ? 55 : 75) || walkOpen45 < 110 || landReach45 < (allowLastResortRelax ? 220 : 420))
+                            continue;
+
+                        // Check natural walkable distance from P1 so we don't place P2 on the far side of an impassable thin cliff wall.
+                        int walkFromP1 = ComputeShortestWalkableDistance(p1, new Point(cx, cy), layerTerrain, layerObjects, gN, r * 3 + 18);
+                        if (walkFromP1 < 0) continue;
+
+                        double angDiff = AngleDeltaAbs(Math.Atan2(cy - p1.Y, cx - p1.X), prefAng);
+                        double sepPen = r > 24 ? (r - 24) * 6.0 : 0.0;
+                        double nestPen = (!allowClose && nestDist < 34.0) ? (34.0 - nestDist) * 14.0 : 0.0;
+                        double closeComp = (allowClose && nestDist >= 19.5 && nestDist < 33.5) ? 95.0 : 0.0;
+                        double sc = 160.0 - sepPen - walkFromP1 * 0.8 - angDiff * 14.0 + open16 * 0.3 + Math.Min(trees16, 90) * 0.6 + Math.Min(stone24, 16) * 2.5 - mtnNear * 1.5 - nestPen + closeComp;
+                        if (sc > bestScore)
+                        {
+                            bestScore = sc;
+                            best = new Point(cx, cy);
                         }
                     }
                 }
-                if (bestBoost >= 4)
-                    spots[swapPlayer] = bestSwap;
+
+                // Narrow-pocket vanguard fallback: follow mainWalkable out through the choke up to r <= 48.
+                if (best.X == 0)
+                {
+                    best = FindOutwardWalkableVanguardSpot(
+                        p1,
+                        spots,
+                        mainWalkable,
+                        blockedCells,
+                        nestEntities,
+                        layerTerrain,
+                        layerObjects,
+                        playable,
+                        gN,
+                        allowClose,
+                        allowLastResortRelax);
+                }
+
+                if (best.X == 0)
+                    return null;
+
+                spots.Add(best);
             }
 
             return spots;
         }
 
-        private static Point FindRelaxedSectorSpot(
-            Point anchor,
-            double sectorAngle,
-            double targetRing,
-            List<Point> existing,
-            int minCcDist,
+        private static Point FindOutwardWalkableVanguardSpot(
+            Point origin,
+            List<Point> existingSpots,
+            bool[,] mainWalkable,
+            HashSet<long> blockedCells,
+            List<DXEntity> nestEntities,
+            DXGridLayerEnum<ZXMapLayerTerrainType> layerTerrain,
+            DXGridLayerEnum<ZXMapLayerObjectType> layerObjects,
             RectangleF playable,
             int gN,
-            bool[,] mainWalkable)
+            bool allowCloseDoom,
+            bool allowLastResortRelax)
         {
-            Point best = default(Point);
-            int bestScore = int.MinValue;
-            for (double r = targetRing - 10; r <= targetRing + 14; r += 3.0)
+            var dist = new int[gN, gN];
+            var q = new Queue<Point>(2048);
+
+            for (int dx = -4; dx <= 4; dx++)
             {
-                for (int s = -8; s <= 8; s++)
+                for (int dy = -4; dy <= 4; dy++)
                 {
-                    double ang = sectorAngle + s * (Math.PI / 24.0);
-                    int cx = anchor.X + (int)Math.Round(Math.Cos(ang) * r);
-                    int cy = anchor.Y + (int)Math.Round(Math.Sin(ang) * r);
-                    if (!IsWithinSafePlayable(cx, cy, playable, gN, 26f)) continue;
-                    if (TooCloseToAny(cx, cy, existing, minCcDist - 12)) continue;
-                    int sc = (mainWalkable[cx, cy] ? 100 : 0) - Math.Abs(s) * 4;
-                    if (sc > bestScore)
+                    int sx = origin.X + dx, sy = origin.Y + dy;
+                    if (sx > 4 && sy > 4 && sx < gN - 4 && sy < gN - 4 && mainWalkable[sx, sy] && dist[sx, sy] == 0)
                     {
-                        bestScore = sc;
-                        best = new Point(cx, cy);
+                        dist[sx, sy] = 1;
+                        q.Enqueue(new Point(sx, sy));
                     }
                 }
             }
-            if (best.X == 0 && best.Y == 0)
+
+            while (q.Count > 0)
             {
-                int cx = Math.Max(40, Math.Min(gN - 40, anchor.X + (int)Math.Round(Math.Cos(sectorAngle) * (targetRing * 0.8))));
-                int cy = Math.Max(40, Math.Min(gN - 40, anchor.Y + (int)Math.Round(Math.Sin(sectorAngle) * (targetRing * 0.8))));
-                best = new Point(cx, cy);
+                Point cur = q.Dequeue();
+                int d = dist[cur.X, cur.Y];
+                if (d > 85) continue;
+
+                if (d >= 16 && !TooCloseToAny(cur.X, cur.Y, existingSpots, 16) &&
+                    IsWithinSafePlayable(cur.X, cur.Y, playable, gN, 22f) &&
+                    IsPadSuitableForBase(cur.X, cur.Y, layerTerrain, layerObjects, blockedCells, gN, allowTrees: true, strictMountainOverhang: !allowLastResortRelax))
+                {
+                    double nestDist = MinDistanceToEntities(cur.X, cur.Y, nestEntities);
+                    if (nestDist >= (allowCloseDoom ? 19.5 : 32.0) &&
+                        EvaluateCandidateFunnel(cur.X, cur.Y, layerTerrain, layerObjects, playable, gN, out int landR14, out int walkOpen45, out int landReach45, out _, out _, out _, out _, out _) &&
+                        landR14 >= (allowLastResortRelax ? 55 : 75) &&
+                        walkOpen45 >= 110 &&
+                        landReach45 >= (allowLastResortRelax ? 220 : 420))
+                    {
+                        return cur;
+                    }
+                }
+
+                for (int dir = 0; dir < 4; dir++)
+                {
+                    int nx = cur.X + (dir == 0 ? 1 : (dir == 1 ? -1 : 0));
+                    int ny = cur.Y + (dir == 2 ? 1 : (dir == 3 ? -1 : 0));
+                    if (nx <= 6 || ny <= 6 || nx >= gN - 6 || ny >= gN - 6 || dist[nx, ny] != 0) continue;
+                    if (!mainWalkable[nx, ny]) continue;
+                    dist[nx, ny] = d + 1;
+                    q.Enqueue(new Point(nx, ny));
+                }
             }
-            return best;
+
+            return default(Point);
+        }
+
+        private static List<Point> PickSeparatedBaseSpots(
+            Point mapCenter,
+            bool[,] mainWalkable,
+            HashSet<long> blockedCells,
+            List<DXEntity> nestEntities,
+            DXGridLayerEnum<ZXMapLayerTerrainType> layerTerrain,
+            DXGridLayerEnum<ZXMapLayerObjectType> layerObjects,
+            RectangleF playable,
+            int gN,
+            int playerCount,
+            bool allowCloseDoomQuota,
+            int closeDoomTargetSlot,
+            bool allowLastResortRelax,
+            ref ulong rng)
+        {
+            double baseTheta = NextDouble(ref rng) * Math.PI * 2.0;
+            double targetRing = playerCount >= 3 ? 50.0 : 45.0;
+            double[] radii = { 32.0, 36.0, 40.0, 44.0, 48.0, 52.0, 56.0, 60.0 };
+            const int angleSamples = 72;
+
+            // Pre-scan all valid mainland candidates across the full 360-degree annulus once (~3-5 ms).
+            var candidates = new List<CandidateSpot>(256);
+            var seenCells = new HashSet<long>();
+            int minLandR14 = allowLastResortRelax ? 55 : 80;
+            int minWalkOpen45 = allowLastResortRelax ? 90 : 120;
+            int minLandReach45 = allowLastResortRelax ? 240 : 450;
+
+            for (int ai = 0; ai < angleSamples; ai++)
+            {
+                double ang = ai * (2.0 * Math.PI / angleSamples);
+                double ca = Math.Cos(ang), sa = Math.Sin(ang);
+                for (int ri = 0; ri < radii.Length; ri++)
+                {
+                    double r = radii[ri];
+                    int cx = mapCenter.X + (int)Math.Round(ca * r);
+                    int cy = mapCenter.Y + (int)Math.Round(sa * r);
+                    if (!seenCells.Add(PackCell(cx, cy))) continue;
+                    if (!IsWithinSafePlayable(cx, cy, playable, gN, 28f)) continue;
+                    if (!IsPadSuitableForBase(cx, cy, layerTerrain, layerObjects, blockedCells, gN, allowTrees: true, strictMountainOverhang: !allowLastResortRelax)) continue;
+                    if (!TouchesMainWalkable(cx, cy, mainWalkable, layerTerrain, layerObjects, gN)) continue;
+
+                    double nestDist = MinDistanceToEntities(cx, cy, nestEntities);
+                    if (nestDist < 19.5) continue;
+
+                    if (!EvaluateCandidateFunnel(
+                            cx, cy, layerTerrain, layerObjects, playable, gN,
+                            out int landR14, out int walkOpen45, out int landReach45,
+                            out int open16, out int trees16, out int grass16, out int stone24, out int mtnNear))
+                    {
+                        continue;
+                    }
+                    if (landR14 < minLandR14 || walkOpen45 < minWalkOpen45 || landReach45 < minLandReach45)
+                        continue;
+
+                    double ringPen = Math.Abs(r - targetRing) * 1.4;
+                    double baseScore = 100.0
+                        + open16 * 0.42
+                        + Math.Min(trees16, 120) * 1.8
+                        + Math.Min(grass16, 300) * 0.25
+                        + Math.Min(stone24, 24) * 6.5
+                        - ringPen
+                        - mtnNear * 1.3;
+
+                    candidates.Add(new CandidateSpot
+                    {
+                        Pos = new Point(cx, cy),
+                        Angle = Math.Atan2(cy - mapCenter.Y, cx - mapCenter.X),
+                        BaseScore = baseScore,
+                        Stone24 = stone24,
+                        NearestNestDist = nestDist
+                    });
+                }
+            }
+
+            if (candidates.Count < playerCount)
+                return null;
+
+            // Evaluate 24 global orientation angles (every 15 degrees) using Max-Min fairness so lakes/mountains are naturally bypassed.
+            for (int pass = 0; pass < 2; pass++)
+            {
+                double maxSectorHalfRad = pass == 0 ? (40.0 * Math.PI / 180.0) : (66.0 * Math.PI / 180.0);
+                int minCcDist = pass == 0 ? (playerCount >= 3 ? 68 : 74) : (playerCount >= 3 ? 58 : 64);
+                long minCcDistSq = (long)minCcDist * minCcDist;
+
+                double bestTupleMetric = double.MinValue;
+                List<CandidateSpot>[] bestSectorLists = null;
+                CandidateSpot[] bestPrimaryPick = null;
+
+                for (int rot = 0; rot < 24; rot++)
+                {
+                    double theta = baseTheta + rot * (2.0 * Math.PI / 24.0);
+                    var sectorLists = new List<CandidateSpot>[playerCount];
+                    bool allNonEmpty = true;
+
+                    for (int p = 0; p < playerCount; p++)
+                    {
+                        double targetAng = theta + p * (2.0 * Math.PI / playerCount);
+                        var sList = new List<CandidateSpot>(32);
+
+                        for (int ci = 0; ci < candidates.Count; ci++)
+                        {
+                            var c = candidates[ci];
+                            double ad = AngleDeltaAbs(c.Angle, targetAng);
+                            if (ad > maxSectorHalfRad) continue;
+                            if (!allowCloseDoomQuota && c.NearestNestDist < 26.0 && pass == 0) continue;
+
+                            double nestAdj = 0.0;
+                            if (allowCloseDoomQuota && c.NearestNestDist >= 19.5 && c.NearestNestDist < 33.5)
+                            {
+                                // Native Doom Villages clear trees/minerals inside radius R (~10-14 cells), costing nearby spots ~110-150 resource score;
+                                // compensate that shadow so at most ONE base in the tuple can naturally land at [19.5, 33.5] like vanilla 1P.
+                                nestAdj = 135.0;
+                            }
+                            else if (c.NearestNestDist < 38.0)
+                            {
+                                nestAdj = -(38.0 - c.NearestNestDist) * 18.0;
+                            }
+
+                            c.BaseScore = c.BaseScore + nestAdj - ad * 22.0;
+                            sList.Add(c);
+                        }
+
+                        if (sList.Count == 0)
+                        {
+                            allNonEmpty = false;
+                            break;
+                        }
+                        sList.Sort((a, b) => b.BaseScore.CompareTo(a.BaseScore));
+                        sectorLists[p] = sList;
+                    }
+
+                    if (!allNonEmpty) continue;
+
+                    // Find best mutually compatible N-tuple (enforcing at most 1 base < 34 cells from native Doom Villages).
+                    var chosen = new CandidateSpot[playerCount];
+                    if (!TryPickCompatibleTuple(sectorLists, minCcDistSq, allowCloseDoomQuota, out chosen, out double tupleMin, out double tupleSum, out int stoneSum))
+                        continue;
+
+                    double stoneBonus = stoneSum >= 4 ? Math.Min(stoneSum, 12) * 8.0 : -180.0;
+                    double rotDriftPenalty = rot * 1.5;
+                    double metric = tupleMin * 2.0 + (tupleSum / playerCount) + stoneBonus - rotDriftPenalty;
+                    if (metric > bestTupleMetric)
+                    {
+                        bestTupleMetric = metric;
+                        bestSectorLists = sectorLists;
+                        bestPrimaryPick = chosen;
+                    }
+                }
+
+                if (bestPrimaryPick != null && bestSectorLists != null)
+                {
+                    var finalSpots = new List<Point>(playerCount);
+                    for (int p = 0; p < playerCount; p++)
+                        finalSpots.Add(bestPrimaryPick[p].Pos);
+
+                    // Natural weighted Top-3 jitter within each sector while preserving pairwise minCcDist and team stone >= 4.
+                    int baseTotalStone = 0;
+                    for (int p = 0; p < playerCount; p++) baseTotalStone += bestPrimaryPick[p].Stone24;
+
+                    for (int p = 0; p < playerCount; p++)
+                    {
+                        var sList = bestSectorLists[p];
+                        int topK = Math.Min(3, sList.Count);
+                        if (topK <= 1) continue;
+                        int pickIdx = NextInt(ref rng, topK);
+                        if (pickIdx == 0 || NextInt(ref rng, 100) < 45) continue;
+
+                        var alt = sList[pickIdx];
+                        if (alt.BaseScore < bestPrimaryPick[p].BaseScore - 45.0) continue;
+                        if (baseTotalStone >= 4 && (baseTotalStone - bestPrimaryPick[p].Stone24 + alt.Stone24) < 4) continue;
+
+                        bool clash = false;
+                        int closeCount = alt.NearestNestDist < 34.0 ? 1 : 0;
+                        for (int k = 0; k < playerCount; k++)
+                        {
+                            if (k == p) continue;
+                            if (bestPrimaryPick[k].NearestNestDist < 34.0) closeCount++;
+                            if (DistSq(alt.Pos.X, alt.Pos.Y, finalSpots[k].X, finalSpots[k].Y) < minCcDistSq)
+                            {
+                                clash = true;
+                                break;
+                            }
+                        }
+                        if (!clash && closeCount <= (allowCloseDoomQuota ? 1 : 0))
+                        {
+                            baseTotalStone = baseTotalStone - bestPrimaryPick[p].Stone24 + alt.Stone24;
+                            bestPrimaryPick[p] = alt;
+                            finalSpots[p] = alt.Pos;
+                        }
+                    }
+
+                    return finalSpots;
+                }
+            }
+
+            return null;
+        }
+
+        private static bool TryPickCompatibleTuple(
+            List<CandidateSpot>[] sectorLists,
+            long minCcDistSq,
+            bool allowAtMostOneCloseDoom,
+            out CandidateSpot[] bestTuple,
+            out double bestMinScore,
+            out double bestSumScore,
+            out int bestStoneSum)
+        {
+            int n = sectorLists.Length;
+            bestTuple = null;
+            bestMinScore = double.MinValue;
+            bestSumScore = 0.0;
+            bestStoneSum = 0;
+            int maxClose = allowAtMostOneCloseDoom ? 1 : 0;
+            const int capPerSector = 12;
+
+            int lim0 = Math.Min(capPerSector, sectorLists[0].Count);
+            int lim1 = Math.Min(capPerSector, sectorLists[1].Count);
+
+            if (n == 2)
+            {
+                for (int i = 0; i < lim0; i++)
+                {
+                    var c0 = sectorLists[0][i];
+                    int cl0 = c0.NearestNestDist < 34.0 ? 1 : 0;
+                    if (cl0 > maxClose) continue;
+                    for (int j = 0; j < lim1; j++)
+                    {
+                        var c1 = sectorLists[1][j];
+                        if (cl0 + (c1.NearestNestDist < 34.0 ? 1 : 0) > maxClose) continue;
+                        if (DistSq(c0.Pos.X, c0.Pos.Y, c1.Pos.X, c1.Pos.Y) < minCcDistSq) continue;
+                        double minS = Math.Min(c0.BaseScore, c1.BaseScore);
+                        double sumS = c0.BaseScore + c1.BaseScore;
+                        int st = c0.Stone24 + c1.Stone24;
+                        bool better = bestTuple == null
+                            || (st >= 4 && bestStoneSum < 4)
+                            || ((st >= 4) == (bestStoneSum >= 4) && (minS * 2.0 + sumS * 0.5 > bestMinScore * 2.0 + bestSumScore * 0.5));
+                        if (better)
+                        {
+                            bestTuple = new[] { c0, c1 };
+                            bestMinScore = minS;
+                            bestSumScore = sumS;
+                            bestStoneSum = st;
+                        }
+                    }
+                }
+                return bestTuple != null;
+            }
+
+            int lim2 = Math.Min(capPerSector, sectorLists[2].Count);
+            for (int i = 0; i < lim0; i++)
+            {
+                var c0 = sectorLists[0][i];
+                int cl0 = c0.NearestNestDist < 34.0 ? 1 : 0;
+                if (cl0 > maxClose) continue;
+                for (int j = 0; j < lim1; j++)
+                {
+                    var c1 = sectorLists[1][j];
+                    int cl01 = cl0 + (c1.NearestNestDist < 34.0 ? 1 : 0);
+                    if (cl01 > maxClose) continue;
+                    if (DistSq(c0.Pos.X, c0.Pos.Y, c1.Pos.X, c1.Pos.Y) < minCcDistSq) continue;
+                    for (int k = 0; k < lim2; k++)
+                    {
+                        var c2 = sectorLists[2][k];
+                        if (cl01 + (c2.NearestNestDist < 34.0 ? 1 : 0) > maxClose) continue;
+                        if (DistSq(c0.Pos.X, c0.Pos.Y, c2.Pos.X, c2.Pos.Y) < minCcDistSq) continue;
+                        if (DistSq(c1.Pos.X, c1.Pos.Y, c2.Pos.X, c2.Pos.Y) < minCcDistSq) continue;
+
+                        double minS = Math.Min(c0.BaseScore, Math.Min(c1.BaseScore, c2.BaseScore));
+                        double sumS = c0.BaseScore + c1.BaseScore + c2.BaseScore;
+                        int st = c0.Stone24 + c1.Stone24 + c2.Stone24;
+                        bool better = bestTuple == null
+                            || (st >= 4 && bestStoneSum < 4)
+                            || ((st >= 4) == (bestStoneSum >= 4) && (minS * 2.0 + sumS / 3.0 > bestMinScore * 2.0 + bestSumScore / 3.0));
+                        if (better)
+                        {
+                            bestTuple = new[] { c0, c1, c2 };
+                            bestMinScore = minS;
+                            bestSumScore = sumS;
+                            bestStoneSum = st;
+                        }
+                    }
+                }
+            }
+            return bestTuple != null;
+        }
+
+        private static double AngleDeltaAbs(double a, double b)
+        {
+            double d = (a - b) % (2.0 * Math.PI);
+            if (d > Math.PI) d -= 2.0 * Math.PI;
+            else if (d < -Math.PI) d += 2.0 * Math.PI;
+            return Math.Abs(d);
         }
 
         private static List<DXEntity> ApplyStarterBases(
@@ -475,6 +898,7 @@ namespace TABCoopMod.Sync
             List<DXEntity> starterSoldiers,
             List<Point> spots,
             List<DXEntity> extraEntities,
+            bool[,] mainWalkable,
             DXGridLayerEnum<ZXMapLayerTerrainType> layerTerrain,
             DXGridLayerEnum<ZXMapLayerObjectType> layerObjects,
             int gN)
@@ -492,7 +916,7 @@ namespace TABCoopMod.Sync
             for (int p = 0; p < spots.Count; p++)
             {
                 Point ccCell = spots[p];
-                PrepareBasePad(ccCell, layerTerrain, layerObjects, gN);
+                PrepareBasePad(ccCell, mainWalkable, layerTerrain, layerObjects, gN);
 
                 DXEntity cc;
                 if (p == 0)
@@ -569,31 +993,96 @@ namespace TABCoopMod.Sync
 
         private static void PrepareBasePad(
             Point ccCell,
+            bool[,] mainWalkable,
             DXGridLayerEnum<ZXMapLayerTerrainType> layerTerrain,
             DXGridLayerEnum<ZXMapLayerObjectType> layerObjects,
             int gN)
         {
+            // Non-destructive pad clearing: NEVER convert Water to Earth and NEVER erase Mountain; only clear Trees on the 7x7 pad.
             for (int x = ccCell.X - 3; x <= ccCell.X + 3; x++)
             {
                 for (int y = ccCell.Y - 3; y <= ccCell.Y + 3; y++)
                 {
                     if (x < 2 || y < 2 || x >= gN - 2 || y >= gN - 2) continue;
-                    var t = layerTerrain[x, y];
-                    if (t != ZXMapLayerTerrainType.Earth && t != ZXMapLayerTerrainType.Grass)
-                        layerTerrain[x, y] = ZXMapLayerTerrainType.Earth;
-                    layerObjects[x, y] = ZXMapLayerObjectType.None;
+                    if (layerObjects[x, y] == ZXMapLayerObjectType.Tree)
+                        layerObjects[x, y] = ZXMapLayerObjectType.None;
+                    if (IsCellWalkable(layerTerrain, layerObjects, gN, x, y))
+                        mainWalkable[x, y] = true;
+                }
+            }
+
+            // If dense forest wraps around the 7x7 pad leaving fewer than 3 open exit cells at ring 4,
+            // thin ONLY Tree objects along a 3-cell-wide forest trail to the nearest mainWalkable tile (<=8 cells).
+            int openRing4 = 0;
+            for (int x = ccCell.X - 4; x <= ccCell.X + 4; x++)
+            {
+                for (int y = ccCell.Y - 4; y <= ccCell.Y + 4; y++)
+                {
+                    if (Math.Max(Math.Abs(x - ccCell.X), Math.Abs(y - ccCell.Y)) != 4) continue;
+                    if (x > 2 && y > 2 && x < gN - 2 && y < gN - 2 && mainWalkable[x, y] && IsCellWalkable(layerTerrain, layerObjects, gN, x, y))
+                        openRing4++;
+                }
+            }
+
+            if (openRing4 < 3)
+            {
+                Point bestExit = default(Point);
+                long bestD2 = long.MaxValue;
+                for (int r = 4; r <= 8 && bestExit.X == 0; r++)
+                {
+                    for (int dx = -r; dx <= r; dx++)
+                    {
+                        for (int dy = -r; dy <= r; dy++)
+                        {
+                            if (Math.Max(Math.Abs(dx), Math.Abs(dy)) != r) continue;
+                            int tx = ccCell.X + dx, ty = ccCell.Y + dy;
+                            if (tx <= 3 || ty <= 3 || tx >= gN - 3 || ty >= gN - 3) continue;
+                            if (mainWalkable[tx, ty] && IsCellWalkable(layerTerrain, layerObjects, gN, tx, ty))
+                            {
+                                long d2 = (long)dx * dx + (long)dy * dy;
+                                if (d2 < bestD2)
+                                {
+                                    bestD2 = d2;
+                                    bestExit = new Point(tx, ty);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (bestExit.X != 0)
+                {
+                    int steps = Math.Max(Math.Abs(bestExit.X - ccCell.X), Math.Abs(bestExit.Y - ccCell.Y));
+                    for (int s = 3; s <= steps; s++)
+                    {
+                        int px = ccCell.X + (int)Math.Round((bestExit.X - ccCell.X) * (s / (double)steps));
+                        int py = ccCell.Y + (int)Math.Round((bestExit.Y - ccCell.Y) * (s / (double)steps));
+                        for (int ox = -1; ox <= 1; ox++)
+                        {
+                            for (int oy = -1; oy <= 1; oy++)
+                            {
+                                int cx = px + ox, cy = py + oy;
+                                if (cx <= 2 || cy <= 2 || cx >= gN - 2 || cy >= gN - 2) continue;
+                                if (layerObjects[cx, cy] == ZXMapLayerObjectType.Tree)
+                                    layerObjects[cx, cy] = ZXMapLayerObjectType.None;
+                                if (IsCellWalkable(layerTerrain, layerObjects, gN, cx, cy))
+                                    mainWalkable[cx, cy] = true;
+                            }
+                        }
+                    }
                 }
             }
         }
 
-        private static void EnsureBaseCorridors(
+        private static int EnsureBaseCorridors(
             List<Point> spots,
             DXGridLayerEnum<ZXMapLayerTerrainType> layerTerrain,
             DXGridLayerEnum<ZXMapLayerObjectType> layerObjects,
             int gN)
         {
-            if (spots.Count <= 1) return;
+            if (spots.Count <= 1) return 0;
 
+            int carved = 0;
             for (int i = 0; i < spots.Count; i++)
             {
                 int j = (i + 1) % spots.Count;
@@ -601,16 +1090,20 @@ namespace TABCoopMod.Sync
                 Point a = spots[i];
                 Point b = spots[j];
                 double straight = Math.Sqrt(DistSq(a.X, a.Y, b.X, b.Y));
-                int walkSteps = ComputeShortestWalkableDistance(a, b, layerTerrain, layerObjects, gN, (int)(straight * 2.6));
+                // Allow up to 5.5x winding distance (min 260 steps) so natural U-shaped valleys & narrow chokes are NEVER blasted open from behind.
+                int maxNaturalDetour = Math.Max(260, (int)(straight * 5.5));
+                int walkSteps = ComputeShortestWalkableDistance(a, b, layerTerrain, layerObjects, gN, maxNaturalDetour);
                 if (walkSteps >= 0) continue;
 
                 List<Point> path = FindWeightedCorridorPath(a, b, layerTerrain, layerObjects, gN);
                 if (path != null && path.Count > 0)
                 {
                     CarveCorridorPath(path, layerTerrain, layerObjects, gN);
-                    ModLogger.Info($"[MultiBaseMapGen] Carved {path.Count}-cell A* corridor connecting ({a.X},{a.Y}) <-> ({b.X},{b.Y}).");
+                    carved++;
+                    ModLogger.Info($"[MultiBaseMapGen] Carved {path.Count}-cell fallback A* corridor connecting ({a.X},{a.Y}) <-> ({b.X},{b.Y}).");
                 }
             }
+            return carved;
         }
 
         private static int ComputeShortestWalkableDistance(
@@ -623,14 +1116,24 @@ namespace TABCoopMod.Sync
         {
             var dist = new int[gN, gN];
             var q = new Queue<Point>(4096);
-            dist[start.X, start.Y] = 1;
-            q.Enqueue(start);
+            for (int dx = -3; dx <= 3; dx++)
+            {
+                for (int dy = -3; dy <= 3; dy++)
+                {
+                    int sx = start.X + dx, sy = start.Y + dy;
+                    if (sx > 2 && sy > 2 && sx < gN - 2 && sy < gN - 2 && dist[sx, sy] == 0 && IsCellWalkable(layerTerrain, layerObjects, gN, sx, sy))
+                    {
+                        dist[sx, sy] = 1;
+                        q.Enqueue(new Point(sx, sy));
+                    }
+                }
+            }
 
             while (q.Count > 0)
             {
                 Point p = q.Dequeue();
                 int curD = dist[p.X, p.Y];
-                if (Math.Abs(p.X - goal.X) <= 3 && Math.Abs(p.Y - goal.Y) <= 3)
+                if (Math.Abs(p.X - goal.X) <= 4 && Math.Abs(p.Y - goal.Y) <= 4)
                     return curD - 1;
                 if (curD > maxDistLimit)
                     continue;
@@ -655,36 +1158,23 @@ namespace TABCoopMod.Sync
             DXGridLayerEnum<ZXMapLayerObjectType> layerObjects,
             int gN)
         {
-            var gScore = new Dictionary<long, int>(4096);
-            var cameFrom = new Dictionary<long, Point>(4096);
+            var gScore = new Dictionary<long, int>(8192);
+            var cameFrom = new Dictionary<long, Point>(8192);
             var closed = new HashSet<long>();
-            var open = new List<AStarNode>(1024);
+            var open = new MinHeapAStar(2048);
 
             long startKey = PackCell(start.X, start.Y);
             gScore[startKey] = 0;
-            open.Add(new AStarNode { X = start.X, Y = start.Y, F = Math.Abs(goal.X - start.X) + Math.Abs(goal.Y - start.Y) });
+            open.Push(new AStarNode { X = start.X, Y = start.Y, F = Math.Abs(goal.X - start.X) + Math.Abs(goal.Y - start.Y) });
 
             int iters = 0;
-            while (open.Count > 0 && iters++ < 60000)
+            while (open.Count > 0 && iters++ < 200000)
             {
-                int bestIdx = 0;
-                int bestF = open[0].F;
-                for (int i = 1; i < open.Count; i++)
-                {
-                    if (open[i].F < bestF)
-                    {
-                        bestF = open[i].F;
-                        bestIdx = i;
-                    }
-                }
-                AStarNode cur = open[bestIdx];
-                open[bestIdx] = open[open.Count - 1];
-                open.RemoveAt(open.Count - 1);
-
+                AStarNode cur = open.Pop();
                 long curKey = PackCell(cur.X, cur.Y);
                 if (!closed.Add(curKey)) continue;
 
-                if (Math.Abs(cur.X - goal.X) <= 2 && Math.Abs(cur.Y - goal.Y) <= 2)
+                if (Math.Abs(cur.X - goal.X) <= 3 && Math.Abs(cur.Y - goal.Y) <= 3)
                 {
                     var path = new List<Point>();
                     Point trace = new Point(cur.X, cur.Y);
@@ -711,13 +1201,13 @@ namespace TABCoopMod.Sync
                     var tr = layerTerrain[nx, ny];
                     var ob = layerObjects[nx, ny];
                     if (tr != ZXMapLayerTerrainType.Earth && tr != ZXMapLayerTerrainType.Grass)
-                        stepCost = 18;
+                        stepCost = 32;
                     else if (ob == ZXMapLayerObjectType.Mountain)
-                        stepCost = 16;
+                        stepCost = 28;
                     else if (ob == ZXMapLayerObjectType.Tree)
                         stepCost = 4;
                     else if (ob != ZXMapLayerObjectType.None)
-                        stepCost = 10;
+                        stepCost = 14;
 
                     int nextG = curG + stepCost;
                     if (!gScore.TryGetValue(nKey, out int oldG) || nextG < oldG)
@@ -725,7 +1215,7 @@ namespace TABCoopMod.Sync
                         gScore[nKey] = nextG;
                         cameFrom[nKey] = new Point(cur.X, cur.Y);
                         int h = Math.Abs(goal.X - nx) + Math.Abs(goal.Y - ny);
-                        open.Add(new AStarNode { X = nx, Y = ny, F = nextG + h });
+                        open.Push(new AStarNode { X = nx, Y = ny, F = nextG + h });
                     }
                 }
             }
@@ -825,12 +1315,40 @@ namespace TABCoopMod.Sync
             int playerCount,
             float factorPop,
             MultiFactionSpawnMode spawnMode,
+            bool allowCloseDoomQuota,
+            out bool closeDoomExempted,
+            out double exemptedDoomEdgeDist,
             ref ulong rng)
         {
+            closeDoomExempted = false;
+            exemptedDoomEdgeDist = -1.0;
+            int exemptClusterIdx = -1;
             var placedCentroids = new List<Point>();
 
-            // First pass: keep safe clusters (both centroid clearance and nearest building edge >= 34) and register their centroids; collect unsafe ones.
+            // First pass: keep standard safe clusters (>=34 edge), plus at most ONE native close cluster in [19, 34)
+            // when allowCloseDoomQuota rolled true and the cluster meets exact vanilla Chebyshev (16 + 1.4*R) & single-victim constraints.
             var unsafeIdx = new List<int>();
+            int bestCloseCandidateIdx = -1;
+            double bestCloseCandidateEdge = double.MaxValue;
+
+            if (allowCloseDoomQuota)
+            {
+                for (int i = 0; i < clusters.Count; i++)
+                {
+                    var cl = clusters[i];
+                    if (!IsWithinSafePlayable(cl.Centroid.X, cl.Centroid.Y, playable, gN, 18f)) continue;
+                    double edgeMin = MinEntityDistanceToBases(cl.Entities, baseSpots);
+                    double dMin = MinDistanceToBases(cl.Centroid.X, cl.Centroid.Y, baseSpots);
+                    if (dMin >= 28 + cl.Radius && edgeMin >= 34.0) continue; // Already standard-safe
+
+                    if (QualifiesForVanillaCloseDoomExemption(cl, baseSpots, out double closestEdge) && closestEdge < bestCloseCandidateEdge)
+                    {
+                        bestCloseCandidateEdge = closestEdge;
+                        bestCloseCandidateIdx = i;
+                    }
+                }
+            }
+
             for (int i = 0; i < clusters.Count; i++)
             {
                 var cl = clusters[i];
@@ -838,12 +1356,23 @@ namespace TABCoopMod.Sync
                 double edgeMin = MinEntityDistanceToBases(cl.Entities, baseSpots);
                 bool insideBounds = IsWithinSafePlayable(cl.Centroid.X, cl.Centroid.Y, playable, gN, 18f);
                 if (dMin >= 28 + cl.Radius && edgeMin >= 34.0 && insideBounds)
+                {
                     placedCentroids.Add(cl.Centroid);
+                }
+                else if (i == bestCloseCandidateIdx)
+                {
+                    placedCentroids.Add(cl.Centroid);
+                    exemptClusterIdx = i;
+                    closeDoomExempted = true;
+                    exemptedDoomEdgeDist = bestCloseCandidateEdge;
+                }
                 else
+                {
                     unsafeIdx.Add(i);
+                }
             }
 
-            // Relocate unsafe clusters to clean outer-mid spots away from all starter CCs.
+            // Relocate unsafe clusters strictly to outer-mid spots (>= 34 cells from ALL starter CCs — never artificially drop onto a base).
             for (int u = 0; u < unsafeIdx.Count; u++)
             {
                 var cl = clusters[unsafeIdx[u]];
@@ -879,7 +1408,6 @@ namespace TABCoopMod.Sync
             while (placedCentroids.Count < targetMinClusters && attempts++ < 8)
             {
                 Point? extraSpot = null;
-                // In Separated mode, allow 35% chance for one village to act as a central rendezvous objective.
                 if (spawnMode == MultiFactionSpawnMode.Separated && placedCentroids.Count == targetMinClusters - 1 && NextInt(ref rng, 100) < 35)
                 {
                     Point center = new Point(gN / 2, gN / 2);
@@ -899,21 +1427,61 @@ namespace TABCoopMod.Sync
                 }
             }
 
-            // Final per-building safety trim: guarantee no individual infection nest building sits within < 32 cells of any starter CC.
+            // Final per-building safety trim: 19.0 cells (vanilla floor) for the single exempted native cluster, 32.0 cells for all others.
             for (int i = 0; i < clusters.Count; i++)
             {
                 var ents = clusters[i].Entities;
                 if (ents == null) continue;
+                double minBuildDist = (i == exemptClusterIdx) ? 19.0 : 32.0;
                 for (int k = ents.Count - 1; k >= 0; k--)
                 {
                     var b = ents[k];
-                    if (b == null || MinDistanceToBases(b.CellX, b.CellY, baseSpots) < 32.0)
+                    if (b == null || MinDistanceToBases(b.CellX, b.CellY, baseSpots) < minBuildDist)
                     {
                         if (b != null) extraEntities.Remove(b);
                         ents.RemoveAt(k);
                     }
                 }
             }
+        }
+
+        private static bool QualifiesForVanillaCloseDoomExemption(NestCluster cl, List<Point> baseSpots, out double closestEdge)
+        {
+            closestEdge = double.MaxValue;
+            if (cl.Entities == null || cl.Entities.Count == 0 || baseSpots == null || baseSpots.Count == 0)
+                return false;
+
+            // Vanilla MapGenerator requires village center Chebyshev >= 16 + 1.4*R (min 23 for R=5) and outer houses >= ~19 cells.
+            // Note: ClusterInfectionNests can chain multi-core VO villages up to Radius=26, so check true centroid floor (23) + exact building edge (>=19.5).
+            int closeBaseCount = 0;
+
+            for (int b = 0; b < baseSpots.Count; b++)
+            {
+                Point bp = baseSpots[b];
+                int cheb = Math.Max(Math.Abs(cl.Centroid.X - bp.X), Math.Abs(cl.Centroid.Y - bp.Y));
+                if (cheb < 23)
+                    return false;
+
+                double minEdgeToB = double.MaxValue;
+                for (int k = 0; k < cl.Entities.Count; k++)
+                {
+                    var e = cl.Entities[k];
+                    if (e == null) continue;
+                    double d = Math.Sqrt(DistSq(e.CellX, e.CellY, bp.X, bp.Y));
+                    if (d < minEdgeToB) minEdgeToB = d;
+                }
+
+                if (minEdgeToB < 19.5)
+                    return false;
+                if (minEdgeToB < 34.0)
+                {
+                    closeBaseCount++;
+                    if (minEdgeToB < closestEdge) closestEdge = minEdgeToB;
+                }
+            }
+
+            // Never allow a single village to simultaneously crowd 2+ bases.
+            return closeBaseCount == 1;
         }
 
         private static Point? FindDoomVillageSpot(
@@ -1085,16 +1653,14 @@ namespace TABCoopMod.Sync
                 out int minStrong,
                 out int minPowerful);
 
-            // Reconstruct vanilla dynamic noise layer (DXNoyseLayer) and apply the exact vanilla
-            // soft -0.5 SubstractCircle independently to every starter base.
+            // Reconstruct vanilla dynamic noise layer (DXNoyseLayer); per-base SubstractCircle(-1*(1 - d^2/R^2))
+            // is applied via closest-base envelope (dMin) below so Clustered bases never double/triple-subtract overlapping cones.
             var noiseLayer = new DXNoyseLayer(gN);
             var noiseRng = new DXRandom(unchecked(mapSeed ^ 0x5A4D4231));
             double z = noiseRng.NextDouble() * 1000.0;
             double ox = noiseRng.NextDouble() * 1000.0;
             double oy = noiseRng.NextDouble() * 1000.0;
             noiseLayer.FillWithNoyse(z, infectedDispersion, infectedDispersion, ox, oy);
-            for (int b = 0; b < baseSpots.Count; b++)
-                noiseLayer.SubstractCircle(baseSpots[b].X, baseSpots[b].Y, minWeak, 0.5);
 
             // Build Doom Village footprint exclusion mask so zombies never spawn inside village buildings.
             var villageMask = new bool[gN, gN];
@@ -1149,11 +1715,12 @@ namespace TABCoopMod.Sync
                         continue;
                     }
 
-                    // Vanilla CC Enlarge(4) hard-clear (~6 cells Chebyshev from 5x5 CC center) per base.
+                    // Hard-clear only the 5x5 CC + immediate starter unit pad (Chebyshev <= 4); beyond 4 cells,
+                    // pure vanilla SubstractCircle envelope governs near-base zombie density cleanly.
                     bool inCcClear = false;
                     for (int b = 0; b < baseSpots.Count; b++)
                     {
-                        if (Math.Abs(x - baseSpots[b].X) <= 6 && Math.Abs(y - baseSpots[b].Y) <= 6)
+                        if (Math.Abs(x - baseSpots[b].X) <= 4 && Math.Abs(y - baseSpots[b].Y) <= 4)
                         {
                             inCcClear = true;
                             break;
@@ -1165,7 +1732,13 @@ namespace TABCoopMod.Sync
                         continue;
                     }
 
+                    double dMin = MinDistanceToBases(x, y, baseSpots);
                     double nv = noiseLayer[x, y];
+                    if (minWeak > 0 && dMin < minWeak)
+                    {
+                        double ratio = dMin / minWeak;
+                        nv -= (1.0 - ratio * ratio);
+                    }
                     if (nv < spawnThreshold)
                     {
                         layerZombies[x, y] = ZXMapLayerZombies.None;
@@ -1173,7 +1746,6 @@ namespace TABCoopMod.Sync
                     }
 
                     int num49 = (int)Math.Round(4.0 * (nv - spawnThreshold) / num43);
-                    double dMin = MinDistanceToBases(x, y, baseSpots);
                     ulong cellHash = Mix64(((ulong)(uint)x << 32) | (uint)y ^ (ulong)(uint)mapSeed);
                     int num51 = (int)(cellHash % 100UL);
 
@@ -1482,43 +2054,287 @@ namespace TABCoopMod.Sync
                    v == ZXMapLayerZombies.Strong1 || v == ZXMapLayerZombies.Strong2 || v == ZXMapLayerZombies.Strong3;
         }
 
-        private static void EvaluateCandidateSpot(
+        internal static void MeasureBaseFunnelDiagnostics(
             int cx,
             int cy,
             DXGridLayerEnum<ZXMapLayerTerrainType> layerTerrain,
             DXGridLayerEnum<ZXMapLayerObjectType> layerObjects,
+            RectangleF playable,
             int gN,
-            out int buildable16,
-            out int trees16,
-            out int grass16,
-            out int stone24)
+            out int landR14,
+            out int walkOpen45,
+            out int landReach45)
         {
-            buildable16 = 0;
-            trees16 = 0;
-            grass16 = 0;
-            stone24 = 0;
-            int xMin = Math.Max(0, cx - 24), xMax = Math.Min(gN - 1, cx + 24);
-            int yMin = Math.Max(0, cy - 24), yMax = Math.Min(gN - 1, cy + 24);
-            for (int x = xMin; x <= xMax; x++)
+            EvaluateCandidateFunnel(
+                cx, cy, layerTerrain, layerObjects, playable, gN,
+                out landR14, out walkOpen45, out landReach45,
+                out _, out _, out _, out _, out _);
+        }
+
+        private static bool TouchesMainWalkable(
+            int cx,
+            int cy,
+            bool[,] mainWalkable,
+            DXGridLayerEnum<ZXMapLayerTerrainType> layerTerrain,
+            DXGridLayerEnum<ZXMapLayerObjectType> layerObjects,
+            int gN)
+        {
+            int directCount = 0;
+            for (int x = cx - 4; x <= cx + 4; x++)
             {
-                int dx = x - cx;
-                for (int y = yMin; y <= yMax; y++)
+                for (int y = cy - 4; y <= cy + 4; y++)
                 {
-                    int dy = y - cy;
-                    int d2 = dx * dx + dy * dy;
-                    if (d2 > 24 * 24) continue;
-                    var ob = layerObjects[x, y];
-                    var tr = layerTerrain[x, y];
-                    if (ob == ZXMapLayerObjectType.MineralStone) stone24++;
-                    if (d2 <= 16 * 16)
+                    if (x > 2 && y > 2 && x < gN - 2 && y < gN - 2 && mainWalkable[x, y])
                     {
-                        if (ob == ZXMapLayerObjectType.Tree) trees16++;
-                        if (tr == ZXMapLayerTerrainType.Grass) grass16++;
-                        if ((tr == ZXMapLayerTerrainType.Earth || tr == ZXMapLayerTerrainType.Grass) && ob == ZXMapLayerObjectType.None)
-                            buildable16++;
+                        directCount++;
+                        if (directCount >= 2) return true;
                     }
                 }
             }
+
+            // Allow a thin forest glade separated from mainWalkable ONLY by 1-3 Tree cells on dry land (never Water/Mountain).
+            for (int r = 5; r <= 7; r++)
+            {
+                for (int dx = -r; dx <= r; dx++)
+                {
+                    for (int dy = -r; dy <= r; dy++)
+                    {
+                        if (Math.Max(Math.Abs(dx), Math.Abs(dy)) != r) continue;
+                        int tx = cx + dx, ty = cy + dy;
+                        if (tx <= 3 || ty <= 3 || tx >= gN - 3 || ty >= gN - 3 || !mainWalkable[tx, ty]) continue;
+
+                        bool pureTreeBridge = true;
+                        int steps = Math.Max(Math.Abs(dx), Math.Abs(dy));
+                        for (int s = 3; s <= steps && pureTreeBridge; s++)
+                        {
+                            int px = cx + (int)Math.Round(dx * (s / (double)steps));
+                            int py = cy + (int)Math.Round(dy * (s / (double)steps));
+                            var tr = layerTerrain[px, py];
+                            var ob = layerObjects[px, py];
+                            if ((tr != ZXMapLayerTerrainType.Earth && tr != ZXMapLayerTerrainType.Grass) ||
+                                (ob != ZXMapLayerObjectType.None && ob != ZXMapLayerObjectType.Tree))
+                            {
+                                pureTreeBridge = false;
+                            }
+                        }
+                        if (pureTreeBridge) return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        [ThreadStatic]
+        private static int[] _funnelDist;
+        [ThreadStatic]
+        private static int[] _funnelWalkDist;
+        [ThreadStatic]
+        private static int[] _funnelQx;
+        [ThreadStatic]
+        private static int[] _funnelQy;
+
+        private static bool EvaluateCandidateFunnel(
+            int cx,
+            int cy,
+            DXGridLayerEnum<ZXMapLayerTerrainType> layerTerrain,
+            DXGridLayerEnum<ZXMapLayerObjectType> layerObjects,
+            RectangleF playable,
+            int gN,
+            out int landR14,
+            out int walkOpen45,
+            out int landReach45,
+            out int openBuild16,
+            out int trees16,
+            out int grass16,
+            out int stone24,
+            out int mountainNear6To8)
+        {
+            landR14 = 0;
+            walkOpen45 = 0;
+            landReach45 = 0;
+            openBuild16 = 0;
+            trees16 = 0;
+            grass16 = 0;
+            stone24 = 0;
+            mountainNear6To8 = 0;
+
+            const int maxStep = 45;
+            const int win = maxStep * 2 + 1; // 91x91 local window
+            const int winLen = win * win;
+
+            if (_funnelDist == null || _funnelDist.Length < winLen)
+            {
+                _funnelDist = new int[winLen];
+                _funnelWalkDist = new int[winLen];
+                _funnelQx = new int[winLen];
+                _funnelQy = new int[winLen];
+            }
+            else
+            {
+                Array.Clear(_funnelDist, 0, winLen);
+                Array.Clear(_funnelWalkDist, 0, winLen);
+            }
+
+            // Count nearby tall mountain massifs in [-8..+8] for soft visual overhang penalty.
+            for (int mx = Math.Max(2, cx - 8); mx <= Math.Min(gN - 3, cx + 8); mx++)
+            {
+                for (int my = Math.Max(2, cy - 8); my <= Math.Min(gN - 3, cy + 8); my++)
+                {
+                    if (layerObjects[mx, my] == ZXMapLayerObjectType.Mountain)
+                        mountainNear6To8++;
+                }
+            }
+
+            // Pass A: Non-water, non-mountain reachable land funnel up to 45 steps (counts ONLY land-connected resources!).
+            int head = 0, tail = 0;
+            for (int dx = -3; dx <= 3; dx++)
+            {
+                for (int dy = -3; dy <= 3; dy++)
+                {
+                    int sx = cx + dx, sy = cy + dy;
+                    if (sx < 4 || sy < 4 || sx >= gN - 4 || sy >= gN - 4) continue;
+                    int idx = (dy + maxStep) * win + (dx + maxStep);
+                    _funnelDist[idx] = 1;
+                    _funnelQx[tail] = sx;
+                    _funnelQy[tail] = sy;
+                    tail++;
+                }
+            }
+
+            while (head < tail)
+            {
+                int px = _funnelQx[head];
+                int py = _funnelQy[head];
+                head++;
+
+                int ldx = px - cx, ldy = py - cy;
+                int curD = _funnelDist[(ldy + maxStep) * win + (ldx + maxStep)];
+                int d2 = ldx * ldx + ldy * ldy;
+
+                var tr = layerTerrain[px, py];
+                var ob = layerObjects[px, py];
+                bool inPad = Math.Abs(ldx) <= 3 && Math.Abs(ldy) <= 3;
+
+                landReach45++;
+                if (d2 <= 14 * 14) landR14++;
+                if (d2 <= 24 * 24 && ob == ZXMapLayerObjectType.MineralStone) stone24++;
+                if (d2 <= 16 * 16)
+                {
+                    if (!inPad && ob == ZXMapLayerObjectType.Tree) trees16++;
+                    if (tr == ZXMapLayerTerrainType.Grass) grass16++;
+                    if (inPad || ob == ZXMapLayerObjectType.None) openBuild16++;
+                }
+
+                if (curD > maxStep) continue;
+
+                for (int d = 0; d < 4; d++)
+                {
+                    int nx = px + (d == 0 ? 1 : (d == 1 ? -1 : 0));
+                    int ny = py + (d == 2 ? 1 : (d == 3 ? -1 : 0));
+                    int ndx = nx - cx, ndy = ny - cy;
+                    if (Math.Abs(ndx) > maxStep || Math.Abs(ndy) > maxStep) continue;
+                    if (nx < 4 || ny < 4 || nx >= gN - 4 || ny >= gN - 4) continue;
+                    int nIdx = (ndy + maxStep) * win + (ndx + maxStep);
+                    if (_funnelDist[nIdx] != 0) continue;
+                    if (!IsCellInPlayableArea(nx, ny, playable, gN)) continue;
+
+                    var ntr = layerTerrain[nx, ny];
+                    var nob = layerObjects[nx, ny];
+                    if (ntr != ZXMapLayerTerrainType.Earth && ntr != ZXMapLayerTerrainType.Grass) continue;
+                    if (nob == ZXMapLayerObjectType.Mountain) continue;
+
+                    _funnelDist[nIdx] = curD + 1;
+                    _funnelQx[tail] = nx;
+                    _funnelQy[tail] = ny;
+                    tail++;
+                }
+            }
+
+            // Pass B: Immediately walkable open cells within <=45 steps (treating 7x7 pad as open, allowing 1 short tree exit if needed).
+            head = 0;
+            tail = 0;
+            for (int dx = -3; dx <= 3; dx++)
+            {
+                for (int dy = -3; dy <= 3; dy++)
+                {
+                    int sx = cx + dx, sy = cy + dy;
+                    if (sx < 4 || sy < 4 || sx >= gN - 4 || sy >= gN - 4) continue;
+                    int idx = (dy + maxStep) * win + (dx + maxStep);
+                    _funnelWalkDist[idx] = 1;
+                    _funnelQx[tail] = sx;
+                    _funnelQy[tail] = sy;
+                    tail++;
+                }
+            }
+
+            // If ring 4 is wrapped in forest, seed the nearest open walkable cell within r<=7 reachable via pure trees (matching PrepareBasePad).
+            bool hasRing4Walk = false;
+            for (int dx = -4; dx <= 4 && !hasRing4Walk; dx++)
+            {
+                for (int dy = -4; dy <= 4 && !hasRing4Walk; dy++)
+                {
+                    if (Math.Max(Math.Abs(dx), Math.Abs(dy)) != 4) continue;
+                    if (IsCellWalkable(layerTerrain, layerObjects, gN, cx + dx, cy + dy))
+                        hasRing4Walk = true;
+                }
+            }
+            if (!hasRing4Walk)
+            {
+                for (int r = 5; r <= 7 && !hasRing4Walk; r++)
+                {
+                    for (int dx = -r; dx <= r && !hasRing4Walk; dx++)
+                    {
+                        for (int dy = -r; dy <= r && !hasRing4Walk; dy++)
+                        {
+                            if (Math.Max(Math.Abs(dx), Math.Abs(dy)) != r) continue;
+                            int tx = cx + dx, ty = cy + dy;
+                            if (!IsCellWalkable(layerTerrain, layerObjects, gN, tx, ty)) continue;
+                            int idx = (dy + maxStep) * win + (dx + maxStep);
+                            if (_funnelDist[idx] != 0 && _funnelDist[idx] <= r + 2)
+                            {
+                                _funnelWalkDist[idx] = r;
+                                _funnelQx[tail] = tx;
+                                _funnelQy[tail] = ty;
+                                tail++;
+                                hasRing4Walk = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            while (head < tail)
+            {
+                int px = _funnelQx[head];
+                int py = _funnelQy[head];
+                head++;
+
+                int ldx = px - cx, ldy = py - cy;
+                int curD = _funnelWalkDist[(ldy + maxStep) * win + (ldx + maxStep)];
+                walkOpen45++;
+                if (curD > maxStep) continue;
+
+                for (int d = 0; d < 4; d++)
+                {
+                    int nx = px + (d == 0 ? 1 : (d == 1 ? -1 : 0));
+                    int ny = py + (d == 2 ? 1 : (d == 3 ? -1 : 0));
+                    int ndx = nx - cx, ndy = ny - cy;
+                    if (Math.Abs(ndx) > maxStep || Math.Abs(ndy) > maxStep) continue;
+                    if (nx < 4 || ny < 4 || nx >= gN - 4 || ny >= gN - 4) continue;
+                    int nIdx = (ndy + maxStep) * win + (ndx + maxStep);
+                    if (_funnelWalkDist[nIdx] != 0) continue;
+                    if (!IsCellInPlayableArea(nx, ny, playable, gN)) continue;
+                    if (!IsCellWalkable(layerTerrain, layerObjects, gN, nx, ny)) continue;
+
+                    _funnelWalkDist[nIdx] = curD + 1;
+                    _funnelQx[tail] = nx;
+                    _funnelQy[tail] = ny;
+                    tail++;
+                }
+            }
+
+            return true;
         }
 
         private static bool IsPadSuitableForBase(
@@ -1528,20 +2344,30 @@ namespace TABCoopMod.Sync
             DXGridLayerEnum<ZXMapLayerObjectType> layerObjects,
             HashSet<long> blockedCells,
             int gN,
-            bool allowTrees)
+            bool allowTrees,
+            bool strictMountainOverhang = true)
         {
-            for (int x = cx - 3; x <= cx + 3; x++)
+            // Keep [-6..+5] clear of Mountain so ZXMapDrawer's 2x2 even-grid expansion & 2.5x giant peaks never clip into the 5x5 CC.
+            int mMin = strictMountainOverhang ? -6 : -4;
+            int mMax = strictMountainOverhang ? 5 : 4;
+
+            for (int x = cx + mMin; x <= cx + mMax; x++)
             {
-                for (int y = cy - 3; y <= cy + 3; y++)
+                for (int y = cy + mMin; y <= cy + mMax; y++)
                 {
                     if (x < 4 || y < 4 || x >= gN - 4 || y >= gN - 4) return false;
-                    if (blockedCells != null && blockedCells.Contains(PackCell(x, y))) return false;
-                    var t = layerTerrain[x, y];
-                    if (t != ZXMapLayerTerrainType.Earth && t != ZXMapLayerTerrainType.Grass) return false;
                     var o = layerObjects[x, y];
-                    if (o == ZXMapLayerObjectType.None) continue;
-                    if (allowTrees && o == ZXMapLayerObjectType.Tree) continue;
-                    return false;
+                    if (o == ZXMapLayerObjectType.Mountain) return false;
+
+                    if (Math.Abs(x - cx) <= 3 && Math.Abs(y - cy) <= 3)
+                    {
+                        if (blockedCells != null && blockedCells.Contains(PackCell(x, y))) return false;
+                        var t = layerTerrain[x, y];
+                        if (t != ZXMapLayerTerrainType.Earth && t != ZXMapLayerTerrainType.Grass) return false;
+                        if (o == ZXMapLayerObjectType.None) continue;
+                        if (allowTrees && o == ZXMapLayerObjectType.Tree) continue;
+                        return false;
+                    }
                 }
             }
             return true;

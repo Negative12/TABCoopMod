@@ -124,6 +124,12 @@ namespace TABCoopMod.Testing
         public static int SimJankIntervalMs { get; private set; } = 3000;
 
         /// <summary>
+        /// Optional in-memory GrassQuality override for heterogeneous graphics-config sync testing
+        /// without modifying Configuration.txt on disk (TABCOOP_GRASS_QUALITY=VeryLow|Low|Medium|High).
+        /// </summary>
+        public static string OverrideGrassQuality { get; private set; }
+
+        /// <summary>
         /// Optional multiplier for network/barrier timeouts when running under heavy CPU emulation such as
         /// Intel SDE (TABCOOP_TIMEOUT_SCALE=1..50, default 1.0).
         /// </summary>
@@ -181,6 +187,7 @@ namespace TABCoopMod.Testing
             HeteroMxcsrFtz = !string.IsNullOrEmpty(mxcsrSpec)
                 && (string.Equals(mxcsrSpec, "1", StringComparison.OrdinalIgnoreCase)
                     || mxcsrSpec.IndexOf("ftz", StringComparison.OrdinalIgnoreCase) >= 0);
+            OverrideGrassQuality = Env("TABCOOP_GRASS_QUALITY");
 
             string jankSpec = Env("TABCOOP_SIM_JANK_SPIKE");
             if (!string.IsNullOrEmpty(jankSpec))

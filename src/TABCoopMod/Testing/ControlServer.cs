@@ -344,6 +344,8 @@ namespace TABCoopMod.Testing
                 ["commandCenterExtraWorkers"] = ccExtraWorkers,
                 ["commandCenterExtraFood"] = ccExtraFood,
                 ["balancePreset"] = Sync.CoopSessionManager.BalancePreset.ToString(),
+                ["effectiveBalancePreset"] = Patches.MultiWaveSwarmContext.ResolveEffectiveBalancePreset().ToString(),
+                ["isModCreatedLevel"] = Sync.FactionOwnershipTracker.IsModCreatedLevel,
                 ["coopGameMode"] = Sync.CoopSessionManager.GameMode.ToString(),
                 ["defeatRule"] = Sync.CoopSessionManager.DefeatRule.ToString(),
                 ["spawnMode"] = Sync.FactionOwnershipTracker.ActiveSpawnMode.ToString(),
@@ -778,6 +780,8 @@ namespace TABCoopMod.Testing
                 ["roomPhase"] = Sync.CoopSessionManager.RoomPhase.ToString(),
                 ["canStart"] = Sync.CoopSessionManager.CanHostStartGame,
                 ["balancePreset"] = Sync.CoopSessionManager.BalancePreset.ToString(),
+                ["effectiveBalancePreset"] = Patches.MultiWaveSwarmContext.ResolveEffectiveBalancePreset().ToString(),
+                ["isModCreatedLevel"] = Sync.FactionOwnershipTracker.IsModCreatedLevel,
                 ["coopGameMode"] = Sync.CoopSessionManager.GameMode.ToString(),
                 ["defeatRule"] = Sync.CoopSessionManager.DefeatRule.ToString(),
                 ["spawnMode"] = Sync.CoopSessionManager.SpawnMode.ToString(),
@@ -889,7 +893,8 @@ namespace TABCoopMod.Testing
                 case "test_swarm_audit":
                 {
                     bool triggerLive = GetBool(args, "triggerLive", false);
-                    return Patches.MultiWaveSwarmContext.RunSwarmAudit(triggerLive);
+                    bool fullSchedule = GetBool(args, "fullSchedule", false);
+                    return Patches.MultiWaveSwarmContext.RunSwarmAudit(triggerLive, fullSchedule);
                 }
                 case "confirm_modal":
                 {
@@ -928,6 +933,7 @@ namespace TABCoopMod.Testing
                     ModLogger.InfoImmediate($"[ControlServer] load_save('{save}') requested (inModal={DXVision.GUI.DXModalScreen.IsInModal}, lobbyOpen={CoopLobbyWindow.IsOpen}).");
                     CoopLobbyWindow.ForceHideWithoutStopping();
                     DXVision.GUI.DXModalScreen.CloseAll();
+                    Sync.CoopSessionManager.SetHostLaunchIntent(Sync.HostLaunchKind.LoadSave);
                     Sync.CoopSessionManager.SetHostRoomPhase(Sync.LobbyRoomPhase.HostLoadingLevel, "房主正在加载存档...");
                     GameBridge.PrepareForProgrammaticLoad();
                     GameBridge.LoadSaveFileAndEnter(save);
@@ -989,6 +995,16 @@ namespace TABCoopMod.Testing
                 preset = Sync.CoopBalancePreset.Balanced;
                 playerCount = 3;
             }
+            else if (mode == "coop2p_plus")
+            {
+                preset = Sync.CoopBalancePreset.BalancedPlus;
+                playerCount = 2;
+            }
+            else if (mode == "coop3p_plus")
+            {
+                preset = Sync.CoopBalancePreset.BalancedPlus;
+                playerCount = 3;
+            }
             else if (mode == "mf2p")
             {
                 preset = Sync.CoopBalancePreset.Balanced;
@@ -1000,6 +1016,41 @@ namespace TABCoopMod.Testing
                 preset = Sync.CoopBalancePreset.Balanced;
                 playerCount = 3;
                 multiFaction = true;
+            }
+            else if (mode == "mf2p_plus")
+            {
+                preset = Sync.CoopBalancePreset.BalancedPlus;
+                playerCount = 2;
+                multiFaction = true;
+            }
+            else if (mode == "mf3p_plus")
+            {
+                preset = Sync.CoopBalancePreset.BalancedPlus;
+                playerCount = 3;
+                multiFaction = true;
+            }
+            else if (mode == "mf2p_vanilla")
+            {
+                preset = Sync.CoopBalancePreset.Vanilla;
+                playerCount = 2;
+                multiFaction = true;
+            }
+            else if (mode == "mf3p_vanilla")
+            {
+                preset = Sync.CoopBalancePreset.Vanilla;
+                playerCount = 3;
+                multiFaction = true;
+            }
+
+            string rawPreset = GetStr(args, "balancePreset");
+            if (!string.IsNullOrEmpty(rawPreset))
+            {
+                if (string.Equals(rawPreset, "BalancedPlus", StringComparison.OrdinalIgnoreCase) || string.Equals(rawPreset, "plus", StringComparison.OrdinalIgnoreCase))
+                    preset = Sync.CoopBalancePreset.BalancedPlus;
+                else if (string.Equals(rawPreset, "Vanilla", StringComparison.OrdinalIgnoreCase))
+                    preset = Sync.CoopBalancePreset.Vanilla;
+                else if (string.Equals(rawPreset, "Balanced", StringComparison.OrdinalIgnoreCase))
+                    preset = Sync.CoopBalancePreset.Balanced;
             }
 
             Sync.MultiFactionSpawnMode? spawnMode = null;

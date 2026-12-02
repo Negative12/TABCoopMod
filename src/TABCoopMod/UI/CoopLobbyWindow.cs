@@ -149,6 +149,9 @@ namespace TABCoopMod.UI
         private static DXTextObject _chaosClientNoteText;
         private static readonly List<CompactLobbyButton> _chaosAdjustButtons = new List<CompactLobbyButton>();
 
+        // LAN room recommendation notice (shown inside Room View when IsLanSession is active)
+        private static DXObject _lanTipPanel;
+
         public static bool IsOpen => _window != null && !_isClosing;
 
         /// <summary>Executes an equivalent button action for automated UI verification via ControlServer.</summary>
@@ -181,13 +184,13 @@ namespace TABCoopMod.UI
                     LeaveOrDisbandClicked();
                     return true;
                 case "open_load_save":
-                    OpenHostSingleplayerMenu("房主正在选择存档...", GameBridge.OpenMainMenuLoadSave, rollSeed: false);
+                    OpenHostSingleplayerMenu("房主正在选择存档...", GameBridge.OpenMainMenuLoadSave, rollSeed: false, HostLaunchKind.LoadSave);
                     return true;
                 case "open_new_survival":
-                    OpenHostSingleplayerMenu("房主正在配置新生存地图...", GameBridge.OpenMainMenuNewSurvival, rollSeed: true);
+                    OpenHostSingleplayerMenu("房主正在配置新生存地图...", GameBridge.OpenMainMenuNewSurvival, rollSeed: true, HostLaunchKind.NewSurvival);
                     return true;
                 case "open_custom_map":
-                    OpenHostSingleplayerMenu("房主正在选择自定义地图...", GameBridge.OpenMainMenuCustomMap, rollSeed: true);
+                    OpenHostSingleplayerMenu("房主正在选择自定义地图...", GameBridge.OpenMainMenuCustomMap, rollSeed: true, HostLaunchKind.CustomMap);
                     return true;
                 case "swap_seat_1":
                     CoopSessionManager.RequestSeatSwap(1);
@@ -693,7 +696,9 @@ namespace TABCoopMod.UI
                 10.5f * u, FontStyle.Bold, Color.Gold, ContentAlignment.MiddleCenter, PanelBgColor, BorderGoldColor, 1.5f);
             _roomView.AddObject(_roomStatusBanner);
 
-            BuildLocalChaosPanel(leftW, bannerY + bannerH + 8f * u, bodyH, u);
+            float bottomPanelY = bannerY + bannerH + 8f * u;
+            BuildLocalChaosPanel(leftW, bottomPanelY, bodyH, u);
+            BuildLanTipPanel(leftW, bottomPanelY, bodyH, u);
 
             // Right column: Host & Client actions using native ZXButtonSteam + native ZXComboBox selectors
             _comboThemeApplied = false;
@@ -711,21 +716,21 @@ namespace TABCoopMod.UI
             ry += _btnInviteSteam.Height + gapY;
             _btnHostLoadSave = CreateNativeButton("从存档加载...", rightX, ry, -30, () =>
             {
-                OpenHostSingleplayerMenu("房主正在选择存档...", GameBridge.OpenMainMenuLoadSave, rollSeed: false);
+                OpenHostSingleplayerMenu("房主正在选择存档...", GameBridge.OpenMainMenuLoadSave, rollSeed: false, HostLaunchKind.LoadSave);
             });
             _roomView.AddObject(_btnHostLoadSave);
 
             ry += _btnHostLoadSave.Height + gapY;
             _btnHostNewSurvival = CreateNativeButton("新建生存游戏...", rightX, ry, -30, () =>
             {
-                OpenHostSingleplayerMenu("房主正在配置新生存地图...", GameBridge.OpenMainMenuNewSurvival, rollSeed: true);
+                OpenHostSingleplayerMenu("房主正在配置新生存地图...", GameBridge.OpenMainMenuNewSurvival, rollSeed: true, HostLaunchKind.NewSurvival);
             });
             _roomView.AddObject(_btnHostNewSurvival);
 
             ry += _btnHostNewSurvival.Height + gapY;
             _btnHostCustomMap = CreateNativeButton("自定义地图...", rightX, ry, -30, () =>
             {
-                OpenHostSingleplayerMenu("房主正在选择自定义地图...", GameBridge.OpenMainMenuCustomMap, rollSeed: true);
+                OpenHostSingleplayerMenu("房主正在选择自定义地图...", GameBridge.OpenMainMenuCustomMap, rollSeed: true, HostLaunchKind.CustomMap);
             });
             _roomView.AddObject(_btnHostCustomMap);
 
@@ -755,7 +760,7 @@ namespace TABCoopMod.UI
 
             _lblGameMode = CreateTextBox(col1X, row1LblY, colW, lblH, 9f * u, FontStyle.Bold, Color.Khaki,
                 ContentAlignment.MiddleLeft, Color.Transparent, Color.Transparent, 0f);
-            _lblGameMode.Text = "合作模式";
+            _lblGameMode.Text = "新局模式";
             _lblGameMode.Z = 5;
             _roomView.AddObject(_lblGameMode);
 
@@ -777,11 +782,11 @@ namespace TABCoopMod.UI
             _roomView.AddObject(_lblBalancePreset);
 
             _cmbBalancePreset = CreateNativeComboBox(
-                new List<string> { "联机均衡", "原版纯净" },
-                CoopSessionManager.BalancePreset == CoopBalancePreset.Balanced ? 0 : 1,
+                new List<string> { "联机均衡", "联机均衡+", "原版纯净" },
+                PresetToComboIndex(CoopSessionManager.BalancePreset),
                 col2X, row1CmbY, colW, cmbH, idx =>
                 {
-                    CoopSessionManager.SetBalancePreset(idx == 0 ? CoopBalancePreset.Balanced : CoopBalancePreset.Vanilla);
+                    CoopSessionManager.SetBalancePreset(ComboIndexToPreset(idx));
                     RefreshUI();
                 });
             _cmbBalancePreset.Z = 10;
@@ -927,6 +932,39 @@ namespace TABCoopMod.UI
                 9.5f * u, FontStyle.Regular, Color.LightSteelBlue, ContentAlignment.MiddleLeft,
                 Color.FromArgb(180, 18, 25, 32), BorderDimColor, 1f);
             _chaosPanelBg.AddObject(_chaosClientNoteText);
+        }
+
+        private static void BuildLanTipPanel(float leftW, float panelY, float bodyH, float u)
+        {
+            float tipH = Math.Max(104f * u, bodyH - panelY - 2f * u);
+            _lanTipPanel = new DXObject
+            {
+                X = 0f,
+                Y = panelY,
+                Width = leftW,
+                Height = tipH,
+                Visible = false
+            };
+            _roomView.AddObject(_lanTipPanel);
+
+            var bg = CreateSolidBox(0f, 0f, leftW, tipH, PanelBgColor, BorderGoldColor, 1.2f);
+            _lanTipPanel.AddObject(bg);
+
+            float padX = 11f * u;
+            float textW = leftW - padX * 2f;
+
+            var titleLbl = CreateTextBox(padX, 7f * u, textW, 20f * u, 9.8f * u, FontStyle.Bold, Color.Khaki,
+                ContentAlignment.MiddleLeft, Color.Transparent, Color.Transparent, 0f);
+            titleLbl.Text = "联机通道建议：虚拟局域网推荐优先使用 Steam 房间";
+            bg.AddObject(titleLbl);
+
+            var bodyLbl = CreateTextBox(padX, 29f * u, textW, tipH - 35f * u, 9.2f * u, FontStyle.Regular, Color.LightSteelBlue,
+                ContentAlignment.MiddleLeft, Color.Transparent, Color.Transparent, 0f);
+            bodyLbl.Text =
+                "除非为真实物理局域网连接，或完全无法访问 Steam 好友服务器，\n" +
+                "否则即便使用虚拟局域网，也建议通过 Steam 邀请通道建立房间：\n" +
+                "Steam 通道兼容虚拟局域网传输，且可借用更高带宽加快同步重载下载。";
+            bg.AddObject(bodyLbl);
         }
 
         private static void AddChaosStepRow(
@@ -1189,7 +1227,7 @@ namespace TABCoopMod.UI
                     }
                     if (_cmbBalancePreset != null)
                     {
-                        int desired = isBalanced ? 0 : 1;
+                        int desired = PresetToComboIndex(CoopSessionManager.BalancePreset);
                         if (_cmbBalancePreset.SelectedIndex != desired)
                         {
                             ResetComboTextSurface(_cmbBalancePreset);
@@ -1256,6 +1294,8 @@ namespace TABCoopMod.UI
             }
 
             RefreshLocalChaosPanel(isHost);
+            if (_lanTipPanel != null)
+                _lanTipPanel.Visible = CoopSessionManager.IsLanSession;
         }
 
         private static void RefreshLocalChaosPanel(bool isHost)
@@ -1433,7 +1473,7 @@ namespace TABCoopMod.UI
                         ? $" / 增强 {CoopSessionManager.GetEffectiveBalanceEnhancementPlayers()}人"
                         : string.Empty;
                     SetDynamicText(_roomStatusBanner,
-                        $"全员已准备就绪！请在右侧开启游戏\n新生存预设: {presetLabel}{enhLabel}",
+                        $"全员已准备就绪！请在右侧开启游戏\n新生存预设: {presetLabel}{enhLabel}（读原版档/自定义图固定为执政官原版）",
                         textColor: Color.SpringGreen, borderColor: Color.SpringGreen);
                 }
                 return;
@@ -1595,7 +1635,11 @@ namespace TABCoopMod.UI
             return raw;
         }
 
-        private static void OpenHostSingleplayerMenu(string hostHint, Func<bool> openMenuAction, bool rollSeed)
+        private static void OpenHostSingleplayerMenu(
+            string hostHint,
+            Func<bool> openMenuAction,
+            bool rollSeed,
+            HostLaunchKind launchKind)
         {
             if (!CoopSessionManager.CanHostStartGame) return;
 
@@ -1608,6 +1652,7 @@ namespace TABCoopMod.UI
                 CoopSessionManager.RollNewGameSeed();
             }
 
+            CoopSessionManager.SetHostLaunchIntent(launchKind);
             CoopSessionManager.SetHostRoomPhase(LobbyRoomPhase.HostSelectingMenu, hostHint);
             _reopenAfterSingleplayerMenu = true;
             _reopenCooldownUntilTicks = DXHelper_Environment.Ticks + 600.0;
@@ -1854,6 +1899,32 @@ namespace TABCoopMod.UI
                     ResetTextSurface(txtObj);
             }
             catch { }
+        }
+
+        private static int PresetToComboIndex(CoopBalancePreset preset)
+        {
+            switch (preset)
+            {
+                case CoopBalancePreset.BalancedPlus:
+                    return 1;
+                case CoopBalancePreset.Vanilla:
+                    return 2;
+                default:
+                    return 0;
+            }
+        }
+
+        private static CoopBalancePreset ComboIndexToPreset(int index)
+        {
+            switch (index)
+            {
+                case 1:
+                    return CoopBalancePreset.BalancedPlus;
+                case 2:
+                    return CoopBalancePreset.Vanilla;
+                default:
+                    return CoopBalancePreset.Balanced;
+            }
         }
 
         private static void EnsureComboBoxThemeApplied()

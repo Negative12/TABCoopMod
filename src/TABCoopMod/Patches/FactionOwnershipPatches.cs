@@ -619,9 +619,19 @@ namespace TABCoopMod.Patches
         [HarmonyPrefix]
         public static void Prefix(DXEntity __0)
         {
-            if (!CoopSessionManager.IsMultiFactionActive || __0 == null)
+            if (__0 == null || !GameBridge.IsCommandCenter(__0))
                 return;
-            if (!GameBridge.IsCommandCenter(__0))
+
+            if (CoopSessionManager.IsSessionActive
+                && CoopSessionManager.IsInSyncedLevel
+                && CoopSessionManager.Transport != null
+                && CoopSessionManager.Transport.IsHost
+                && !FactionOwnershipTracker.IsApplyingSyncedCcState)
+            {
+                CoopSessionManager.DispatchHostCommandCenterStateSync(__0.ID, 2);
+            }
+
+            if (!CoopSessionManager.IsMultiFactionActive)
                 return;
 
             GameBridge.InvalidateCommandCenterCache();
@@ -708,9 +718,29 @@ namespace TABCoopMod.Patches
         public static bool Prefix(DXComponent __instance)
         {
             var cc = __instance?.Entity;
-            if (cc == null || cc.Disposed || !CoopSessionManager.IsMultiFactionActive)
+            if (cc == null || cc.Disposed || !GameBridge.IsCommandCenter(cc))
                 return true;
-            if (!GameBridge.IsCommandCenter(cc))
+
+            // Client never autonomously infects or ends the match on a CommandCenter: wait for Host's
+            // lockstep SyncCommandCenterState (repairable infection) or LevelEnd (final defeat).
+            if (CoopSessionManager.IsSessionActive
+                && CoopSessionManager.IsInSyncedLevel
+                && CoopSessionManager.Transport != null
+                && !CoopSessionManager.Transport.IsHost
+                && !FactionOwnershipTracker.IsApplyingSyncedCcState
+                && !LockstepClock.LoadingLevel
+                && !GameBridge.IsLoadingSaveLevel())
+            {
+                DXEntity targetCc = cc;
+                DXGame.Current?.PostMethods_OnStartFrame?.Invoke(() =>
+                {
+                    if (targetCc != null && !targetCc.Disposed && !GameBridge.IsBuildingInfected(targetCc))
+                        GameBridge.TrySetSyncedBuildingInfectionState(targetCc, false);
+                });
+                return false;
+            }
+
+            if (!CoopSessionManager.IsMultiFactionActive)
                 return true;
 
             int otherSurvivingCcs = CountOtherUninfectedCommandCenters(cc);
@@ -718,6 +748,8 @@ namespace TABCoopMod.Patches
             {
                 ModLogger.InfoImmediate($"[FactionOwnership] CommandCenter ID={cc.ID} infected under AllBasesLost ({otherSurvivingCcs} uninfected CC(s) remain) -> preserving ownership & enabling Repair.");
                 GameBridge.ApplyRepairableCommandCenterInfection(cc);
+                if (!FactionOwnershipTracker.IsApplyingSyncedCcState)
+                    CoopSessionManager.DispatchHostCommandCenterStateSync(cc.ID, 1);
                 return false;
             }
 

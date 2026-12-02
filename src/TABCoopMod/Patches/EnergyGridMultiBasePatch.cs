@@ -32,6 +32,10 @@ namespace TABCoopMod.Patches
         [HarmonyPrefix]
         public static bool Prefix(object __instance)
         {
+            if (!CoopSessionManager.IsMultiFactionActive
+                && !(FactionOwnershipTracker.IsModCreatedLevel && FactionOwnershipTracker.IsInitialized))
+                return true;
+
             var ccs = GameBridge.GetEnergyAnchorCommandCenters();
             if (ccs.Count == 0)
                 return false;
@@ -234,9 +238,10 @@ namespace TABCoopMod.Patches
         [HarmonyPrefix]
         public static bool Prefix()
         {
-            var ccs = GameBridge.GetEnergyAnchorCommandCenters();
-            if (!CoopSessionManager.IsMultiFactionActive && ccs.Count <= 1)
+            if (!CoopSessionManager.IsMultiFactionActive
+                && !(FactionOwnershipTracker.IsModCreatedLevel && FactionOwnershipTracker.IsInitialized))
                 return true;
+            var ccs = GameBridge.GetEnergyAnchorCommandCenters();
             if (ccs.Count == 0)
                 return false;
 
@@ -332,9 +337,10 @@ namespace TABCoopMod.Patches
         [HarmonyPrefix]
         public static bool Prefix(object __instance)
         {
-            var ccs = GameBridge.GetAliveCommandCentersCached();
-            if (!CoopSessionManager.IsMultiFactionActive && ccs.Count <= 1)
+            if (!CoopSessionManager.IsMultiFactionActive
+                && !(FactionOwnershipTracker.IsModCreatedLevel && FactionOwnershipTracker.IsInitialized))
                 return true;
+            var ccs = GameBridge.GetAliveCommandCentersCached();
 
             var game = DXGame.Current;
             var level = DXLevel.Current;
@@ -443,9 +449,10 @@ namespace TABCoopMod.Patches
         [HarmonyPrefix]
         public static bool Prefix(object __instance, object __0, Point __1, int __2, int __3, bool __4)
         {
-            var ccs = GameBridge.GetAliveCommandCentersCached();
-            if (!CoopSessionManager.IsMultiFactionActive && ccs.Count <= 1)
+            if (!CoopSessionManager.IsMultiFactionActive
+                && !(FactionOwnershipTracker.IsModCreatedLevel && FactionOwnershipTracker.IsInitialized))
                 return true;
+            var ccs = GameBridge.GetAliveCommandCentersCached();
 
             var terrain = GameBridge.GetTerrainResourceCells();
             var energyGrid = GameBridge.GetMapLayersEnergyGrid(__instance);

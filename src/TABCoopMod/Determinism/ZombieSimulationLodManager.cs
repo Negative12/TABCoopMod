@@ -40,6 +40,7 @@ namespace TABCoopMod.Determinism
         private const byte ZombieKind_BossExempt     = 1; // ZombieGiant, ZombieMutant
         private const byte ZombieKind_SpecialRanged  = 2; // ZombieHarpy, ZombieVenom
         private const byte ZombieKind_StandardMelee  = 3; // Weak, Medium, Worker, Dressed, Strong (Chubby), etc.
+        private const byte ZombieKind_CosmeticLocal  = 4; // Colonist, Raven (0x8000... non-synced ambient visuals)
 
         // Bitmask returned by compiled fast inspector TABCoop_InspectZombieLod
         private const int StateBit_UrgentActive      = 1 << 0; // !IsAlive, damaged, pendingDelta!=0, WasAttacked, ForcedActivity
@@ -65,6 +66,8 @@ namespace TABCoopMod.Determinism
         private static Type _tVenom;
         private static Type _tStructure;
         private static Type _tHuman;
+        private static Type _tColonist;
+        private static Type _tRaven;
 
         // Lock-free Copy-on-Write type classification map (0 locks in steady-state simulation)
         private static readonly object _typeWriteLock = new object();
@@ -105,6 +108,8 @@ namespace TABCoopMod.Determinism
         private static bool _curTickShowFullMap;
         private static bool _curTickHideEnemies;
         private static object _curTickMapLayers;
+        private static bool _hasLocalCamSceneBounds;
+        private static RectangleF _localCamSceneBounds;
 
         private static int _curTickDormantCount;
         private static int _curTickZombieTotal;
@@ -195,6 +200,8 @@ namespace TABCoopMod.Determinism
                     _tVenom = GameBridge.TypeZombieVenom ?? asm.GetType(ObfuscatedSymbols.Type_ZombieVenom);
                     _tStructure = GameBridge.TypeStructure ?? asm.GetType("ZX.Entities.Structure");
                     _tHuman = asm.GetType("ZX.Entities.Human");
+                    _tColonist = GameBridge.TypeColonist ?? asm.GetType(ObfuscatedSymbols.Type_Colonist);
+                    _tRaven = asm.GetType("ZX.Entities.Raven");
 
                     Type tLife = GameBridge.TypeCLife ?? asm.GetType(ObfuscatedSymbols.Type_CLife);
                     Type tWatcher = asm.GetType(ObfuscatedSymbols.Type_CEntityWatcher);
@@ -668,6 +675,11 @@ namespace TABCoopMod.Determinism
                         kind = ZombieKind_StandardMelee;
                     }
                 }
+                else if ((_tRaven != null && t == _tRaven)
+                    || (_tColonist != null && _tColonist.IsAssignableFrom(t)))
+                {
+                    kind = ZombieKind_CosmeticLocal;
+                }
 
                 var copy = new Dictionary<RuntimeTypeHandle, byte>(_zombieKindMap)
                 {
@@ -721,6 +733,7 @@ namespace TABCoopMod.Determinism
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static void StampPlayerSourceFootprint(DXEntity e)
         {
+            if ((e.ID & 0x8000000000000000UL) != 0) return;
             int tx0, ty0, tx1, ty1;
             if (e.IsOneCellSize)
             {
@@ -875,12 +888,26 @@ namespace TABCoopMod.Determinism
 
             var zombieSet = _tZombie != null ? game.EntitiesOfType(_tZombie) as HashSet<DXEntity> : null;
             int totalZombies = zombieSet != null ? zombieSet.Count : 0;
-            _bypassDormancyEndgame = totalZombies < 128;
-
+            bool nextBypassEndgame = totalZombies < 128;
             bool showFull = GameBridge.GetLevelStateShowFullMap();
+            if (nextBypassEndgame || !EffectiveDormancyEnabled || (showFull && !_prevShowFullMap))
+                ActiveUpdateEntityManager.ClearAllParkedSlots();
+            _bypassDormancyEndgame = nextBypassEndgame;
+
             _curTickShowFullMap = showFull;
             _curTickHideEnemies = GameBridge.IsHideEnemiesIfNotWatched();
             _curTickMapLayers = _fastGetMapLayersCurrent != null ? _fastGetMapLayersCurrent() : null;
+
+            _hasLocalCamSceneBounds = false;
+            if (!Testing.DeterministicReplayVerifier.IsRunning)
+            {
+                var scene = DXScene.Current;
+                if (scene != null && !scene.CameraArea.IsEmpty)
+                {
+                    _localCamSceneBounds = RectangleF.Inflate(scene.CameraArea, 16f, 16f);
+                    _hasLocalCamSceneBounds = true;
+                }
+            }
 
             // One-shot visibility flush when The Silent Beholder (TheGreatTelescope) completes or -RevealMap turns on
             if (showFull && !_prevShowFullMap && zombieSet != null)
@@ -979,12 +1006,68 @@ namespace TABCoopMod.Determinism
         }
 
         /// <summary>
+        /// Drives the deterministic entity update loop over ActiveUpdateEntityManager._activeEntities,
+        /// skipping parked Zone 2D dormant slots via L1-packed slot arrays without dereferencing DXEntity
+        /// pointers on 7 out of 8 ticks while waking immediately (0-tick delay) when _tileFlags != 0.
+        /// </summary>
+        internal static void RunDeterministicEntityLoop(DXGame game, List<DXEntity> activeList)
+        {
+            if (activeList == null) return;
+            int simTick = _builtSimTick;
+            bool allowParking = EffectiveDormancyEnabled && !_bypassDormancyEndgame && _fieldReadyForTick;
+            byte[] tileFlags = _tileFlags;
+            int tileLen = tileFlags.Length;
+
+            for (int j = 0; j < activeList.Count; j++)
+            {
+                if (allowParking && (uint)j < (uint)ActiveUpdateEntityManager.ParkedTilePlusOne.Length)
+                {
+                    ushort parkedPlusOne = ActiveUpdateEntityManager.ParkedTilePlusOne[j];
+                    if (parkedPlusOne != 0)
+                    {
+                        int tIdx = parkedPlusOne - 1;
+                        if ((uint)tIdx < (uint)tileLen && tileFlags[tIdx] == 0)
+                        {
+                            int hash = ActiveUpdateEntityManager.SlotHashCode[j];
+                            if ((unchecked((uint)(simTick + hash)) & 7u) != 0u)
+                            {
+                                _curTickZombieTotal++;
+                                _curTickDormantCount++;
+                                int rIdx = ActiveUpdateEntityManager.SlotRawIndex[j];
+                                if ((uint)rIdx < (uint)_entityDormantSimTick.Length)
+                                    _entityDormantSimTick[rIdx] = simTick;
+                                continue;
+                            }
+                        }
+                        else
+                        {
+                            ActiveUpdateEntityManager.ParkedTilePlusOne[j] = 0;
+                            ActiveUpdateEntityManager.DormantStreakBySlot[j] = 0;
+                        }
+                    }
+                }
+
+                DXEntity ent = activeList[j];
+                if (ent != null && (ent.Flags & (DXEntity.DXEntityFlags.Disposed | DXEntity.DXEntityFlags.FreeingToPool)) == 0)
+                {
+                    UpdateEntitySlotInDeterministicLoop(ent, j);
+                }
+            }
+        }
+
+        /// <summary>
         /// Replaces DXEntity.Update() inside DXGame.&lt;UpdateGameLogic&gt;b__'s IsIADeterministic loop.
         /// Evaluates both Stage 5A Dormancy and Stage 5B LOD step decision in ONE single lock-free pass,
         /// caching the result for CMovable.OnUpdate and ZXBehaviour.Run inside InvokeEntityUpdate.
         /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static void UpdateEntityInDeterministicLoop(DXEntity entity)
+        {
+            UpdateEntitySlotInDeterministicLoop(entity, -1);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void UpdateEntitySlotInDeterministicLoop(DXEntity entity, int slotIdx)
         {
             if (entity == null) return;
             if (!_fieldReadyForTick || !LockstepClock.IsDeterministicModeActive || LockstepClock.LoadingLevel)
@@ -996,6 +1079,44 @@ namespace TABCoopMod.Determinism
             byte kind = ClassifyZombieType(entity.GetType());
             if (kind == ZombieKind_NotZombie)
             {
+                InvokeEntityUpdate(entity);
+                return;
+            }
+
+            if (kind == ZombieKind_CosmeticLocal)
+            {
+                if ((entity.ID & 0x8000000000000000UL) != 0UL)
+                {
+                    int cSimTick = _builtSimTick;
+                    if (_hasLocalCamSceneBounds && (unchecked((uint)(cSimTick + entity.HashCode)) & 31u) != 0u)
+                    {
+                        Point cCell = _fastGetRawCell(entity);
+                        PointF cScenePt = DXWorldGrid.ScenePointFromWorldCell(cCell.X, cCell.Y);
+                        if (!_localCamSceneBounds.Contains(cScenePt))
+                        {
+                            int cRawIdx = _fastGetRawIndex(entity);
+                            if (cRawIdx >= 0)
+                            {
+                                if (cRawIdx >= _entityDormantSimTick.Length)
+                                    Array.Resize(ref _entityDormantSimTick, Math.Max(cRawIdx + 16384, _entityDormantSimTick.Length * 2));
+                                _entityDormantSimTick[cRawIdx] = cSimTick;
+                            }
+                            return;
+                        }
+                    }
+
+                    LockstepClock.EnterVisualVfxContext();
+                    try
+                    {
+                        InvokeEntityUpdate(entity);
+                    }
+                    finally
+                    {
+                        LockstepClock.ExitVisualVfxContext();
+                    }
+                    return;
+                }
+
                 InvokeEntityUpdate(entity);
                 return;
             }
@@ -1018,9 +1139,10 @@ namespace TABCoopMod.Determinism
             int ty = rawCell.Y >> TileShift;
             int dim = _tileDim;
             bool inBounds = (uint)tx < (uint)dim && (uint)ty < (uint)dim;
-            byte flags = inBounds ? _tileFlags[ty * dim + tx] : TileFlag_Zone0Inner;
+            int tileIdx = inBounds ? (ty * dim + tx) : -1;
+            byte flags = tileIdx >= 0 ? _tileFlags[tileIdx] : TileFlag_Zone0Inner;
 
-            bool wantDormantCheck = EffectiveDormancyEnabled && inBounds && flags == 0;
+            bool wantDormantCheck = EffectiveDormancyEnabled && tileIdx >= 0 && flags == 0;
             int stateMask = _fastInspectZombie(entity, wantDormantCheck, out int cellX, out int cellY, out int rawIndex);
             if ((stateMask & StateBit_AttackCC) != 0)
                 StampNextTickSwarmPresence(cellX, cellY);
@@ -1032,6 +1154,11 @@ namespace TABCoopMod.Determinism
             // Custom-map InfectedDisabledUntilWatched: only evaluate every 30 ticks (IsIAFrameModule(60))
             if ((stateMask & StateBit_Disabled) != 0)
             {
+                if ((uint)slotIdx < (uint)ActiveUpdateEntityManager.ParkedTilePlusOne.Length)
+                {
+                    ActiveUpdateEntityManager.ParkedTilePlusOne[slotIdx] = 0;
+                    ActiveUpdateEntityManager.DormantStreakBySlot[slotIdx] = 0;
+                }
                 if ((unchecked((uint)(simTick + entity.HashCode)) % 30u) == 0u)
                     InvokeEntityUpdate(entity);
                 return;
@@ -1059,6 +1186,19 @@ namespace TABCoopMod.Determinism
                         _entityDormantSimTick[rawIndex] = simTick;
                     }
 
+                    if ((uint)slotIdx < (uint)ActiveUpdateEntityManager.ParkedTilePlusOne.Length && tileIdx >= 0 && tileIdx < 65534)
+                    {
+                        byte streak = ActiveUpdateEntityManager.DormantStreakBySlot[slotIdx];
+                        if (streak < 8) streak++;
+                        ActiveUpdateEntityManager.DormantStreakBySlot[slotIdx] = streak;
+                        if (streak >= 2)
+                        {
+                            ActiveUpdateEntityManager.SlotHashCode[slotIdx] = entity.HashCode;
+                            ActiveUpdateEntityManager.SlotRawIndex[slotIdx] = rawIndex;
+                            ActiveUpdateEntityManager.ParkedTilePlusOne[slotIdx] = (ushort)(tileIdx + 1);
+                        }
+                    }
+
                     if (!_curTickShowFullMap && _curTickHideEnemies && (unchecked((uint)(simTick + entity.HashCode)) & 7u) == 0u)
                     {
                         var so = entity.SceneObject;
@@ -1078,6 +1218,12 @@ namespace TABCoopMod.Determinism
                     }
                     return;
                 }
+            }
+
+            if ((uint)slotIdx < (uint)ActiveUpdateEntityManager.ParkedTilePlusOne.Length)
+            {
+                ActiveUpdateEntityManager.ParkedTilePlusOne[slotIdx] = 0;
+                ActiveUpdateEntityManager.DormantStreakBySlot[slotIdx] = 0;
             }
 
             // Stage 5B: Precompute single-pass phase-congruent LOD decision for both CMovable & ZXBehaviour
@@ -1133,7 +1279,7 @@ namespace TABCoopMod.Determinism
             if (!_fieldReadyForTick || _builtSimTick != simTick || _bypassDormancyEndgame || entity == null)
                 return false;
             byte kind = ClassifyZombieType(entity.GetType());
-            if (kind == ZombieKind_NotZombie || kind == ZombieKind_BossExempt)
+            if (kind == ZombieKind_NotZombie || kind == ZombieKind_BossExempt || kind == ZombieKind_CosmeticLocal)
                 return false;
 
             int tx = rawCell.X >> TileShift;

@@ -47,6 +47,7 @@ namespace TABCoopMod.Sync
     public static class FactionOwnershipTracker
     {
         public const string ScriptVarKey = "TABCoop_MultiFactionState";
+        public const string OriginMetaVarKey = "TABCoop_OriginMeta";
 
         public struct SlotPlayerBinding
         {
@@ -64,6 +65,8 @@ namespace TABCoopMod.Sync
         private static readonly Dictionary<ulong, byte> _entityOwners = new Dictionary<ulong, byte>();
         private static readonly Dictionary<ulong, byte> _pendingCcOwners = new Dictionary<ulong, byte>();
         private static readonly HashSet<byte> _exiledPlayers = new HashSet<byte>();
+        private static readonly HashSet<ulong> _handledDestroyedCcIds = new HashSet<ulong>();
+        [ThreadStatic] internal static bool IsApplyingSyncedCcState;
         private static readonly Dictionary<ulong, byte> _subSwarmEventTargets = new Dictionary<ulong, byte>();
         private static readonly Dictionary<ulong, byte> _zombieSwarmTargets = new Dictionary<ulong, byte>();
         private static readonly Dictionary<byte, SlotPlayerBinding> _slotBindings = new Dictionary<byte, SlotPlayerBinding>();
@@ -72,10 +75,22 @@ namespace TABCoopMod.Sync
 
         public static byte ActivePlayerCount { get; private set; }
         public static bool IsInitialized { get; private set; }
+        public static bool IsModCreatedLevel { get; private set; }
+        private static bool _pendingModCreatedGeneration;
+        private static CoopGameMode _pendingModCreatedMode = CoopGameMode.Archon;
+        private static CoopBalancePreset _pendingModCreatedPreset = CoopBalancePreset.Vanilla;
         public static byte LocalPlayerId => CommandInterceptor.LocalPlayerId;
         public static MultiFactionSpawnMode ActiveSpawnMode { get; private set; } = MultiFactionSpawnMode.Separated;
         public static MutationTendency ActiveMutationTendency { get; private set; } = MutationTendency.Balanced;
+        public static CoopBalancePreset ActiveBalancePreset { get; private set; } = CoopBalancePreset.Vanilla;
+        public static byte ArchonCreatedPlayerCount { get; private set; } = 2;
+        public static ushort ActiveZombiePopPercent { get; private set; } = 100;
         public static int ActiveMapSeed { get; private set; }
+        public static int LastGenCorridorsCarved { get; private set; }
+        public static bool LastGenCloseDoomQuotaRolled { get; private set; }
+        public static bool LastGenCloseDoomExempted { get; private set; }
+        public static double LastGenExemptedDoomEdgeDist { get; private set; } = -1.0;
+        public static int LastGenRerollCount { get; private set; }
 
         public static Color GetPlayerColor(byte playerId)
         {
@@ -98,6 +113,42 @@ namespace TABCoopMod.Sync
                     dest.Capacity = _entityOwners.Count;
                 foreach (var kv in _entityOwners)
                     dest.Add(kv);
+            }
+        }
+
+        public static bool HasPendingCcOwners
+        {
+            get { lock (_sync) return _pendingCcOwners.Count > 0; }
+        }
+
+        public static void MarkPendingModCreatedGeneration(CoopGameMode mode, CoopBalancePreset preset)
+        {
+            lock (_sync)
+            {
+                _pendingModCreatedGeneration = true;
+                _pendingModCreatedMode = mode;
+                _pendingModCreatedPreset = preset;
+                IsModCreatedLevel = true;
+                ActiveBalancePreset = preset;
+            }
+        }
+
+        public static bool ConsumePendingModCreatedGeneration(out CoopGameMode mode, out CoopBalancePreset preset)
+        {
+            lock (_sync)
+            {
+                if (!_pendingModCreatedGeneration)
+                {
+                    mode = CoopGameMode.Archon;
+                    preset = CoopBalancePreset.Vanilla;
+                    return false;
+                }
+                _pendingModCreatedGeneration = false;
+                mode = _pendingModCreatedMode;
+                preset = _pendingModCreatedPreset;
+                IsModCreatedLevel = true;
+                ActiveBalancePreset = preset;
+                return true;
             }
         }
 
@@ -316,18 +367,31 @@ namespace TABCoopMod.Sync
             {
                 _entityOwners.Clear();
                 _exiledPlayers.Clear();
+                _handledDestroyedCcIds.Clear();
                 _subSwarmEventTargets.Clear();
                 _zombieSwarmTargets.Clear();
                 _slotBindings.Clear();
                 _pendingInstanceOwners = new System.Runtime.CompilerServices.ConditionalWeakTable<DXEntity, OwnerBox>();
                 ActivePlayerCount = 0;
                 IsInitialized = false;
-                if (!preservePendingGeneration || _pendingCcOwners.Count == 0)
+                bool keepPending = preservePendingGeneration && (_pendingCcOwners.Count > 0 || _pendingModCreatedGeneration);
+                if (!keepPending)
                 {
                     _pendingCcOwners.Clear();
+                    _pendingModCreatedGeneration = false;
+                    _pendingModCreatedMode = CoopGameMode.Archon;
+                    _pendingModCreatedPreset = CoopBalancePreset.Vanilla;
+                    IsModCreatedLevel = false;
                     ActiveSpawnMode = MultiFactionSpawnMode.Separated;
                     ActiveMutationTendency = MutationTendency.Balanced;
+                    ActiveBalancePreset = CoopBalancePreset.Vanilla;
+                    ArchonCreatedPlayerCount = 2;
+                    ActiveZombiePopPercent = 100;
                     ActiveMapSeed = 0;
+                }
+                else
+                {
+                    IsModCreatedLevel = true;
                 }
             }
             GameBridge.LocalEntityControlFilter = null;
@@ -338,13 +402,32 @@ namespace TABCoopMod.Sync
             GameBridge.SetZeroFeeMayorActive(false);
         }
 
-        public static void SetGeneratedMapMetadata(MultiFactionSpawnMode spawnMode, MutationTendency tendency, int mapSeed)
+        public static void SetGeneratedMapMetadata(
+            MultiFactionSpawnMode spawnMode,
+            MutationTendency tendency,
+            int mapSeed,
+            int corridorsCarved = 0,
+            bool closeDoomQuotaRolled = false,
+            bool closeDoomExempted = false,
+            double exemptedDoomEdgeDist = -1.0,
+            int rerollCount = 0,
+            CoopBalancePreset balancePreset = CoopBalancePreset.Balanced,
+            ushort zombiePopPercent = 100,
+            byte archonPlayerCount = 2)
         {
             lock (_sync)
             {
                 ActiveSpawnMode = spawnMode;
                 ActiveMutationTendency = tendency;
+                ActiveBalancePreset = balancePreset;
+                ArchonCreatedPlayerCount = (byte)Math.Max(2, Math.Min(3, (int)archonPlayerCount));
+                ActiveZombiePopPercent = zombiePopPercent > 0 ? zombiePopPercent : (ushort)100;
                 ActiveMapSeed = mapSeed;
+                LastGenCorridorsCarved = corridorsCarved;
+                LastGenCloseDoomQuotaRolled = closeDoomQuotaRolled;
+                LastGenCloseDoomExempted = closeDoomExempted;
+                LastGenExemptedDoomEdgeDist = exemptedDoomEdgeDist;
+                LastGenRerollCount = rerollCount;
             }
         }
 
@@ -510,6 +593,17 @@ namespace TABCoopMod.Sync
             bool usedGeographyFallback = false;
             if (owner == 0 && IsInitialized && GameBridge.IsPlayerEntity(entity))
             {
+                // Unplaced local UI placement previews / template clones (e.g. (-999,-999) or (0,0) not
+                // registered in DXGame.Current) belong to the local hovering player and must never fall back
+                // to nearest-CC geography or pollute synced _entityOwners.
+                var game = DXGame.Current;
+                if ((entity.ID & 0x8000000000000000UL) != 0
+                    || entity.CellX < 0 || entity.CellY < 0
+                    || (game != null && !ReferenceEquals(game.GetEntityByID(entity.ID), entity)))
+                {
+                    return Patches.CommandInterceptor.LocalPlayerId;
+                }
+
                 var ccs = GameBridge.GetAllCommandCenters(aliveOnly: true);
                 byte bestPid = 0;
                 long bestDistSq = long.MaxValue;
@@ -710,6 +804,7 @@ namespace TABCoopMod.Sync
             {
                 _entityOwners.Clear();
                 _exiledPlayers.Clear();
+                _handledDestroyedCcIds.Clear();
 
                 var usedPids = new HashSet<byte>();
                 var assignedCcs = new byte[ccs.Count];
@@ -759,17 +854,6 @@ namespace TABCoopMod.Sync
                 }
 
                 IsInitialized = true;
-            }
-
-            // On fresh matches (tick <= 5), clear any lingering zombies inside a 28-cell safe
-            // perimeter around all starter CommandCenters as a safety net.
-            int initTick = DXGame.Current?.IAIterationInt ?? 0;
-            if (initTick <= 5)
-            {
-                for (int i = 0; i < ccOwners.Count; i++)
-                {
-                    ClearNearbyZombiesLive(ccOwners[i].Cc.Cell, 28);
-                }
             }
 
             InstallControlFilterIfNeeded();
@@ -835,9 +919,16 @@ namespace TABCoopMod.Sync
             if (destroyedCc == null || !CoopSessionManager.IsMultiFactionActive)
                 return;
 
+            lock (_sync)
+            {
+                if (destroyedCc.ID != 0UL && !_handledDestroyedCcIds.Add(destroyedCc.ID))
+                    return;
+            }
+
             byte deadOwner = GetOwner(destroyedCc.ID);
             RememberInstanceOwnerBeforeDispose(destroyedCc);
             RemoveEntity(destroyedCc.ID);
+            Patches.MultiWaveSwarmContext.InvalidateCachedSwarmPlans();
 
             var allCcs = GameBridge.GetAllCommandCenters(aliveOnly: true);
             var remaining = new List<DXEntity>(allCcs.Count);
@@ -945,6 +1036,64 @@ namespace TABCoopMod.Sync
                     $"盟友 P{deadOwner} 指挥中心沦陷！其剩余部队已移交 P{targetAllyId}",
                     Color.Orange,
                     4500);
+            }
+        }
+
+        /// <summary>
+        /// Applies a Host-authoritative CommandCenter lifecycle transition in lockstep:
+        /// actionKind 1 = repairable infection, 2 = destruction + exile handover, 3 = repair completed.
+        /// </summary>
+        public static void ApplySyncedCommandCenterState(ulong ccId, byte actionKind)
+        {
+            if (ccId == 0UL || actionKind == 0)
+                return;
+
+            bool prevApplying = IsApplyingSyncedCcState;
+            IsApplyingSyncedCcState = true;
+            try
+            {
+                DXEntity cc = DXGame.Current?.GetEntityByID(ccId);
+                if (cc == null || cc.Disposed || !GameBridge.IsCommandCenter(cc))
+                    return;
+
+                switch (actionKind)
+                {
+                    case 1:
+                        if (!GameBridge.IsBuildingInfected(cc)
+                            || (GameBridge.TypeCInfected != null && GameBridge.FindComponent(cc, GameBridge.TypeCInfected) == null))
+                        {
+                            if (GameBridge.TrySetSyncedBuildingInfectionState(cc, true))
+                            {
+                                GameBridge.RebuildEnergyGridNow();
+                                GameBridge.RefreshCommandPanel();
+                            }
+                        }
+                        break;
+
+                    case 2:
+                        GameBridge.TryCorrectLife(cc, 0, forceKill: true);
+                        GameBridge.InvalidateCommandCenterCache();
+                        HandleCommandCenterDestroyed(cc);
+                        break;
+
+                    case 3:
+                        if (GameBridge.IsBuildingInfected(cc)
+                            || (GameBridge.TypeCInfected != null && GameBridge.FindComponent(cc, GameBridge.TypeCInfected) != null))
+                        {
+                            GameBridge.TrySetSyncedBuildingInfectionState(cc, false);
+                            GameBridge.TryCorrectLife(cc, 9999999, forceKill: false);
+                            GameBridge.HandleCommandCenterRepaired(cc);
+                        }
+                        break;
+                }
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[FactionOwnership] ApplySyncedCommandCenterState(ID={ccId}, kind={actionKind}) failed: {ex.Message}");
+            }
+            finally
+            {
+                IsApplyingSyncedCcState = prevApplying;
             }
         }
 
@@ -1150,7 +1299,7 @@ namespace TABCoopMod.Sync
                         }
                         if (tooClose) continue;
 
-                        if (IsLiveAreaClearForCC(cx, cy, terrain, nCells))
+                        if (IsLiveAreaClearForCC(cx, cy, terrain, nCells, requireMountainMargin: pass == 0))
                             return new Point(cx, cy);
                     }
                 }
@@ -1158,17 +1307,38 @@ namespace TABCoopMod.Sync
             return null;
         }
 
-        private static bool IsLiveAreaClearForCC(int cx, int cy, ZXTerrainResourceType[,] terrain, int nCells)
+        private static bool IsNonBlockingCosmeticEntity(DXEntity e)
         {
-            // CC footprint is 5x5; require walkable Earth/Grass and no existing entities in 7x7.
-            for (int x = cx - 3; x <= cx + 3; x++)
+            if (e == null || e.Disposed) return true;
+            // Local 0x8000... cosmetic entities (GrassHerb, ambient street Colonists, Ravens, VFX)
+            // and non-ZXEntity decorative decals with PhysicalType == None never block buildings or units.
+            if ((e.ID & 0x8000000000000000UL) != 0UL) return true;
+            Type tZx = GameBridge.TypeZXEntity;
+            if (tZx != null && !tZx.IsInstanceOfType(e) && e.PhysicalType == DXBodyType.None)
+                return true;
+            return false;
+        }
+
+        private static bool IsLiveAreaClearForCC(int cx, int cy, ZXTerrainResourceType[,] terrain, int nCells, bool requireMountainMargin = true)
+        {
+            // CC footprint is 5x5; require walkable Earth/Grass in 7x7 and mountain overhang buffer [-6..+5].
+            int mMin = requireMountainMargin ? -6 : -3;
+            int mMax = requireMountainMargin ? 5 : 3;
+            for (int x = cx + mMin; x <= cx + mMax; x++)
             {
-                for (int y = cy - 3; y <= cy + 3; y++)
+                for (int y = cy + mMin; y <= cy + mMax; y++)
                 {
                     if (x < 2 || y < 2 || x >= nCells - 2 || y >= nCells - 2) return false;
                     var t = terrain[x, y];
-                    if (t != ZXTerrainResourceType.Earth && t != ZXTerrainResourceType.Grass)
+                    if (Math.Abs(x - cx) <= 3 && Math.Abs(y - cy) <= 3)
+                    {
+                        if (t != ZXTerrainResourceType.Earth && t != ZXTerrainResourceType.Grass)
+                            return false;
+                    }
+                    else if (t == ZXTerrainResourceType.Mountain)
+                    {
                         return false;
+                    }
                 }
             }
             var entities = DXWorldGrid.EntitiesAtCellArea(new Rectangle(cx - 3, cy - 3, 7, 7), uint.MaxValue);
@@ -1177,7 +1347,7 @@ namespace TABCoopMod.Sync
                 for (int i = 0; i < entities.Count; i++)
                 {
                     var e = entities[i];
-                    if (e != null && !e.Disposed && !GameBridge.IsZombieType(e.GetType()))
+                    if (!IsNonBlockingCosmeticEntity(e) && !GameBridge.IsZombieType(e.GetType()))
                         return false;
                 }
             }
@@ -1199,7 +1369,19 @@ namespace TABCoopMod.Sync
                         var t = terrain[cx, cy];
                         if (t != ZXTerrainResourceType.Earth && t != ZXTerrainResourceType.Grass) continue;
                         var ents = DXWorldGrid.EntitiesAtCellArea(new Rectangle(cx, cy, 1, 1), uint.MaxValue);
-                        if (ents == null || ents.Count == 0)
+                        bool blocked = false;
+                        if (ents != null)
+                        {
+                            for (int i = 0; i < ents.Count; i++)
+                            {
+                                if (!IsNonBlockingCosmeticEntity(ents[i]))
+                                {
+                                    blocked = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!blocked)
                             return new Point(cx, cy);
                     }
                 }
@@ -1240,7 +1422,7 @@ namespace TABCoopMod.Sync
             {
                 lock (_sync)
                 {
-                    w.Write((byte)4); // format version 4 adds persistent FactionSlot -> (SteamId64, PlayerName) seat bindings
+                    w.Write((byte)5); // format version 5 appends ActiveBalancePreset & ActiveZombiePopPercent
                     w.Write((byte)CoopSessionManager.GameMode);
                     w.Write((byte)CoopSessionManager.DefeatRule);
                     w.Write(ActivePlayerCount);
@@ -1290,6 +1472,9 @@ namespace TABCoopMod.Sync
                         w.Write(seatList[i].SteamId64);
                         w.Write(seatList[i].PlayerName ?? string.Empty);
                     }
+
+                    w.Write((byte)ActiveBalancePreset);
+                    w.Write(ActiveZombiePopPercent);
                 }
                 return ms.ToArray();
             }
@@ -1304,7 +1489,7 @@ namespace TABCoopMod.Sync
                 using (var r = new BinaryReader(ms))
                 {
                     byte ver = r.ReadByte();
-                    if (ver < 1 || ver > 4) return false;
+                    if (ver < 1 || ver > 5) return false;
 
                     var mode = (CoopGameMode)r.ReadByte();
                     var defeatRule = (MultiFactionDefeatRule)r.ReadByte();
@@ -1330,6 +1515,7 @@ namespace TABCoopMod.Sync
                     lock (_sync)
                     {
                         _exiledPlayers.Clear();
+                        _handledDestroyedCcIds.Clear();
                         for (int i = 0; i < exiled.Count; i++)
                             _exiledPlayers.Add(exiled[i]);
                         _entityOwners.Clear();
@@ -1433,6 +1619,25 @@ namespace TABCoopMod.Sync
                         }
                     }
 
+                    CoopBalancePreset loadedPreset = CoopBalancePreset.Balanced;
+                    ushort loadedPopPct = (ushort)Math.Max(10, Math.Round(GameBridge.GetCurrentSurvivalZombiePopFactor() * 100f));
+                    if (ver >= 5 && r.BaseStream.Position + 3 <= r.BaseStream.Length)
+                    {
+                        byte rawPreset = r.ReadByte();
+                        if (rawPreset <= (byte)CoopBalancePreset.BalancedPlus)
+                            loadedPreset = (CoopBalancePreset)rawPreset;
+                        ushort rawPop = r.ReadUInt16();
+                        if (rawPop > 0)
+                            loadedPopPct = rawPop;
+                    }
+                    lock (_sync)
+                    {
+                        IsModCreatedLevel = true;
+                        ActiveBalancePreset = loadedPreset;
+                        ActiveZombiePopPercent = loadedPopPct;
+                    }
+                    CoopSessionManager.ApplySyncedBalancePreset(loadedPreset);
+
                     GameBridge.SetZeroFeeMayorActive(CoopSessionManager.IsMultiFactionActive && !FactionContextManager.ZeroTransferFeeActive);
                     RefreshAllTrackedEntityColors();
                 }
@@ -1447,8 +1652,123 @@ namespace TABCoopMod.Sync
             }
         }
 
+        public static void SaveOriginMetaToLevelScriptVariables()
+        {
+            if (!IsModCreatedLevel) return;
+            var vars = GameBridge.GetLevelScriptVariables();
+            if (vars == null) return;
+            using (var ms = new MemoryStream(16))
+            using (var w = new BinaryWriter(ms))
+            {
+                lock (_sync)
+                {
+                    byte modeByte = (byte)(CoopSessionManager.IsMultiFactionActive || IsInitialized
+                        ? CoopGameMode.MultiFaction
+                        : CoopGameMode.Archon);
+                    w.Write((byte)2);
+                    w.Write(modeByte);
+                    w.Write((byte)ActiveBalancePreset);
+                    w.Write((byte)ActiveMutationTendency);
+                    w.Write(ArchonCreatedPlayerCount);
+                    w.Write(ActiveZombiePopPercent);
+                    w.Write(ActiveMapSeed);
+                }
+                vars[OriginMetaVarKey] = Convert.ToBase64String(ms.ToArray());
+            }
+        }
+
+        public static bool TryLoadOriginMetaFromScriptVariables(out CoopGameMode mode, out CoopBalancePreset preset)
+        {
+            mode = CoopGameMode.Archon;
+            preset = CoopBalancePreset.Vanilla;
+            var vars = GameBridge.GetLevelScriptVariables();
+            if (vars == null || !vars.Contains(OriginMetaVarKey))
+                return false;
+            if (!(vars[OriginMetaVarKey] is string b64) || string.IsNullOrEmpty(b64))
+                return false;
+
+            try
+            {
+                byte[] raw = Convert.FromBase64String(b64);
+                if (raw == null || raw.Length < 3 || (raw[0] != 1 && raw[0] != 2))
+                    return false;
+                mode = raw[1] == (byte)CoopGameMode.MultiFaction ? CoopGameMode.MultiFaction : CoopGameMode.Archon;
+                preset = raw[2] <= (byte)CoopBalancePreset.BalancedPlus
+                    ? (CoopBalancePreset)raw[2]
+                    : CoopBalancePreset.Balanced;
+                var tendency = MutationTendency.Balanced;
+                byte archonPlayers = 2;
+                ushort popPct = (ushort)Math.Max(10, Math.Round(GameBridge.GetCurrentSurvivalZombiePopFactor() * 100f));
+                int mapSeed = 0;
+                if (raw[0] >= 2 && raw.Length >= 11)
+                {
+                    using (var ms = new MemoryStream(raw))
+                    using (var r = new BinaryReader(ms))
+                    {
+                        r.ReadByte(); // ver
+                        r.ReadByte(); // mode
+                        r.ReadByte(); // preset
+                        byte rawTendency = r.ReadByte();
+                        if (rawTendency <= (byte)MutationTendency.SwarmHunter)
+                            tendency = (MutationTendency)rawTendency;
+                        byte rawPlayers = r.ReadByte();
+                        if (rawPlayers >= 2 && rawPlayers <= 3)
+                            archonPlayers = rawPlayers;
+                        ushort rawPop = r.ReadUInt16();
+                        if (rawPop > 0)
+                            popPct = rawPop;
+                        mapSeed = r.ReadInt32();
+                    }
+                }
+                lock (_sync)
+                {
+                    IsModCreatedLevel = true;
+                    ActiveBalancePreset = preset;
+                    ActiveMutationTendency = tendency;
+                    ArchonCreatedPlayerCount = archonPlayers;
+                    ActiveZombiePopPercent = popPct;
+                    ActiveMapSeed = mapSeed;
+                }
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static bool TryLoadLevelMetadataFromScriptVariables()
+        {
+            if (TryLoadFromLevelScriptVariables())
+                return true;
+
+            if (TryLoadOriginMetaFromScriptVariables(out _, out var originPreset))
+            {
+                if (CoopSessionManager.IsSessionActive)
+                {
+                    CoopSessionManager.ApplySyncedMultiFactionSettings(CoopGameMode.Archon, MultiFactionDefeatRule.AllBasesLost);
+                    CoopSessionManager.ApplySyncedBalancePreset(originPreset);
+                }
+                return true;
+            }
+
+            lock (_sync)
+            {
+                IsModCreatedLevel = false;
+                ActiveBalancePreset = CoopBalancePreset.Vanilla;
+            }
+            if (CoopSessionManager.IsSessionActive)
+            {
+                CoopSessionManager.ApplySyncedMultiFactionSettings(CoopGameMode.Archon, MultiFactionDefeatRule.AllBasesLost);
+                CoopSessionManager.ApplySyncedBalancePreset(CoopBalancePreset.Vanilla);
+            }
+            return false;
+        }
+
         public static void SaveToLevelScriptVariables()
         {
+            if (IsModCreatedLevel)
+                SaveOriginMetaToLevelScriptVariables();
             if (!CoopSessionManager.IsMultiFactionActive && (!IsInitialized || ActivePlayerCount < 2)) return;
             var vars = GameBridge.GetLevelScriptVariables();
             if (vars == null) return;
@@ -1494,7 +1814,7 @@ namespace TABCoopMod.Sync
             ulong mix = 0x9E3779B97F4A7C15UL ^ (ulong)CoopSessionManager.DefeatRule;
             lock (_sync)
             {
-                mix ^= ((ulong)ActiveSpawnMode << 8) ^ ((ulong)ActiveMutationTendency << 16);
+                mix ^= ((ulong)ActiveSpawnMode << 8) ^ ((ulong)ActiveMutationTendency << 16) ^ ((ulong)ActiveBalancePreset << 24);
                 foreach (byte pid in _exiledPlayers)
                     mix ^= (ulong)pid * 0xBF58476D1CE4E5B9UL;
 
