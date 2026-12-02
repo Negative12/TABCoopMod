@@ -98,6 +98,9 @@ namespace TABCoopMod.Testing
         /// <summary>Enables Stage 4D two-phase CEntityWatcher perception precompute (default OFF; TABCOOP_ENABLE_PERCEPTION_PRECOMPUTE=1 re-enables). Watcher/demand counters and logs still run while precompute is short-circuited.</summary>
         public static bool EnablePerceptionPrecompute { get; private set; }
 
+        /// <summary>Enables player-favorable zombie alignment (favor-kill / keep-far) during async resync (default OFF; TABCOOP_ENABLE_ZOMBIE_FAVOR_ALIGN=1 re-enables).</summary>
+        public static bool EnableZombieFavorAlign { get; private set; }
+
         /// <summary>Disables Stage 5A far-field silent zombie dormancy (TABCOOP_DISABLE_ZOMBIE_DORMANCY=1).</summary>
         public static bool DisableZombieDormancy { get; private set; }
 
@@ -183,6 +186,7 @@ namespace TABCoopMod.Testing
             DisablePerceptionPrecompute = Env("TABCOOP_DISABLE_PERCEPTION") == "1";
             PerceptionStatsOnly = EnvBool("TABCOOP_PERCEPTION_STATS_ONLY", false);
             EnablePerceptionPrecompute = Env("TABCOOP_ENABLE_PERCEPTION_PRECOMPUTE") == "1";
+            EnableZombieFavorAlign = Env("TABCOOP_ENABLE_ZOMBIE_FAVOR_ALIGN") == "1";
             DisableZombieDormancy = Env("TABCOOP_DISABLE_ZOMBIE_DORMANCY") == "1";
             DisableBehaviourLod = Env("TABCOOP_DISABLE_BEHAVIOUR_LOD") == "1";
             DisablePhys1Bypass = Env("TABCOOP_DISABLE_PHYS1_BYPASS") == "1";
@@ -212,6 +216,7 @@ namespace TABCoopMod.Testing
 
             ModLogger.Info($"[PerfDiag] ForcePerfDiag={ForcePerfDiag} (default on; set TABCOOP_PERF_DIAG=0 to disable).");
             ModLogger.Info($"[Perception] StatsOnly={PerceptionStatsOnly} Disabled={DisablePerceptionPrecompute} PrecomputeEnabled={EnablePerceptionPrecompute} (default off: precompute short-circuited, watcher/demand logs kept; set TABCOOP_ENABLE_PERCEPTION_PRECOMPUTE=1 to re-enable).");
+            ModLogger.Info($"[FavorAlign] EnableZombieFavorAlign={EnableZombieFavorAlign} (default off: favor-kill/keep-far disabled; set TABCOOP_ENABLE_ZOMBIE_FAVOR_ALIGN=1 to re-enable).");
 
             string logDir = null;
             try { logDir = Path.GetDirectoryName(ModLogger.LogFilePath); } catch { }

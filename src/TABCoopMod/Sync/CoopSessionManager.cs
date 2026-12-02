@@ -5927,6 +5927,10 @@ namespace TABCoopMod.Sync
                         && !exceededThreshold && idTypeCollisions == 0 && suspectedIdShiftCount == 0)
                         break;
 
+                    // Disable only the player-favorable keep-far nudges; base-safety favor-kills must
+                    // still be forwarded or the host keeps zombies the client never spawned (worse desync).
+                    if (!Testing.TestHarnessConfig.EnableZombieFavorAlign)
+                        favorKeepFar = null;
                     if ((favorKillIds != null && favorKillIds.Count > 0) || (favorKeepFar != null && favorKeepFar.Count > 0))
                     {
                         _incomingZombieFavorAlignQueue.Enqueue(new PendingZombieFavorAlign
@@ -7767,7 +7771,7 @@ namespace TABCoopMod.Sync
                     w.Write(fkCount);
                     for (int fi = 0; fi < fkCount; fi++)
                         w.Write(item.FavorKillZombiesForHost[fi]);
-                    ushort fpCount = (ushort)(favorKeepFarFixes != null ? Math.Min(MaxFavorKeepFarPerEpoch, favorKeepFarFixes.Count) : 0);
+                    ushort fpCount = (ushort)(Testing.TestHarnessConfig.EnableZombieFavorAlign && favorKeepFarFixes != null ? Math.Min(MaxFavorKeepFarPerEpoch, favorKeepFarFixes.Count) : 0);
                     w.Write(fpCount);
                     for (int fi = 0; fi < fpCount; fi++)
                     {
@@ -7812,7 +7816,7 @@ namespace TABCoopMod.Sync
                     }
                 }
 
-                if (favor.KeepFarFixes != null && favor.KeepFarFixes.Count > 0)
+                if (Testing.TestHarnessConfig.EnableZombieFavorAlign && favor.KeepFarFixes != null && favor.KeepFarFixes.Count > 0)
                 {
                     if (hostDefenseGrid == null)
                         hostDefenseGrid = new PlayerDefenseCoarseGrid(game, nCells);
