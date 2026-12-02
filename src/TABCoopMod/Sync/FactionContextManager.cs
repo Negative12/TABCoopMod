@@ -358,12 +358,18 @@ namespace TABCoopMod.Sync
             if (techs != null) ledger.OnlyOneExecutedCommands = techs;
         }
 
+        private static bool? _lastLoggedShowFullMap;
+
         internal static void OnNativeShowFullMapSet(bool value)
         {
             if (IsLoadingOwnerState || Determinism.LockstepClock.LoadingLevel)
                 return;
 
-            ModLogger.Info($"[FogSync] Native ShowFullMap set to {value} (role={(CoopSessionManager.Transport != null && CoopSessionManager.Transport.IsHost ? "Host" : "Client")}, tick={DXVision.DXGame.Current?.IAIterationInt ?? 0}, multi={CoopSessionManager.IsMultiFactionActive}, initialized={IsInitialized}).");
+            if (_lastLoggedShowFullMap != value)
+            {
+                _lastLoggedShowFullMap = value;
+                ModLogger.Info($"[FogSync] Native ShowFullMap set to {value} (role={(CoopSessionManager.Transport != null && CoopSessionManager.Transport.IsHost ? "Host" : "Client")}, tick={DXVision.DXGame.Current?.IAIterationInt ?? 0}, multi={CoopSessionManager.IsMultiFactionActive}, initialized={IsInitialized}).");
+            }
             if (!value)
                 return;
 
