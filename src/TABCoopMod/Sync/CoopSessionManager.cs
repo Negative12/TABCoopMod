@@ -3296,6 +3296,9 @@ namespace TABCoopMod.Sync
                 }
             }
 
+            if (cmd != null)
+                ModLogger.Info($"[CmdTrace] CAP tick={DXGame.Current?.IAIterationInt ?? -1} local=P{CommandInterceptor.LocalPlayerId} {NetCommand.Describe(cmd)}");
+
             if (Transport.IsHost)
             {
                 lock (_hostTurnBuffer)
