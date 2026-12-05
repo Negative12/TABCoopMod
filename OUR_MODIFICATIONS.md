@@ -12,10 +12,12 @@
 |---|---|
 | 官方最新版本 | v0.2.29（commit `0727464`） |
 | 我们的分支 | `our-v029`（= 官方 v0.2.29 + 我们的修改） |
-| 我们的提交 | `e59b9c3`（前 3 个修复）+ 修复 4（尸潮布防，见变更历史） |
-| 已部署位置 | 游戏目录 + 桌面 `TABCoopMod战役修复版（同步官方v0.2.29）` |
+| 我们的提交 | `e59b9c3`（前 3 个修复）+ `7c02932`（修复 4）+ `d21b33a`（修复 5）+ `bfb23e5`（撤销 EmitHostTurns）+ `592b51a`（布防改会话暂停） |
+| 已部署位置 | **主机游戏目录** `\\SHIELD-MIAO\They Are Billions\`（直接同步 dll/pdb）+ 本机游戏目录 `D:\steam\...\They Are Billions\` + 桌面 `TABCoopMod战役修复版（同步官方v0.2.29）` |
 | 编译状态 | 0 警告 0 错误 |
-| PR 状态 | 已提 PR #7 到官方（v0.2.28 时代），作者同意整合，待审核；修复 4 尚未推 PR |
+| PR 状态 | 已提 PR #7 到官方（v0.2.28 时代），作者同意整合，待审核；修复 4/5 尚未推 PR |
+
+> **部署约定（2026-12-06）**：主机游戏目录就是网络共享 `\\SHIELD-MIAO\They Are Billions`（本机 bash 路径 `//SHIELD-MIAO/They Are Billions`）。以后构建完直接 `cp` 新 dll/pdb 到该目录即可，不用再问主机路径。客机（本机）游戏目录是 `D:\steam\steamapps\common\They Are Billions`。
 
 ---
 
@@ -40,12 +42,11 @@
 
 ### 修复 4：尸潮关卡「布置防御」阶段被跳过
 - **症状**：战役尸潮关卡（用帝国点数布防、点「开始」后中途不能再加单位、守完所有丧尸才结束），联机下系统自动跳过布防阶段、直接开打，玩家来不及布防而卡关。
-- **根因**：布防阶段依赖 `DXGame.Paused = true`（`ZXLevelExtension.StartNewLevelPaused` 在 `MissionType == Swarm` 时为 true）。而 `LockstepClock` 每帧会在「联机且未按会话暂停、非模态、未结束」时把 `DXGame.Paused` 强制清成 false（原意是清掉游戏入场 intro 的暂停），这个强制清暂停把布防阶段的合法暂停也一起清掉了，游戏一跑起来波次就按时间表触发。
-- **修复**：
-  1. `LockstepClock` 强制清暂停条件加 `!IsInCampaignSwarmMissionDeploymentMode()`，布防阶段保留暂停；
-  2. 拦截 `ZXLevelState.InCampaignSwarmMissionDeploymentMode` 的 setter，在 true→false（点「开始」）时广播 `SwarmDeploymentSync` 到对端，对端清标志后由 LockstepClock 自然恢复运行；
-  3. ~~`EmitHostTurns` 把布防阶段按「会话暂停」处理~~ —— **已撤销（见下）**。
-- **重要修正（2026-12-06 实测）**：布防阶段的 `DXGame.Paused` 在**加载存档**时是 false（`StartNewLevelPaused` 只由「新游戏开场动画回调」触发，存档加载不触发，且 `EnterSyncedLevel` 会把 Paused 清回 false），所以布防阶段 tick 是**在推进**的。第 3 点（`EmitHostTurns` 把布防当「会话暂停」）是多余且有隐患的——「会话暂停」分支在无命令时不广播 turn，会让客机 `ReadyThrough` 停住、tick 脱节。已撤销，布防摆放命令（修复 5 解决 NSlot 后）走正常广播路径即可同步。
+- **根因**：布防阶段的暂停 `DXGame.Paused = true` 由 `ZXLevelExtension.StartNewLevelPaused`（`MissionType == Swarm` 时 true）提供，但这个值**只在「新游戏开场动画结束回调」里被写入**——而本 mod 为了锁步确定性主动取消了开场动画（`DisableCameraIntroAnimation`），存档加载时更是根本没有开场动画，所以 `DXGame.Paused` 一直是 false，tick 一路推进、波次按时间表触发，等于跳过了布防阶段。
+- **最终方案（2026-12-06 实测确认）**：把布防阶段整体按「会话暂停」处理——
+  1. `EnterSyncedLevel` 检测 `InCampaignSwarmMissionDeploymentMode`，为 true 时强制 `startPaused=true`（会话暂停 `PausedBySession=true` + `DXGame.Paused=true`）。会话暂停路径既冻结 tick（波次不触发），又会把摆放命令在当前 tick 立即 flush（防御立即落位），正好满足布防阶段需求。标志是确定性的（主客机都从任务初始化重算），所以两端同步进入暂停。
+  2. 拦截 `ZXLevelState.InCampaignSwarmMissionDeploymentMode` 的 setter，在 true→false（点「开始」）时本地 `SetSessionPause(false)` 并广播 `SwarmDeploymentSync`；对端收到后清标志 + `SetSessionPause(false)`，两端一起结束暂停进入波次。
+- **踩坑记录**：初版（`LockstepClock` 加 `!IsInCampaignSwarmMissionDeploymentMode()` 守卫、`EmitHostTurns` 把布防当会话暂停）方向是错的——那时误以为 `Paused` 是被 mod 清掉的，实际它从来没被设置过；`EmitHostTurns` 的会话暂停分支在「关卡刚进入、`_hostLastBroadcastTargetTick` 还停在 cur+delay」时会卡住客机 `ReadyThrough`。均已撤销，最终收敛为「EnterSyncedLevel 直接以会话暂停进入」。
 
 ### 修复 5：布防摆放命令「帝国点数」越界报错（主机无法摆放任何单位）
 - **症状**：进入布防阶段后（修复 4 生效），主机端点帝国点数摆放军队/防御，单位摆不出来，日志大量 `ContractEmpireResource.get_EntityTemplate()` 抛 `ArgumentOutOfRangeException`（索引越界），并提示「主机算力导致游戏进度慢」。
@@ -170,21 +171,19 @@ public static void BroadcastCampaignTechState()
 - **说明**：通过 `typeof(ZXLevelState).GetProperty("InCampaignSwarmMissionDeploymentMode")` 读写（属性名**未混淆**，公开 auto-property）。
 - 识别关键字：`IsInCampaignSwarmMissionDeploymentMode`、`SwarmDeploymentModeProperty`。
 
-### 2.8 `src/TABCoopMod/Determinism/LockstepClock.cs`（修复 4，1 处）
-- **位置**：强制清暂停的 `if` 条件（约 3342 行，`__instance.Paused = false;` 前）。
-- **改动**：条件追加 `&& !Core.GameBridge.IsInCampaignSwarmMissionDeploymentMode()`。
-- 识别关键字：`IsInCampaignSwarmMissionDeploymentMode`。
+### 2.8 `src/TABCoopMod/Determinism/LockstepClock.cs`（修复 4）—— **已全部撤销，恢复原状**
+- 初版在此加过 `!IsInCampaignSwarmMissionDeploymentMode()` 守卫，方向错误（误以为 Paused 被 mod 清掉，实际它从没被设置过），已撤销。最终方案不在此文件，改在 `EnterSyncedLevel`（见 2.11）。
 
 ### 2.9 `src/TABCoopMod/Patches/SwarmDeploymentSyncPatch.cs`（**新增文件**）
-- **内容**：`Patch_ZXLevelState_set_SwarmDeploymentMode`，Harmony 拦截 `set_InCampaignSwarmMissionDeploymentMode`，true→false 时调 `CoopSessionManager.BroadcastSwarmDeploymentEnded()`；`SuppressBroadcast` 重入守卫。
-- 识别关键字：`SwarmDeploymentSyncPatch`、`SuppressBroadcast`。
+- **内容**：`Patch_ZXLevelState_set_SwarmDeploymentMode`，Harmony 拦截 `set_InCampaignSwarmMissionDeploymentMode`，true→false（点「开始」）时本地 `LockstepClock.SetSessionPause(false)` + 调 `CoopSessionManager.BroadcastSwarmDeploymentEnded()`；`SuppressBroadcast` 重入守卫。
+- 识别关键字：`SwarmDeploymentSyncPatch`、`SuppressBroadcast`、`SetSessionPause(false)`。
 
 ### 2.10 `src/TABCoopMod/Networking/INetworkTransport.cs`（修复 4）
 - `PacketType` 新增 `SwarmDeploymentSync = 0x45`。
 
-### 2.11 `src/TABCoopMod/Sync/CoopSessionManager.cs`（修复 4，2 处；第 3 处已撤销）
-1. ~~`EmitHostTurns` 顶部：`swarmDeploymentActive` 变量；`sessionPaused = PausedBySession || swarmDeploymentActive`~~ —— **已撤销**（布防阶段存档加载时 Paused=false、tick 在推进，「会话暂停」分支会卡住客机 ReadyThrough）。
-2. `OnPacketReceived` switch 新增 `case PacketType.SwarmDeploymentSync`（清标志，`SuppressBroadcast` 包裹）。
+### 2.11 `src/TABCoopMod/Sync/CoopSessionManager.cs`（修复 4，3 处）
+1. `EnterSyncedLevel` 开头：`if (GameBridge.IsInCampaignSwarmMissionDeploymentMode()) startPaused = true;`（布防阶段以会话暂停进入）。
+2. `OnPacketReceived` switch 新增 `case PacketType.SwarmDeploymentSync`（清标志 + `SetSessionPause(false)`，`SuppressBroadcast` 包裹）。
 3. 新增公开方法 `BroadcastSwarmDeploymentEnded()`。
 - 识别关键字：`SwarmDeploymentSync`、`BroadcastSwarmDeploymentEnded`。
 
@@ -298,7 +297,7 @@ dotnet build src/TABCoopMod/TABCoopMod.csproj -c Release
 4. **ilspycmd 版本问题**：需 `DOTNET_ROLL_FORWARD=Major`（.NET 6 vs 8）。
 5. **lib 引用目录**：构建前需先跑 `extract_sdk.ps1` 生成 `lib/`（从游戏 exe 解密内嵌 dll），否则报 1029 错。
 6. **广播是「全量状态」而非逐条操作**：对端 `ApplyCampaignTechState` 直接写字段，不经过解锁/撤销方法，故无回环。撤销科技会递归触发多次广播，冗余但最终一致。
-7. **尸潮布防阶段**：`InCampaignSwarmMissionDeploymentMode` 是**非混淆**公开属性（区别于第 3 节那些混淆方法），`LockstepClock` 强制清暂停、`EmitHostTurns` 的暂停判定都要排除它；布防的「开始」只靠拦截 setter true→false 广播，别无其他触发点。
+7. **尸潮布防阶段**：`InCampaignSwarmMissionDeploymentMode` 是**非混淆**公开属性。布防的暂停由 `EnterSyncedLevel` 检测该标志后以「会话暂停」进入（`startPaused=true`），「开始」由拦截 setter true→false 广播 `SwarmDeploymentSync` 并两端 `SetSessionPause(false)`。**不要再在 LockstepClock / EmitHostTurns 里对布防做特殊处理**（那是错误的初版方向）。
 
 ---
 
@@ -311,3 +310,4 @@ dotnet build src/TABCoopMod/TABCoopMod.csproj -c Release
 | 2026-12-06 | 新增修复 4：尸潮关卡「布置防御」阶段被跳过（LockstepClock 保留布防暂停 + setter 广播「开始」+ EmitHostTurns 按会话暂停处理），编译 0 错误 |
 | 2026-12-06 | 新增修复 5：帝国点数布防命令 NSlot 越界（ContractEmpireResource 纳入槽位敏感命令序列化 + ResolveReplayCommand 重建实例），编译 0 错误 |
 | 2026-12-06 | 撤销修复 4 第 3 点（EmitHostTurns 把布防当会话暂停）——实测布防阶段 Paused=false、tick 在推进，该改动会让客机 ReadyThrough 停住而脱节；布防摆放命令走正常广播路径即可同步 |
+| 2026-12-06 | 修复 4 最终收敛：布防阶段改为 `EnterSyncedLevel` 以「会话暂停」进入（startPaused=true），「开始」两端 `SetSessionPause(false)`；撤销 LockstepClock 守卫，恢复原状 |
