@@ -387,6 +387,18 @@ namespace TABCoopMod.Patches
                 isMercenary = true;
                 resolvedOrderEntityType = mercEntityType;
             }
+            else if (GameBridge.TryGetEmpireResourceInfo(__instance, out int empireSlot, out string empireSubType))
+            {
+                // Campaign swarm-mission "ContractEmpireResource" (帝国点数布防) slot command. Its NSlot
+                // indexes AvailableEntityTemplates; uninitialized (NSlot<=0) means the panel is empty.
+                if (empireSlot <= 0 || string.IsNullOrEmpty(empireSubType))
+                {
+                    ModLogger.Info($"[CommandInterceptor] Ignored ContractEmpireResource slot={empireSlot} on {executor.ID}.");
+                    return false;
+                }
+                extraTypeOrSlotTag = $"ZX.Commands.ContractEmpireResource|{empireSubType}";
+                extraSlotIndex = (byte)Math.Max(0, Math.Min(255, empireSlot));
+            }
 
             var netCmd = new NetCommand
             {

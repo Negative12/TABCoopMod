@@ -19,9 +19,9 @@
 
 ---
 
-## 1. 修改总览（4 个修复）
+## 1. 修改总览（5 个修复）
 
-我们基于官方 v0.2.27 做了 4 类修复，均已整合到 v0.2.29。官方 v0.2.28/v0.2.29 本身**未包含**这些修复。
+我们基于官方 v0.2.27 做了 5 类修复，均已整合到 v0.2.29。官方 v0.2.28/v0.2.29 本身**未包含**这些修复。
 
 ### 修复 1：机关交互（战役 RPG 地图）
 - **症状**：执政官模式战役 RPG 地图中，主机和客机都无法与机关（CInteractiveObject）交互。
@@ -45,6 +45,14 @@
   1. `LockstepClock` 强制清暂停条件加 `!IsInCampaignSwarmMissionDeploymentMode()`，布防阶段保留暂停；
   2. 拦截 `ZXLevelState.InCampaignSwarmMissionDeploymentMode` 的 setter，在 true→false（点「开始」）时广播 `SwarmDeploymentSync` 到对端，对端清标志后由 LockstepClock 自然恢复运行；
   3. `EmitHostTurns` 把布防阶段按「会话暂停」处理（同步命令、冻结 tick 上立即 flush），而不是按「模态暂停」扣住命令，保证布防摆放能同步给客机。
+
+### 修复 5：布防摆放命令「帝国点数」越界报错（主机无法摆放任何单位）
+- **症状**：进入布防阶段后（修复 4 生效），主机端点帝国点数摆放军队/防御，单位摆不出来，日志大量 `ContractEmpireResource.get_EntityTemplate()` 抛 `ArgumentOutOfRangeException`（索引越界），并提示「主机算力导致游戏进度慢」。
+- **根因**：帝国点数摆放命令 `ZX.Commands.ContractEmpireResource`（子类 `ContractEmpireArmy` 军队 / `ContractEmpireDefense` 防御）是**按槽位索引**的命令——它有个 `NSlot` 字段，`get_EntityTemplate()` 里做 `AvailableEntityTemplates[NSlot - 1]`，NSlot 从 1 开始。但 `CommandInterceptor` 没把它识别成「槽位敏感命令」（只识别了 `EntityBonusCreation`/`ExtractFromUnitHolderSlot`/`ContractMercenary` 三种），于是序列化时只存了 `CommandId`、丢了 `NSlot`，回放时 `GetCommandById` 拿到 NSlot=0 的共享实例，`[0-1]=[-1]` 越界。
+- **修复**：把 `ContractEmpireResource` 也当作槽位敏感命令——
+  1. `GameBridge.TryGetEmpireResourceInfo`：读 NSlot + 具体子类类型名；
+  2. `CommandInterceptor` 新增分支，序列化 `BuildingTypeName = "ZX.Commands.ContractEmpireResource|{子类全名}"` + `QueueSlotIndex = NSlot`；
+  3. `GameBridge.ResolveReplayCommand` 新增分支，回放时按子类类型 + NSlot 用 `Activator.CreateInstance(子类, NSlot)` 重建正确命令实例。
 
 ---
 
@@ -179,6 +187,17 @@ public static void BroadcastCampaignTechState()
 3. 新增公开方法 `BroadcastSwarmDeploymentEnded()`。
 - 识别关键字：`SwarmDeploymentSync`、`BroadcastSwarmDeploymentEnded`、`swarmDeploymentActive`。
 
+### 2.12 `src/TABCoopMod/Core/GameBridge.cs`（修复 5，4 处）
+1. 字段：`_typeContractEmpireResource`、`_propEmpireCmdNSlot`（在 `_propMercCmdEntity` 附近）。
+2. 初始化：`_typeContractEmpireResource = GameAssembly.GetType("ZX.Commands.ContractEmpireResource")` + `_propEmpireCmdNSlot`（类名**未混淆**）；`Check(_typeContractEmpireResource, ...)`。
+3. 新增方法 `TryGetEmpireResourceInfo(command, out slot, out subTypeName)`（只读 NSlot 和 `GetType().FullName`，**绝不读 Entity**，避免 NSlot<=0 时触发 `EntityTemplate` 越界）。
+4. `ResolveReplayCommand` 新增分支：`typeOrSlotTag.StartsWith("ZX.Commands.ContractEmpireResource|")` → `Activator.CreateInstance(子类, (int)slotIndex)` 重建。
+- 识别关键字：`TryGetEmpireResourceInfo`、`ContractEmpireResource`、`_propEmpireCmdNSlot`。
+
+### 2.13 `src/TABCoopMod/Patches/CommandInterceptorPatch.cs`（修复 5，1 处）
+- 在 `ContractMercenary` 分支后新增 `else if (TryGetEmpireResourceInfo(...))`：`extraTypeOrSlotTag = $"ZX.Commands.ContractEmpireResource|{子类全名}"`，`extraSlotIndex = NSlot`；NSlot<=0 时忽略。
+- 识别关键字：`TryGetEmpireResourceInfo`、`ContractEmpireResource`。
+
 ---
 
 ## 3. 关键混淆符号精确清单（⚠️ 极易看错，必须字节级核对）
@@ -289,3 +308,4 @@ dotnet build src/TABCoopMod/TABCoopMod.csproj -c Release
 | 2026-12-05 | 初次整合：官方 v0.2.28 + 3 个修复（机关交互、科技同步、英雄特长同步），零冲突 |
 | 2026-12-05 | 整合官方 v0.2.29（多阵营建筑归属修复 + 快照重载加固），cherry-pick 零冲突，编译 0 错误 |
 | 2026-12-06 | 新增修复 4：尸潮关卡「布置防御」阶段被跳过（LockstepClock 保留布防暂停 + setter 广播「开始」+ EmitHostTurns 按会话暂停处理），编译 0 错误 |
+| 2026-12-06 | 新增修复 5：帝国点数布防命令 NSlot 越界（ContractEmpireResource 纳入槽位敏感命令序列化 + ResolveReplayCommand 重建实例），编译 0 错误 |

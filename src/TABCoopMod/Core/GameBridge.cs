@@ -70,6 +70,7 @@ namespace TABCoopMod.Core
         private static Type _typeExtractFromSlot;
         private static Type _typeContractMercenary;
         public static Type TypeTheInn { get; private set; }
+        private static Type _typeContractEmpireResource;
         private static PropertyInfo _propBonusCmdNSlot;
         private static PropertyInfo _propBonusCmdTemplate;
         private static PropertyInfo _propBonusCmdEntity;
@@ -77,6 +78,7 @@ namespace TABCoopMod.Core
         private static PropertyInfo _propMercCmdNSlot;
         private static PropertyInfo _propMercCmdTemplate;
         private static PropertyInfo _propMercCmdEntity;
+        private static PropertyInfo _propEmpireCmdNSlot;
         private static MethodInfo _mTheInnGetMercenaries;
         private static PropertyInfo _propCmdableAvailableCmds;
         private static FieldInfo _fieldZXGameAllCommands;
@@ -563,6 +565,8 @@ namespace TABCoopMod.Core
                 _propMercCmdNSlot = _typeContractMercenary?.GetProperty("NSlot", BindingFlags.Public | BindingFlags.Instance);
                 _propMercCmdTemplate = _typeContractMercenary?.GetProperty("EntityTemplate", BindingFlags.Public | BindingFlags.Instance);
                 _propMercCmdEntity = _typeContractMercenary?.GetProperty("Entity", BindingFlags.Public | BindingFlags.Instance);
+                _typeContractEmpireResource = GameAssembly.GetType("ZX.Commands.ContractEmpireResource");
+                _propEmpireCmdNSlot = _typeContractEmpireResource?.GetProperty("NSlot", BindingFlags.Public | BindingFlags.Instance);
                 _mTheInnGetMercenaries = TypeTheInn != null
                     ? AccessTools.Method(TypeTheInn, ObfuscatedSymbols.Method_TheInn_GetMercenaries, Type.EmptyTypes)
                     : null;
@@ -599,6 +603,7 @@ namespace TABCoopMod.Core
                 Check(_typeEntityBonusCreation, "Type ZX.Commands.EntityBonusCreation");
                 Check(_typeExtractFromSlot, "Type ZX.Commands.ExtractFromUnitHolderSlot");
                 Check(_typeContractMercenary, "Type ZX.Commands.ContractMercenary");
+                Check(_typeContractEmpireResource, "Type ZX.Commands.ContractEmpireResource");
                 Check(TypeTheInn, "Type ZX.Entities.TheInn");
                 Check(_mTheInnGetMercenaries, "TheInn.GetMercenaries");
                 Check(_methodLevelStateConsumeBonus, "ZXLevelState.ConsumeBonus");
@@ -4570,6 +4575,30 @@ namespace TABCoopMod.Core
             return true;
         }
 
+        /// <summary>
+        /// Extracts the slot index and concrete sub-type name from a campaign swarm-mission
+        /// "ContractEmpireResource" command (ContractEmpireArmy / ContractEmpireDefense). These are
+        /// slot-indexed like ContractMercenary: their base ZXCommand.ID collides across all NSlot
+        /// values, and get_EntityTemplate() indexes AvailableEntityTemplates[NSlot-1], so NSlot<=0
+        /// throws ArgumentOutOfRangeException. Never read the Entity property here (it internally
+        /// dereferences EntityTemplate and would throw for NSlot<=0).
+        /// </summary>
+        public static bool TryGetEmpireResourceInfo(object command, out int slot, out string subTypeName)
+        {
+            slot = 0;
+            subTypeName = null;
+            if (command == null || _typeContractEmpireResource == null || !_typeContractEmpireResource.IsInstanceOfType(command))
+                return false;
+            try
+            {
+                if (_propEmpireCmdNSlot != null)
+                    slot = Convert.ToInt32(_propEmpireCmdNSlot.GetValue(command));
+                subTypeName = command.GetType().FullName;
+            }
+            catch { }
+            return true;
+        }
+
         public static bool TryResolveSafeContractMercenaryTemplate(object command, out DXEntityTemplate safeTemplate)
         {
             safeTemplate = null;
@@ -4577,8 +4606,7 @@ namespace TABCoopMod.Core
                 return false;
 
             try
-            {
-                int slot = _propMercCmdNSlot != null ? Convert.ToInt32(_propMercCmdNSlot.GetValue(command)) : 0;
+            {                int slot = _propMercCmdNSlot != null ? Convert.ToInt32(_propMercCmdNSlot.GetValue(command)) : 0;
                 if (slot <= 0)
                     return true;
 
@@ -4765,6 +4793,34 @@ namespace TABCoopMod.Core
 
                 ulong execId = (executor as DXEntity)?.ID ?? 0UL;
                 ModLogger.Warn($"[GameBridge] ResolveReplayCommand(ContractMercenary) unavailable: executor={execId}, slot={slotIndex}, expectedType={expectedTypeName ?? "<any>"}, innMercCount={innMercCount}.");
+                return null;
+            }
+
+            // Campaign swarm-mission "ContractEmpireResource" (ContractEmpireArmy / ContractEmpireDefense):
+            // slot-indexed like ContractMercenary. The sub-type (army vs defense) is deterministic and the
+            // command is stateless except NSlot, so reconstruct it directly from its public (int slot) ctor.
+            if (typeOrSlotTag.StartsWith("ZX.Commands.ContractEmpireResource|", StringComparison.Ordinal))
+            {
+                string subTypeName = null;
+                int sep = typeOrSlotTag.IndexOf('|');
+                if (sep >= 0 && sep + 1 < typeOrSlotTag.Length)
+                    subTypeName = typeOrSlotTag.Substring(sep + 1);
+
+                if (!string.IsNullOrEmpty(subTypeName) && slotIndex > 0 && GameAssembly != null)
+                {
+                    Type subType = GameAssembly.GetType(subTypeName);
+                    if (subType != null)
+                    {
+                        try
+                        {
+                            return Activator.CreateInstance(subType, new object[] { (int)slotIndex });
+                        }
+                        catch (Exception ex)
+                        {
+                            ModLogger.Warn($"[GameBridge] ResolveReplayCommand(ContractEmpireResource) construct failed: {subTypeName}, slot={slotIndex}, {ex.Message}");
+                        }
+                    }
+                }
                 return null;
             }
 
