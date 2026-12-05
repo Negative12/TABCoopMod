@@ -7614,7 +7614,35 @@ namespace TABCoopMod.Sync
                     UpdateAdaptiveInputDelay();
                     break;
                 }
+
+                case PacketType.CampaignTechSync:
+                {
+                    if (GameBridge.ApplyCampaignTechState(r))
+                    {
+                        ModLogger.Info($"[CoopSessionManager] Applied campaign tech state from P{senderId}.");
+                        GameBridge.RefreshCampaignTechPanel();
+                    }
+                    break;
+                }
             }
+        }
+
+        /// <summary>
+        /// Broadcasts the local authoritative ZXCampaignState tech fields (ResearchPoints, EmpirePoints,
+        /// research unlocks, hero perks) to the other peer(s). Invoked from CampaignTechSyncPatch after a
+        /// world-map tech unlock/undo. No-op for single-player campaign (no remote peers).
+        /// </summary>
+        public static void BroadcastCampaignTechState()
+        {
+            if (!IsSessionActive || Transport == null) return;
+            if (Transport.ConnectedPeers == null || Transport.ConnectedPeers.Count <= 1) return;
+            if (GameBridge.GetCampaignStateObject() == null) return;
+
+            Transport.Broadcast(SendChannel.ReliableCommand, PacketType.CampaignTechSync, w =>
+            {
+                GameBridge.SerializeCampaignTechState(w);
+            });
+            ModLogger.Info("[CoopSessionManager] Broadcast campaign tech state.");
         }
 
         private static void CacheTickPositions(
