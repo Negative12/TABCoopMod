@@ -44,7 +44,8 @@
 - **修复**：
   1. `LockstepClock` 强制清暂停条件加 `!IsInCampaignSwarmMissionDeploymentMode()`，布防阶段保留暂停；
   2. 拦截 `ZXLevelState.InCampaignSwarmMissionDeploymentMode` 的 setter，在 true→false（点「开始」）时广播 `SwarmDeploymentSync` 到对端，对端清标志后由 LockstepClock 自然恢复运行；
-  3. `EmitHostTurns` 把布防阶段按「会话暂停」处理（同步命令、冻结 tick 上立即 flush），而不是按「模态暂停」扣住命令，保证布防摆放能同步给客机。
+  3. ~~`EmitHostTurns` 把布防阶段按「会话暂停」处理~~ —— **已撤销（见下）**。
+- **重要修正（2026-12-06 实测）**：布防阶段的 `DXGame.Paused` 在**加载存档**时是 false（`StartNewLevelPaused` 只由「新游戏开场动画回调」触发，存档加载不触发，且 `EnterSyncedLevel` 会把 Paused 清回 false），所以布防阶段 tick 是**在推进**的。第 3 点（`EmitHostTurns` 把布防当「会话暂停」）是多余且有隐患的——「会话暂停」分支在无命令时不广播 turn，会让客机 `ReadyThrough` 停住、tick 脱节。已撤销，布防摆放命令（修复 5 解决 NSlot 后）走正常广播路径即可同步。
 
 ### 修复 5：布防摆放命令「帝国点数」越界报错（主机无法摆放任何单位）
 - **症状**：进入布防阶段后（修复 4 生效），主机端点帝国点数摆放军队/防御，单位摆不出来，日志大量 `ContractEmpireResource.get_EntityTemplate()` 抛 `ArgumentOutOfRangeException`（索引越界），并提示「主机算力导致游戏进度慢」。
@@ -181,11 +182,11 @@ public static void BroadcastCampaignTechState()
 ### 2.10 `src/TABCoopMod/Networking/INetworkTransport.cs`（修复 4）
 - `PacketType` 新增 `SwarmDeploymentSync = 0x45`。
 
-### 2.11 `src/TABCoopMod/Sync/CoopSessionManager.cs`（修复 4，3 处）
-1. `EmitHostTurns` 顶部：`swarmDeploymentActive` 变量；`sessionPaused = PausedBySession || swarmDeploymentActive`。
+### 2.11 `src/TABCoopMod/Sync/CoopSessionManager.cs`（修复 4，2 处；第 3 处已撤销）
+1. ~~`EmitHostTurns` 顶部：`swarmDeploymentActive` 变量；`sessionPaused = PausedBySession || swarmDeploymentActive`~~ —— **已撤销**（布防阶段存档加载时 Paused=false、tick 在推进，「会话暂停」分支会卡住客机 ReadyThrough）。
 2. `OnPacketReceived` switch 新增 `case PacketType.SwarmDeploymentSync`（清标志，`SuppressBroadcast` 包裹）。
 3. 新增公开方法 `BroadcastSwarmDeploymentEnded()`。
-- 识别关键字：`SwarmDeploymentSync`、`BroadcastSwarmDeploymentEnded`、`swarmDeploymentActive`。
+- 识别关键字：`SwarmDeploymentSync`、`BroadcastSwarmDeploymentEnded`。
 
 ### 2.12 `src/TABCoopMod/Core/GameBridge.cs`（修复 5，4 处）
 1. 字段：`_typeContractEmpireResource`、`_propEmpireCmdNSlot`（在 `_propMercCmdEntity` 附近）。
@@ -309,3 +310,4 @@ dotnet build src/TABCoopMod/TABCoopMod.csproj -c Release
 | 2026-12-05 | 整合官方 v0.2.29（多阵营建筑归属修复 + 快照重载加固），cherry-pick 零冲突，编译 0 错误 |
 | 2026-12-06 | 新增修复 4：尸潮关卡「布置防御」阶段被跳过（LockstepClock 保留布防暂停 + setter 广播「开始」+ EmitHostTurns 按会话暂停处理），编译 0 错误 |
 | 2026-12-06 | 新增修复 5：帝国点数布防命令 NSlot 越界（ContractEmpireResource 纳入槽位敏感命令序列化 + ResolveReplayCommand 重建实例），编译 0 错误 |
+| 2026-12-06 | 撤销修复 4 第 3 点（EmitHostTurns 把布防当会话暂停）——实测布防阶段 Paused=false、tick 在推进，该改动会让客机 ReadyThrough 停住而脱节；布防摆放命令走正常广播路径即可同步 |

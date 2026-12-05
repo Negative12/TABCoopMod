@@ -5265,11 +5265,7 @@ namespace TABCoopMod.Sync
         {
             if (!Transport.IsHost || _levelEndedSynced || GameBridge.IsLevelEnded()) return;
 
-            bool swarmDeploymentActive = GameBridge.IsInCampaignSwarmMissionDeploymentMode();
-            // Campaign swarm-mission "deployment mode" (帝国点数布防) is an engine pause during which
-            // players actively place defenses. Treat it like a session pause (sync commands at the frozen
-            // tick) rather than a modal pause (which would hold gameplay commands until "Start").
-            bool sessionPaused = LockstepClock.PausedBySession || swarmDeploymentActive;
+            bool sessionPaused = LockstepClock.PausedBySession;
             bool engineModalPaused = !sessionPaused && DXGame.Current != null && DXGame.Current.Paused;
             // Keep the seal alive through cur == sealedTick: OnSimulationTickStarting(T) runs BEFORE
             // FlushDueTurnCommands(T) executes the SetPaused(true) stamped at T, so clearing the seal
