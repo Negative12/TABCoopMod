@@ -758,6 +758,14 @@ namespace TABCoopMod.Commands
                     }
                 }
 
+                // Interact is a pure marker command (Inmediate + empty ExecuteImpl): vanilla issues it
+                // via CCommandable.SetCurrentCmd + Target in OnSceneRightClick, and its base Execute does
+                // nothing. Reproduce that side-effect so campaign RPG "机关" interaction fires on every peer.
+                if (string.Equals(cmd.GetType().Name, "Interact", StringComparison.Ordinal))
+                {
+                    GameBridge.SetCommandableTargetAndCurrentCommand(executor, target, cmd);
+                }
+
                 GameBridge.ExecuteCommandOnEntity(cmd, executor, target);
                 GameBridge.NotifyUnitCommandExecuted(executor, cmd);
                 if (slotSensitive)

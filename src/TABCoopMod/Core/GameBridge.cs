@@ -28,6 +28,7 @@ namespace TABCoopMod.Core
         public static Type TypeZXGame { get; private set; }
         public static Type TypeZXSystem { get; private set; }
         public static Type TypeZXSystemGameLevel { get; private set; }
+        public static Type TypeZXSystemCampaign { get; private set; }
         public static Type TypeZXSystemMainMenu { get; private set; }
         public static Type TypeZXMessageBoxHelper { get; private set; }
         public static Type TypeZXWindowMessage { get; private set; }
@@ -213,6 +214,7 @@ namespace TABCoopMod.Core
         private static PropertyInfo _propGameStateRandom;
 
         private static MethodInfo _mCurCmd;
+        private static MethodInfo _mSetCurCmd;
         private static MethodInfo _mCancelCur;
         private static MethodInfo _mCancelSlot;
 
@@ -478,6 +480,7 @@ namespace TABCoopMod.Core
                 TypeZXGame = GameAssembly.GetType(ObfuscatedSymbols.Type_ZXGame);
                 TypeZXSystem = GameAssembly.GetType(ObfuscatedSymbols.Type_ZXSystem);
                 TypeZXSystemGameLevel = GameAssembly.GetType(ObfuscatedSymbols.Type_ZXSystemGameLevel);
+                TypeZXSystemCampaign = GameAssembly.GetType(ObfuscatedSymbols.Type_ZXSystemCampaign);
                 TypeZXSystemMainMenu = GameAssembly.GetType(ObfuscatedSymbols.Type_ZXSystemMainMenu);
                 TypeZXMessageBoxHelper = GameAssembly.GetType(ObfuscatedSymbols.Type_ZXMessageBoxHelper);
                 TypeZXWindowMessage = GameAssembly.GetType("ZX.Editor.ZXWindowMessage");
@@ -486,6 +489,7 @@ namespace TABCoopMod.Core
 
                 Check(TypeZXGame, $"Type ZXGame ({ObfuscatedSymbols.Type_ZXGame})");
                 Check(TypeZXSystemGameLevel, $"Type ZXSystemGameLevel ({ObfuscatedSymbols.Type_ZXSystemGameLevel})");
+                Check(TypeZXSystemCampaign, $"Type ZXSystemCampaign ({ObfuscatedSymbols.Type_ZXSystemCampaign})");
                 Check(TypeZXSystemMainMenu, $"Type ZXSystemMainMenu ({ObfuscatedSymbols.Type_ZXSystemMainMenu})");
                 Check(TypeZXMessageBoxHelper, $"Type ZXMessageBoxHelper ({ObfuscatedSymbols.Type_ZXMessageBoxHelper})");
                 Check(TypeZXWindowMessage, "Type ZXWindowMessage (ZX.Editor.ZXWindowMessage)");
@@ -631,10 +635,12 @@ namespace TABCoopMod.Core
                 Check(_typeZombie, "Type ZX.Entities.Zombie");
 
                 _mCurCmd = AccessTools.Method(typeof(CCommandable), ObfuscatedSymbols.Method_CCommandable_GetCurrentCmd, Type.EmptyTypes);
+                _mSetCurCmd = AccessTools.Method(typeof(CCommandable), ObfuscatedSymbols.Method_CCommandable_SetCurrentCmd, new[] { typeof(ZXCommand) });
                 _mCancelCur = AccessTools.Method(typeof(CCommandable), ObfuscatedSymbols.Method_CCommandable_CancelCurrent, Type.EmptyTypes);
                 _mCancelSlot = AccessTools.Method(typeof(CCommandable), ObfuscatedSymbols.Method_CCommandable_CancelQueueAt, new[] { typeof(int) });
 
                 Check(_mCurCmd, "CCommandable.GetCurrentCommand");
+                Check(_mSetCurCmd, "CCommandable.SetCurrentCommand");
                 Check(_mCancelCur, "CCommandable.CancelCurrentCommand");
                 Check(_mCancelSlot, "CCommandable.CancelQueueSlot");
 
@@ -1672,6 +1678,156 @@ namespace TABCoopMod.Core
                 _gameStatePropCache[name] = prop;
             }
             try { return prop?.GetValue(gs); } catch { return null; }
+        }
+
+        // ====================================================================
+        // Campaign tech state sync (ResearchPoints / EmpirePoints / research unlocks)
+        // The world map (ZXSystemCampaign) runs OUTSIDE the lockstep sandbox, so its tech
+        // tree state is never deterministically synced. In Archon campaign the Host & Client
+        // must share one tech tree, so we explicitly serialize/apply the authoritative
+        // ZXCampaignState fields across the network whenever a tech is unlocked/undone.
+        // ====================================================================
+
+        private static readonly Dictionary<string, PropertyInfo> _campaignStatePropCache = new Dictionary<string, PropertyInfo>();
+
+        public static object GetCampaignStateObject()
+        {
+            object gs = CurrentGameStateObject;
+            if (gs == null) return null;
+            if (!_gameStatePropCache.TryGetValue("CampaignState", out PropertyInfo prop))
+            {
+                prop = gs.GetType().GetProperty("CampaignState", BindingFlags.Public | BindingFlags.Instance);
+                _gameStatePropCache["CampaignState"] = prop;
+            }
+            try { return prop?.GetValue(gs); } catch { return null; }
+        }
+
+        private static object GetCampaignStateValue(object cs, string name)
+        {
+            if (cs == null) return null;
+            if (!_campaignStatePropCache.TryGetValue(name, out PropertyInfo prop))
+            {
+                prop = cs.GetType().GetProperty(name, BindingFlags.Public | BindingFlags.Instance);
+                _campaignStatePropCache[name] = prop;
+            }
+            try { return prop?.GetValue(cs); } catch { return null; }
+        }
+
+        private static void SetCampaignStateValue(object cs, string name, object value)
+        {
+            if (cs == null) return;
+            if (!_campaignStatePropCache.TryGetValue(name, out PropertyInfo prop))
+            {
+                prop = cs.GetType().GetProperty(name, BindingFlags.Public | BindingFlags.Instance);
+                _campaignStatePropCache[name] = prop;
+            }
+            try { prop?.SetValue(cs, value); } catch { }
+        }
+
+        public static void SerializeCampaignTechState(System.IO.BinaryWriter w)
+        {
+            object cs = GetCampaignStateObject();
+            int research = cs != null ? Convert.ToInt32(GetCampaignStateValue(cs, "ResearchPoints")) : 0;
+            int empire = cs != null ? Convert.ToInt32(GetCampaignStateValue(cs, "EmpirePoints")) : 0;
+            int heroPerks = cs != null ? Convert.ToInt32(GetCampaignStateValue(cs, "HeroPerksAvailable")) : 0;
+            w.Write(research);
+            w.Write(empire);
+            w.Write(heroPerks);
+            WriteCampaignStringList(w, GetCampaignStateValue(cs, "IDResearchUnlocked") as IList);
+            WriteCampaignStringList(w, GetCampaignStateValue(cs, "IDResearchsRecentUnlocked") as IList);
+            WriteCampaignStringList(w, GetCampaignStateValue(cs, "HeroPerksTaken") as IList);
+            WriteCampaignStringList(w, GetCampaignStateValue(cs, "HeroPerksTakenNow") as IList);
+        }
+
+        public static bool ApplyCampaignTechState(System.IO.BinaryReader r)
+        {
+            object cs = GetCampaignStateObject();
+            if (cs == null) return false;
+            try
+            {
+                int research = r.ReadInt32();
+                int empire = r.ReadInt32();
+                int heroPerks = r.ReadInt32();
+                List<string> unlocked = ReadCampaignStringList(r);
+                List<string> recent = ReadCampaignStringList(r);
+                List<string> perksTaken = ReadCampaignStringList(r);
+                List<string> perksTakenNow = ReadCampaignStringList(r);
+
+                SetCampaignStateValue(cs, "ResearchPoints", research);
+                SetCampaignStateValue(cs, "EmpirePoints", empire);
+                SetCampaignStateValue(cs, "HeroPerksAvailable", heroPerks);
+                SetCampaignStateValue(cs, "IDResearchUnlocked", unlocked);
+                SetCampaignStateValue(cs, "IDResearchsRecentUnlocked", recent);
+                SetCampaignStateValue(cs, "HeroPerksTaken", perksTaken);
+                SetCampaignStateValue(cs, "HeroPerksTakenNow", perksTakenNow);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[GameBridge] ApplyCampaignTechState failed: {ex.Message}");
+                return false;
+            }
+        }
+
+        private static void WriteCampaignStringList(System.IO.BinaryWriter w, IList list)
+        {
+            int count = list?.Count ?? 0;
+            w.Write(count);
+            if (list == null) return;
+            for (int i = 0; i < list.Count; i++)
+                w.Write((list[i] as string) ?? string.Empty);
+        }
+
+        private static List<string> ReadCampaignStringList(System.IO.BinaryReader r)
+        {
+            int count = r.ReadInt32();
+            var list = new List<string>(Math.Max(0, count));
+            for (int i = 0; i < count; i++)
+                list.Add(r.ReadString());
+            return list;
+        }
+
+        private static MethodInfo _mCampaignRefreshResearchPanel;
+        private static MethodInfo _mCampaignRefreshHeroPanel;
+
+        /// <summary>
+        /// Refreshes the world-map campaign panels (research tree + hero perks) after a remote
+        /// tech-state sync. The vanilla unlock/undo click paths call their own panel rebuild methods
+        /// (ZXSystemCampaign.#=zrP3F5pMF_YpL4hPZKg== / #=zOdOGS0vo1owb), but a remote field write does
+        /// not, so the points label updates (frame poll) while the tree/hero visuals stay stale.
+        /// </summary>
+        public static void RefreshCampaignTechPanel()
+        {
+            object game = _mZXGameCurrent?.Invoke(null, null);
+            if (game == null) return;
+            object sys = null;
+            try
+            {
+                sys = game.GetType()
+                    .GetProperty("CurrentGameSystem", BindingFlags.Public | BindingFlags.Instance)
+                    ?.GetValue(game);
+            }
+            catch { }
+            if (sys == null) return;
+            if (TypeZXSystemCampaign == null || !TypeZXSystemCampaign.IsInstanceOfType(sys)) return;
+
+            // Refresh whichever panel is currently built; an unbuilt panel throws and is safely skipped.
+            TryRefreshCampaignPanel(sys, ObfuscatedSymbols.Method_ZXSystemCampaign_RefreshResearchPanel, ref _mCampaignRefreshResearchPanel);
+            TryRefreshCampaignPanel(sys, ObfuscatedSymbols.Method_ZXSystemCampaign_RefreshHeroPanel, ref _mCampaignRefreshHeroPanel);
+        }
+
+        private static void TryRefreshCampaignPanel(object sys, string methodName, ref MethodInfo cached)
+        {
+            try
+            {
+                if (cached == null)
+                    cached = AccessTools.Method(TypeZXSystemCampaign, methodName, Type.EmptyTypes);
+                cached?.Invoke(sys, null);
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Verbose($"[GameBridge] Refresh campaign panel ({methodName}) skipped: {ex.Message}");
+            }
         }
 
         /// <summary>
@@ -2836,6 +2992,36 @@ namespace TABCoopMod.Core
         }
         public static void CancelCurrentOrderObject(object commandable) => _mCancelCur?.Invoke(commandable, null);
         public static void CancelQueueSlotObject(object commandable, int slotIndex) => _mCancelSlot?.Invoke(commandable, new object[] { slotIndex });
+
+        /// <summary>
+        /// Reproduces the "SetCurrentCmd + set target" side-effect that vanilla ZXSystemGameLevel.OnSceneRightClick
+        /// performs directly (outside ZXCommand.Execute) for the pure marker command Interact.
+        /// Interact is an Inmediate command with an empty ExecuteImpl, so its base ZXCommand.Execute does
+        /// nothing; the only thing that actually makes a unit approach/trigger a CInteractiveObject (机关) is
+        /// CCommandable.CurrentCommand == Interact together with CCommandable.Target.EntityRef == the object.
+        /// Without this, lockstep replay of an Interact command leaves the unit's command untouched on every
+        /// peer and the interaction never fires (host &amp; client alike).
+        /// </summary>
+        public static void SetCommandableTargetAndCurrentCommand(object entity, object target, object command)
+        {
+            EnsureInteractionMeta();
+            if (_fCmdableCurTarget == null || _mSetCurCmd == null) return;
+            if (target == null || command == null) return;
+            object cmdable = GetCommandableObject(entity);
+            if (cmdable == null) return;
+            try
+            {
+                // Mirror vanilla OnSceneRightClick order: SetCurrentCmd first (its internal cancel of a
+                // prior Continuos command may read the old target), then overwrite Target with the
+                // serialized ZXCommandTarget (EntityRef + position) that was captured on the host.
+                _mSetCurCmd.Invoke(cmdable, new object[] { command });
+                _fCmdableCurTarget.SetValue(cmdable, target);
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[GameBridge] SetCommandableTargetAndCurrentCommand failed: {ex.Message}");
+            }
+        }
 
         private static PropertyInfo _propSelectedSetData;
 

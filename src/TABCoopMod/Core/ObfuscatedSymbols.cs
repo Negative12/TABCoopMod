@@ -300,6 +300,12 @@ namespace TABCoopMod.Core
         public const string Method_LevelSys_CapturePanorama    = "#=z5NVIUf3bnsHNNo8FfA==";
         public const string Method_LevelSys_EnterGameView      = "#=zwK_pUIeRBpbp";
         public const string Method_ZXGameState_SetCurrent      = "#=z2SXmL2Q=";
+        public const string Method_CampaignState_UnlockResearch = "#=zYQOmNDl3GrLXjDZeOA==";
+        public const string Method_CampaignState_UndoResearch   = "#=zbkVHqZ9cKv04ViPqdDFWadE=";
+        public const string Method_CampaignState_SelectHeroPerk = "#=znl8geUq8H$xB";
+        public const string Method_CampaignState_UndoHeroPerk   = "#=zwrsw9ZH2_NKyfHF$cQ==";
+        public const string Method_ZXSystemCampaign_RefreshResearchPanel = "#=zrP3F5pMF_YpL4hPZKg==";
+        public const string Method_ZXSystemCampaign_RefreshHeroPanel = "#=zOdOGS0vo1owb";
         public const string Method_ZXLevelState_SetCurrent     = "#=z2SXmL2Q=";
         public const string Method_ZXLevelState_PreInit        = "#=zF1YHTRUZSNRa";
         public const string Method_ZXGame_ResetWorldState      = "#=zFi4bPug=";
