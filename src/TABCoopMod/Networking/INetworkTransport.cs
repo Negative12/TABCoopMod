@@ -64,7 +64,8 @@ namespace TABCoopMod.Networking
         TacticalPing = 0x41,
         RttPing = 0x42,
         RttPong = 0x43,
-        CampaignTechSync = 0x44
+        CampaignTechSync = 0x44,
+        SwarmDeploymentSync = 0x45
     }
 
     public struct PeerConnectionDiag

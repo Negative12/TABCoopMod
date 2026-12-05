@@ -5265,7 +5265,11 @@ namespace TABCoopMod.Sync
         {
             if (!Transport.IsHost || _levelEndedSynced || GameBridge.IsLevelEnded()) return;
 
-            bool sessionPaused = LockstepClock.PausedBySession;
+            bool swarmDeploymentActive = GameBridge.IsInCampaignSwarmMissionDeploymentMode();
+            // Campaign swarm-mission "deployment mode" (帝国点数布防) is an engine pause during which
+            // players actively place defenses. Treat it like a session pause (sync commands at the frozen
+            // tick) rather than a modal pause (which would hold gameplay commands until "Start").
+            bool sessionPaused = LockstepClock.PausedBySession || swarmDeploymentActive;
             bool engineModalPaused = !sessionPaused && DXGame.Current != null && DXGame.Current.Paused;
             // Keep the seal alive through cur == sealedTick: OnSimulationTickStarting(T) runs BEFORE
             // FlushDueTurnCommands(T) executes the SetPaused(true) stamped at T, so clearing the seal
@@ -7624,7 +7628,41 @@ namespace TABCoopMod.Sync
                     }
                     break;
                 }
+
+                case PacketType.SwarmDeploymentSync:
+                {
+                    // Remote peer clicked "Start" to end the swarm-mission deployment phase.
+                    // Clear the local flag; the lockstep pause handler then resumes on its own.
+                    if (GameBridge.IsInCampaignSwarmMissionDeploymentMode())
+                    {
+                        SwarmDeploymentSyncPatch.SuppressBroadcast = true;
+                        try
+                        {
+                            GameBridge.SetCampaignSwarmMissionDeploymentMode(false);
+                        }
+                        finally
+                        {
+                            SwarmDeploymentSyncPatch.SuppressBroadcast = false;
+                        }
+                        ModLogger.Info($"[CoopSessionManager] Applied swarm deployment end from P{senderId}.");
+                    }
+                    break;
+                }
             }
+        }
+
+        /// <summary>
+        /// Broadcasts the end of the campaign swarm-mission deployment phase (帝国点数布防阶段) to
+        /// the other peer(s). Invoked from SwarmDeploymentSyncPatch when the local player clicks the
+        /// "Start" button (the flag transitions true→false). No-op in single-player campaign.
+        /// </summary>
+        public static void BroadcastSwarmDeploymentEnded()
+        {
+            if (!IsSessionActive || Transport == null) return;
+            if (Transport.ConnectedPeers == null || Transport.ConnectedPeers.Count <= 1) return;
+
+            Transport.Broadcast(SendChannel.ReliableCommand, PacketType.SwarmDeploymentSync, w => { });
+            ModLogger.Info("[CoopSessionManager] Broadcast swarm deployment end.");
         }
 
         /// <summary>

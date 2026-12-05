@@ -6182,6 +6182,54 @@ namespace TABCoopMod.Core
             return obj != null && _typeZXWindow != null && _typeZXWindow.IsInstanceOfType(obj);
         }
 
+        // ====================================================================
+        // Campaign swarm-mission "deployment mode" (帝国点数布防阶段). The game pauses
+        // (StartNewLevelPaused == true for ZXMissionType.Swarm) so players can place defenses
+        // with Empire Points before the waves begin. This is NOT a DXModalScreen modal, so the
+        // lockstep engine-pause auto-clear (LockstepClock) must leave this pause alone, and the
+        // host must keep syncing commands during it (treat it like a session pause, not a modal).
+        // The flag is re-derived deterministically on every peer during mission setup; the only
+        // non-deterministic transition is the "Start" button clearing it (synced separately).
+        // ====================================================================
+        private static PropertyInfo _propSwarmDeploymentMode;
+
+        private static PropertyInfo SwarmDeploymentModeProperty()
+        {
+            if (_propSwarmDeploymentMode == null)
+            {
+                _propSwarmDeploymentMode = typeof(ZXLevelState).GetProperty(
+                    "InCampaignSwarmMissionDeploymentMode",
+                    BindingFlags.Public | BindingFlags.Instance);
+            }
+            return _propSwarmDeploymentMode;
+        }
+
+        public static bool IsInCampaignSwarmMissionDeploymentMode()
+        {
+            object ls = CurrentLevelState;
+            if (ls == null) return false;
+            try
+            {
+                var prop = SwarmDeploymentModeProperty();
+                return prop != null && (bool)prop.GetValue(ls, null);
+            }
+            catch { return false; }
+        }
+
+        public static void SetCampaignSwarmMissionDeploymentMode(bool value)
+        {
+            object ls = CurrentLevelState;
+            if (ls == null) return;
+            try
+            {
+                SwarmDeploymentModeProperty()?.SetValue(ls, value, null);
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[GameBridge] SetCampaignSwarmMissionDeploymentMode({value}) failed: {ex.Message}");
+            }
+        }
+
         public static bool CloseZXWindow(object window, Action onClosed = null)
         {
             EnsureMayorMeta();
