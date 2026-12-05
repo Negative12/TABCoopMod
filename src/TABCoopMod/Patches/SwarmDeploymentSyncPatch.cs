@@ -1,6 +1,7 @@
 using System.Reflection;
 using HarmonyLib;
 using TABCoopMod.Core;
+using TABCoopMod.Determinism;
 using TABCoopMod.Sync;
 
 namespace TABCoopMod.Patches
@@ -54,6 +55,9 @@ namespace TABCoopMod.Patches
                 // Only the "Start" click (true -> false) is a non-deterministic transition worth syncing.
                 if (wasDeployment && !nowDeployment)
                 {
+                    // The deployment phase ran as a session pause (see EnterSyncedLevel); end it locally
+                    // and tell the other peer(s) to do the same.
+                    LockstepClock.SetSessionPause(false);
                     CoopSessionManager.BroadcastSwarmDeploymentEnded();
                 }
             }

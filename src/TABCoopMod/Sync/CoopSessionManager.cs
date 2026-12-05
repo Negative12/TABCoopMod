@@ -3739,6 +3739,16 @@ namespace TABCoopMod.Sync
         {
             if (!IsSessionActive) return;
 
+            // Campaign swarm-mission "deployment mode" (帝国点数布防): the engine pause the vanilla
+            // game relies on (StartNewLevelPaused) never fires because this mod disables the intro
+            // cinematic (and never fires on a save load), so DXGame.Paused stays false and the waves
+            // begin on schedule. Enter this level as a session pause instead — the session-pause path
+            // freezes ticks AND flushes placement commands immediately, which is exactly what the
+            // deployment phase needs. The flag is deterministic on both peers (re-derived in mission
+            // setup), so Host and Client both start paused in lockstep.
+            if (GameBridge.IsInCampaignSwarmMissionDeploymentMode())
+                startPaused = true;
+
             _clientWaitingSessionStartAfterAck = false;
             UI.SnapshotProgressOverlay.Reset();
             UI.CoopLobbyWindow.ClearStaleWindowOnLevelEnter();
@@ -7628,7 +7638,8 @@ namespace TABCoopMod.Sync
                 case PacketType.SwarmDeploymentSync:
                 {
                     // Remote peer clicked "Start" to end the swarm-mission deployment phase.
-                    // Clear the local flag; the lockstep pause handler then resumes on its own.
+                    // Clear the local flag and end the deployment session pause; the lockstep
+                    // pause handler then resumes on its own.
                     if (GameBridge.IsInCampaignSwarmMissionDeploymentMode())
                     {
                         SwarmDeploymentSyncPatch.SuppressBroadcast = true;
@@ -7640,6 +7651,7 @@ namespace TABCoopMod.Sync
                         {
                             SwarmDeploymentSyncPatch.SuppressBroadcast = false;
                         }
+                        LockstepClock.SetSessionPause(false);
                         ModLogger.Info($"[CoopSessionManager] Applied swarm deployment end from P{senderId}.");
                     }
                     break;

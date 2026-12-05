@@ -3342,14 +3342,11 @@ namespace TABCoopMod.Determinism
             if ((Testing.DeterministicReplayVerifier.IsRunning || (inCoop && !LockstepClock.PausedBySession))
                 && __instance.Paused
                 && !DXVision.GUI.DXModalScreen.IsInModal
-                && !Core.GameBridge.IsLevelEnded()
-                && !Core.GameBridge.IsInCampaignSwarmMissionDeploymentMode())
+                && !Core.GameBridge.IsLevelEnded())
             {
                 // EnterGameView / InitLevel queues an InvokeOnStartFrame action (#=zibk62lbryAD3F9KV_JKWZOg=)
                 // that sets DXGame.Paused=true on the frame after OnLevelLoadComplete/EnterSyncedLevel clears it.
                 // In replay and active unpaused Coop sessions (where pause is governed by PausedBySession), clear it.
-                // Exception: campaign swarm-mission "deployment mode" (帝国点数布防) is a legitimate engine
-                // pause (StartNewLevelPaused==true) that must stay paused until the player clicks "Start".
                 __instance.Paused = false;
             }
 
