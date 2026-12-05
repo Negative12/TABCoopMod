@@ -28,6 +28,8 @@ namespace TABCoopMod.Sync
         public static bool IsApplying { get; private set; }
 
         private static DateTime _resumeAtUtc;
+        private static DateTime _resumeDispatchedAtUtc = DateTime.MinValue;
+        private const double ResumeDispatchGuardMs = 1500.0;
         private static int _lastShown = -1;
         private static DXTextObject _countdownBanner;
 
@@ -41,6 +43,13 @@ namespace TABCoopMod.Sync
             {
                 if (CountdownActive) return; // already counting down
 
+                // The resume command was just dispatched and is still travelling through the turn
+                // pipeline (IsCurrentlyPaused() stays true until it executes); a repeated key press
+                // must not restart a second countdown.
+                if (_resumeDispatchedAtUtc != DateTime.MinValue
+                    && (DateTime.UtcNow - _resumeDispatchedAtUtc).TotalMilliseconds < ResumeDispatchGuardMs)
+                    return;
+
                 // Deterministic replay has no wall-clock peers to wait for.
                 if (LockstepClock.IsDeterministicModeActive && !CoopSessionManager.IsSessionActive)
                 {
@@ -52,12 +61,14 @@ namespace TABCoopMod.Sync
                 // emitted immediately and ordered by the Host's turn broadcast.
                 if (InNetworkSession && CoopSessionManager.Transport != null && !CoopSessionManager.Transport.IsHost)
                 {
+                    GameBridge.ShowTopBanner("Resume requested...", Color.Gold, 900);
                     Apply(false);
                     return;
                 }
             }
             else
             {
+                _resumeDispatchedAtUtc = DateTime.MinValue;
                 CancelCountdown();
                 if (InNetworkSession && CoopSessionManager.Transport != null && !CoopSessionManager.Transport.IsHost)
                 {
@@ -87,6 +98,7 @@ namespace TABCoopMod.Sync
                 CountdownActive = false;
                 SecondsRemaining = 0;
                 HideCountdownBanner();
+                _resumeDispatchedAtUtc = DateTime.UtcNow;
                 Apply(false);
                 GameBridge.ShowTopBanner("Resumed", Color.Gold, 900);
                 return;

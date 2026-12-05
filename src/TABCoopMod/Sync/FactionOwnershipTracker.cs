@@ -66,6 +66,10 @@ namespace TABCoopMod.Sync
         private static readonly Dictionary<ulong, byte> _pendingCcOwners = new Dictionary<ulong, byte>();
         private static readonly HashSet<byte> _exiledPlayers = new HashSet<byte>();
         private static readonly HashSet<ulong> _handledDestroyedCcIds = new HashSet<ulong>();
+        private static readonly Dictionary<ulong, Rectangle> _fallenCcAreas = new Dictionary<ulong, Rectangle>();
+        private static volatile Rectangle[] _fallenCcAreaSnapshot = Array.Empty<Rectangle>();
+        private static volatile bool _hasFallenCcAreas;
+        public static bool HasFallenCommandCenters => _hasFallenCcAreas;
         [ThreadStatic] internal static bool IsApplyingSyncedCcState;
         private static readonly Dictionary<ulong, byte> _subSwarmEventTargets = new Dictionary<ulong, byte>();
         private static readonly Dictionary<ulong, byte> _zombieSwarmTargets = new Dictionary<ulong, byte>();
@@ -368,6 +372,8 @@ namespace TABCoopMod.Sync
                 _entityOwners.Clear();
                 _exiledPlayers.Clear();
                 _handledDestroyedCcIds.Clear();
+                _fallenCcAreas.Clear();
+                RebuildFallenCcAreaSnapshotLocked();
                 _subSwarmEventTargets.Clear();
                 _zombieSwarmTargets.Clear();
                 _slotBindings.Clear();
@@ -399,6 +405,7 @@ namespace TABCoopMod.Sync
             FactionContextManager.Reset();
             WonderCrowdfundManager.Reset();
             MultiWaveSwarmContext.Reset();
+            CoopTechManager.Reset();
             GameBridge.SetZeroFeeMayorActive(false);
         }
 
@@ -487,6 +494,20 @@ namespace TABCoopMod.Sync
         public static byte GetOwner(DXEntity entity)
         {
             return entity == null ? (byte)0 : GetOwner(entity.ID);
+        }
+
+        public static void FillOwnersForEntities(List<DXEntity> entities, byte[] outOwners, int count)
+        {
+            if (entities == null || outOwners == null || count <= 0) return;
+            int n = Math.Min(count, Math.Min(entities.Count, outOwners.Length));
+            lock (_sync)
+            {
+                for (int i = 0; i < n; i++)
+                {
+                    var e = entities[i];
+                    outOwners[i] = (e != null && _entityOwners.TryGetValue(e.ID, out byte pid)) ? pid : (byte)0;
+                }
+            }
         }
 
         public static void BindEntityInstanceOwner(DXEntity entity, byte playerId)
@@ -941,6 +962,7 @@ namespace TABCoopMod.Sync
             if (remaining.Count == 0)
             {
                 GameBridge.RefreshLevelStateCommandCenter(null);
+                RedirectZombiesAwayFromFallenCommandCenter(destroyedCc);
                 ModLogger.Info($"[FactionOwnership] Last CommandCenter destroyed (owner P{deadOwner}); team defeat imminent.");
                 return;
             }
@@ -948,6 +970,7 @@ namespace TABCoopMod.Sync
             // Keep ZXLevelState pointing to a valid surviving CC so Zombie stuck checks,
             // PickableItem drops, and fallback AI targets remain valid.
             GameBridge.RefreshLevelStateCommandCenter(remaining[0]);
+            RedirectZombiesAwayFromFallenCommandCenter(destroyedCc);
 
             if (CoopSessionManager.DefeatRule == MultiFactionDefeatRule.AnyBaseLost)
             {
@@ -1144,6 +1167,254 @@ namespace TABCoopMod.Sync
             }
 
             return ccs[nearestIdx];
+        }
+
+        private static Rectangle GetFallenCommandCenterFootprint(DXEntity cc)
+        {
+            if (cc == null) return Rectangle.Empty;
+            Rectangle area = cc.CellArea;
+            if (area.Width > 0 && area.Height > 0)
+                return area;
+            return new Rectangle(cc.CellX - 2, cc.CellY - 2, 5, 5);
+        }
+
+        private static bool IsPointNearArea(PointF point, Rectangle area, float marginCells)
+        {
+            if (area.Width <= 0 || area.Height <= 0) return false;
+            return point.X >= area.Left - marginCells
+                && point.X <= area.Right + marginCells
+                && point.Y >= area.Top - marginCells
+                && point.Y <= area.Bottom + marginCells;
+        }
+
+        private static bool IsPointOnAnyHealthyCommandCenter(PointF point, IReadOnlyList<DXEntity> healthyCcs, float marginCells)
+        {
+            if (healthyCcs == null) return false;
+            for (int i = 0; i < healthyCcs.Count; i++)
+            {
+                DXEntity cc = healthyCcs[i];
+                if (cc == null || cc.Disposed) continue;
+                if (IsPointNearArea(point, GetFallenCommandCenterFootprint(cc), marginCells))
+                    return true;
+            }
+            return false;
+        }
+
+        private static void RebuildFallenCcAreaSnapshotLocked()
+        {
+            int count = _fallenCcAreas.Count;
+            if (count == 0)
+            {
+                _fallenCcAreaSnapshot = Array.Empty<Rectangle>();
+                _hasFallenCcAreas = false;
+                return;
+            }
+
+            var arr = new Rectangle[count];
+            int idx = 0;
+            foreach (var kv in _fallenCcAreas)
+                arr[idx++] = kv.Value;
+            _fallenCcAreaSnapshot = arr;
+            _hasFallenCcAreas = true;
+        }
+
+        private static bool IsPointInFallenAreaTable(PointF point, float marginCells)
+        {
+            Rectangle[] snapshot = _fallenCcAreaSnapshot;
+            for (int i = 0; i < snapshot.Length; i++)
+            {
+                if (IsPointNearArea(point, snapshot[i], marginCells))
+                    return true;
+            }
+            return false;
+        }
+
+        private static bool IsCommandCenterFallenEntity(DXEntity ent)
+        {
+            if (ent == null || !GameBridge.IsCommandCenter(ent)) return false;
+            return ent.Disposed || !GameBridge.IsEntityAlive(ent) || GameBridge.IsBuildingInfected(ent);
+        }
+
+        public static void RegisterFallenCommandCenter(DXEntity fallenCc)
+        {
+            if (fallenCc == null || fallenCc.ID == 0UL || !GameBridge.IsCommandCenter(fallenCc))
+                return;
+            Rectangle area = GetFallenCommandCenterFootprint(fallenCc);
+            lock (_sync)
+            {
+                _fallenCcAreas[fallenCc.ID] = area;
+                RebuildFallenCcAreaSnapshotLocked();
+            }
+        }
+
+        public static void UnregisterFallenCommandCenter(ulong ccId)
+        {
+            if (ccId == 0UL) return;
+            lock (_sync)
+            {
+                if (_fallenCcAreas.Remove(ccId))
+                    RebuildFallenCcAreaSnapshotLocked();
+            }
+        }
+
+        public static bool IsPointOnFallenCommandCenter(PointF point)
+        {
+            if (!_hasFallenCcAreas || !CoopSessionManager.IsMultiFactionActive)
+                return false;
+
+            var healthyCcs = GameBridge.GetAliveCommandCentersCached();
+            if (healthyCcs.Count == 0)
+                return false;
+
+            if (IsPointOnAnyHealthyCommandCenter(point, healthyCcs, 2.5f))
+                return false;
+
+            return IsPointInFallenAreaTable(point, 3.0f);
+        }
+
+        public static void RedirectZombiesAwayFromFallenCommandCenter(DXEntity fallenCc)
+        {
+            if (!CoopSessionManager.IsMultiFactionActive)
+                return;
+
+            if (fallenCc != null)
+                RegisterFallenCommandCenter(fallenCc);
+
+            var healthyCcs = GameBridge.GetAllCommandCenters(aliveOnly: true);
+            if (fallenCc != null)
+            {
+                for (int i = healthyCcs.Count - 1; i >= 0; i--)
+                {
+                    if (healthyCcs[i] == null || healthyCcs[i].ID == fallenCc.ID)
+                        healthyCcs.RemoveAt(i);
+                }
+            }
+
+            Rectangle fallenArea = fallenCc != null ? GetFallenCommandCenterFootprint(fallenCc) : Rectangle.Empty;
+            bool checkAreaTable = _hasFallenCcAreas;
+            if (fallenCc == null && !checkAreaTable)
+                return;
+
+            var zombies = GameBridge.GetZombieEntitiesSet();
+            if (zombies == null || zombies.Count == 0)
+                return;
+
+            int clearedWatch = 0;
+            int redirected = 0;
+
+            foreach (DXEntity z in zombies)
+            {
+                if (z == null || z.Disposed || !GameBridge.IsEntityAlive(z))
+                    continue;
+
+                object watcher = GameBridge.GetWatcherObject(z);
+                object bData = GameBridge.GetBDataObject(z);
+                object movable = GameBridge.GetMovableObject(z);
+                bool hadFallenRef = false;
+
+                DXEntity watchTarget = watcher != null ? GameBridge.GetWatcherTargetEntity(watcher) : null;
+                bool watchIsFallen = watchTarget != null
+                    && ((fallenCc != null && ReferenceEquals(watchTarget, fallenCc)) || IsCommandCenterFallenEntity(watchTarget));
+                if (watchIsFallen)
+                {
+                    GameBridge.ClearWatcherTargetEntity(watcher);
+                    hadFallenRef = true;
+                    clearedWatch++;
+                }
+
+                if (bData == null)
+                    continue;
+
+                DXEntity bTargetRef = GameBridge.GetBDataTargetEntity(bData);
+                if (bTargetRef != null
+                    && ((fallenCc != null && ReferenceEquals(bTargetRef, fallenCc)) || IsCommandCenterFallenEntity(bTargetRef)))
+                {
+                    GameBridge.SetBDataTargetEntity(bData, null);
+                    hadFallenRef = true;
+                }
+
+                PointF? lastEnemy = GameBridge.GetBDataLastEnemyPosition(bData);
+                if (lastEnemy.HasValue
+                    && !IsPointOnAnyHealthyCommandCenter(lastEnemy.Value, healthyCcs, 2.5f)
+                    && ((fallenCc != null && IsPointNearArea(lastEnemy.Value, fallenArea, 3.0f))
+                        || (checkAreaTable && IsPointInFallenAreaTable(lastEnemy.Value, 3.0f))))
+                {
+                    GameBridge.SetBDataLastEnemyPosition(bData, null);
+                    hadFallenRef = true;
+                }
+
+                if (healthyCcs.Count == 0 || !GameBridge.GetUnitAttackCommandCenter(z))
+                    continue;
+
+                PointF? bTargetPos = GameBridge.GetBDataTargetPosition(bData);
+                PointF? mTargetPos = movable != null ? GameBridge.GetMovableTargetPosition(movable) : null;
+
+                bool targetsFallenB = bTargetPos.HasValue
+                    && !IsPointOnAnyHealthyCommandCenter(bTargetPos.Value, healthyCcs, 2.5f)
+                    && ((fallenCc != null && IsPointNearArea(bTargetPos.Value, fallenArea, 3.0f))
+                        || (checkAreaTable && IsPointInFallenAreaTable(bTargetPos.Value, 3.0f)));
+                bool targetsFallenM = mTargetPos.HasValue
+                    && !IsPointOnAnyHealthyCommandCenter(mTargetPos.Value, healthyCcs, 2.5f)
+                    && ((fallenCc != null && IsPointNearArea(mTargetPos.Value, fallenArea, 3.0f))
+                        || (checkAreaTable && IsPointInFallenAreaTable(mTargetPos.Value, 3.0f)));
+                bool strandedAtFallen = !bTargetPos.HasValue
+                    && (hadFallenRef
+                        || (fallenCc != null && IsPointNearArea(z.Position, fallenArea, 10.0f))
+                        || (fallenCc == null && checkAreaTable && IsPointInFallenAreaTable(z.Position, 10.0f)));
+
+                if (!targetsFallenB && !targetsFallenM && !strandedAtFallen)
+                    continue;
+
+                DXEntity nextCc = PickTargetCommandCenterForZombie(z, splitDistantById: true);
+                if (nextCc == null || (fallenCc != null && nextCc.ID == fallenCc.ID))
+                    continue;
+
+                PointF newDest = (PointF)nextCc.Cell;
+                bool fightingLivingTarget = watchTarget != null && !watchIsFallen;
+                if (fightingLivingTarget)
+                {
+                    GameBridge.SetBDataLastEnemyPosition(bData, null);
+                    GameBridge.SetBDataTargetPosition(bData, newDest);
+                }
+                else
+                {
+                    GameBridge.RedirectZombieToDestination(z, bData, movable, newDest);
+                }
+                redirected++;
+            }
+
+            if (clearedWatch > 0 || redirected > 0)
+            {
+                ModLogger.Info($"[FactionOwnership] RedirectZombiesAwayFromFallenCommandCenter(cc={fallenCc?.ID ?? 0}): clearedWatch={clearedWatch} redirected={redirected} healthyCcs={healthyCcs.Count}");
+            }
+        }
+
+        public static void RefreshFallenCommandCentersAfterLoad()
+        {
+            if (!CoopSessionManager.IsMultiFactionActive)
+                return;
+
+            lock (_sync)
+            {
+                _fallenCcAreas.Clear();
+                RebuildFallenCcAreaSnapshotLocked();
+            }
+
+            var allCcs = GameBridge.GetAllCommandCenters(aliveOnly: false);
+            for (int i = 0; i < allCcs.Count; i++)
+            {
+                DXEntity cc = allCcs[i];
+                if (cc == null || cc.Disposed) continue;
+                if (!GameBridge.IsEntityAlive(cc) || GameBridge.IsBuildingInfected(cc))
+                {
+                    GameBridge.InvokeEntityRefreshBodyMask(cc);
+                    RegisterFallenCommandCenter(cc);
+                }
+            }
+
+            GameBridge.RefreshLevelStateCommandCenter(null);
+            if (_hasFallenCcAreas && GameBridge.GetAliveCommandCentersCached().Count > 0)
+                RedirectZombiesAwayFromFallenCommandCenter(null);
         }
 
         public static void CenterLocalCameraOnOwnBase(bool selectCc)
@@ -1675,6 +1946,7 @@ namespace TABCoopMod.Sync
                 }
                 vars[OriginMetaVarKey] = Convert.ToBase64String(ms.ToArray());
             }
+            CoopTechManager.SaveToLevelScriptVariables();
         }
 
         public static bool TryLoadOriginMetaFromScriptVariables(out CoopGameMode mode, out CoopBalancePreset preset)
@@ -1729,6 +2001,7 @@ namespace TABCoopMod.Sync
                     ActiveZombiePopPercent = popPct;
                     ActiveMapSeed = mapSeed;
                 }
+                CoopTechManager.TryLoadFromLevelScriptVariables();
                 return true;
             }
             catch
@@ -1792,6 +2065,7 @@ namespace TABCoopMod.Sync
                 bool ok = DeserializeFromBytes(bytes);
                 if (ok)
                 {
+                    CoopTechManager.TryLoadFromLevelScriptVariables();
                     ModLogger.Info($"[FactionOwnership] Restored {TrackedEntityCount} owner entries from ScriptVariables (mode={CoopSessionManager.GameMode}, defeat={CoopSessionManager.DefeatRule}).");
                 }
                 return ok;

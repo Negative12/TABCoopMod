@@ -31,6 +31,7 @@ namespace TABCoopMod.Patches
     [HarmonyPatch]
     public static class Patch_ZXLevelState_Recalculate_MultiFaction
     {
+        [ThreadStatic]
         private static bool _inRecalcAll;
 
         public static MethodBase TargetMethod()
@@ -53,22 +54,26 @@ namespace TABCoopMod.Patches
         [HarmonyPostfix]
         public static void Postfix(ref bool __result)
         {
-            if (!__result || _inRecalcAll || !CoopSessionManager.IsMultiFactionActive || !FactionContextManager.IsInitialized)
+            if (!__result || !CoopSessionManager.IsMultiFactionActive || !FactionContextManager.IsInitialized)
                 return;
 
-            // Even inside PushContext (ContextDepth > 0), never let vanilla ZXLevelState.#=zBpC6By32LAqv()
-            // run a global full-map sum over the pushed player's ledger. RecalculateAllFactions() flushes
-            // the currently pushed owner, recalculates all factions independently, and restores the pushed owner.
+            // Even inside PushContext (ContextDepth > 0) or re-entrant/concurrent calls, never let
+            // vanilla ZXLevelState.#=zBpC6By32LAqv() run a global full-map sum over the active owner's
+            // ledger. RecalculateAllFactions() flushes the active owner, recalculates all factions
+            // independently, and restores the active owner.
             // Do NOT clear NeedsRecalculate: vanilla sets it true once after level init as an enable flag
             // and never sets it back to true on building completion/destruction.
-            _inRecalcAll = true;
-            try
+            if (!_inRecalcAll && !FactionContextManager.InRecalculateAll)
             {
-                FactionContextManager.RecalculateAllFactions();
-            }
-            finally
-            {
-                _inRecalcAll = false;
+                _inRecalcAll = true;
+                try
+                {
+                    FactionContextManager.RecalculateAllFactions();
+                }
+                finally
+                {
+                    _inRecalcAll = false;
+                }
             }
             __result = false;
         }
@@ -186,8 +191,9 @@ namespace TABCoopMod.Patches
         }
 
         [HarmonyPrefix]
-        public static bool Prefix()
+        public static bool Prefix(out int __state)
         {
+            __state = -1;
             if (LockstepClock.IsDeterministicModeActive && !LockstepClock.LoadingLevel)
                 GameBridge.InvalidateAllBuildingsEnhancerCache();
 
@@ -198,7 +204,54 @@ namespace TABCoopMod.Patches
                     FactionContextManager.Execute8HourStepForPlayer(pid);
                 return false;
             }
+
+            if (!CoopSessionManager.IsMultiFactionActive
+                && !LockstepClock.LoadingLevel
+                && CoopTechManager.IsMechOilHalvedForPlayer(1))
+            {
+                GameBridge.ReadRawLevelEconomyState(out var pre);
+                __state = pre.Oil;
+            }
             return true;
+        }
+
+        [HarmonyPostfix]
+        public static void Postfix(int __state)
+        {
+            if (__state < 0 || CoopSessionManager.IsMultiFactionActive || LockstepClock.LoadingLevel)
+                return;
+            if (!CoopTechManager.IsMechOilHalvedForPlayer(1))
+                return;
+
+            int nonMechOil = 0, mechRawOil = 0;
+            var game = DXGame.Current;
+            Type tHuman = GameBridge.TypeHuman;
+            if (game != null && tHuman != null)
+            {
+                foreach (var h in game.EntitiesOfType(tHuman))
+                {
+                    if (h == null || h.Disposed || !GameBridge.IsPlayerEntity(h) || !GameBridge.IsEntityAlive(h)) continue;
+                    var dp = GameBridge.GetEntityDefaultParamsBoxed(h);
+                    if (dp == null) continue;
+                    GameBridge.ReadDefaultParamsStats(dp, out _, out _, out _, out _, out _, out _, out _, out _, out _, out _,
+                        out _, out _, out _, out int og, out _, out _, out _, out _, out _);
+                    if (og < 0 && GameBridge.IsUnitEntity(h))
+                        mechRawOil += -og;
+                    else
+                        nonMechOil += og;
+                }
+            }
+
+            if (mechRawOil <= 0)
+                return;
+
+            GameBridge.ReadRawLevelEconomyState(out var post);
+            int cap = Math.Max(50, post.ResourceStorage);
+            int expectedDelta = nonMechOil - CoopTechManager.ComputeHalvedOilUpkeep(mechRawOil);
+            int targetOil = Math.Max(0, Math.Min(cap, __state + expectedDelta));
+            int diff = targetOil - post.Oil;
+            if (diff != 0)
+                GameBridge.AdjustLevelStateOilDirect(diff);
         }
     }
 
@@ -1656,6 +1709,20 @@ namespace TABCoopMod.Patches
                         ModLogger.Info($"[WonderSync] Archon Silent Beholder completed deterministically at Tick={DXGame.Current?.IAIterationInt ?? 0} -> ShowFullMap=true.");
                     }
                 }
+                else if (entType == GameBridge.TypeTheAcademy
+                    && !GameBridge.IsBuildingBeingBuilt(ent)
+                    && !GameBridge.IsLoadingSaveLevel()
+                    && GameBridge.IsPlayerEntity(ent))
+                {
+                    CoopTechManager.MarkAcademyCompletedPermanently(notifyBanner: true);
+                }
+                else if (entType == GameBridge.TypeTheSpire
+                    && !GameBridge.IsBuildingBeingBuilt(ent)
+                    && !GameBridge.IsLoadingSaveLevel()
+                    && GameBridge.IsPlayerEntity(ent))
+                {
+                    CoopTechManager.MarkSpireCompletedPermanently(notifyBanner: true);
+                }
                 return;
             }
 
@@ -1679,11 +1746,14 @@ namespace TABCoopMod.Patches
             else if (WonderCrowdfundManager.TryClassifyEntityType(entType, out var fKind))
             {
                 var st = WonderCrowdfundManager.GetState(fKind);
-                if (st != null && st.Phase == WonderPhase.Building
-                    && !GameBridge.IsBuildingBeingBuilt(ent)
-                    && !GameBridge.IsLoadingSaveLevel())
+                if (!GameBridge.IsBuildingBeingBuilt(ent) && !GameBridge.IsLoadingSaveLevel())
                 {
-                    WonderCrowdfundManager.HandleConstructionCompleted(fKind, ent);
+                    if (st != null && st.Phase == WonderPhase.Building)
+                        WonderCrowdfundManager.HandleConstructionCompleted(fKind, ent);
+                    if (fKind == FunctionalWonderType.Academy && GameBridge.IsPlayerEntity(ent))
+                        CoopTechManager.MarkAcademyCompletedPermanently(notifyBanner: true);
+                    else if (fKind == FunctionalWonderType.Spire && GameBridge.IsPlayerEntity(ent))
+                        CoopTechManager.MarkSpireCompletedPermanently(notifyBanner: true);
                 }
             }
         }
@@ -1792,10 +1862,16 @@ namespace TABCoopMod.Patches
         [HarmonyPrefix]
         public static void Prefix(object __0)
         {
-            if (!CoopSessionManager.IsMultiFactionActive || !WonderCrowdfundManager.IsInitialized)
-                return;
-            if (__0 is DXEntity deadEnt && WonderCrowdfundManager.TryClassifyEntityType(deadEnt.GetType(), out var fKind))
-                WonderCrowdfundManager.HandleWonderDestroyed(fKind, deadEnt.ID);
+            if (__0 is DXEntity deadEnt)
+            {
+                CoopTechManager.NotifyEntityDeadOrDisposed(deadEnt.ID);
+                if (CoopSessionManager.IsMultiFactionActive
+                    && WonderCrowdfundManager.IsInitialized
+                    && WonderCrowdfundManager.TryClassifyEntityType(deadEnt.GetType(), out var fKind))
+                {
+                    WonderCrowdfundManager.HandleWonderDestroyed(fKind, deadEnt.ID);
+                }
+            }
         }
     }
 
@@ -1846,6 +1922,48 @@ namespace TABCoopMod.Patches
 
             FactionMayorBannerTracker.LastAppliedMayorName = GameBridge.GetMayorName(__instance) ?? mayorId;
             FactionMayorBannerTracker.LastAppliedPlayerId = CommandExecutor.ActiveCommandPlayerId;
+        }
+    }
+
+    [HarmonyPatch]
+    public static class Patch_ZXMayor_Name_Custom
+    {
+        public static MethodBase TargetMethod() =>
+            GameBridge.TypeZXMayor != null ? AccessTools.PropertyGetter(GameBridge.TypeZXMayor, "Name") : null;
+
+        [HarmonyPostfix]
+        public static void Postfix(object __instance, ref string __result)
+        {
+            if (__instance != null && GameBridge.GetMayorId(__instance) == FactionContextManager.CoopMayorZeroFeeId)
+                __result = GameBridge.GetZeroFeeMayorName();
+        }
+    }
+
+    [HarmonyPatch]
+    public static class Patch_ZXMayor_Quote_Custom
+    {
+        public static MethodBase TargetMethod() =>
+            GameBridge.TypeZXMayor != null ? AccessTools.PropertyGetter(GameBridge.TypeZXMayor, "Quote") : null;
+
+        [HarmonyPostfix]
+        public static void Postfix(object __instance, ref string __result)
+        {
+            if (__instance != null && GameBridge.GetMayorId(__instance) == FactionContextManager.CoopMayorZeroFeeId)
+                __result = GameBridge.GetZeroFeeMayorQuote();
+        }
+    }
+
+    [HarmonyPatch]
+    public static class Patch_ZXMayor_Features_Custom
+    {
+        public static MethodBase TargetMethod() =>
+            GameBridge.TypeZXMayor != null ? AccessTools.PropertyGetter(GameBridge.TypeZXMayor, "Features") : null;
+
+        [HarmonyPostfix]
+        public static void Postfix(object __instance, ref string __result)
+        {
+            if (__instance != null && GameBridge.GetMayorId(__instance) == FactionContextManager.CoopMayorZeroFeeId)
+                __result = GameBridge.GetZeroFeeMayorFeatures();
         }
     }
 

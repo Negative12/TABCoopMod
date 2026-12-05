@@ -753,7 +753,54 @@ namespace TABCoopMod.Networking
                 || nameDesc.Contains("openvpn")
                 || nameDesc.Contains("softether")
                 || nameDesc.Contains("vpn")
-                || nameDesc.Contains("gamevlan");
+                || nameDesc.Contains("gamevlan")
+                || nameDesc.Contains("netease")
+                || nameDesc.Contains("uubooster")
+                || nameDesc.Contains("nepunet")
+                || nameDesc.Contains("xunyou")
+                || nameDesc.Contains("qiyou")
+                || nameDesc.Contains("leigod")
+                || System.Text.RegularExpressions.Regex.IsMatch(nameDesc, @"(^|[^a-z0-9])uu([^a-z0-9]|$)");
+        }
+
+        private static long _lastAdapterDiagTs;
+
+        /// <summary>
+        /// Logs every network adapter with its addresses and how they were classified. Rate-limited so repeated
+        /// session starts do not spam; lets us tell "adapter not recognised" from "network unreachable" from logs.
+        /// </summary>
+        internal static void LogNetworkAdapterDiagnostics(string tag)
+        {
+            long nowTs = Stopwatch.GetTimestamp();
+            if (_lastAdapterDiagTs != 0 && (nowTs - _lastAdapterDiagTs) * 1000.0 / Stopwatch.Frequency < 20000.0)
+                return;
+            _lastAdapterDiagTs = nowTs;
+            try
+            {
+                foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+                    string nameDesc = ((ni.Name ?? string.Empty) + " " + (ni.Description ?? string.Empty)).ToLowerInvariant();
+                    bool proxy = IsProxyTunAdapter(nameDesc);
+                    bool vlan = IsVirtualLanAdapter(nameDesc);
+                    var addrs = new List<string>();
+                    var props = ni.GetIPProperties();
+                    if (props != null)
+                    {
+                        foreach (var ua in props.UnicastAddresses)
+                        {
+                            if (ua?.Address == null || IPAddress.IsLoopback(ua.Address)) continue;
+                            if (ua.Address.AddressFamily == AddressFamily.InterNetworkV6 && (ua.Address.IsIPv6LinkLocal || ua.Address.IsIPv6Multicast)) continue;
+                            addrs.Add(ua.Address.ToString());
+                        }
+                    }
+                    ModLogger.Info($"[NetDiag:{tag}] NIC \"{ni.Name}\" desc=\"{ni.Description}\" type={ni.NetworkInterfaceType} status={ni.OperationalStatus} proxyTunExcluded={proxy} virtualLanByName={vlan} addrs=[{string.Join(", ", addrs)}]");
+                }
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[NetDiag:{tag}] NIC diagnostics failed: {ex.Message}");
+            }
         }
 
         internal static List<DirectEndpointCandidate> EnumerateLocalNetworkCandidates(

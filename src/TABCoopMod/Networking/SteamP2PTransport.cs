@@ -130,6 +130,187 @@ namespace TABCoopMod.Networking
         private readonly Dictionary<byte, CSteamID> _playerToSteamId = new Dictionary<byte, CSteamID>();
         private int _maxPlayers = CoopLimits.MaxPlayers;
 
+        // ---- Peer-loss grace / link-liveness tracking (v0.2.26) ----
+        // Steam lobby "left/disconnected" events and P2PSessionConnectFail only describe the Steam control plane.
+        // LAN/Virtual-LAN TCP and Direct UDP can stay healthy while Steam hiccups, so a loss event is queued and
+        // only applied if no packet from that peer arrives (on ANY path) within PeerLossGraceMs afterwards.
+        private sealed class PendingPeerLoss
+        {
+            public CSteamID SteamId;
+            public long QueuedTs;
+            public double GraceMs;
+            public string Reason;
+        }
+
+        private const double PeerLossGraceMs = 10000.0;
+        // Peers that have a cached LAN/Virtual-LAN route keep re-probing it on their own, so an unclean Steam
+        // "Disconnected" gets a longer window for that Steam-independent route to come back before we drop the slot.
+        private const double PeerLossLanRediscoveryGraceMs = 45000.0;
+        private const double RecentlyLostRetainMs = 10 * 60 * 1000.0;
+        // Read from the LAN accept thread-pool (ValidateLanTcpRemotePeer) and written on the main thread.
+        private readonly ConcurrentDictionary<ulong, KeyValuePair<byte, long>> _recentlyLostSteam = new ConcurrentDictionary<ulong, KeyValuePair<byte, long>>();
+        private readonly ConcurrentDictionary<byte, ulong> _lanValidatedSteam = new ConcurrentDictionary<byte, ulong>();
+        private readonly Dictionary<byte, PendingPeerLoss> _pendingPeerLoss = new Dictionary<byte, PendingPeerLoss>();
+        private readonly Dictionary<byte, long> _peerLastRxTs = new Dictionary<byte, long>();
+        private ulong _localSteamId64Cache;
+
+        /// <summary>True when Steam reported THIS machine as having left/lost the lobby (Steam backend blip).</summary>
+        public bool LocalLobbyMembershipLost { get; private set; }
+
+        private ulong GetLocalSteamId64()
+        {
+            if (_localSteamId64Cache != 0) return _localSteamId64Cache;
+            try { _localSteamId64Cache = SteamUser.GetSteamID().m_SteamID; } catch { }
+            return _localSteamId64Cache;
+        }
+
+        private void NoteRx(byte playerId)
+        {
+            if (playerId == 0) return;
+            _peerLastRxTs[playerId] = Stopwatch.GetTimestamp();
+        }
+
+        /// <summary>Milliseconds since ANY packet (Steam, LAN TCP or Direct UDP) arrived from the peer; MaxValue if never.</summary>
+        public double GetMsSinceLastRx(byte playerId)
+        {
+            if (!_peerLastRxTs.TryGetValue(playerId, out long ts)) return double.MaxValue;
+            return Math.Max(0.0, (Stopwatch.GetTimestamp() - ts) * 1000.0 / Stopwatch.Frequency);
+        }
+
+        private void QueuePeerLoss(byte playerId, CSteamID steamId, string reason, bool uncleanDisconnect)
+        {
+            if (playerId == 0 || playerId == LocalPlayerId) return;
+            if (_pendingPeerLoss.ContainsKey(playerId)) return;
+            bool lanRoute = _lanTcp != null && _lanTcp.HasRemoteCandidates(playerId);
+            double graceMs = (uncleanDisconnect && lanRoute) ? PeerLossLanRediscoveryGraceMs : PeerLossGraceMs;
+            _pendingPeerLoss[playerId] = new PendingPeerLoss
+            {
+                SteamId = steamId,
+                QueuedTs = Stopwatch.GetTimestamp(),
+                GraceMs = graceMs,
+                Reason = reason ?? string.Empty
+            };
+            ModLogger.Info($"[SteamP2PTransport] Peer loss queued for P{playerId} ({reason}); will apply in {graceMs / 1000.0:F0}s unless any path still delivers packets{(graceMs > PeerLossGraceMs ? " (LAN/VLAN rediscovery window)" : string.Empty)}.");
+        }
+
+        private void ProcessPendingPeerLoss()
+        {
+            if (_pendingPeerLoss.Count == 0) return;
+            List<byte> done = null;
+            long now = Stopwatch.GetTimestamp();
+            foreach (var kv in _pendingPeerLoss)
+            {
+                byte pid = kv.Key;
+                var loss = kv.Value;
+                bool alive = _peerLastRxTs.TryGetValue(pid, out long rxTs) && rxTs > loss.QueuedTs;
+                double ageMs = (now - loss.QueuedTs) * 1000.0 / Stopwatch.Frequency;
+                if (alive)
+                {
+                    ModLogger.Info($"[SteamP2PTransport] Peer loss for P{pid} cancelled ({loss.Reason}): packets still arriving on another path.");
+                    if (done == null) done = new List<byte>(2);
+                    done.Add(pid);
+                    continue;
+                }
+                if (ageMs < loss.GraceMs) continue;
+
+                if (done == null) done = new List<byte>(2);
+                done.Add(pid);
+                ApplyPeerLoss(pid, loss.SteamId, loss.Reason);
+            }
+
+            if (done != null)
+            {
+                for (int i = 0; i < done.Count; i++)
+                    _pendingPeerLoss.Remove(done[i]);
+            }
+        }
+
+        private void ApplyPeerLoss(byte disconnectedPlayerId, CSteamID leftSteamId, string reason)
+        {
+            // Mapping may have been re-pointed (peer re-handshaked from a new session); only drop what still matches.
+            if (_playerToSteamId.TryGetValue(disconnectedPlayerId, out var currentSid)
+                && leftSteamId.IsValid() && currentSid != leftSteamId)
+            {
+                ModLogger.Info($"[SteamP2PTransport] Peer loss for P{disconnectedPlayerId} skipped: slot is now owned by SteamID={currentSid.m_SteamID}.");
+                return;
+            }
+
+            _playerToSteamId.Remove(disconnectedPlayerId);
+            _peers.RemoveAll(p => p.PlayerId == disconnectedPlayerId || (leftSteamId.IsValid() && p.SteamId64 == leftSteamId.m_SteamID));
+            _lanTcpCutoverPendingTs.Remove(disconnectedPlayerId);
+            _lanTcpCutoverHoldQueue.Remove(disconnectedPlayerId);
+            _cutoverPendingTs.Remove(disconnectedPlayerId);
+            _cutoverHoldQueue.Remove(disconnectedPlayerId);
+            _peerLanTcpBw.Remove(disconnectedPlayerId);
+            _peerSteamBw.Remove(disconnectedPlayerId);
+            _pinnedSnapshotRouteMode.Remove(disconnectedPlayerId);
+            _peerLastRxTs.Remove(disconnectedPlayerId);
+            if (IsHost && leftSteamId.IsValid())
+                _recentlyLostSteam[leftSteamId.m_SteamID] = new KeyValuePair<byte, long>(disconnectedPlayerId, Stopwatch.GetTimestamp());
+            _lanTcp?.RemovePeer(disconnectedPlayerId);
+            _direct?.RemovePeer(disconnectedPlayerId);
+            ClearReliableQueue(leftSteamId.m_SteamID);
+            ModLogger.Info($"[SteamP2PTransport] Peer loss applied: SteamID={leftSteamId.m_SteamID} -> PlayerId={disconnectedPlayerId} ({reason}).");
+            OnPeerDisconnected?.Invoke(disconnectedPlayerId);
+        }
+
+        /// <summary>
+        /// Client-side re-handshake: re-enters the remembered lobby when Steam dropped our membership, re-sends the
+        /// handshake to the Host's SteamID and re-advertises LAN/Direct candidates. Safe to call repeatedly.
+        /// </summary>
+        public bool TryReconnectToHost(out string note)
+        {
+            note = string.Empty;
+            if (_disposed || IsHost || !IsActive || !_hostSteamId.IsValid()) return false;
+            var steps = new List<string>(4);
+            try
+            {
+                if (LocalLobbyMembershipLost && _expectedLobbyId.IsValid())
+                {
+                    SteamMatchmaking.JoinLobby(_expectedLobbyId);
+                    steps.Add("JoinLobby");
+                }
+
+                SendHandshakeToHost();
+                steps.Add("Handshake");
+
+                // Steam signalling may be unavailable while a LAN/Virtual-LAN stream to the Host is still alive (or is
+                // re-established by the LAN prober on its own): handshake over it so the Host starts the late-join resync.
+                bool steamDown = LocalLobbyMembershipLost;
+                try { steamDown = steamDown || !SteamUser.BLoggedOn(); } catch { steamDown = true; }
+                if (steamDown && _lanTcp != null)
+                {
+                    byte[] lanHs = SerializePayload(w =>
+                    {
+                        string nm = null;
+                        try { nm = SteamFriends.GetPersonaName(); } catch { }
+                        w.Write(nm ?? "Client");
+                        w.Write(ModInfo.Version);
+                    });
+                    if (_lanTcp.TrySendCommittedControlPacket(1, SendChannel.ReliableCommand, PacketType.HandshakeRequest, lanHs))
+                        steps.Add("LanHandshake");
+                    else
+                        steps.Add("LanProbePending");
+                }
+
+                ulong mine = GetLocalSteamId64();
+                _lanTcp?.SetLocalIdentity(LocalPlayerId, mine);
+                _lanTcp?.RefreshLocalCandidatesIfChanged();
+                SendLanTcpCandidatesToPeer(1);
+                _direct?.RefreshExternalCandidatesAsync();
+                SendDirectCandidatesToPeer(1);
+                steps.Add("Candidates");
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[SteamP2PTransport] TryReconnectToHost failed: {ex.Message}");
+                note = ex.Message;
+                return false;
+            }
+            note = string.Join("+", steps);
+            return true;
+        }
+
         private const byte SnapshotRouteLanTcp = 0;
         private const byte SnapshotRouteDirectUdp = 1;
         private const byte SnapshotRouteSteamP2P = 2;
@@ -465,6 +646,9 @@ namespace TABCoopMod.Networking
             LobbyError = null;
             LobbyErrorDetail = null;
             _lobbyCreateTimedOut = false;
+            _pendingPeerLoss.Clear();
+            _peerLastRxTs.Clear();
+            LocalLobbyMembershipLost = false;
             _peers.Clear();
             _playerToSteamId.Clear();
             _peerLanTcpBw.Clear();
@@ -503,6 +687,9 @@ namespace TABCoopMod.Networking
             LobbyErrorDetail = null;
             _lobbyCreateStartTs = 0;
             _lobbyCreateTimedOut = false;
+            _pendingPeerLoss.Clear();
+            _peerLastRxTs.Clear();
+            LocalLobbyMembershipLost = false;
             _peers.Clear();
             _playerToSteamId.Clear();
             _peerLanTcpBw.Clear();
@@ -634,6 +821,11 @@ namespace TABCoopMod.Networking
             }
 
             _currentLobbyId = new CSteamID(param.m_ulSteamIDLobby);
+            if (LocalLobbyMembershipLost)
+            {
+                LocalLobbyMembershipLost = false;
+                ModLogger.Info("[SteamP2PTransport] Local lobby membership restored (re-entered lobby).");
+            }
             var ownerId = SteamMatchmaking.GetLobbyOwner(_currentLobbyId);
             if (!ownerId.IsValid()) return;
             _hostSteamId = ownerId;
@@ -662,6 +854,21 @@ namespace TABCoopMod.Networking
             if ((change & leftFlags) == 0) return;
 
             var leftSteamId = new CSteamID(param.m_ulSteamIDUserChanged);
+
+            // The event can describe THIS machine (Steam backend blip / lobby membership dropped). It must never be
+            // treated as a remote peer leaving: keep every route (LAN TCP / Direct UDP / Steam P2P) untouched and let
+            // the session layer re-handshake.
+            ulong mySteamId = GetLocalSteamId64();
+            if (mySteamId != 0 && leftSteamId.m_SteamID == mySteamId)
+            {
+                if (!LocalLobbyMembershipLost)
+                {
+                    LocalLobbyMembershipLost = true;
+                    ModLogger.Warn($"[SteamP2PTransport] Steam reports LOCAL lobby membership lost (SteamID={mySteamId}, flags=0x{change:X}); keeping peer routes and awaiting re-handshake.");
+                }
+                return;
+            }
+
             byte disconnectedPlayerId = 0;
             foreach (var kv in _playerToSteamId)
             {
@@ -674,20 +881,8 @@ namespace TABCoopMod.Networking
 
             if (disconnectedPlayerId != 0)
             {
-                _playerToSteamId.Remove(disconnectedPlayerId);
-                _peers.RemoveAll(p => p.PlayerId == disconnectedPlayerId || (leftSteamId.IsValid() && p.SteamId64 == leftSteamId.m_SteamID));
-                _lanTcpCutoverPendingTs.Remove(disconnectedPlayerId);
-                _lanTcpCutoverHoldQueue.Remove(disconnectedPlayerId);
-                _cutoverPendingTs.Remove(disconnectedPlayerId);
-                _cutoverHoldQueue.Remove(disconnectedPlayerId);
-                _peerLanTcpBw.Remove(disconnectedPlayerId);
-                _peerSteamBw.Remove(disconnectedPlayerId);
-                _pinnedSnapshotRouteMode.Remove(disconnectedPlayerId);
-                _lanTcp?.RemovePeer(disconnectedPlayerId);
-                _direct?.RemovePeer(disconnectedPlayerId);
-                ClearReliableQueue(leftSteamId.m_SteamID);
                 ModLogger.Info($"[SteamP2PTransport] Steam lobby member left: SteamID={leftSteamId.m_SteamID} -> PlayerId={disconnectedPlayerId}");
-                OnPeerDisconnected?.Invoke(disconnectedPlayerId);
+                QueuePeerLoss(disconnectedPlayerId, leftSteamId, "lobby-left", (change & (uint)EChatMemberStateChange.k_EChatMemberStateChangeDisconnected) != 0);
             }
         }
 
@@ -716,20 +911,7 @@ namespace TABCoopMod.Networking
             {
                 if (kv.Value == param.m_steamIDRemote)
                 {
-                    byte deadId = kv.Key;
-                    _playerToSteamId.Remove(deadId);
-                    _peers.RemoveAll(p => p.PlayerId == deadId || (param.m_steamIDRemote.IsValid() && p.SteamId64 == param.m_steamIDRemote.m_SteamID));
-                    _lanTcpCutoverPendingTs.Remove(deadId);
-                    _lanTcpCutoverHoldQueue.Remove(deadId);
-                    _cutoverPendingTs.Remove(deadId);
-                    _cutoverHoldQueue.Remove(deadId);
-                    _peerLanTcpBw.Remove(deadId);
-                    _peerSteamBw.Remove(deadId);
-                    _pinnedSnapshotRouteMode.Remove(deadId);
-                    _lanTcp?.RemovePeer(deadId);
-                    _direct?.RemovePeer(deadId);
-                    ClearReliableQueue(param.m_steamIDRemote.m_SteamID);
-                    OnPeerDisconnected?.Invoke(deadId);
+                    QueuePeerLoss(kv.Key, param.m_steamIDRemote, $"p2p-connect-fail:{param.m_eP2PSessionError}", true);
                     break;
                 }
             }
@@ -1087,6 +1269,7 @@ namespace TABCoopMod.Networking
                 }
 
                 PumpReliableSendQueues();
+                ProcessPendingPeerLoss();
                 CheckExpiredLanTcpCutoverBarriers();
                 CheckExpiredCutoverBarriers();
                 PumpLanTcpFastPath();
@@ -1102,6 +1285,33 @@ namespace TABCoopMod.Networking
                         using (var reader = new BinaryReader(ms))
                         {
                             byte effectiveSender = tcpPkt.SenderId != 0 ? tcpPkt.SenderId : tcpPkt.PeerId;
+                            NoteRx(tcpPkt.PeerId);
+                            if (tcpPkt.Type == PacketType.HandshakeRequest || tcpPkt.Type == PacketType.HandshakeAccept)
+                            {
+                                // Steam-independent (re)join: handshake carried over the authenticated LAN/Virtual-LAN stream.
+                                try
+                                {
+                                    if (IsHost && tcpPkt.Type == PacketType.HandshakeRequest)
+                                    {
+                                        CSteamID lanSid = CSteamID.Nil;
+                                        if (_playerToSteamId.TryGetValue(tcpPkt.PeerId, out var knownSid) && knownSid.IsValid())
+                                            lanSid = knownSid;
+                                        else if (_lanValidatedSteam.TryGetValue(tcpPkt.PeerId, out ulong validated) && validated != 0)
+                                            lanSid = new CSteamID(validated);
+                                        if (lanSid.IsValid())
+                                            HandleHandshakeRequestPacket(lanSid, reader, tcpPkt.PeerId);
+                                    }
+                                    else if (!IsHost && tcpPkt.Type == PacketType.HandshakeAccept)
+                                    {
+                                        HandleHandshakeAcceptPacket(reader);
+                                    }
+                                }
+                                catch (Exception hsEx)
+                                {
+                                    ModLogger.Warn($"[SteamP2PTransport] LAN handshake handling failed: {hsEx.Message}");
+                                }
+                                continue;
+                            }
                             if (tcpPkt.Type == PacketType.LanTcpCutoverSync)
                             {
                                 HandleLanTcpCutoverSync(effectiveSender, reader);
@@ -1129,6 +1339,7 @@ namespace TABCoopMod.Networking
                         using (var ms = new MemoryStream(directPkt.Payload, false))
                         using (var reader = new BinaryReader(ms))
                         {
+                            NoteRx(directPkt.SenderId);
                             if (directPkt.Type == PacketType.LanTcpCutoverSync)
                             {
                                 HandleLanTcpCutoverSync(directPkt.SenderId, reader);
@@ -1176,9 +1387,8 @@ namespace TABCoopMod.Networking
             }
         }
 
-        private void HandleSteamPacket(CSteamID remoteSteamId, byte senderId, PacketType pktType, BinaryReader reader)
+        private void HandleHandshakeRequestPacket(CSteamID remoteSteamId, BinaryReader reader, byte viaLanPeerId)
         {
-            if (IsHost && pktType == PacketType.HandshakeRequest)
             {
                 string clientName = reader.ReadString();
                 string ver = reader.ReadString();
@@ -1197,6 +1407,9 @@ namespace TABCoopMod.Networking
 
                 bool isDuplicate = existingId != 0 && existingId != LocalPlayerId;
                 byte assignedId = isDuplicate ? existingId : AllocateLowestFreePlayerId();
+                // Handshake carried over the LAN/Virtual-LAN stream already authenticated slot viaLanPeerId.
+                if (!isDuplicate && viaLanPeerId != 0 && !_playerToSteamId.ContainsKey(viaLanPeerId))
+                    assignedId = viaLanPeerId;
                 if (assignedId == 0)
                 {
                     PruneStaleLobbyMembers();
@@ -1208,6 +1421,8 @@ namespace TABCoopMod.Networking
                     return;
                 }
                 _playerToSteamId[assignedId] = remoteSteamId;
+                _pendingPeerLoss.Remove(assignedId);
+                NoteRx(assignedId);
                 if (!_peerSteamBw.TryGetValue(assignedId, out var bwSt))
                 {
                     bwSt = new SteamPeerBwState { ConnectedTs = Stopwatch.GetTimestamp() };
@@ -1231,7 +1446,7 @@ namespace TABCoopMod.Networking
                 _peers.Add(peer);
                 _peers.Sort((a, b) => a.PlayerId.CompareTo(b.PlayerId));
 
-                SendToSteamUser(remoteSteamId, SendChannel.ReliableCommand, PacketType.HandshakeAccept, w =>
+                byte[] acceptPayload = SerializePayload(w =>
                 {
                     w.Write(assignedId);
                     w.Write((byte)_peers.Count);
@@ -1248,6 +1463,14 @@ namespace TABCoopMod.Networking
                         w.Write(p.EffectiveFactionSlot);
                 });
 
+                // Answer on the same path the request arrived on so a Steam-less rejoin over LAN/VLAN completes.
+                bool acceptSentOverLan = viaLanPeerId != 0 && _lanTcp != null
+                    && _lanTcp.TrySendCommittedControlPacket(assignedId, SendChannel.ReliableCommand, PacketType.HandshakeAccept, acceptPayload);
+                if (!acceptSentOverLan)
+                    SendToSteamUserPayload(remoteSteamId, SendChannel.ReliableCommand, PacketType.HandshakeAccept, acceptPayload);
+                else
+                    ModLogger.Info($"[SteamP2PTransport] HandshakeAccept for P{assignedId} delivered over LAN/Virtual-LAN stream (Steam-independent).");
+
                 if (isDuplicate)
                     ModLogger.Info($"[SteamP2PTransport] Deduplicated repeat Handshake from {clientName} ({remoteSteamId.m_SteamID}) -> keeping PlayerId={assignedId}");
                 else
@@ -1262,15 +1485,22 @@ namespace TABCoopMod.Networking
                 _direct?.SetLocalPlayerId(LocalPlayerId);
                 _direct?.RefreshExternalCandidatesAsync();
                 SendDirectCandidatesToPeer(assignedId);
+                // A LAN/VLAN session re-established before this slot was re-registered could not start its cutover
+                // barrier (no Steam mapping yet); kick it off now so TX is enabled without waiting on Steam.
+                if (_lanTcp != null && _lanTcp.HasCommittedSession(assignedId) && !_lanTcp.IsPeerActive(assignedId))
+                    SendLanTcpCutoverBarrierToPeer(assignedId);
                 OnPeerConnected?.Invoke(peer);
                 if (!versionMatched)
                     OnVersionMismatch?.Invoke(clientName, ModInfo.Version, ver);
                 return;
             }
+        }
 
-            if (!IsHost && pktType == PacketType.HandshakeAccept)
+        private void HandleHandshakeAcceptPacket(BinaryReader reader)
+        {
             {
                 LocalPlayerId = reader.ReadByte();
+                NoteRx(1);
                 byte count = reader.ReadByte();
                 _peers.Clear();
                 _playerToSteamId.Clear();
@@ -1327,8 +1557,24 @@ namespace TABCoopMod.Networking
                 }
                 return;
             }
+        }
+
+        private void HandleSteamPacket(CSteamID remoteSteamId, byte senderId, PacketType pktType, BinaryReader reader)
+        {
+            if (IsHost && pktType == PacketType.HandshakeRequest)
+            {
+                HandleHandshakeRequestPacket(remoteSteamId, reader, 0);
+                return;
+            }
+
+            if (!IsHost && pktType == PacketType.HandshakeAccept)
+            {
+                HandleHandshakeAcceptPacket(reader);
+                return;
+            }
 
             byte resolvedSender = senderId != 0 ? senderId : ResolvePlayerIdBySteamId(remoteSteamId);
+            NoteRx(resolvedSender);
             if (pktType == PacketType.LanTcpEndpointExchange)
             {
                 HandleLanTcpEndpointExchange(resolvedSender, reader);
@@ -1618,12 +1864,28 @@ namespace TABCoopMod.Networking
             if (IsHost)
             {
                 byte pid = ResolvePlayerIdBySteamId(new CSteamID(remoteSteamId64));
-                if (pid >= 2) return pid;
+                if (pid >= 2) { _lanValidatedSteam[pid] = remoteSteamId64; return pid; }
                 for (int i = 0; i < _peers.Count; i++)
                 {
                     var p = _peers[i];
                     if (p != null && p.PlayerId >= 2 && p.SteamId64 == remoteSteamId64)
+                    {
+                        _lanValidatedSteam[p.PlayerId] = remoteSteamId64;
                         return p.PlayerId;
+                    }
+                }
+
+                // Peer was dropped by the Host (Steam outage outlasted the grace window) but its SteamID was in the
+                // room moments ago: let it come back over LAN/VLAN with the original slot if still free. The 64-bit
+                // session token (only ever sent over Steam) has already been verified by the caller.
+                if (_recentlyLostSteam.TryGetValue(remoteSteamId64, out var lost))
+                {
+                    double ageMs = (Stopwatch.GetTimestamp() - lost.Value) * 1000.0 / Stopwatch.Frequency;
+                    if (ageMs <= RecentlyLostRetainMs && lost.Key >= 2 && !_playerToSteamId.ContainsKey(lost.Key))
+                    {
+                        _lanValidatedSteam[lost.Key] = remoteSteamId64;
+                        return lost.Key;
+                    }
                 }
                 return 0;
             }

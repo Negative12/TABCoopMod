@@ -295,6 +295,17 @@ namespace TABCoopMod.Networking
             }
         }
 
+        /// <summary>True when we hold cached LAN/Virtual-LAN candidates (and the session token) for the peer, i.e. we can re-find it without Steam.</summary>
+        public bool HasRemoteCandidates(byte peerId)
+        {
+            lock (_stateLock)
+            {
+                return _sessionToken != 0
+                    && _peers.TryGetValue(peerId, out var p)
+                    && p.RemoteCandidates.Count > 0;
+            }
+        }
+
         public bool IsPeerActive(byte peerId)
         {
             lock (_stateLock)
@@ -657,6 +668,7 @@ namespace TABCoopMod.Networking
                 }
 
                 _listenPort = ((IPEndPoint)_listener.LocalEndpoint).Port;
+                DirectFastPathManager.LogNetworkAdapterDiagnostics(_isHost ? "LanTcp-Host" : "LanTcp-Client");
                 var cands = DirectFastPathManager.EnumerateLocalNetworkCandidates(_listenPort, _isDualMode, lanAndVirtualLanOnly: true);
                 lock (_stateLock)
                 {
@@ -845,6 +857,7 @@ namespace TABCoopMod.Networking
         {
             var sync = new object();
             var openOutcomes = new List<ProbeOutcome>();
+            var failReasons = new List<string>();
             ProbeOutcome promotedOutcome = null;
             bool selectionClosed = false;
             try
@@ -867,6 +880,7 @@ namespace TABCoopMod.Networking
                         TcpClient tcp = null;
                         NetworkStream ns = null;
                         bool kept = false;
+                        string why = "aborted";
                         try
                         {
                             if (_disposed || cand?.Address == null) return;
@@ -874,6 +888,7 @@ namespace TABCoopMod.Networking
                             var iar = tcp.BeginConnect(cand.Address, cand.Port, null, null);
                             if (!iar.AsyncWaitHandle.WaitOne(ProbeConnectTimeoutMs))
                             {
+                                why = "connect-timeout(port blocked or address unreachable)";
                                 try { iar.AsyncWaitHandle.Close(); } catch { }
                                 return;
                             }
@@ -897,15 +912,19 @@ namespace TABCoopMod.Networking
                             ns.Flush();
 
                             byte[] ack = new byte[16];
-                            if (!ReadExact(ns, ack, 16)) return;
+                            if (!ReadExact(ns, ack, 16)) { why = "no-probe-ack(peer silent or closed)"; return; }
                             if (ack[0] != MagicProbeAck[0] || ack[1] != MagicProbeAck[1]
                                 || ack[2] != MagicProbeAck[2] || ack[3] != MagicProbeAck[3])
                             {
+                                why = "bad-ack-magic";
                                 return;
                             }
                             ulong ackToken = BitConverter.ToUInt64(ack, 4);
                             if (ackToken != _sessionToken || ack[13] != 1)
+                            {
+                                why = ackToken != _sessionToken ? "session-token-mismatch" : "identity-rejected-by-peer";
                                 return;
+                            }
 
                             double rttMs = Math.Max(0.1, (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency);
                             double score = rttMs + (cand.Kind == DirectCandidateKind.LanIPv4 ? 0.0 : 4.0);
@@ -929,13 +948,16 @@ namespace TABCoopMod.Networking
                                 }
                             }
                         }
-                        catch
+                        catch (Exception probeEx)
                         {
+                            why = $"{probeEx.GetType().Name}: {probeEx.Message}";
                         }
                         finally
                         {
                             if (!kept)
                             {
+                                lock (sync)
+                                    failReasons.Add($"{cand?.Kind}:{cand?.Address}:{cand?.Port}={why}");
                                 try { ns?.Close(); } catch { }
                                 try { tcp?.Close(); } catch { }
                             }
@@ -1001,7 +1023,10 @@ namespace TABCoopMod.Networking
                 if (disposeWakeNow)
                     try { wake.Close(); } catch { }
                 if (candidatesByBest == null || candidatesByBest.Count == 0)
+                {
+                    LogProbeFailure(targetPeerId, candidates, failReasons, sync);
                     return;
+                }
 
                 candidatesByBest.Sort((a, b) => a.Score.CompareTo(b.Score));
 
@@ -1066,6 +1091,25 @@ namespace TABCoopMod.Networking
                     }
                 }
             }
+        }
+
+        private readonly Dictionary<byte, long> _lastProbeFailLogTs = new Dictionary<byte, long>();
+
+        private void LogProbeFailure(byte peerId, List<DirectEndpointCandidate> candidates, List<string> failReasons, object sync)
+        {
+            try
+            {
+                long nowTs = Stopwatch.GetTimestamp();
+                if (_lastProbeFailLogTs.TryGetValue(peerId, out long last)
+                    && (nowTs - last) * 1000.0 / Stopwatch.Frequency < 30000.0)
+                    return;
+                _lastProbeFailLogTs[peerId] = nowTs;
+                string reasons;
+                lock (sync)
+                    reasons = failReasons.Count > 0 ? string.Join(" | ", failReasons) : "probes still pending";
+                ModLogger.Info($"[LanTcpUpgrade] Probe to P{peerId} failed on all {Math.Min(12, candidates?.Count ?? 0)} candidate(s): {reasons}");
+            }
+            catch { }
         }
 
         private bool TryInstallCommittedSession(

@@ -224,8 +224,9 @@ namespace TABCoopMod.Determinism
                         var entity = fastEntities[i];
                         if (entity == null || entity.Disposed) continue;
                         if ((entity.ID & 0x8000000000000000UL) != 0) continue;
-                        if ((GetOrClassifyEntityType(entity) & FlagIgnore) != 0) continue;
-                        _slotBuckets[(int)(entity.ID % (ulong)EpochTicks)].Add(entity);
+                        int targetSlot = ResolveEpochBucketSlot(entity);
+                        if (targetSlot < 0) continue;
+                        _slotBuckets[targetSlot].Add(entity);
                     }
                 }
                 else if (game.Entities != null)
@@ -234,10 +235,29 @@ namespace TABCoopMod.Determinism
                     {
                         if (entity == null || entity.Disposed) continue;
                         if ((entity.ID & 0x8000000000000000UL) != 0) continue;
-                        if ((GetOrClassifyEntityType(entity) & FlagIgnore) != 0) continue;
-                        _slotBuckets[(int)(entity.ID % (ulong)EpochTicks)].Add(entity);
+                        int targetSlot = ResolveEpochBucketSlot(entity);
+                        if (targetSlot < 0) continue;
+                        _slotBuckets[targetSlot].Add(entity);
                     }
                 }
+            }
+
+            private static int ResolveEpochBucketSlot(DXEntity entity)
+            {
+                byte flags = GetOrClassifyEntityType(entity);
+                if ((flags & FlagIgnore) != 0)
+                    return -1;
+
+                // Sample dynamic non-zombie units (player combat/worker units) on the final tick of the
+                // 60-tick epoch so their sampled (X, Y) matches digest.SimTick with zero phase skew
+                // against deterministic commands and HasUnitOrderSinceTick.
+                if ((flags & (FlagZombie | FlagStructure | FlagProjectile)) == 0
+                    && entity.PhysicalType == DXBodyType.Dynamic)
+                {
+                    return EpochTicks - 1;
+                }
+
+                return (int)(entity.ID % (ulong)EpochTicks);
             }
         }
 
@@ -482,6 +502,10 @@ namespace TABCoopMod.Determinism
                 Mix(unchecked((long)TABCoopMod.Sync.FactionOwnershipTracker.ComputeOwnershipHash()));
                 Mix(unchecked((long)mfEconHash));
                 Mix(unchecked((long)TABCoopMod.Sync.WonderCrowdfundManager.ComputeHash()));
+            }
+            if (TABCoopMod.Sync.CoopTechManager.IsFeatureEnabled)
+            {
+                Mix(unchecked((long)TABCoopMod.Sync.CoopTechManager.ComputeHash()));
             }
             digest.HardHash = hash;
 

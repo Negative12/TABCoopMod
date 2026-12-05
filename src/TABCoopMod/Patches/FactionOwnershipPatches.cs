@@ -16,6 +16,35 @@ namespace TABCoopMod.Patches
     {
         [ThreadStatic]
         public static byte ActiveSpawningOwner;
+
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<DXEntity, System.Runtime.CompilerServices.StrongBox<byte>> _archonPendingSpawnOwners
+            = new System.Runtime.CompilerServices.ConditionalWeakTable<DXEntity, System.Runtime.CompilerServices.StrongBox<byte>>();
+
+        public static void BindArchonPendingSpawnOwner(DXEntity entity, byte owner)
+        {
+            if (entity == null || owner == 0) return;
+            lock (_archonPendingSpawnOwners)
+            {
+                if (_archonPendingSpawnOwners.TryGetValue(entity, out var box))
+                    box.Value = owner;
+                else
+                    _archonPendingSpawnOwners.Add(entity, new System.Runtime.CompilerServices.StrongBox<byte>(owner));
+            }
+        }
+
+        public static byte ConsumeArchonPendingSpawnOwner(DXEntity entity)
+        {
+            if (entity == null) return 0;
+            lock (_archonPendingSpawnOwners)
+            {
+                if (_archonPendingSpawnOwners.TryGetValue(entity, out var box))
+                {
+                    _archonPendingSpawnOwners.Remove(entity);
+                    return box.Value;
+                }
+            }
+            return 0;
+        }
     }
 
     // ========================================================================
@@ -132,6 +161,31 @@ namespace TABCoopMod.Patches
     }
 
     [HarmonyPatch]
+    public static class Patch_Train_RecordArchonTrainer
+    {
+        public static MethodBase TargetMethod()
+        {
+            return GameBridge.TypeTrain != null && GameBridge.TypeZXEntity != null && GameBridge.TypeZXCommandTarget != null
+                ? AccessTools.Method(
+                    GameBridge.TypeTrain,
+                    ObfuscatedSymbols.Method_Command_ExecuteImpl,
+                    new[] { GameBridge.TypeZXEntity, GameBridge.TypeZXCommandTarget })
+                : null;
+        }
+
+        [HarmonyPrefix]
+        public static void Prefix(object __0)
+        {
+            if (CoopSessionManager.IsMultiFactionActive || !CoopSessionManager.IsArchonStickyOwnerSyncActive)
+                return;
+
+            byte owner = CommandExecutor.ActiveCommandPlayerId;
+            if (owner >= 1 && owner <= 3 && __0 is DXEntity building && !building.Disposed)
+                CoopSessionManager.SetArchonBuildingTrainer(building.ID, owner);
+        }
+    }
+
+    [HarmonyPatch]
     public static class Patch_Train_PropagateOwner
     {
         public static MethodBase TargetMethod()
@@ -145,7 +199,19 @@ namespace TABCoopMod.Patches
         public static void Prefix(object __0, out byte __state)
         {
             __state = FactionSpawnContext.ActiveSpawningOwner;
-            if (!CoopSessionManager.IsMultiFactionActive) return;
+            if (!CoopSessionManager.IsMultiFactionActive)
+            {
+                if (CoopSessionManager.IsArchonStickyOwnerSyncActive)
+                {
+                    byte archonTrainer = __0 is DXEntity bldg
+                        ? CoopSessionManager.GetArchonBuildingTrainer(bldg.ID)
+                        : (byte)0;
+                    if (archonTrainer == 0) archonTrainer = CommandExecutor.ActiveCommandPlayerId;
+                    if (archonTrainer != 0)
+                        FactionSpawnContext.ActiveSpawningOwner = archonTrainer;
+                }
+                return;
+            }
 
             byte owner = FactionOwnershipTracker.ResolveOrAssignOwner(__0 as DXEntity);
             if (owner == 0) owner = CommandExecutor.ActiveCommandPlayerId;
@@ -190,7 +256,16 @@ namespace TABCoopMod.Patches
                 RestoredCell = false,
                 PrevCcCell = null
             };
-            if (!CoopSessionManager.IsMultiFactionActive) return;
+            if (!CoopSessionManager.IsMultiFactionActive)
+            {
+                if (CoopSessionManager.IsArchonStickyOwnerSyncActive)
+                {
+                    byte archonOwner = CommandExecutor.ActiveCommandPlayerId;
+                    if (archonOwner != 0)
+                        FactionSpawnContext.ActiveSpawningOwner = archonOwner;
+                }
+                return;
+            }
 
             byte owner = CommandExecutor.ActiveCommandPlayerId;
             if (owner == 0) owner = FactionOwnershipTracker.ResolveOrAssignOwner(__0 as DXEntity);
@@ -349,7 +424,16 @@ namespace TABCoopMod.Patches
         public static void Prefix(object __0, out byte __state)
         {
             __state = FactionSpawnContext.ActiveSpawningOwner;
-            if (!CoopSessionManager.IsMultiFactionActive) return;
+            if (!CoopSessionManager.IsMultiFactionActive)
+            {
+                if (CoopSessionManager.IsArchonStickyOwnerSyncActive)
+                {
+                    byte archonOwner = CommandExecutor.ActiveCommandPlayerId;
+                    if (archonOwner != 0)
+                        FactionSpawnContext.ActiveSpawningOwner = archonOwner;
+                }
+                return;
+            }
 
             byte owner = CommandExecutor.ActiveCommandPlayerId;
             if (owner == 0) owner = FactionOwnershipTracker.ResolveOrAssignOwner(__0 as DXEntity);
@@ -370,8 +454,19 @@ namespace TABCoopMod.Patches
         [HarmonyPrefix]
         public static void Prefix(DXEntity __instance)
         {
-            if (!CoopSessionManager.IsMultiFactionActive || __instance == null)
+            if (__instance == null)
                 return;
+            if (!CoopSessionManager.IsMultiFactionActive)
+            {
+                if (CoopSessionManager.IsArchonStickyOwnerSyncActive && GameBridge.IsPlayerEntity(__instance))
+                {
+                    byte archonOwner = FactionSpawnContext.ActiveSpawningOwner;
+                    if (archonOwner == 0) archonOwner = CommandExecutor.ActiveCommandPlayerId;
+                    if (archonOwner != 0)
+                        FactionSpawnContext.BindArchonPendingSpawnOwner(__instance, archonOwner);
+                }
+                return;
+            }
             byte owner = FactionSpawnContext.ActiveSpawningOwner;
             if (owner == 0) owner = CommandExecutor.ActiveCommandPlayerId;
             if (owner != 0 && GameBridge.IsPlayerEntity(__instance))
@@ -403,8 +498,24 @@ namespace TABCoopMod.Patches
             if (GameBridge.IsPlayerEntity(__instance))
                 GameBridge.EnsureCanonicalCommandableCacheForType(__instance.GetType());
 
-            if (!CoopSessionManager.IsMultiFactionActive || LockstepClock.LoadingLevel)
+            if (LockstepClock.LoadingLevel)
                 return;
+
+            if (!CoopSessionManager.IsMultiFactionActive)
+            {
+                if (CoopSessionManager.IsArchonStickyOwnerSyncActive
+                    && __instance.PhysicalType == DXBodyType.Dynamic
+                    && GameBridge.IsPlayerEntity(__instance)
+                    && !GameBridge.IsZombieType(__instance.GetType()))
+                {
+                    byte archonOwner = FactionSpawnContext.ConsumeArchonPendingSpawnOwner(__instance);
+                    if (archonOwner == 0) archonOwner = FactionSpawnContext.ActiveSpawningOwner;
+                    if (archonOwner == 0) archonOwner = CommandExecutor.ActiveCommandPlayerId;
+                    CoopSessionManager.RecordArchonSpawnedUnitOwner(__instance, archonOwner);
+                }
+                return;
+            }
+
             if (!GameBridge.IsPlayerEntity(__instance))
                 return;
 
@@ -580,18 +691,25 @@ namespace TABCoopMod.Patches
         {
             if (__instance == null || __instance.Disposed || LockstepClock.LoadingLevel)
                 return;
-            if (!CoopSessionManager.IsMultiFactionActive)
-                return;
 
             // DXEntity.~DXEntity() invokes Dispose() without GC.SuppressFinalize or checking Disposed.
             // After a snapshot reload, stale pre-reload DXEntity instances share identical IDs with the
-            // live entities; never erase ownership when a different live instance owns this ID.
+            // live entities; never erase ownership or debuff state when a different live instance owns this ID.
             var game = DXGame.Current;
             if (game != null)
             {
                 var live = game.GetEntityByID(__instance.ID);
                 if (live != null && !object.ReferenceEquals(live, __instance))
                     return;
+            }
+
+            CoopTechManager.NotifyEntityDeadOrDisposed(__instance.ID);
+
+            if (!CoopSessionManager.IsMultiFactionActive)
+            {
+                if (CoopSessionManager.IsArchonStickyOwnerSyncActive)
+                    CoopSessionManager.RemoveArchonTrackedUnit(__instance.ID);
+                return;
             }
 
             FactionOwnershipTracker.RememberInstanceOwnerBeforeDispose(__instance);
@@ -868,10 +986,54 @@ namespace TABCoopMod.Patches
                 return;
 
             DXEntity owner = GameBridge.GetBDataOwner(__0);
+            if (FactionOwnershipTracker.HasFallenCommandCenters
+                && GameBridge.TryGetBDataLastEnemyPosition(__0, out PointF lastEnemy)
+                && FactionOwnershipTracker.IsPointOnFallenCommandCenter(lastEnemy))
+            {
+                GameBridge.SetBDataLastEnemyPosition(__0, null);
+            }
+
             DXEntity targetCc = FactionOwnershipTracker.PickTargetCommandCenterForZombie(owner, splitDistantById: true);
             if (targetCc != null)
             {
                 GameBridge.SetBDataTargetPosition(__0, (PointF)targetCc.Cell);
+            }
+        }
+    }
+
+    [HarmonyPatch]
+    public static class Patch_ZXBehaviour_AttackCommandCenterCheckMultiBase
+    {
+        public static MethodBase TargetMethod()
+        {
+            Type tBeh = GameBridge.GameAssembly?.GetType(ObfuscatedSymbols.Type_ZXBehaviour);
+            if (tBeh == null) return null;
+
+            var fCheck = tBeh.GetField(ObfuscatedSymbols.Field_ZXBehaviour_AttackCCCheck, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+            object nCheck = fCheck?.GetValue(null);
+            var dExec = nCheck != null ? AccessTools.Property(nCheck.GetType(), "OnExecute")?.GetValue(nCheck) as Delegate : null;
+            return dExec?.Method;
+        }
+
+        [HarmonyPostfix]
+        public static void Postfix(object __0, ref IARes __result)
+        {
+            if (__result != IARes.Success
+                || !FactionOwnershipTracker.HasFallenCommandCenters
+                || __0 == null
+                || !CoopSessionManager.IsMultiFactionActive)
+                return;
+
+            if (!GameBridge.TryGetBDataTargetPosition(__0, out PointF curTarget)
+                || !FactionOwnershipTracker.IsPointOnFallenCommandCenter(curTarget))
+                return;
+
+            DXEntity owner = GameBridge.GetBDataOwner(__0);
+            DXEntity nextCc = FactionOwnershipTracker.PickTargetCommandCenterForZombie(owner, splitDistantById: true);
+            if (nextCc != null)
+            {
+                object movable = GameBridge.GetMovableObject(owner);
+                GameBridge.RedirectZombieToDestination(owner, __0, movable, (PointF)nextCc.Cell);
             }
         }
     }
@@ -995,6 +1157,21 @@ namespace TABCoopMod.Patches
             object nRoam = fRoam?.GetValue(null);
             var dOpen = nRoam != null ? AccessTools.Property(nRoam.GetType(), "OnOpen")?.GetValue(nRoam) as Delegate : null;
             return dOpen?.Method;
+        }
+
+        [HarmonyPrefix]
+        public static bool Prefix(object __0)
+        {
+            if (!Determinism.LockstepClock.IsDeterministicModeActive || __0 == null)
+                return true;
+
+            DXEntity owner = GameBridge.GetBDataOwner(__0);
+            if (Determinism.ZombieSimulationLodManager.ShouldSuppressFarFieldIdleRoam(owner))
+            {
+                GameBridge.SetBDataTargetPosition(__0, null);
+                return false;
+            }
+            return true;
         }
 
         [HarmonyPostfix]

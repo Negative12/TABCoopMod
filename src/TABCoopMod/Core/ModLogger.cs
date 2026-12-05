@@ -23,6 +23,21 @@ namespace TABCoopMod.Core
         }
 
         private const int MaxArchivedLogs = 30;
+
+        /// <summary>
+        /// Dedicated on-disk log directory. NEVER write loose files into the game installation
+        /// root (the retail build's anti-piracy heuristics can treat stray .log/.bak/etc as a
+        /// crack and sabotage the game). Always nest logs under "TABCoopMod_Logs".
+        /// </summary>
+        public static string LogDirectory
+        {
+            get
+            {
+                string dir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "TABCoopMod_Logs");
+                try { Directory.CreateDirectory(dir); } catch { }
+                return dir;
+            }
+        }
         private const int FlushIntervalMs = 500;
         private const int BatchWakeThreshold = 64;
 
@@ -62,7 +77,7 @@ namespace TABCoopMod.Core
                     string fileName = isCustomEnvLog
                         ? envLogName.Trim()
                         : (customLogFileName ?? "TABCoopMod.log");
-                    _logFilePath = Path.Combine(baseDir, fileName);
+                    _logFilePath = Path.Combine(LogDirectory, fileName);
 
                     int pid = Process.GetCurrentProcess().Id;
                     DateTime now = DateTime.Now;

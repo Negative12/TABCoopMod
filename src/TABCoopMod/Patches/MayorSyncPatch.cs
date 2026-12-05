@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.Reflection;
+using System.Reflection.Emit;
 using DXVision;
 using DXVision.GUI;
 using HarmonyLib;
@@ -150,13 +152,16 @@ namespace TABCoopMod.Patches
                 ModLogger.Info("[MayorSync] Suppressed stale ShowMayorSelection popup (already chosen or committed).");
                 return false;
             }
-            if (__state && LockstepClock.IsDeterministicModeActive)
+            if (__state)
             {
                 GameBridge.SetZeroFeeMayorActive(
                     TABCoopMod.Sync.CoopSessionManager.IsMultiFactionActive
                     && (!TABCoopMod.Sync.FactionContextManager.IsInitialized || !TABCoopMod.Sync.FactionContextManager.ZeroTransferFeeActive));
-                int mayorLevel = Math.Min(4, Math.Max(1, GameBridge.GetLevelCollectionCount("MayorStates") + 1));
-                LockstepClock.ReseedLevelRandomForMayorSelection(mayorLevel);
+                if (LockstepClock.IsDeterministicModeActive)
+                {
+                    int mayorLevel = Math.Min(4, Math.Max(1, GameBridge.GetLevelCollectionCount("MayorStates") + 1));
+                    LockstepClock.ReseedLevelRandomForMayorSelection(mayorLevel);
+                }
             }
             return true;
         }
@@ -176,6 +181,48 @@ namespace TABCoopMod.Patches
                     MayorSyncPatch.SetActiveMayorWindow(modal);
                 }
             }
+        }
+    }
+
+    /// <summary>
+    /// Vanilla ZXGame.ShowMayorSelection only checks Level and Gender on ZXMayor.#=zoTuFkHI=.Values
+    /// without checking ZXMayor.Active. Patch its Where predicates so inactive custom mayors
+    /// (e.g., CoopMayor_ZeroTransferFee in single-player or Archon mode) are excluded from draws
+    /// while remaining in the registry for save/load and selected-mayor display.
+    /// </summary>
+    [HarmonyPatch]
+    public static class MayorSelectionActiveFilterPatch
+    {
+        public static IEnumerable<MethodBase> TargetMethods()
+        {
+            MethodInfo showMethod = GameBridge.TypeZXGame != null
+                ? AccessTools.Method(GameBridge.TypeZXGame, ObfuscatedSymbols.Method_ZXGame_ShowMayorSelection, Type.EmptyTypes)
+                : null;
+            if (showMethod == null || GameBridge.TypeZXMayor == null)
+                yield break;
+
+            var seen = new HashSet<MethodBase>();
+            foreach (var ins in PatchProcessor.GetOriginalInstructions(showMethod))
+            {
+                if (ins.opcode == OpCodes.Ldftn && ins.operand is MethodInfo mi)
+                {
+                    var ps = mi.GetParameters();
+                    if (mi.ReturnType == typeof(bool)
+                        && ps.Length == 1
+                        && ps[0].ParameterType == GameBridge.TypeZXMayor
+                        && seen.Add(mi))
+                    {
+                        yield return mi;
+                    }
+                }
+            }
+        }
+
+        [HarmonyPostfix]
+        public static void Postfix(object __0, ref bool __result)
+        {
+            if (__result && __0 != null && !GameBridge.IsMayorActive(__0))
+                __result = false;
         }
     }
 }

@@ -389,6 +389,13 @@ namespace TABCoopMod.Sync
                                 st.BuilderPlayerId = FactionOwnershipTracker.GetOwner(ent.ID);
                                 st.BuildingEntityId = ent.ID;
                                 st.Phase = GameBridge.IsBuildingBeingBuilt(ent) ? WonderPhase.Building : WonderPhase.Completed;
+                                if (st.Phase == WonderPhase.Completed)
+                                {
+                                    if (kind == FunctionalWonderType.Academy)
+                                        CoopTechManager.MarkAcademyCompletedPermanently(notifyBanner: false);
+                                    else if (kind == FunctionalWonderType.Spire)
+                                        CoopTechManager.MarkSpireCompletedPermanently(notifyBanner: false);
+                                }
                                 break;
                             }
                         }
@@ -652,10 +659,15 @@ namespace TABCoopMod.Sync
                 // Ensure all players get full map visibility
                 FactionContextManager.SetShowFullMapForAllPlayers(true);
             }
+            else if (kind == FunctionalWonderType.Academy)
+            {
+                CoopTechManager.MarkAcademyCompletedPermanently(notifyBanner: true);
+            }
             else if (kind == FunctionalWonderType.Spire)
             {
                 if (entity != null) GameBridge.CallBuildingRecalculateNear(entity);
                 FactionContextManager.RecalculateAllFactions();
+                CoopTechManager.MarkSpireCompletedPermanently(notifyBanner: true);
             }
 
             ModLogger.Info($"[WonderCrowdfund] {kind} COMPLETED globally! (ent={entity?.ID ?? 0})");

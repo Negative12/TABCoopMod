@@ -257,6 +257,14 @@ namespace TABCoopMod.Testing
                     return ForcePlaceBuilding(args);
                 case "probe_wonder_build":
                     return ProbeWonderBuildTool(args);
+                case "generate_workshop_level":
+                    return GameBridge.GenerateWorkshopPlaceholderLevel(GetStr(args, "path"));
+                case "verify_custom_level":
+                    return GameBridge.VerifyCustomLevelAndPasswordGuard(GetStr(args, "path"));
+                case "coop_tech_diag":
+                    return CoopTechDiagTool(args);
+                case "ring_bench":
+                    return RingBenchTool(args);
                 default: throw new InvalidOperationException($"unknown tool '{tool}'");
             }
         }
@@ -370,6 +378,9 @@ namespace TABCoopMod.Testing
             bool onlyPlayer = GetBool(args, "onlyPlayer", false);
             bool movable = GetBool(args, "movable", false);
             bool includeProjectiles = GetBool(args, "includeProjectiles", false);
+            bool hasNear = args != null && args.ContainsKey("nearX") && args.ContainsKey("nearY");
+            float nearX = hasNear ? GetFloat(args, "nearX") : 0f;
+            float nearY = hasNear ? GetFloat(args, "nearY") : 0f;
             int limit = GetInt(args, "limit", 50);
             if (limit <= 0 || limit > MaxListEntities) limit = MaxListEntities;
 
@@ -379,7 +390,7 @@ namespace TABCoopMod.Testing
             {
                 Type movableType = movable ? GameBridge.TypeCMovable : null;
 
-                // Sorted by ID so output is stable across calls (agents diff the result).
+                // Sorted by distance when nearX/nearY are provided, otherwise by ID for stable diffs.
                 var matched = new List<DXEntity>();
                 foreach (var e in game.Entities)
                 {
@@ -394,7 +405,22 @@ namespace TABCoopMod.Testing
                     if (movableType != null && !GameBridge.HasComponent(e, movableType)) continue;
                     matched.Add(e);
                 }
-                matched.Sort((a, b) => a.ID.CompareTo(b.ID));
+                if (hasNear)
+                {
+                    matched.Sort((a, b) =>
+                    {
+                        double dax = a.Position.X - nearX;
+                        double day = a.Position.Y - nearY;
+                        double dbx = b.Position.X - nearX;
+                        double dby = b.Position.Y - nearY;
+                        int cmp = (dax * dax + day * day).CompareTo(dbx * dbx + dby * dby);
+                        return cmp != 0 ? cmp : a.ID.CompareTo(b.ID);
+                    });
+                }
+                else
+                {
+                    matched.Sort((a, b) => a.ID.CompareTo(b.ID));
+                }
 
                 int count = 0;
                 foreach (var e in matched)
@@ -853,6 +879,25 @@ namespace TABCoopMod.Testing
                 {
                     ulong eid = GetULong(args, "entityId", 0);
                     var ent = eid != 0UL ? DXGame.Current?.GetEntityByID(eid) : null;
+                    if (ent != null
+                        && Sync.CoopSessionManager.IsMultiFactionActive
+                        && Sync.CoopSessionManager.IsSessionActive
+                        && Sync.CoopSessionManager.IsInSyncedLevel
+                        && Sync.CoopSessionManager.Transport != null
+                        && Sync.CoopSessionManager.Transport.IsHost
+                        && Sync.CoopSessionManager.DefeatRule == Sync.MultiFactionDefeatRule.AllBasesLost
+                        && GameBridge.IsCommandCenter(ent)
+                        && GameBridge.GetAllCommandCenters(aliveOnly: true).Count > 1)
+                    {
+                        Sync.CoopSessionManager.DispatchHostCommandCenterStateSync(ent.ID, 1);
+                        return new Dictionary<string, object>
+                        {
+                            ["ok"] = true,
+                            ["scheduled"] = true,
+                            ["isInfected"] = GameBridge.IsBuildingInfected(ent),
+                            ["aliveCommandCenters"] = Sync.FactionOwnershipTracker.CountAliveCommandCenters()
+                        };
+                    }
                     bool infected = ent != null && GameBridge.TryInfectBuildingForTest(ent);
                     return new Dictionary<string, object>
                     {
@@ -926,6 +971,9 @@ namespace TABCoopMod.Testing
                 case "trigger_mayor_popup":
                     bool popOk = GameBridge.TriggerMayorPopup();
                     return new Dictionary<string, object> { ["ok"] = popOk, ["inModal"] = DXVision.GUI.DXModalScreen.IsInModal };
+                case "show_selected_mayors":
+                    bool smOk = GameBridge.TriggerSelectedMayorsWindow();
+                    return new Dictionary<string, object> { ["ok"] = smOk, ["inModal"] = DXVision.GUI.DXModalScreen.IsInModal };
                 case "load_save":
                     if (!Sync.CoopSessionManager.CanHostStartGame)
                         return new Dictionary<string, object> { ["ok"] = false, ["error"] = "cannot start before clients are ready" };
@@ -1360,12 +1408,18 @@ namespace TABCoopMod.Testing
                     ["stone"] = e.Stone,
                     ["iron"] = e.Iron,
                     ["oil"] = e.Oil,
+                    ["storage"] = e.ResourceStorage,
+                    ["oilProd"] = e.OilProd,
+                    ["oilProdRes"] = e.OilProdRes,
                     ["foodSupply"] = e.FoodSupply,
                     ["foodNeeded"] = e.FoodNeeded,
+                    ["foodFree"] = e.FoodSupply - e.FoodNeeded,
                     ["workersSupply"] = e.WorkersSupply,
                     ["workersNeeded"] = e.WorkersNeeded,
+                    ["workersFree"] = e.WorkersSupply - e.WorkersNeeded,
                     ["energySupply"] = e.EnergySupply,
                     ["energyNeeded"] = e.EnergyNeeded,
+                    ["energyFree"] = e.EnergySupply - e.EnergyNeeded,
                     ["ownEnergySupply"] = l.OwnEnergySupply,
                     ["ownEnergyNeeded"] = l.OwnEnergyNeeded,
                     ["nMarkets"] = e.NMarkets,
@@ -1861,6 +1915,8 @@ namespace TABCoopMod.Testing
             string fullPath = Path.Combine(savesDir, name + ".zxsav");
             if (Sync.FactionOwnershipTracker.IsInitialized && Sync.FactionOwnershipTracker.ActivePlayerCount >= 2)
                 Sync.FactionOwnershipTracker.SaveToLevelScriptVariables();
+            else if (Sync.FactionOwnershipTracker.IsModCreatedLevel)
+                Sync.FactionOwnershipTracker.SaveOriginMetaToLevelScriptVariables();
 
             GameBridge.WriteSaveFile(fullPath);
             long size = File.Exists(fullPath) ? new FileInfo(fullPath).Length : 0L;
@@ -1872,10 +1928,233 @@ namespace TABCoopMod.Testing
             };
         }
 
+        private static object CoopTechDiagTool(Dictionary<string, object> args)
+        {
+            var res = new Dictionary<string, object>
+            {
+                ["featureEnabled"] = Sync.CoopTechManager.IsFeatureEnabled,
+                ["isModCreatedLevel"] = Sync.FactionOwnershipTracker.IsModCreatedLevel,
+                ["isMultiFaction"] = Sync.CoopSessionManager.IsMultiFactionActive,
+                ["balancePreset"] = Patches.MultiWaveSwarmContext.ResolveEffectiveBalancePreset().ToString(),
+                ["academyEverCompleted"] = Sync.CoopTechManager.AcademyEverCompleted,
+                ["spireEverCompleted"] = Sync.CoopTechManager.SpireEverCompleted,
+                ["p1GridMobility"] = Sync.CoopTechManager.HasTech(1, Sync.CoopTechKind.GridMobility),
+                ["p1ShockSuppression"] = Sync.CoopTechManager.HasTech(1, Sync.CoopTechKind.ShockSuppression),
+                ["p1MechOilEfficiency"] = Sync.CoopTechManager.HasTech(1, Sync.CoopTechKind.MechOilEfficiency),
+                ["p1AcidResistantCoating"] = Sync.CoopTechManager.HasTech(1, Sync.CoopTechKind.AcidResistantCoating),
+                ["p2GridMobility"] = Sync.CoopTechManager.HasTech(2, Sync.CoopTechKind.GridMobility),
+                ["p2ShockSuppression"] = Sync.CoopTechManager.HasTech(2, Sync.CoopTechKind.ShockSuppression),
+                ["p2MechOilEfficiency"] = Sync.CoopTechManager.HasTech(2, Sync.CoopTechKind.MechOilEfficiency),
+                ["p2AcidResistantCoating"] = Sync.CoopTechManager.HasTech(2, Sync.CoopTechKind.AcidResistantCoating),
+                ["oilProd"] = GameBridge.GetLevelStateOilProduction(),
+                ["oilProdRes"] = GameBridge.GetLevelStateOilProductionReserved(),
+                ["hash"] = Sync.CoopTechManager.ComputeHash().ToString("X16")
+            };
+
+            var game = DXGame.Current;
+            if (game == null) return res;
+
+            ulong inspectId = GetULong(args, "inspectBuildingId", 0UL);
+            if (inspectId != 0UL)
+            {
+                var ent = game.GetEntityByID(inspectId);
+                if (ent != null)
+                {
+                    var cmds = new List<Dictionary<string, object>>();
+                    object cmdable = GameBridge.GetCommandableObject(ent);
+                    if (cmdable != null)
+                    {
+                        var mBuild = HarmonyLib.AccessTools.Method(GameBridge.TypeCCommandable, ObfuscatedSymbols.Method_CCommandable_BuildAvailableCmds, new[] { GameBridge.TypeZXEntity });
+                        var mVis = HarmonyLib.AccessTools.Method(GameBridge.TypeZXCommand, ObfuscatedSymbols.Method_ZXCommand_IsVisible, new[] { GameBridge.TypeZXEntity });
+                        var mCan = HarmonyLib.AccessTools.Method(GameBridge.TypeZXCommand, ObfuscatedSymbols.Method_ZXCommand_CanExecute, new[] { GameBridge.TypeZXEntity });
+                        var mTitle = HarmonyLib.AccessTools.Method(GameBridge.TypeZXCommand, ObfuscatedSymbols.Method_ZXCommand_GetTitle, new[] { GameBridge.TypeZXEntity });
+                        var mHelp = HarmonyLib.AccessTools.Method(GameBridge.TypeZXCommand, ObfuscatedSymbols.Method_ZXCommand_GetHelp, new[] { GameBridge.TypeZXEntity });
+                        if (mBuild?.Invoke(cmdable, new object[] { ent }) is IList list)
+                        {
+                            for (int i = 0; i < list.Count; i++)
+                            {
+                                object c = list[i];
+                                if (c == null) continue;
+                                int cid = GameBridge.GetCommandId(c);
+                                bool vis = mVis != null && (bool)mVis.Invoke(c, new object[] { ent });
+                                bool can = vis && mCan != null && (bool)mCan.Invoke(c, new object[] { ent });
+                                string title = mTitle?.Invoke(c, new object[] { ent }) as string ?? c.GetType().Name;
+                                int pos = GameBridge.GetCommandPanelPosition(c);
+                                string err = null;
+                                if (vis && mHelp != null)
+                                {
+                                    object help = mHelp.Invoke(c, new object[] { ent });
+                                    if (help != null)
+                                        err = help.GetType().GetProperty("Error")?.GetValue(help, null) as string;
+                                }
+                                cmds.Add(new Dictionary<string, object>
+                                {
+                                    ["id"] = cid,
+                                    ["hexId"] = "0x" + cid.ToString("X"),
+                                    ["type"] = c.GetType().Name,
+                                    ["isCustomTech"] = Sync.CoopTechManager.IsCustomTechCommandId(cid),
+                                    ["title"] = title,
+                                    ["panelPosition"] = pos,
+                                    ["visible"] = vis,
+                                    ["canExecute"] = can,
+                                    ["error"] = err ?? string.Empty
+                                });
+                            }
+                        }
+                    }
+                    res["buildingCommands"] = cmds;
+                }
+            }
+
+            ulong speedEntId = GetULong(args, "probeUnitId", 0UL);
+            if (speedEntId != 0UL)
+            {
+                var ent = game.GetEntityByID(speedEntId);
+                if (ent != null)
+                {
+                    object mov = GameBridge.TypeCMovable != null ? GameBridge.FindComponent(ent, GameBridge.TypeCMovable) : null;
+                    float spd = 0f;
+                    if (mov != null)
+                    {
+                        var mSpd = HarmonyLib.AccessTools.Method(GameBridge.TypeCMovable, ObfuscatedSymbols.Method_CMovable_ComputeSpeed, Type.EmptyTypes);
+                        if (mSpd != null) spd = (float)mSpd.Invoke(mov, null);
+                    }
+                    res["unitType"] = ent.GetType().Name;
+                    res["unitCellX"] = ent.CellX;
+                    res["unitCellY"] = ent.CellY;
+                    res["unitInDetEnergyGrid"] = Sync.CoopTechManager.IsCellInDeterministicEnergyGrid(ent.CellX, ent.CellY);
+                    res["unitComputedSpeed"] = spd;
+                    res["unitLife"] = GameBridge.GetLifeValue(ent);
+                }
+            }
+
+            // Optional controlled test probes (must be called identically on Host & Client when paused if lockstep continues)
+            ulong venomTargetId = GetULong(args, "testVenomTargetId", 0UL);
+            int venomRawDmg = GetInt(args, "testVenomDamage", 0);
+            if (venomTargetId != 0UL && venomRawDmg > 0)
+            {
+                var target = game.GetEntityByID(venomTargetId);
+                if (target != null)
+                {
+                    object lifeComp = GameBridge.TypeCLife != null ? GameBridge.FindComponent(target, GameBridge.TypeCLife) : null;
+                    var fPendingDelta = lifeComp != null
+                        ? GameBridge.TypeCLife.GetField("#=zVVJ6r$Bt0NyK", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+                        : null;
+                    int pendingBefore = fPendingDelta != null ? (int)fPendingDelta.GetValue(lifeComp) : 0;
+                    int before = GameBridge.GetLifeValue(target) + pendingBefore;
+                    Type tDmgType = GameBridge.GameAssembly?.GetType(ObfuscatedSymbols.Type_ZXDamageType);
+                    var mApply = lifeComp != null && tDmgType != null
+                        ? HarmonyLib.AccessTools.Method(GameBridge.TypeCLife, ObfuscatedSymbols.Method_CLife_ApplyDamage, new[] { typeof(int), typeof(bool), tDmgType })
+                        : null;
+                    if (mApply != null)
+                        mApply.Invoke(lifeComp, new object[] { venomRawDmg, false, ZX.ZXDamageType.ZombieVenom });
+                    int pendingAfter = fPendingDelta != null ? (int)fPendingDelta.GetValue(lifeComp) : 0;
+                    int after = GameBridge.GetLifeValue(target) + pendingAfter;
+                    res["venomLifeBefore"] = before;
+                    res["venomLifeAfter"] = after;
+                    res["venomActualDamage"] = before - after;
+                }
+            }
+
+            ulong shockTowerId = GetULong(args, "testShockTowerId", 0UL);
+            ulong shockTargetId = GetULong(args, "testShockTargetId", 0UL);
+            if (shockTowerId != 0UL && shockTargetId != 0UL)
+            {
+                var tower = game.GetEntityByID(shockTowerId);
+                var z = game.GetEntityByID(shockTargetId);
+                if (tower != null && z != null)
+                {
+                    Sync.CoopTechManager.ApplyShockSlowAtk(tower, z);
+                    int curTick = game.IAIterationInt;
+                    bool active = Sync.CoopTechManager.IsShockSlowAtkActive(z.ID, curTick);
+                    res["shockDebuffActive"] = active;
+                    res["shockTargetType"] = z.GetType().Name;
+                }
+            }
+
+            if (GetBool(args, "testTrigger8h", false))
+            {
+                if (Sync.CoopSessionManager.IsMultiFactionActive && Sync.FactionContextManager.IsInitialized)
+                {
+                    byte pid = (byte)GetInt(args, "playerId", 1);
+                    Sync.FactionContextManager.Execute8HourStepForPlayer(pid);
+                }
+                else
+                {
+                    var m8h = GameBridge.LevelStateType != null
+                        ? HarmonyLib.AccessTools.Method(GameBridge.LevelStateType, ObfuscatedSymbols.Method_LevelState_8hStep, new[] { typeof(int) })
+                        : null;
+                    object ls = GameBridge.CurrentLevelState;
+                    if (m8h != null && ls != null)
+                        m8h.Invoke(ls, new object[] { 0 });
+                }
+                GameBridge.ReadRawLevelEconomyState(out var after8h);
+                res["oilAfter8h"] = after8h.Oil;
+                res["oilProdAfter8h"] = after8h.OilProd;
+            }
+
+            // Probe vanilla ZombieVenom attack damage & attack cycle for Doc 25 baseline audit
+            if (GetBool(args, "dumpVenomAttack", false))
+            {
+                var allCmds = GameBridge.GetAllGameCommandsList();
+                var venomInfo = new List<string>();
+                if (allCmds != null)
+                {
+                    foreach (object c in allCmds)
+                    {
+                        if (c == null) continue;
+                        string n = c.GetType().Name;
+                        if (n.IndexOf("Venom", StringComparison.OrdinalIgnoreCase) >= 0
+                            || n.IndexOf("Zombie", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            int cyc = GameBridge.TryGetCommandAttackCycleMs(c);
+                            object dp = HarmonyLib.AccessTools.Method(GameBridge.TypeZXCommand, ObfuscatedSymbols.Method_ZXEntity_GetDefaultParams, Type.EmptyTypes)?.Invoke(c, null);
+                            int dmg = 0;
+                            if (dp != null)
+                            {
+                                var pDmg = dp.GetType().GetProperty("AttackDamage");
+                                if (pDmg != null) dmg = Convert.ToInt32(pDmg.GetValue(dp, null));
+                            }
+                            venomInfo.Add($"{n}(dmg={dmg},cycleMs={cyc})");
+                        }
+                    }
+                }
+                res["zombieAttackCmds"] = venomInfo;
+            }
+
+            return res;
+        }
+
         private static string ErrorResponse(long id, string message)
         {
             var payload = new Dictionary<string, object> { ["id"] = id, ["ok"] = false, ["error"] = message ?? "unknown error" };
             return _json.Serialize(payload);
+        }
+
+        private static object RingBenchTool(Dictionary<string, object> args)
+        {
+            string action = (GetStr(args, "action") ?? "stats").Trim().ToLowerInvariant();
+            switch (action)
+            {
+                case "init_ownership":
+                    return RingBench.PrepareOwnershipForSolo();
+                case "setup":
+                    int count = GetInt(args, "unitCount", 2000);
+                    int fakeBld = GetInt(args, "fakeBuildings", 0);
+                    float camW = GetFloat(args, "camWidth", 72f);
+                    float clearR = GetFloat(args, "clearRadius", 65f);
+                    bool protect = GetBool(args, "protectBenchUnits", true);
+                    return RingBench.Setup(count, fakeBld, camW, clearR, protect);
+                case "config":
+                    string mode = GetStr(args, "mode");
+                    int cap = GetInt(args, "ringCap", -1);
+                    bool reset = GetBool(args, "resetStats", true);
+                    return RingBench.Configure(mode, cap, reset);
+                case "stats":
+                    return RingBench.GetStats();
+                default:
+                    throw new ArgumentException($"Unknown ring_bench action '{action}'");
+            }
         }
 
         private static string GetStr(Dictionary<string, object> d, string key)

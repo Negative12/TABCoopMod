@@ -93,6 +93,10 @@ namespace TABCoopMod.Core
         private static MethodInfo _mGetEntityLife;
         private static MethodInfo _mGetEntityBehaviour;
         private static MethodInfo _mGetEntityMovable;
+        private static MethodInfo _mEntityRefreshBodyMask;
+        private static MethodInfo _mGetEntityWatcher;
+        private static Type _typeCEntityWatcher;
+        private static FieldInfo _fieldWatcherTargetEntity;
         private static MethodInfo _methodEntityGetDefaultParams;
         private static Type _typeUnit;
 
@@ -164,6 +168,12 @@ namespace TABCoopMod.Core
         private static PropertyInfo _propMovableTargetPosProp;
         private static PropertyInfo _propMovablePath;
         private static FieldInfo _fieldMovablePendingPath;
+        private static FieldInfo _fieldMovablePendingPathResult;
+        private static FieldInfo _fieldMovableLastEvaluatedTarget;
+        private static FieldInfo _fieldMovableDirectPathFlag;
+        private static PropertyInfo _propMovableMinDist;
+        private static PropertyInfo _propMovableNTries;
+        private static readonly List<DXEntity> _asyncSnapOverlapScratch = new List<DXEntity>(16);
         private static PropertyInfo _propRandomParamsNCells;
         private static PropertyInfo _propRandomParamsFactorDuration;
         private static PropertyInfo _propRandomParamsFactorZombiePop;
@@ -326,8 +336,14 @@ namespace TABCoopMod.Core
         internal static MethodInfo MethodDXComponentSetEntityAttachLambda { get; private set; }
         internal static FieldInfo FieldDXComponentEntity { get; private set; }
         internal static MethodInfo MethodDXGameRemoveComponentFromList { get; private set; }
+        public static Type TypeZXFileInfo { get; private set; }
+        public static Type TypeZXModFile { get; private set; }
+        public static Type TypeZXModFileCustomLevel { get; private set; }
+        private static MethodInfo _methodZXFileInfoRead;
+        private static MethodInfo _methodZXFileRead;
+        private static MethodInfo _methodZXFileWrite;
         private static PropertyInfo _pMayorBonusEntities, _pMayorBonusTechs, _pMayorExtraGold, _pMayorExtraWood, _pMayorExtraStone, _pMayorExtraIron, _pMayorExtraOil;
-        private static PropertyInfo _pMayorNameProp, _pMayorIdProp, _pMayorLevelProp, _pMayorQuoteProp, _pMayorActiveProp, _pMayorCustomProp;
+        private static PropertyInfo _pMayorNameProp, _pMayorIdProp, _pMayorLevelProp, _pMayorQuoteProp, _pMayorActiveProp, _pMayorCustomProp, _pMayorGenderProp, _pMayorFeaturesProp;
 
         // 14. Phase 4 M4 Multi-Base Map Generator & Multi-Wave Swarms Handles
         private static PropertyInfo _propMapThemeNumDoomVillages;
@@ -373,6 +389,50 @@ namespace TABCoopMod.Core
         public static Type TypeZombieMediumB { get; private set; }
         public static Type TypeZombieWorkerA { get; private set; }
         public static Type TypeZombieWorkerB { get; private set; }
+
+        // 15. Co-op Extended Tech Tree (Doc 25) Handles
+        public static Type TypeSoldiersCenter { get; private set; }
+        public static Type TypeAdvancedUnitCenter { get; private set; }
+        public static Type TypeShockingTower { get; private set; }
+        public static Type TypeEnergyWoodTower { get; private set; }
+        public static Type TypeOilPlatform { get; private set; }
+        public static Type TypeTechShockingTower { get; private set; }
+        public static Type TypeZXCommandDefaultParams { get; private set; }
+        public static Type TypeZXHelp { get; private set; }
+        public static Type TypeZombie => _typeZombie;
+        private static FieldInfo _fZXGameLanguage;
+        private static MethodInfo _mCmdSetDefaultParams;
+        private static MethodInfo _mCmdRefreshCostCache;
+        private static MethodInfo _mLevelSysEnqueueNotif;
+        private static PropertyInfo _pCmdId;
+        private static PropertyInfo _pCmdDefOrder;
+        private static PropertyInfo _pCmdDefPanelPos;
+        private static PropertyInfo _pCmdDefDesc;
+        private static PropertyInfo _pCmdDefAvailableFor;
+        private static PropertyInfo _pCmdDefShowAsCmd;
+        private static PropertyInfo _pCmdDefOnlyOne;
+        private static PropertyInfo _pCmdDefBuildTimeFactor;
+        private static PropertyInfo _pCmdDefGoldCost;
+        private static PropertyInfo _pCmdDefWoodCost;
+        private static PropertyInfo _pCmdDefStoneCost;
+        private static PropertyInfo _pCmdDefIronCost;
+        private static PropertyInfo _pCmdDefOilCost;
+        private static PropertyInfo _pCmdDefDefaultValues;
+        private static PropertyInfo _pCmdDefTimePreAction;
+        private static PropertyInfo _pCmdDefTimeAction;
+        private static PropertyInfo _pCmdDefTimePostAction;
+        private static PropertyInfo _pCmdDefTimeLoad;
+        private static PropertyInfo _pHelpExtraDesc;
+        private static PropertyInfo _pDefDefaultValues;
+        private static PropertyInfo _pDefWalkSpeed;
+        private static PropertyInfo _pDefRunSpeed;
+        private static PropertyInfo _pDefVenomDamageFactor;
+        private static PropertyInfo _pDefArmor;
+        private static PropertyInfo _pDefDeffensesLife;
+        private static Func<object, float> _fastMovableDefaultSpeedRatio;
+        private static Func<DXEntity, int, bool> _fastZombieAddWaitMs;
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<object, int> _cmdAttackCycleMsCache =
+            new System.Collections.Concurrent.ConcurrentDictionary<object, int>();
 
         /// <summary>
         /// Optional predicate set by FactionOwnershipTracker in Multi-Faction mode
@@ -545,6 +605,11 @@ namespace TABCoopMod.Core
                 _mGetEntityLife = AccessTools.Method(typeof(ZXEntity), ObfuscatedSymbols.Method_ZXEntity_GetLife, Type.EmptyTypes);
                 _mGetEntityBehaviour = AccessTools.Method(typeof(ZXEntity), ObfuscatedSymbols.Method_ZXEntity_GetBehaviour, Type.EmptyTypes);
                 _mGetEntityMovable = AccessTools.Method(typeof(ZXEntity), ObfuscatedSymbols.Method_ZXEntity_GetMovable, Type.EmptyTypes);
+                _mEntityRefreshBodyMask = AccessTools.Method(typeof(ZXEntity), ObfuscatedSymbols.Method_ZXEntity_RefreshBodyMask, Type.EmptyTypes);
+                _mGetEntityWatcher = AccessTools.Method(typeof(ZXEntity), ObfuscatedSymbols.Method_ZXEntity_GetWatcher, Type.EmptyTypes);
+                _typeCEntityWatcher = GameAssembly.GetType(ObfuscatedSymbols.Type_CEntityWatcher);
+                _fieldWatcherTargetEntity = _typeCEntityWatcher?.GetField(ObfuscatedSymbols.Field_CEntityWatcher_TargetEntity,
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
                 _typeZombie = GameAssembly.GetType(ObfuscatedSymbols.Type_Zombie);
 
                 Check(_mGetEntityCmd, "ZXEntity.GetCommandable");
@@ -552,6 +617,10 @@ namespace TABCoopMod.Core
                 Check(_mGetEntityLife, "ZXEntity.GetLife");
                 Check(_mGetEntityBehaviour, "ZXEntity.GetBehaviour");
                 Check(_mGetEntityMovable, "ZXEntity.GetMovable");
+                Check(_mEntityRefreshBodyMask, "ZXEntity.RefreshBodyMask");
+                Check(_mGetEntityWatcher, "ZXEntity.GetWatcher");
+                Check(_typeCEntityWatcher, "Type ZX.Components.CEntityWatcher");
+                Check(_fieldWatcherTargetEntity, "CEntityWatcher.TargetEntity");
                 Check(_typeZombie, "Type ZX.Entities.Zombie");
 
                 _mCurCmd = AccessTools.Method(typeof(CCommandable), ObfuscatedSymbols.Method_CCommandable_GetCurrentCmd, Type.EmptyTypes);
@@ -748,6 +817,12 @@ namespace TABCoopMod.Core
                     _propMovableTargetPosProp = TypeCMovable.GetProperty("TargetPosition", BindingFlags.Public | BindingFlags.Instance);
                     _propMovablePath = TypeCMovable.GetProperty("Path", BindingFlags.Public | BindingFlags.Instance);
                     _fieldMovablePendingPath = TypeCMovable.GetField(ObfuscatedSymbols.Field_CMovable_PendingPathRequest, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    _fieldMovablePendingPathResult = TypeCMovable.GetField(ObfuscatedSymbols.Field_CMovable_PendingPathResult, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    _fieldMovableLastEvaluatedTarget = TypeCMovable.GetField(ObfuscatedSymbols.Field_CMovable_LastEvaluatedTarget, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    _fieldMovableDirectPathFlag = TypeCMovable.GetField(ObfuscatedSymbols.Field_CMovable_DirectPathFlag, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    _fieldMovableTargetPos = TypeCMovable.GetField(ObfuscatedSymbols.Field_CMovable_TargetPosition, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    _propMovableMinDist = TypeCMovable.GetProperty("MinDistanceWithTarget", BindingFlags.Public | BindingFlags.Instance);
+                    _propMovableNTries = TypeCMovable.GetProperty("NTriesToImproveMinDistanceWithTarget", BindingFlags.Public | BindingFlags.Instance);
                 }
 
                 if (_typeZXRandomLevelParams != null)
@@ -954,6 +1029,7 @@ namespace TABCoopMod.Core
                     _methodBDataGetOwner = AccessTools.Method(_typeBData, ObfuscatedSymbols.Method_BData_GetOwner, Type.EmptyTypes);
                     _propBDataTargetPos = _typeBData.GetProperty("TargetPosition", BindingFlags.Public | BindingFlags.Instance);
                     _fieldBDataTargetRef = _typeBData.GetField(ObfuscatedSymbols.Field_BData_TargetRef, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    _propBDataLastEnemy = _typeBData.GetProperty("LastEnemyPosition", BindingFlags.Public | BindingFlags.Instance);
                 }
 
                 // 14. Phase 4 M2 & M3 bindings
@@ -1198,6 +1274,8 @@ namespace TABCoopMod.Core
                     _pMayorQuoteProp = TypeZXMayor.GetProperty("Quote", BindingFlags.Public | BindingFlags.Instance);
                     _pMayorActiveProp = TypeZXMayor.GetProperty("Active", BindingFlags.Public | BindingFlags.Instance);
                     _pMayorCustomProp = TypeZXMayor.GetProperty("Custom", BindingFlags.Public | BindingFlags.Instance);
+                    _pMayorGenderProp = TypeZXMayor.GetProperty("Gender", BindingFlags.Public | BindingFlags.Instance);
+                    _pMayorFeaturesProp = TypeZXMayor.GetProperty("Features", BindingFlags.Public | BindingFlags.Instance);
                 }
 
                 Check(TypeZXMapGenerator, "Type RandomMapGenerator");
@@ -1275,6 +1353,12 @@ namespace TABCoopMod.Core
                 Check(_propMovableTargetPosProp, "CMovable.TargetPosition");
                 Check(_propMovablePath, "CMovable.Path");
                 Check(_fieldMovablePendingPath, "CMovable.PendingPathRequest");
+                Check(_fieldMovablePendingPathResult, "CMovable.PendingPathResult");
+                Check(_fieldMovableLastEvaluatedTarget, "CMovable.LastEvaluatedTarget");
+                Check(_fieldMovableDirectPathFlag, "CMovable.DirectPathFlag");
+                Check(_fieldMovableTargetPos, "CMovable.TargetPosition field");
+                Check(_propMovableMinDist, "CMovable.MinDistanceWithTarget");
+                Check(_propMovableNTries, "CMovable.NTriesToImproveMinDistanceWithTarget");
                 Check(_typeZXSystemMapLayers, "Type ZXSystemMapLayers");
                 Check(_fieldMapLayersCurrent, "ZXSystemMapLayers.Current");
                 Check(_fieldMapLayersEnergyGrid, "ZXSystemMapLayers.EnergyGrid");
@@ -1311,6 +1395,7 @@ namespace TABCoopMod.Core
                 Check(_typeBData, "Type ZX.Behaviours.BData");
                 Check(_methodBDataGetOwner, "BData.GetOwner");
                 Check(_propBDataTargetPos, "BData.TargetPosition");
+                Check(_propBDataLastEnemy, "BData.LastEnemyPosition");
                 Check(TypeTechnology, "Type ZX.Commands.Technology");
                 Check(TypeUndoBuilding, "Type ZX.Commands.UndoBuilding");
                 Check(TypeDestroy, "Type ZX.Commands.Destroy");
@@ -1417,10 +1502,116 @@ namespace TABCoopMod.Core
                 Check(FieldDXComponentEntity, "DXComponent._Entity");
                 Check(MethodDXGameRemoveComponentFromList, "DXGame.RemoveComponentFromList");
 
+                TypeZXFileInfo = GameAssembly.GetType(ObfuscatedSymbols.Type_ZXFileInfo);
+                TypeZXModFile = GameAssembly.GetType(ObfuscatedSymbols.Type_ZXModFile);
+                TypeZXModFileCustomLevel = GameAssembly.GetType(ObfuscatedSymbols.Type_ZXModFileCustomLevel);
+                _methodZXFileInfoRead = TypeZXFileInfo != null
+                    ? AccessTools.Method(TypeZXFileInfo, ObfuscatedSymbols.Method_ZXFileInfo_Read, new[] { typeof(string) })
+                    : null;
+                Type zxFileBaseType = TypeZXModFile?.BaseType;
+                _methodZXFileRead = zxFileBaseType != null
+                    ? AccessTools.Method(zxFileBaseType, ObfuscatedSymbols.Method_ZXFile_Read, new[] { typeof(string) })
+                    : null;
+                _methodZXFileWrite = zxFileBaseType != null
+                    ? AccessTools.Method(zxFileBaseType, ObfuscatedSymbols.Method_ZXFile_Write, new[] { typeof(string) })
+                    : null;
+
+                Check(TypeZXFileInfo, "Type ZX.ZXFileInfo");
+                Check(TypeZXModFileCustomLevel, "Type ZX.ZXModFileCustomLevel");
+                Check(_methodZXFileInfoRead, "ZXFileInfo.Read");
+                Check(_methodZXFileRead, "ZXFile<ZXModFile>.Read");
+                Check(_methodZXFileWrite, "ZXFile<ZXModFile>.Write");
+
+                // 15. Co-op Extended Tech Tree (Doc 25) Bindings
+                TypeSoldiersCenter = GameAssembly.GetType(ObfuscatedSymbols.Type_SoldiersCenter);
+                TypeAdvancedUnitCenter = GameAssembly.GetType(ObfuscatedSymbols.Type_AdvancedUnitCenter);
+                TypeShockingTower = GameAssembly.GetType(ObfuscatedSymbols.Type_ShockingTower);
+                TypeEnergyWoodTower = GameAssembly.GetType(ObfuscatedSymbols.Type_EnergyWoodTower);
+                TypeOilPlatform = GameAssembly.GetType(ObfuscatedSymbols.Type_OilPlatform);
+                TypeTechShockingTower = GameAssembly.GetType(ObfuscatedSymbols.Type_TechShockingTower);
+                TypeZXCommandDefaultParams = GameAssembly.GetType(ObfuscatedSymbols.Type_ZXCommandDefaultParams);
+                TypeZXHelp = GameAssembly.GetType(ObfuscatedSymbols.Type_ZXHelp);
+
+                _fZXGameLanguage = TypeZXGame?.GetField(ObfuscatedSymbols.Field_ZXGame_Language, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+                _mCmdSetDefaultParams = TypeZXCommand != null && TypeZXCommandDefaultParams != null
+                    ? AccessTools.Method(TypeZXCommand, ObfuscatedSymbols.Method_ZXCommand_SetDefaultParams, new[] { TypeZXCommandDefaultParams })
+                    : null;
+                _mCmdRefreshCostCache = TypeZXCommand != null
+                    ? AccessTools.Method(TypeZXCommand, ObfuscatedSymbols.Method_ZXCommand_RefreshCostCache, Type.EmptyTypes)
+                    : null;
+                _mLevelSysEnqueueNotif = TypeZXSystemGameLevel != null
+                    ? AccessTools.Method(TypeZXSystemGameLevel, ObfuscatedSymbols.Method_LevelSys_EnqueueNotification, new[] { typeof(Point?), typeof(string), typeof(Color), typeof(DXProjectImage) })
+                    : null;
+                _pCmdId = TypeZXCommand?.GetProperty("ID", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                if (TypeZXCommandDefaultParams != null)
+                {
+                    BindingFlags bfInst2 = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+                    _pCmdDefOrder = TypeZXCommandDefaultParams.GetProperty("Order", bfInst2);
+                    _pCmdDefPanelPos = TypeZXCommandDefaultParams.GetProperty("PanelPosition", bfInst2);
+                    _pCmdDefDesc = TypeZXCommandDefaultParams.GetProperty("Description", bfInst2);
+                    _pCmdDefAvailableFor = TypeZXCommandDefaultParams.GetProperty("AvailableFor", bfInst2);
+                    _pCmdDefShowAsCmd = TypeZXCommandDefaultParams.GetProperty("ShowAsCommand", bfInst2);
+                    _pCmdDefOnlyOne = TypeZXCommandDefaultParams.GetProperty("OnlyOneExecution", bfInst2);
+                    _pCmdDefBuildTimeFactor = TypeZXCommandDefaultParams.GetProperty("BuildingTimeFactor", bfInst2);
+                    _pCmdDefGoldCost = TypeZXCommandDefaultParams.GetProperty("GoldCost", bfInst2);
+                    _pCmdDefWoodCost = TypeZXCommandDefaultParams.GetProperty("WoodCost", bfInst2);
+                    _pCmdDefStoneCost = TypeZXCommandDefaultParams.GetProperty("StoneCost", bfInst2);
+                    _pCmdDefIronCost = TypeZXCommandDefaultParams.GetProperty("IronCost", bfInst2);
+                    _pCmdDefOilCost = TypeZXCommandDefaultParams.GetProperty("OilCost", bfInst2);
+                    _pCmdDefDefaultValues = TypeZXCommandDefaultParams.GetProperty("DefaultValues", bfInst2);
+                    _pCmdDefTimePreAction = TypeZXCommandDefaultParams.GetProperty("TimePreAction", bfInst2);
+                    _pCmdDefTimeAction = TypeZXCommandDefaultParams.GetProperty("TimeAction", bfInst2);
+                    _pCmdDefTimePostAction = TypeZXCommandDefaultParams.GetProperty("TimePostAction", bfInst2);
+                    _pCmdDefTimeLoad = TypeZXCommandDefaultParams.GetProperty("TimeLoad", bfInst2);
+                }
+                _pHelpExtraDesc = TypeZXHelp?.GetProperty("ExtraDescription", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                var entDefType = _methodEntityGetDefaultParams?.ReturnType;
+                if (entDefType != null)
+                {
+                    BindingFlags bfInst3 = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+                    _pDefDefaultValues = entDefType.GetProperty("DefaultValues", bfInst3);
+                    _pDefWalkSpeed = entDefType.GetProperty("WalkSpeed", bfInst3);
+                    _pDefRunSpeed = entDefType.GetProperty("RunSpeed", bfInst3);
+                    _pDefVenomDamageFactor = entDefType.GetProperty("VenomDamageFactor", bfInst3);
+                    _pDefArmor = entDefType.GetProperty("Armor", bfInst3);
+                    _pDefDeffensesLife = entDefType.GetProperty("DeffensesLife", bfInst3);
+                }
+
+                Check(TypeSoldiersCenter, "Type ZX.Entities.SoldiersCenter");
+                Check(TypeAdvancedUnitCenter, "Type ZX.Entities.AdvancedUnitCenter");
+                Check(TypeShockingTower, "Type ZX.Entities.ShockingTower");
+                Check(TypeEnergyWoodTower, "Type ZX.Entities.EnergyWoodTower");
+                Check(TypeOilPlatform, "Type ZX.Entities.OilPlatform");
+                Check(TypeTechShockingTower, "Type ZX.Commands.TechShockingTower");
+                Check(TypeZXCommandDefaultParams, "Type ZX.ZXCommandDefaultParams");
+                Check(TypeZXHelp, "Type ZX.ZXHelp");
+                Check(_fZXGameLanguage, "ZXGame.Language static field");
+                Check(_mCmdSetDefaultParams, "ZXCommand.SetDefaultParams");
+                Check(_mCmdRefreshCostCache, "ZXCommand.RefreshCostCache");
+                Check(_mLevelSysEnqueueNotif, "ZXSystemGameLevel.EnqueueNotification");
+                Check(_pCmdId, "ZXCommand.ID");
+                Check(_pCmdDefPanelPos, "ZXCommandDefaultParams.PanelPosition");
+                Check(_pCmdDefAvailableFor, "ZXCommandDefaultParams.AvailableFor");
+                Check(_pCmdDefOnlyOne, "ZXCommandDefaultParams.OnlyOneExecution");
+                Check(_pCmdDefGoldCost, "ZXCommandDefaultParams.GoldCost");
+                Check(_pCmdDefBuildTimeFactor, "ZXCommandDefaultParams.BuildingTimeFactor");
+                Check(_pCmdDefTimePreAction, "ZXCommandDefaultParams.TimePreAction");
+                Check(_pCmdDefTimeAction, "ZXCommandDefaultParams.TimeAction");
+                Check(_pCmdDefTimePostAction, "ZXCommandDefaultParams.TimePostAction");
+                Check(_pCmdDefTimeLoad, "ZXCommandDefaultParams.TimeLoad");
+                Check(_pHelpExtraDesc, "ZXHelp.ExtraDescription");
+                Check(_pDefDefaultValues, "ZXEntityDefaultParams.DefaultValues");
+                Check(_pDefWalkSpeed, "ZXEntityDefaultParams.WalkSpeed");
+                Check(_pDefRunSpeed, "ZXEntityDefaultParams.RunSpeed");
+                Check(_pDefVenomDamageFactor, "ZXEntityDefaultParams.VenomDamageFactor");
+                Check(_pDefArmor, "ZXEntityDefaultParams.Armor");
+                Check(_pDefDeffensesLife, "ZXEntityDefaultParams.DeffensesLife");
+
                 if (missingCount == 0)
                 {
                     TryCompileFastCommandDelegates();
                     TryCompileFastPerfDelegates();
+                    TryCompileCoopTechFastDelegates();
                     ModLogger.InfoImmediate($"[GameBridge] ALL BINDINGS VERIFIED SUCCESSFULLY (0 missing, verified={verifiedCount}).");
                     IsInitialized = true;
                     return true;
@@ -1970,6 +2161,13 @@ namespace TABCoopMod.Core
                 DisableCameraIntroAnimation();
                 var game = _mZXGameCurrent?.Invoke(null, null) as DXGame;
                 if (game == null) return;
+
+                // Ensure any background DedicatedSimWorker tick finishes and releases mod entity caches
+                // BEFORE tearing down entities/physics so async worker writes or delayed GC finalizers
+                // never race ReadSaveFile / InitLevel / new cpSpace creation.
+                Determinism.DeterministicSandboxPatches.FlushPendingAsyncTick(game);
+                Determinism.DeterministicSandboxPatches.ResetAsyncTickState();
+
                 var field = AccessTools.Field(TypeZXGame, ObfuscatedSymbols.Field_ZXGame_LoadingFadeObj);
                 if (field?.GetValue(game) is DXObject fade && fade.Scene != null)
                 {
@@ -1989,7 +2187,14 @@ namespace TABCoopMod.Core
                     if (wasInLevel)
                     {
                         game.ClearEntities();
-                        ModLogger.Info("[GameBridge] Disabled active level system and cleared entities before in-level reload.");
+                        try
+                        {
+                            if (DXProject.Current != null) DXEntityPool.Clear();
+                            DXPool.Clear();
+                        }
+                        catch { }
+                        Determinism.LockstepClock.ZeroGameClockForWorldReset(game);
+                        ModLogger.Info("[GameBridge] Disabled active level system, cleared pools/entities, and zeroed pre-load clock before in-level reload.");
                     }
                 }
             }
@@ -2091,6 +2296,84 @@ namespace TABCoopMod.Core
         private static Action<object> _fastInvokeStructUpdateEnabled;
         private delegate void FastGetCombatAndMoveTargetsDelegate(object entity, out ulong targetEntityId, out float moveX, out float moveY);
         private static FastGetCombatAndMoveTargetsDelegate _fastGetCombatAndMoveTargets;
+        private delegate bool TryGetPointFDelegate(object instance, out PointF value);
+        private static TryGetPointFDelegate _fastTryGetBDataTargetPos;
+        private static TryGetPointFDelegate _fastTryGetBDataLastEnemyPos;
+        private static Func<object, DXEntity> _fastBDataGetOwner;
+        private static Func<object, object> _fastGetEntityMovable;
+
+        private static TryGetPointFDelegate CompileNullablePointFPropertyGetter(string dmName, Type targetType, PropertyInfo prop)
+        {
+            var getter = prop?.GetGetMethod(true);
+            if (targetType == null || getter == null || prop.PropertyType != typeof(PointF?))
+                return null;
+            var mNullHasVal = typeof(PointF?).GetProperty("HasValue")?.GetGetMethod();
+            var mNullGetVal = typeof(PointF?).GetMethod("GetValueOrDefault", Type.EmptyTypes);
+            if (mNullHasVal == null || mNullGetVal == null)
+                return null;
+
+            var dm = new DynamicMethod(
+                dmName,
+                typeof(bool),
+                new[] { typeof(object), typeof(PointF).MakeByRefType() },
+                typeof(GameBridge).Module,
+                skipVisibility: true);
+            var il = dm.GetILGenerator();
+            var locTyped = il.DeclareLocal(targetType);
+            var locOptPt = il.DeclareLocal(typeof(PointF?));
+            var lblEmpty = il.DefineLabel();
+
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Isinst, targetType);
+            il.Emit(OpCodes.Stloc, locTyped);
+            il.Emit(OpCodes.Ldloc, locTyped);
+            il.Emit(OpCodes.Brfalse_S, lblEmpty);
+
+            il.Emit(OpCodes.Ldloc, locTyped);
+            il.Emit(OpCodes.Callvirt, getter);
+            il.Emit(OpCodes.Stloc, locOptPt);
+            il.Emit(OpCodes.Ldloca_S, locOptPt);
+            il.Emit(OpCodes.Call, mNullHasVal);
+            il.Emit(OpCodes.Brfalse_S, lblEmpty);
+
+            il.Emit(OpCodes.Ldarg_1);
+            il.Emit(OpCodes.Ldloca_S, locOptPt);
+            il.Emit(OpCodes.Call, mNullGetVal);
+            il.Emit(OpCodes.Stobj, typeof(PointF));
+            il.Emit(OpCodes.Ldc_I4_1);
+            il.Emit(OpCodes.Ret);
+
+            il.MarkLabel(lblEmpty);
+            il.Emit(OpCodes.Ldarg_1);
+            il.Emit(OpCodes.Initobj, typeof(PointF));
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Ret);
+            return (TryGetPointFDelegate)dm.CreateDelegate(typeof(TryGetPointFDelegate));
+        }
+
+        private static Func<object, TRet> CompileCheckedUnaryMethod<TRet>(string dmName, Type targetType, MethodInfo method)
+            where TRet : class
+        {
+            if (targetType == null || method == null || !typeof(TRet).IsAssignableFrom(method.ReturnType))
+                return null;
+            var dm = new DynamicMethod(
+                dmName,
+                typeof(TRet),
+                new[] { typeof(object) },
+                typeof(GameBridge).Module,
+                skipVisibility: true);
+            var il = dm.GetILGenerator();
+            var lblNull = il.DefineLabel();
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Isinst, targetType);
+            il.Emit(OpCodes.Dup);
+            il.Emit(OpCodes.Brfalse_S, lblNull);
+            il.Emit(OpCodes.Callvirt, method);
+            il.Emit(OpCodes.Ret);
+            il.MarkLabel(lblNull);
+            il.Emit(OpCodes.Ret);
+            return (Func<object, TRet>)dm.CreateDelegate(typeof(Func<object, TRet>));
+        }
 
         private static void TryCompileFastCommandDelegates()
         {
@@ -2481,6 +2764,11 @@ namespace TABCoopMod.Core
                     }
                 }
 
+                _fastTryGetBDataTargetPos = CompileNullablePointFPropertyGetter("TABCoop_TryGetBDataTargetPos", _typeBData, _propBDataTargetPos);
+                _fastTryGetBDataLastEnemyPos = CompileNullablePointFPropertyGetter("TABCoop_TryGetBDataLastEnemyPos", _typeBData, _propBDataLastEnemy);
+                _fastBDataGetOwner = CompileCheckedUnaryMethod<DXEntity>("TABCoop_FastBDataGetOwner", _typeBData, _methodBDataGetOwner);
+                _fastGetEntityMovable = CompileCheckedUnaryMethod<object>("TABCoop_FastGetEntityMovable", _mGetEntityMovable?.DeclaringType, _mGetEntityMovable);
+
                 ModLogger.Info("[Perf] Compiled DynamicMethods for fast command replay & state hashing.");
             }
             catch (Exception ex)
@@ -2505,6 +2793,10 @@ namespace TABCoopMod.Core
                 _fastGetPortraitImage = null;
                 _fastInvokeStructUpdateEnabled = null;
                 _fastGetCombatAndMoveTargets = null;
+                _fastTryGetBDataTargetPos = null;
+                _fastTryGetBDataLastEnemyPos = null;
+                _fastBDataGetOwner = null;
+                _fastGetEntityMovable = null;
                 ModLogger.Warn($"[Perf] TryCompileFastCommandDelegates failed (falling back to reflection): {ex.Message}");
             }
         }
@@ -2710,7 +3002,7 @@ namespace TABCoopMod.Core
             return ((int)a.Shape).CompareTo((int)b.Shape);
         }
 
-        public static void SortEntitiesById()
+        public static void SortEntitiesById(bool rebuildDynamicBodies = false)
         {
             try
             {
@@ -2718,7 +3010,8 @@ namespace TABCoopMod.Core
                 if (game == null) return;
 
                 var entitiesField = AccessTools.Field(typeof(DXGame), "_Entities");
-                if (entitiesField?.GetValue(game) is List<DXEntity> list && list.Count > 1)
+                List<DXEntity> list = entitiesField?.GetValue(game) as List<DXEntity>;
+                if (list != null && list.Count > 1)
                 {
                     list.Sort(CompareEntitiesDeterministically);
                     var indexField = AccessTools.Field(typeof(DXEntity), "_Index");
@@ -2828,7 +3121,51 @@ namespace TABCoopMod.Core
                 // DXPhysicWorld.Bodies in place WITHOUT calling Clear() — InitLevel also registers ~358
                 // static terrain/gate colliders directly via DXPhysicBody.CreateRectangle(userData:null
                 // or gate sub-bodies) that CreateBody() does not recreate.
-                AccessTools.Method(typeof(DXPhysicWorld), "FinishPhysics")?.Invoke(null, null);
+                var finishPhysics = AccessTools.Method(typeof(DXPhysicWorld), "FinishPhysics");
+                finishPhysics?.Invoke(null, null);
+
+                // Native Chipmunk2D cpSpace->dynamicShapes (cpBBTree) and cpShape->hashid depend on the
+                // exact order in which CreateBody() inserted dynamic shapes during async InitLevel — which
+                // varies between fresh MainMenu loads and in-level reloads (async CUnitsHolder callbacks,
+                // pooled fast-serialized units, etc.). Disposing all dynamic bodies empties dynamicShapes
+                // to root==NULL, aligns shapeIDCounter, and recreates every dynamic body in strict ascending
+                // Entity.ID order while leaving static terrain and Gate sub-bodies untouched.
+                if (rebuildDynamicBodies && list != null && list.Count > 0 && DXPhysicWorld.Handle != IntPtr.Zero)
+                {
+                    int rebuiltDyn = 0;
+                    lock (DXPhysicWorld.Sync)
+                    {
+                        for (int i = 0; i < list.Count; i++)
+                        {
+                            var e = list[i];
+                            if (e == null || e.Disposed || e.PhysicalType == DXBodyType.Static || e.PhysicalType == DXBodyType.None)
+                                continue;
+                            if (e.Body != null)
+                            {
+                                e.Body.Dispose();
+                                e.Body = null;
+                            }
+                        }
+
+                        long curIdCnt = System.Runtime.InteropServices.Marshal.ReadInt64(DXPhysicWorld.Handle, 0x58);
+                        long alignedIdCnt = Math.Max(65536L, (curIdCnt + 65535L) & ~65535L);
+                        System.Runtime.InteropServices.Marshal.WriteInt64(DXPhysicWorld.Handle, 0x58, alignedIdCnt);
+
+                        for (int i = 0; i < list.Count; i++)
+                        {
+                            var e = list[i];
+                            if (e == null || e.Disposed || !e.InScene || e.PhysicsDisabled)
+                                continue;
+                            if (e.PhysicalType == DXBodyType.Static || e.PhysicalType == DXBodyType.None)
+                                continue;
+                            e.CreateBody();
+                            rebuiltDyn++;
+                        }
+                    }
+                    finishPhysics?.Invoke(null, null);
+                    ModLogger.Info($"[GameBridge] Rebuilt {rebuiltDyn} dynamic cpSpace bodies in sorted entity-ID order.");
+                }
+
                 var bodies = DXPhysicWorld.Bodies;
                 if (bodies != null && bodies.Count > 1)
                 {
@@ -3673,8 +4010,44 @@ namespace TABCoopMod.Core
                             _fieldMovableTargetPos = movable.GetType().GetField("#=zx1L3mWRqDcT7", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
                         if (_fieldMovableTargetPos != null && _fieldMovableTargetPos.GetValue(movable) != null)
                             return true;
+                        if (_fieldMovablePendingPath != null && _fieldMovablePendingPath.GetValue(movable) != null)
+                            return true;
                     }
                 }
+            }
+            catch
+            {
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Returns true if the unit currently holds a non-idle command (e.g. Travel, Attack, Patrol,
+        /// Chase, Interact) or has shift-queued orders in CCommandable. Used to protect deterministic
+        /// player unit orders from being aborted by stale asynchronous PosDriftSync snapshots.
+        /// </summary>
+        public static bool HasActiveUnitMoveOrActionOrder(DXEntity entity)
+        {
+            if (entity == null || entity.Disposed) return false;
+            try
+            {
+                object cmdable = GetCommandableObject(entity);
+                if (cmdable == null) return false;
+
+                object curCmd = GetCurrentCommandObject(cmdable);
+                if (curCmd != null)
+                {
+                    string cmdName = curCmd.GetType().Name;
+                    if (!string.Equals(cmdName, "Stop", StringComparison.Ordinal)
+                        && !string.Equals(cmdName, "Hold", StringComparison.Ordinal))
+                    {
+                        return true;
+                    }
+                }
+
+                IList orders = GetOrdersQueued(cmdable);
+                if (orders != null && orders.Count > 0)
+                    return true;
             }
             catch
             {
@@ -4899,6 +5272,13 @@ namespace TABCoopMod.Core
                 if (!alignMoveTarget)
                     return changed;
 
+                // Player unit commands (Travel, Attack, Patrol, Chase, Interact, etc.) are synchronized
+                // deterministically via NetCommand + CRallyPoint. Never overwrite CMovable.TargetPosition
+                // (especially with null from a stale or paused PosDriftSync epoch) on a player unit that
+                // holds an active order, otherwise BHSoldier immediately aborts the order back to Stop.
+                if (IsPlayerEntity(entity) && (HasActiveUnitMoveOrActionOrder(entity) || float.IsNaN(hostMoveX) || float.IsNaN(hostMoveY)))
+                    return changed;
+
                 bool hostHasMove = !float.IsNaN(hostMoveX) && !float.IsNaN(hostMoveY) && !float.IsInfinity(hostMoveX) && !float.IsInfinity(hostMoveY);
                 bool localHasMove = !float.IsNaN(localMoveX) && !float.IsNaN(localMoveY);
                 bool moveDiff = hostHasMove != localHasMove;
@@ -4925,6 +5305,151 @@ namespace TABCoopMod.Core
             }
             catch { }
             return changed;
+        }
+
+        /// <summary>
+        /// Checks whether placing a player dynamic unit at (<paramref name="x"/>, <paramref name="y"/>)
+        /// avoids unwalkable terrain/buildings on <see cref="DXWorldGrid"/> and avoids overlapping any
+        /// static obstacle or another dynamic unit's collision core in <see cref="DXPhysicWorld"/>.
+        /// </summary>
+        public static bool IsSafeAsyncPlayerSnapTarget(DXEntity entity, float x, float y, int nCells)
+        {
+            if (entity == null || entity.Disposed) return false;
+            if (float.IsNaN(x) || float.IsInfinity(x) || float.IsNaN(y) || float.IsInfinity(y))
+                return false;
+
+            float maxCoord = nCells > 1 ? nCells - 0.5f : 10000f;
+            if (x < 0.5f || y < 0.5f || x > maxCoord || y > maxCoord)
+                return false;
+
+            int cx = (int)x;
+            int cy = (int)y;
+            uint pathMask = GetEntityPathfindingMask(entity);
+            if (pathMask == uint.MaxValue)
+                pathMask = 1u;
+
+            if (!DXWorldGrid.ExistCell(cx, cy) || !DXWorldGrid.IsCellAvailable(cx, cy, pathMask))
+                return false;
+
+            // Reject snapping tightly onto cliff/wall/building boundaries within unit body clearance margin.
+            const float edgeMargin = 0.14f;
+            int minCx = (int)(x - edgeMargin);
+            int maxCx = (int)(x + edgeMargin);
+            int minCy = (int)(y - edgeMargin);
+            int maxCy = (int)(y + edgeMargin);
+            for (int py = minCy; py <= maxCy; py++)
+            {
+                for (int px = minCx; px <= maxCx; px++)
+                {
+                    if (!DXWorldGrid.ExistCell(px, py) || !DXWorldGrid.IsCellAvailable(px, py, pathMask))
+                        return false;
+                }
+            }
+
+            if (DXPhysicWorld.Handle != IntPtr.Zero)
+            {
+                float selfWidth = Math.Max(0.4f, entity.Size.Width);
+                float checkRadius = Math.Max(0.18f, Math.Min(0.45f, selfWidth * 0.32f));
+                lock (DXPhysicWorld.Sync)
+                {
+                    var hits = DXPhysicWorld.EntitiesAt(new PointF(x, y), checkRadius, 14337u, _asyncSnapOverlapScratch);
+                    for (int i = 0; i < hits.Count; i++)
+                    {
+                        DXEntity blocker = hits[i];
+                        if (blocker == null || blocker.Disposed || blocker.ID == entity.ID)
+                            continue;
+                        if (blocker.PhysicalType != DXBodyType.Dynamic || IsStructureType(blocker.GetType()))
+                            return false;
+
+                        float dx = blocker.Position.X - x;
+                        float dy = blocker.Position.Y - y;
+                        float coreDist = Math.Max(0.22f, (selfWidth + blocker.Size.Width) * 0.20f);
+                        if (dx * dx + dy * dy < coreDist * coreDist)
+                            return false;
+                    }
+                }
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// Resolves a collision-safe quantized snap destination for a player dynamic unit: tests the
+        /// proposed <paramref name="nx"/>/<paramref name="ny"/> first, then the un-damped Host delta,
+        /// then a 50% step. Returns false if all candidates would wedge into terrain/obstacles.
+        /// </summary>
+        public static bool TryFindSafeAsyncPlayerSnapTarget(
+            DXEntity entity,
+            ref float nx,
+            ref float ny,
+            int nCells,
+            float curX,
+            float curY,
+            float rawHostDx,
+            float rawHostDy)
+        {
+            if (IsSafeAsyncPlayerSnapTarget(entity, nx, ny, nCells))
+                return true;
+
+            float maxCoord = nCells > 1 ? nCells - 0.5f : 10000f;
+            float fullX = Math.Max(0.5f, Math.Min(maxCoord, Determinism.LockstepClock.QuantizeCoord(curX + rawHostDx)));
+            float fullY = Math.Max(0.5f, Math.Min(maxCoord, Determinism.LockstepClock.QuantizeCoord(curY + rawHostDy)));
+            if ((fullX != nx || fullY != ny) && IsSafeAsyncPlayerSnapTarget(entity, fullX, fullY, nCells))
+            {
+                nx = fullX;
+                ny = fullY;
+                return true;
+            }
+
+            float midX = Math.Max(0.5f, Math.Min(maxCoord, Determinism.LockstepClock.QuantizeCoord(curX + rawHostDx * 0.5f)));
+            float midY = Math.Max(0.5f, Math.Min(maxCoord, Determinism.LockstepClock.QuantizeCoord(curY + rawHostDy * 0.5f)));
+            if ((midX != nx || midY != ny) && IsSafeAsyncPlayerSnapTarget(entity, midX, midY, nCells))
+            {
+                nx = midX;
+                ny = midY;
+                return true;
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// Clears stale CMovable path/direct-line state after async position snapping so the next
+        /// logic tick immediately re-evaluates obstacle clearance and re-pathfinds from the new spot
+        /// instead of pushing straight into walls or corners with old waypoints.
+        /// </summary>
+        public static void ResetMovablePathAfterAsyncTeleport(DXEntity entity, bool zeroVelocity)
+        {
+            if (entity == null || entity.Disposed) return;
+            try
+            {
+                if (_mGetEntityMovable != null && _mGetEntityMovable.DeclaringType.IsInstanceOfType(entity))
+                {
+                    object movable = _mGetEntityMovable.Invoke(entity, null);
+                    if (movable != null)
+                    {
+                        (_propMovablePath?.GetValue(movable) as IList)?.Clear();
+                        _fieldMovablePendingPathResult?.SetValue(movable, null);
+                        _fieldMovablePendingPath?.SetValue(movable, null);
+                        _fieldMovableDirectPathFlag?.SetValue(movable, false);
+                        _fieldMovableLastEvaluatedTarget?.SetValue(movable, new PointF(float.NaN, float.NaN));
+                        _propMovableMinDist?.SetValue(movable, float.MaxValue, null);
+                        _propMovableNTries?.SetValue(movable, 10, null);
+                    }
+                }
+
+                if (zeroVelocity)
+                {
+                    var body = entity.Body;
+                    if (body != null && body.Handle != IntPtr.Zero)
+                    {
+                        var zero = new PointF(0f, 0f);
+                        body.PhysicVelocity = zero;
+                        body.Velocity = zero;
+                    }
+                }
+            }
+            catch { }
         }
 
         public static bool TryCaptureDynamicSpawnMeta(DXEntity entity, out ulong templateId, out byte teamRaw, out ulong targetId)
@@ -5359,6 +5884,14 @@ namespace TABCoopMod.Core
                 _mayorNameProp = _typeZXMayor.GetProperty("Name", IF);
                 _mayorLevelProp = _typeZXMayor.GetProperty("Level", IF);
                 _mayorBonusEntitiesProp = _typeZXMayor.GetProperty("IDBonusEntities", IF);
+                if (_pMayorNameProp == null) _pMayorNameProp = _mayorNameProp;
+                if (_pMayorIdProp == null) _pMayorIdProp = _mayorIdProp;
+                if (_pMayorLevelProp == null) _pMayorLevelProp = _mayorLevelProp;
+                if (_pMayorQuoteProp == null) _pMayorQuoteProp = _typeZXMayor.GetProperty("Quote", IF);
+                if (_pMayorActiveProp == null) _pMayorActiveProp = _typeZXMayor.GetProperty("Active", IF);
+                if (_pMayorCustomProp == null) _pMayorCustomProp = _typeZXMayor.GetProperty("Custom", IF);
+                if (_pMayorGenderProp == null) _pMayorGenderProp = _typeZXMayor.GetProperty("Gender", IF);
+                if (_pMayorFeaturesProp == null) _pMayorFeaturesProp = _typeZXMayor.GetProperty("Features", IF);
                 _mayorApplyMethod = AccessTools.Method(_typeZXMayor, ObfuscatedSymbols.Method_ZXMayor_Apply, new[] { LevelStateType });
                 if (_mayorApplyMethod == null)
                 {
@@ -5407,6 +5940,9 @@ namespace TABCoopMod.Core
                 {
                     ["id"] = _mayorIdProp != null ? Convert.ToString(_mayorIdProp.GetValue(mayor)) : Convert.ToString(kv.Key),
                     ["name"] = _mayorNameProp != null ? Convert.ToString(_mayorNameProp.GetValue(mayor)) : "?",
+                    ["quote"] = _pMayorQuoteProp != null ? (Convert.ToString(_pMayorQuoteProp.GetValue(mayor)) ?? string.Empty) : string.Empty,
+                    ["features"] = _pMayorFeaturesProp != null ? (Convert.ToString(_pMayorFeaturesProp.GetValue(mayor)) ?? string.Empty) : string.Empty,
+                    ["active"] = _pMayorActiveProp != null && Convert.ToBoolean(_pMayorActiveProp.GetValue(mayor)),
                     ["level"] = lvl,
                     ["bonusEntities"] = _mayorBonusEntitiesProp != null ? (Convert.ToString(_mayorBonusEntitiesProp.GetValue(mayor)) ?? string.Empty) : string.Empty,
                     ["bonusTechs"] = techNames,
@@ -5779,6 +6315,24 @@ namespace TABCoopMod.Core
             catch (Exception ex)
             {
                 ModLogger.Error("[GameBridge] TriggerMayorPopup failed", ex);
+                return false;
+            }
+        }
+
+        public static bool TriggerSelectedMayorsWindow()
+        {
+            try
+            {
+                object game = _mZXGameCurrent?.Invoke(null, null);
+                if (game == null || CurrentLevelState == null) return false;
+                var m = AccessTools.Method(TypeZXGame, ObfuscatedSymbols.Method_ZXGame_ShowSelectedMayors, Type.EmptyTypes);
+                if (m == null) return false;
+                m.Invoke(game, null);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Error("[GameBridge] TriggerSelectedMayorsWindow failed", ex);
                 return false;
             }
         }
@@ -7540,6 +8094,13 @@ namespace TABCoopMod.Core
             if (ls == null) return;
             try
             {
+                if (preferredCc == null || preferredCc.Disposed || !IsEntityAlive(preferredCc) || IsBuildingInfected(preferredCc))
+                {
+                    var healthy = GetAliveCommandCentersCached();
+                    if (healthy.Count > 0)
+                        preferredCc = healthy[0];
+                }
+
                 if (preferredCc != null && !preferredCc.Disposed)
                 {
                     _fieldLevelStateCachedCC?.SetValue(ls, preferredCc);
@@ -7877,7 +8438,10 @@ namespace TABCoopMod.Core
 
         public static DXEntity GetBDataOwner(object bData)
         {
-            if (bData == null || _methodBDataGetOwner == null) return null;
+            if (bData == null) return null;
+            var fast = _fastBDataGetOwner;
+            if (fast != null) return fast(bData);
+            if (_methodBDataGetOwner == null) return null;
             try { return _methodBDataGetOwner.Invoke(bData, null) as DXEntity; } catch { return null; }
         }
 
@@ -7909,16 +8473,146 @@ namespace TABCoopMod.Core
             catch { }
         }
 
+        private static bool TryReadNullablePointF(object instance, TryGetPointFDelegate fast, PropertyInfo prop, out PointF pos)
+        {
+            if (instance == null)
+            {
+                pos = default;
+                return false;
+            }
+            if (fast != null)
+                return fast(instance, out pos);
+            if (prop != null)
+            {
+                try
+                {
+                    PointF? val = (PointF?)prop.GetValue(instance);
+                    if (val.HasValue)
+                    {
+                        pos = val.Value;
+                        return true;
+                    }
+                }
+                catch { }
+            }
+            pos = default;
+            return false;
+        }
+
+        public static bool TryGetBDataTargetPosition(object bData, out PointF pos)
+            => TryReadNullablePointF(bData, _fastTryGetBDataTargetPos, _propBDataTargetPos, out pos);
+
         public static PointF? GetBDataTargetPosition(object bData)
         {
-            if (bData == null || _propBDataTargetPos == null) return null;
-            try { return (PointF?)_propBDataTargetPos.GetValue(bData); } catch { return null; }
+            return TryGetBDataTargetPosition(bData, out PointF pos) ? (PointF?)pos : null;
         }
 
         public static void SetBDataTargetPosition(object bData, PointF? pos)
         {
             if (bData == null || _propBDataTargetPos == null) return;
             try { _propBDataTargetPos.SetValue(bData, pos); } catch { }
+        }
+
+        public static void InvokeEntityRefreshBodyMask(DXEntity entity)
+        {
+            if (entity == null || entity.Disposed || _mEntityRefreshBodyMask == null) return;
+            if (!_mEntityRefreshBodyMask.DeclaringType.IsInstanceOfType(entity)) return;
+            try { _mEntityRefreshBodyMask.Invoke(entity, null); } catch { }
+        }
+
+        public static object GetBDataObject(DXEntity entity)
+        {
+            if (entity == null || entity.Disposed || _mGetEntityBehaviour == null) return null;
+            if (!_mGetEntityBehaviour.DeclaringType.IsInstanceOfType(entity)) return null;
+            try
+            {
+                object cbehav = _mGetEntityBehaviour.Invoke(entity, null);
+                if (cbehav == null) return null;
+                if (_propCBehavBehaviour == null)
+                    _propCBehavBehaviour = cbehav.GetType().GetProperty("Behaviour", BindingFlags.Public | BindingFlags.Instance);
+                object behav = _propCBehavBehaviour?.GetValue(cbehav);
+                if (behav == null) return null;
+                if (_propBehavData == null)
+                    _propBehavData = behav.GetType().GetProperty("Data", BindingFlags.Public | BindingFlags.Instance | BindingFlags.FlattenHierarchy);
+                return _propBehavData?.GetValue(behav);
+            }
+            catch { return null; }
+        }
+
+        public static object GetMovableObject(DXEntity entity)
+        {
+            if (entity == null || entity.Disposed) return null;
+            var fast = _fastGetEntityMovable;
+            if (fast != null) return fast(entity);
+            if (_mGetEntityMovable == null) return null;
+            if (!_mGetEntityMovable.DeclaringType.IsInstanceOfType(entity)) return null;
+            try { return _mGetEntityMovable.Invoke(entity, null); } catch { return null; }
+        }
+
+        public static object GetWatcherObject(DXEntity entity)
+        {
+            if (entity == null || entity.Disposed || _mGetEntityWatcher == null) return null;
+            if (!_mGetEntityWatcher.DeclaringType.IsInstanceOfType(entity)) return null;
+            try { return _mGetEntityWatcher.Invoke(entity, null); } catch { return null; }
+        }
+
+        public static DXEntity GetWatcherTargetEntity(object watcher)
+        {
+            if (watcher == null || _fieldWatcherTargetEntity == null) return null;
+            try { return _fieldWatcherTargetEntity.GetValue(watcher) as DXEntity; } catch { return null; }
+        }
+
+        public static void ClearWatcherTargetEntity(object watcher)
+        {
+            if (watcher == null || _fieldWatcherTargetEntity == null) return;
+            try { _fieldWatcherTargetEntity.SetValue(watcher, null); } catch { }
+        }
+
+        public static bool TryGetBDataLastEnemyPosition(object bData, out PointF pos)
+            => TryReadNullablePointF(bData, _fastTryGetBDataLastEnemyPos, _propBDataLastEnemy, out pos);
+
+        public static PointF? GetBDataLastEnemyPosition(object bData)
+        {
+            return TryGetBDataLastEnemyPosition(bData, out PointF pos) ? (PointF?)pos : null;
+        }
+
+        public static void SetBDataLastEnemyPosition(object bData, PointF? pos)
+        {
+            if (bData == null || _propBDataLastEnemy == null) return;
+            try { _propBDataLastEnemy.SetValue(bData, pos); } catch { }
+        }
+
+        public static PointF? GetMovableTargetPosition(object movable)
+        {
+            if (movable == null || _fieldMovableTargetPos == null) return null;
+            try { return (PointF?)_fieldMovableTargetPos.GetValue(movable); } catch { return null; }
+        }
+
+        public static void SetMovableTargetPosition(object movable, PointF? pos)
+        {
+            if (movable == null || _propMovableTargetPosProp == null) return;
+            try { _propMovableTargetPosProp.SetValue(movable, pos, null); } catch { }
+        }
+
+        public static HashSet<DXEntity> GetZombieEntitiesSet()
+        {
+            if (_typeZombie == null) return null;
+            try { return DXGame.Current?.EntitiesOfType(_typeZombie) as HashSet<DXEntity>; } catch { return null; }
+        }
+
+        public static void RedirectZombieToDestination(DXEntity zombie, object bData, object movable, PointF dest)
+        {
+            if (zombie == null || zombie.Disposed) return;
+            if (bData != null)
+            {
+                SetBDataLastEnemyPosition(bData, null);
+                SetBDataTargetPosition(bData, dest);
+            }
+            if (movable != null)
+            {
+                SetMovableTargetPosition(movable, dest);
+                ResetMovablePathAfterAsyncTeleport(zombie, zeroVelocity: false);
+            }
         }
 
         public static void SetEntityTeamAndRelation(DXEntity ent, ZXTeamType team, ZXRelationshipType relation)
@@ -8560,7 +9254,12 @@ namespace TABCoopMod.Core
         public static void CallLevelStateRecalculate()
         {
             object ls = CurrentLevelState;
-            if (ls != null) _mLsRecalculate?.Invoke(ls, null);
+            if (ls != null)
+            {
+                _mLsRecalculate?.Invoke(ls, null);
+                if (!Sync.CoopSessionManager.IsMultiFactionActive)
+                    Sync.CoopTechManager.ApplyArchonHalfOilAdjustmentAfterVanillaRecalc();
+            }
         }
 
         private static MethodInfo _methodTrainReserve;
@@ -9010,6 +9709,25 @@ namespace TABCoopMod.Core
             returnFactor = (float)_pDefReturnFactor.GetValue(dp);
         }
 
+        public static string GetZeroFeeMayorName() =>
+            IsGameLanguageChinese() ? "贸易行会特使" : "Trade Guild Envoy";
+
+        public static string GetZeroFeeMayorQuote() =>
+            IsGameLanguageChinese() ? "自由贸易将我们的殖民地紧密相连。" : "Free trade binds our colonies together.";
+
+        public static string GetZeroFeeMayorFeatures() =>
+            IsGameLanguageChinese()
+                ? "\u2022 市场盟友转账税率：降至 0%\n\u2022 全队生效（原为 20%）"
+                : "\u2022 Market ally transfer fee: 0%\n\u2022 Team-wide (was 20%)";
+
+        public static bool IsMayorActive(object mayorObj)
+        {
+            EnsureMayorMeta();
+            if (mayorObj == null || _pMayorActiveProp == null) return true;
+            try { return (bool)_pMayorActiveProp.GetValue(mayorObj); }
+            catch { return true; }
+        }
+
         public static void ApplyZeroFeeMayorToRegistry()
         {
             EnsureMayorMeta();
@@ -9021,11 +9739,14 @@ namespace TABCoopMod.Core
             {
                 object mayor = Activator.CreateInstance(TypeZXMayor);
                 _pMayorIdProp?.SetValue(mayor, Sync.FactionContextManager.CoopMayorZeroFeeId);
-                _pMayorNameProp?.SetValue(mayor, "Trade Guild Envoy (0% Transfer Fee)");
-                _pMayorQuoteProp?.SetValue(mayor, "Free trade binds our colonies together.");
+                _pMayorNameProp?.SetValue(mayor, GetZeroFeeMayorName());
+                _pMayorQuoteProp?.SetValue(mayor, GetZeroFeeMayorQuote());
                 _pMayorLevelProp?.SetValue(mayor, 1);
-                _pMayorActiveProp?.SetValue(mayor, true);
+                // Keep inactive until Multi-Faction mode explicitly enables it before mayor selection.
+                _pMayorActiveProp?.SetValue(mayor, false);
                 _pMayorCustomProp?.SetValue(mayor, false);
+                if (_pMayorGenderProp != null)
+                    _pMayorGenderProp.SetValue(mayor, Enum.ToObject(_pMayorGenderProp.PropertyType, 0));
                 _pMayorExtraGold?.SetValue(mayor, 0);
                 _pMayorExtraWood?.SetValue(mayor, 0);
                 _pMayorExtraStone?.SetValue(mayor, 0);
@@ -9332,6 +10053,37 @@ namespace TABCoopMod.Core
             catch { return null; }
         }
 
+        private static MethodInfo _mLsGetNeedsRecalc;
+        private static FieldInfo _fLsNeedsRecalc;
+
+        /// <summary>
+        /// Reads ZXLevelState's static NeedsRecalculate backing field directly without invoking
+        /// the Harmony-patched getter (#=zv7139RDgRLf_PO97vA==) so callers never cause side effects.
+        /// </summary>
+        public static bool GetLevelStateNeedsRecalculateRaw()
+        {
+            if (_fLsNeedsRecalc == null && LevelStateType != null)
+            {
+                _fLsNeedsRecalc = LevelStateType.GetField(
+                    ObfuscatedSymbols.Field_LevelState_NeedsRecalculate,
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+            }
+            if (_fLsNeedsRecalc != null)
+            {
+                try { return (bool)_fLsNeedsRecalc.GetValue(null); }
+                catch { return false; }
+            }
+            return GetLevelStateNeedsRecalculate();
+        }
+
+        public static bool GetLevelStateNeedsRecalculate()
+        {
+            if (_mLsGetNeedsRecalc == null && LevelStateType != null)
+                _mLsGetNeedsRecalc = AccessTools.Method(LevelStateType, "#=zv7139RDgRLf_PO97vA==", Type.EmptyTypes);
+            try { return _mLsGetNeedsRecalc != null && (bool)_mLsGetNeedsRecalc.Invoke(null, null); }
+            catch { return false; }
+        }
+
         public static void SetLevelStateNeedsRecalculate(bool dirty)
         {
             if (_mLsSetNeedsRecalc == null && LevelStateType != null)
@@ -9345,7 +10097,13 @@ namespace TABCoopMod.Core
             ApplyZeroFeeMayorToRegistry();
             var dict = _mayorRegistryField?.GetValue(null) as IDictionary;
             if (dict == null || !dict.Contains(Sync.FactionContextManager.CoopMayorZeroFeeId)) return;
-            try { _pMayorActiveProp?.SetValue(dict[Sync.FactionContextManager.CoopMayorZeroFeeId], active); }
+            try
+            {
+                object mayor = dict[Sync.FactionContextManager.CoopMayorZeroFeeId];
+                _pMayorActiveProp?.SetValue(mayor, active);
+                _pMayorNameProp?.SetValue(mayor, GetZeroFeeMayorName());
+                _pMayorQuoteProp?.SetValue(mayor, GetZeroFeeMayorQuote());
+            }
             catch { }
         }
 
@@ -10309,6 +11067,7 @@ namespace TABCoopMod.Core
                 cc.DeleteBodySafe();
                 cc.PhysicsDisabled = true;
                 cc.UpdateWorldGrid(add: false);
+                InvokeEntityRefreshBodyMask(cc);
 
                 object cmdComp = GetCommandableObject(cc);
                 if (cmdComp != null)
@@ -10326,6 +11085,7 @@ namespace TABCoopMod.Core
                 if (!Determinism.LockstepClock.LoadingLevel && !IsLoadingSaveLevel())
                 {
                     Patches.MultiWaveSwarmContext.InvalidateCachedSwarmPlans();
+                    Sync.FactionOwnershipTracker.RedirectZombiesAwayFromFallenCommandCenter(cc);
 
                     if (Sync.CoopSessionManager.IsMultiFactionActive && Sync.FactionContextManager.IsInitialized)
                         Sync.FactionContextManager.RecalculateAllFactions();
@@ -10362,7 +11122,9 @@ namespace TABCoopMod.Core
             try
             {
                 SetBuildingInfected(cc, false);
+                InvokeEntityRefreshBodyMask(cc);
                 InvokeStructureUpdateEnabled(cc);
+                Sync.FactionOwnershipTracker.UnregisterFallenCommandCenter(cc.ID);
                 InvalidateCommandCenterCache();
                 RebuildEnergyGridNow();
 
@@ -10469,11 +11231,13 @@ namespace TABCoopMod.Core
 
                     if (IsCommandCenter(building))
                     {
+                        Sync.FactionOwnershipTracker.UnregisterFallenCommandCenter(building.ID);
                         InvalidateCommandCenterCache();
                         Patches.MultiWaveSwarmContext.InvalidateCachedSwarmPlans();
                     }
 
                     InvokeBuildingRefreshEnergy(building, true);
+                    InvokeEntityRefreshBodyMask(building);
                     InvokeStructureUpdateEnabled(building);
                     return true;
                 }
@@ -10502,6 +11266,10 @@ namespace TABCoopMod.Core
                     else
                     {
                         SetBuildingInfected(building, true);
+                        if (IsCommandCenter(building))
+                            ApplyRepairableCommandCenterInfection(building);
+                        else
+                            InvokeEntityRefreshBodyMask(building);
                     }
 
                     if (IsCommandCenter(building))
@@ -10557,6 +11325,7 @@ namespace TABCoopMod.Core
             bool hasDestroy = false, destroyVis = false, destroyExec = false;
             bool hasRepair = false, repairVis = false, repairExec = false;
             int repairCmdId = 0;
+            string repairErr = string.Empty;
 
             IList avail = GetAvailableCommandsForEntity(entity);
             var mVis = TypeZXCommand != null && TypeZXEntity != null
@@ -10584,6 +11353,7 @@ namespace TABCoopMod.Core
                         repairVis = vis;
                         repairExec = exec;
                         repairCmdId = cid;
+                        repairErr = exec ? string.Empty : ((_fCmdErrorMsg?.GetValue(cmd) as string) ?? string.Empty);
                     }
                     cmdList.Add(new Dictionary<string, object>
                     {
@@ -10603,9 +11373,862 @@ namespace TABCoopMod.Core
             res["repairIsVisible"] = repairVis;
             res["repairCanExecute"] = repairExec;
             res["repairCommandId"] = repairCmdId;
+            res["repairError"] = repairErr;
             res["availableCount"] = cmdList.Count;
             res["commands"] = cmdList;
+            res["x"] = Math.Round(entity.Position.X, 2);
+            res["y"] = Math.Round(entity.Position.Y, 2);
+            res["bodyCategoryMask"] = (long)entity._BodyCategoryMask;
+            res["hasPeopleMask"] = (entity._BodyCategoryMask & 0x8000u) != 0u;
+            res["attackCommandCenter"] = GetUnitAttackCommandCenter(entity);
+
+            object bData = GetBDataObject(entity);
+            if (bData != null)
+            {
+                PointF? bTarget = GetBDataTargetPosition(bData);
+                if (bTarget.HasValue)
+                {
+                    res["bDataTargetX"] = Math.Round(bTarget.Value.X, 2);
+                    res["bDataTargetY"] = Math.Round(bTarget.Value.Y, 2);
+                }
+                PointF? lastEnemy = GetBDataLastEnemyPosition(bData);
+                if (lastEnemy.HasValue)
+                {
+                    res["lastEnemyX"] = Math.Round(lastEnemy.Value.X, 2);
+                    res["lastEnemyY"] = Math.Round(lastEnemy.Value.Y, 2);
+                }
+                res["bDataTargetEntityId"] = GetBDataTargetEntity(bData)?.ID ?? 0UL;
+            }
+
+            object movable = GetMovableObject(entity);
+            if (movable != null)
+            {
+                PointF? mTarget = GetMovableTargetPosition(movable);
+                if (mTarget.HasValue)
+                {
+                    res["movableTargetX"] = Math.Round(mTarget.Value.X, 2);
+                    res["movableTargetY"] = Math.Round(mTarget.Value.Y, 2);
+                }
+            }
+
+            object watcher = GetWatcherObject(entity);
+            if (watcher != null)
+                res["watcherTargetId"] = GetWatcherTargetEntity(watcher)?.ID ?? 0UL;
+
             return res;
+        }
+
+        // ====================================================================
+        // Workshop Placeholder CustomLevel.TABLevel Generation & Verification
+        // ====================================================================
+
+        /// <summary>
+        /// Generates a genuine, minimal CustomLevel.TABLevel using the engine's native ZXModFileCustomLevel
+        /// and ZipSerializer.WriteCrypted so that subscribing to TABCoopMod on Steam Workshop never triggers
+        /// the vanilla ZipSerializer.Current.Password leak when opening the Custom Levels menu, even on
+        /// vanilla clients that have not installed TABCoopMod into the game root yet.
+        /// </summary>
+        public static Dictionary<string, object> GenerateWorkshopPlaceholderLevel(string outputPath)
+        {
+            if (TypeZXModFileCustomLevel == null || _methodZXFileWrite == null)
+                throw new InvalidOperationException("ZXModFileCustomLevel bindings are not initialized.");
+            if (string.IsNullOrWhiteSpace(outputPath))
+                throw new ArgumentException("outputPath must not be empty.", nameof(outputPath));
+
+            string fullPath = System.IO.Path.GetFullPath(outputPath);
+            if (!string.Equals(System.IO.Path.GetFileName(fullPath), "CustomLevel.TABLevel", StringComparison.Ordinal))
+            {
+                string dir = System.IO.Path.GetDirectoryName(fullPath) ?? ".";
+                fullPath = System.IO.Path.Combine(dir, "CustomLevel.TABLevel");
+            }
+
+            string parentDir = System.IO.Path.GetDirectoryName(fullPath);
+            if (!string.IsNullOrEmpty(parentDir))
+                System.IO.Directory.CreateDirectory(parentDir);
+
+            object modLevel = Activator.CreateInstance(TypeZXModFileCustomLevel, nonPublic: true);
+
+            AccessTools.Property(TypeZXModFile, "ID")?.SetValue(
+                modLevel,
+                new Guid("38401117-2700-4c6f-9f70-746162636f6f"),
+                null);
+            AccessTools.Property(TypeZXModFile, "ProjectAuthorName")?.SetValue(modLevel, "TABCoopMod", null);
+            AccessTools.Property(TypeZXModFile, "ProjectName")?.SetValue(
+                modLevel,
+                "~ [MOD说明] TABCoopMod 多人合作联机 Mod / Co-op Install Guide",
+                null);
+
+            string description =
+                "【说明：本条目是 TABCoopMod 联机模组的创意工坊兼容占位文件，并非独立地图】\r\n" +
+                "原版游戏打开“自定义地图”列表时会无条件读取所有已订阅工坊目录下的 CustomLevel.TABLevel；" +
+                "若工坊 Mod 目录缺少该文件，会触发原版 ZipSerializer 密码未重置缺陷并导致后续进入对局闪退。" +
+                "附带本兼容文件可彻底避免此问题（即使尚未安装 Mod 本体）。\r\n\r\n" +
+                "【如何安装并开启 2~3 人合作联机】\r\n" +
+                "1. 完全关闭游戏，打开工坊目录（steamapps\\workshop\\content\\644930\\3840111727）。\r\n" +
+                "2. 将目录内全部文件复制覆盖至《They Are Billions》游戏根目录（与 TheyAreBillions.exe 同级）。\r\n" +
+                "3. 启动游戏，点击主菜单新增的【多人合作模式 / CO-OP MULTIPLAYER】即可联机！\r\n\r\n" +
+                "[Steam Workshop Compatibility Placeholder for TABCoopMod]\r\n" +
+                "Copy all files from Workshop folder 3840111727 into your They Are Billions root directory " +
+                "(next to TheyAreBillions.exe), restart the game, and click CO-OP MULTIPLAYER on the Main Menu.";
+            AccessTools.Property(TypeZXModFile, "ProjectDescription")?.SetValue(modLevel, description, null);
+
+            DXLevel level = AccessTools.Property(TypeZXModFileCustomLevel, "Level")?.GetValue(modLevel, null) as DXLevel;
+            if (level?.Extension != null)
+            {
+                Type extType = level.Extension.GetType();
+                AccessTools.Property(extType, "ForceRandomGeneration")?.SetValue(level.Extension, true, null);
+                AccessTools.Property(extType, "GoalColonists")?.SetValue(level.Extension, (int?)1500, null);
+                AccessTools.Property(extType, "GoalSurviveLastSwarm")?.SetValue(level.Extension, (bool?)true, null);
+            }
+
+            using (Bitmap preview = CreateWorkshopPlaceholderPreviewBitmap())
+            {
+                AccessTools.Property(TypeZXModFile, "PreviewImage")?.SetValue(modLevel, preview, null);
+                _methodZXFileWrite.Invoke(modLevel, new object[] { fullPath });
+            }
+
+            var fi = new System.IO.FileInfo(fullPath);
+            return new Dictionary<string, object>
+            {
+                ["path"] = fullPath,
+                ["sizeBytes"] = fi.Exists ? fi.Length : 0L,
+                ["passwordAfterWrite"] = DXVision.Serialization.ZipSerializer.Current?.Password
+            };
+        }
+
+        private static Bitmap CreateWorkshopPlaceholderPreviewBitmap()
+        {
+            var bmp = new Bitmap(320, 180, System.Drawing.Imaging.PixelFormat.Format24bppRgb);
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+                g.Clear(Color.FromArgb(20, 25, 33));
+
+                using (var gridPen = new Pen(Color.FromArgb(34, 42, 54), 1f))
+                {
+                    for (int x = 16; x < 320; x += 24) g.DrawLine(gridPen, x, 0, x, 180);
+                    for (int y = 16; y < 180; y += 24) g.DrawLine(gridPen, 0, y, 320, y);
+                }
+
+                using (var borderPen = new Pen(Color.FromArgb(208, 168, 64), 3f))
+                {
+                    g.DrawRectangle(borderPen, 3, 3, 313, 173);
+                }
+                using (var innerPen = new Pen(Color.FromArgb(88, 74, 38), 1f))
+                {
+                    g.DrawRectangle(innerPen, 9, 9, 301, 161);
+                }
+
+                string fontName = "Microsoft YaHei";
+                try
+                {
+                    using (var test = new Font(fontName, 10f))
+                    {
+                        if (!string.Equals(test.Name, fontName, StringComparison.OrdinalIgnoreCase))
+                            fontName = FontFamily.GenericSansSerif.Name;
+                    }
+                }
+                catch { fontName = FontFamily.GenericSansSerif.Name; }
+
+                var sfCenter = new StringFormat
+                {
+                    Alignment = StringAlignment.Center,
+                    LineAlignment = StringAlignment.Center
+                };
+
+                using (var titleFont = new Font(fontName, 22f, FontStyle.Bold, GraphicsUnit.Pixel))
+                using (var subFont = new Font(fontName, 13f, FontStyle.Bold, GraphicsUnit.Pixel))
+                using (var noteFont = new Font(fontName, 11f, FontStyle.Regular, GraphicsUnit.Pixel))
+                using (var goldBrush = new SolidBrush(Color.FromArgb(236, 198, 92)))
+                using (var whiteBrush = new SolidBrush(Color.FromArgb(232, 238, 245)))
+                using (var mutedBrush = new SolidBrush(Color.FromArgb(164, 178, 196)))
+                {
+                    g.DrawString("TABCoopMod", titleFont, goldBrush, new RectangleF(12, 26, 296, 36), sfCenter);
+                    g.DrawString("2~3P 多人合作联机 Mod", subFont, whiteBrush, new RectangleF(12, 68, 296, 26), sfCenter);
+                    g.DrawString("CO-OP MULTIPLAYER", subFont, goldBrush, new RectangleF(12, 94, 296, 24), sfCenter);
+                    g.DrawString("创意工坊兼容占位文件 · 请复制至游戏根目录安装", noteFont, mutedBrush, new RectangleF(12, 130, 296, 28), sfCenter);
+                }
+            }
+            return bmp;
+        }
+
+        /// <summary>
+        /// End-to-end verification of both CustomLevel.TABLevel deserialization and the
+        /// ZipSerializerReadCryptedGuardPatch protection against missing/corrupt Workshop files.
+        /// </summary>
+        public static Dictionary<string, object> VerifyCustomLevelAndPasswordGuard(string validLevelPath)
+        {
+            if (_methodZXFileInfoRead == null || _methodZXFileRead == null)
+                throw new InvalidOperationException("ZXFileInfo / ZXFile bindings are not initialized.");
+
+            var result = new Dictionary<string, object>();
+
+            // 1. Read Info and Data from the generated CustomLevel.TABLevel
+            object fileInfo = _methodZXFileInfoRead.Invoke(null, new object[] { validLevelPath });
+            string title = AccessTools.Property(TypeZXFileInfo, "Title")?.GetValue(fileInfo, null) as string;
+            string author = AccessTools.Property(TypeZXFileInfo, "Author")?.GetValue(fileInfo, null) as string;
+            string desc = AccessTools.Property(TypeZXFileInfo, "Description")?.GetValue(fileInfo, null) as string;
+            Bitmap preview = AccessTools.Property(TypeZXFileInfo, "PreviewImage")?.GetValue(fileInfo, null) as Bitmap;
+            string pwdAfterInfo = DXVision.Serialization.ZipSerializer.Current?.Password;
+
+            object modFile = _methodZXFileRead.Invoke(null, new object[] { validLevelPath });
+            DXLevel level = AccessTools.Property(TypeZXModFileCustomLevel, "Level")?.GetValue(modFile, null) as DXLevel;
+            bool forceRandom = false;
+            if (level?.Extension != null)
+            {
+                object fr = AccessTools.Property(level.Extension.GetType(), "ForceRandomGeneration")?.GetValue(level.Extension, null);
+                if (fr is bool b) forceRandom = b;
+            }
+            string pwdAfterData = DXVision.Serialization.ZipSerializer.Current?.Password;
+
+            result["validInfoLoaded"] = fileInfo != null;
+            result["title"] = title ?? string.Empty;
+            result["author"] = author ?? string.Empty;
+            result["descLength"] = desc?.Length ?? 0;
+            result["previewWidth"] = preview?.Width ?? 0;
+            result["previewHeight"] = preview?.Height ?? 0;
+            result["levelNCells"] = level?.NCells ?? 0;
+            result["forceRandomGeneration"] = forceRandom;
+            result["passwordAfterValidRead"] = pwdAfterData ?? pwdAfterInfo;
+
+            // 2. Simulate missing Workshop CustomLevel.TABLevel (e.g. non-map plugin folder)
+            string missingPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "TABCoop_MissingWorkshop_" + Guid.NewGuid().ToString("N"), "CustomLevel.TABLevel");
+            var swMissing = System.Diagnostics.Stopwatch.StartNew();
+            bool missingThrew = false;
+            try
+            {
+                _methodZXFileInfoRead.Invoke(null, new object[] { missingPath });
+            }
+            catch
+            {
+                missingThrew = true;
+            }
+            swMissing.Stop();
+            result["missingThrewCleanly"] = missingThrew;
+            result["missingElapsedMs"] = swMissing.Elapsed.TotalMilliseconds;
+            result["passwordAfterMissing"] = DXVision.Serialization.ZipSerializer.Current?.Password;
+
+            // 3. Simulate corrupt non-zip CustomLevel.TABLevel
+            string tempDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "TABCoop_CorruptWorkshop_" + Guid.NewGuid().ToString("N"));
+            System.IO.Directory.CreateDirectory(tempDir);
+            string corruptPath = System.IO.Path.Combine(tempDir, "CustomLevel.TABLevel");
+            try
+            {
+                System.IO.File.WriteAllText(corruptPath, "NOT_A_VALID_ZIP_ARCHIVE");
+                bool corruptThrew = false;
+                try
+                {
+                    _methodZXFileInfoRead.Invoke(null, new object[] { corruptPath });
+                }
+                catch
+                {
+                    corruptThrew = true;
+                }
+                result["corruptThrewCleanly"] = corruptThrew;
+                result["passwordAfterCorrupt"] = DXVision.Serialization.ZipSerializer.Current?.Password;
+            }
+            finally
+            {
+                try { System.IO.Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+
+            // 4. Verify unencrypted ZipSerializer.Read still works immediately afterwards
+            string unencDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "TABCoop_UnencProbe_" + Guid.NewGuid().ToString("N"));
+            System.IO.Directory.CreateDirectory(unencDir);
+            string unencPath = System.IO.Path.Combine(unencDir, "probe.dat");
+            try
+            {
+                DXVision.Serialization.ZipSerializer.Write(unencPath, "probe", "ok_unencrypted");
+                string readBack = DXVision.Serialization.ZipSerializer.Read(unencPath, "probe") as string;
+                result["unencryptedReadBack"] = readBack ?? string.Empty;
+            }
+            finally
+            {
+                try { System.IO.Directory.Delete(unencDir, recursive: true); } catch { }
+            }
+
+            return result;
+        }
+
+        // ====================================================================
+        // Co-op Extended Tech Tree (Doc 25) Bridge Helpers & Fast Delegates
+        // ====================================================================
+
+        private static void TryCompileCoopTechFastDelegates()
+        {
+            const BindingFlags bf = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+
+            // 1. Fast zero-reflection ratio: DefaultValues.(Walk/Run)Speed / Params.(Walk/Run)Speed
+            try
+            {
+                if (TypeCMovable != null && _pDefDefaultValues != null && _pDefWalkSpeed != null && _pDefRunSpeed != null)
+                {
+                    Type entDefType = _methodEntityGetDefaultParams?.ReturnType;
+                    MethodInfo gMode = TypeCMovable.GetProperty("MovementMode", bf)?.GetGetMethod(true);
+                    MethodInfo gParams = TypeCMovable.GetProperty("Params", bf)?.GetGetMethod(true);
+                    MethodInfo gDefVals = _pDefDefaultValues.GetGetMethod(true);
+                    MethodInfo gWalk = _pDefWalkSpeed.GetGetMethod(true);
+                    MethodInfo gRun = _pDefRunSpeed.GetGetMethod(true);
+
+                    if (entDefType != null && gMode != null && gParams != null && gDefVals != null && gWalk != null && gRun != null)
+                    {
+                        var dm = new DynamicMethod(
+                            "TABCoop_MovableDefaultSpeedRatio",
+                            typeof(float),
+                            new[] { typeof(object) },
+                            typeof(GameBridge).Module,
+                            skipVisibility: true);
+                        var il = dm.GetILGenerator();
+                        var locMov = il.DeclareLocal(TypeCMovable);
+                        var locMode = il.DeclareLocal(typeof(int));
+                        var locCur = il.DeclareLocal(entDefType);
+                        var locDef = il.DeclareLocal(entDefType);
+                        var locCurSpd = il.DeclareLocal(typeof(float));
+                        var locDefSpd = il.DeclareLocal(typeof(float));
+
+                        var lblRetZero = il.DefineLabel();
+                        var lblRetOne = il.DefineLabel();
+                        var lblUseRun = il.DefineLabel();
+                        var lblCompute = il.DefineLabel();
+
+                        il.Emit(OpCodes.Ldarg_0);
+                        il.Emit(OpCodes.Isinst, TypeCMovable);
+                        il.Emit(OpCodes.Stloc, locMov);
+                        il.Emit(OpCodes.Ldloc, locMov);
+                        il.Emit(OpCodes.Brfalse, lblRetOne);
+
+                        il.Emit(OpCodes.Ldloc, locMov);
+                        il.Emit(OpCodes.Callvirt, gMode);
+                        il.Emit(OpCodes.Stloc, locMode);
+                        // TMovementMode.Jump == 3 -> do not boost jump speed
+                        il.Emit(OpCodes.Ldloc, locMode);
+                        il.Emit(OpCodes.Ldc_I4_3);
+                        il.Emit(OpCodes.Beq, lblRetZero);
+
+                        il.Emit(OpCodes.Ldloc, locMov);
+                        il.Emit(OpCodes.Callvirt, gParams);
+                        il.Emit(OpCodes.Stloc, locCur);
+                        il.Emit(OpCodes.Ldloc, locCur);
+                        il.Emit(OpCodes.Brfalse, lblRetOne);
+
+                        il.Emit(OpCodes.Ldloc, locCur);
+                        il.Emit(OpCodes.Callvirt, gDefVals);
+                        il.Emit(OpCodes.Isinst, entDefType);
+                        il.Emit(OpCodes.Stloc, locDef);
+                        il.Emit(OpCodes.Ldloc, locDef);
+                        il.Emit(OpCodes.Brfalse, lblRetOne);
+
+                        // Walk (0) or WalkFast (1) -> WalkSpeed; else RunSpeed
+                        il.Emit(OpCodes.Ldloc, locMode);
+                        il.Emit(OpCodes.Ldc_I4_1);
+                        il.Emit(OpCodes.Bgt, lblUseRun);
+
+                        il.Emit(OpCodes.Ldloc, locCur);
+                        il.Emit(OpCodes.Callvirt, gWalk);
+                        il.Emit(OpCodes.Stloc, locCurSpd);
+                        il.Emit(OpCodes.Ldloc, locDef);
+                        il.Emit(OpCodes.Callvirt, gWalk);
+                        il.Emit(OpCodes.Stloc, locDefSpd);
+                        il.Emit(OpCodes.Br, lblCompute);
+
+                        il.MarkLabel(lblUseRun);
+                        il.Emit(OpCodes.Ldloc, locCur);
+                        il.Emit(OpCodes.Callvirt, gRun);
+                        il.Emit(OpCodes.Stloc, locCurSpd);
+                        il.Emit(OpCodes.Ldloc, locDef);
+                        il.Emit(OpCodes.Callvirt, gRun);
+                        il.Emit(OpCodes.Stloc, locDefSpd);
+
+                        il.MarkLabel(lblCompute);
+                        il.Emit(OpCodes.Ldloc, locCurSpd);
+                        il.Emit(OpCodes.Ldc_R4, 0.0001f);
+                        il.Emit(OpCodes.Ble_Un, lblRetOne);
+                        il.Emit(OpCodes.Ldloc, locDefSpd);
+                        il.Emit(OpCodes.Ldc_R4, 0f);
+                        il.Emit(OpCodes.Ble_Un, lblRetOne);
+
+                        il.Emit(OpCodes.Ldloc, locDefSpd);
+                        il.Emit(OpCodes.Ldloc, locCurSpd);
+                        il.Emit(OpCodes.Div);
+                        il.Emit(OpCodes.Ret);
+
+                        il.MarkLabel(lblRetZero);
+                        il.Emit(OpCodes.Ldc_R4, 0f);
+                        il.Emit(OpCodes.Ret);
+
+                        il.MarkLabel(lblRetOne);
+                        il.Emit(OpCodes.Ldc_R4, 1f);
+                        il.Emit(OpCodes.Ret);
+
+                        _fastMovableDefaultSpeedRatio = (Func<object, float>)dm.CreateDelegate(typeof(Func<object, float>));
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[GameBridge] Failed to compile _fastMovableDefaultSpeedRatio: {ex.Message}");
+                _fastMovableDefaultSpeedRatio = null;
+            }
+
+            // 2. Fast zero-reflection zombie WaitDuration increment: bData.WaitDuration += extraMs
+            try
+            {
+                if (TypeZXEntity != null && _mGetEntityBehaviour != null)
+                {
+                    Type cBehType = _mGetEntityBehaviour.ReturnType;
+                    MethodInfo gBeh = cBehType?.GetProperty("Behaviour", bf)?.GetGetMethod(true);
+                    MethodInfo gData = gBeh?.ReturnType?.GetProperty("Data", bf)?.GetGetMethod(true);
+                    PropertyInfo pWait = typeof(DXBehaviourData).GetProperty("WaitDuration", bf);
+                    MethodInfo gWait = pWait?.GetGetMethod(true);
+                    MethodInfo sWait = pWait?.GetSetMethod(true);
+
+                    if (gBeh != null && gData != null && gWait != null && sWait != null)
+                    {
+                        var dm = new DynamicMethod(
+                            "TABCoop_ZombieAddWaitMs",
+                            typeof(bool),
+                            new[] { typeof(DXEntity), typeof(int) },
+                            typeof(GameBridge).Module,
+                            skipVisibility: true);
+                        var il = dm.GetILGenerator();
+                        var locEnt = il.DeclareLocal(TypeZXEntity);
+                        var locComp = il.DeclareLocal(cBehType);
+                        var locBeh = il.DeclareLocal(gBeh.ReturnType);
+                        var locData = il.DeclareLocal(typeof(DXBehaviourData));
+                        var lblFalse = il.DefineLabel();
+
+                        il.Emit(OpCodes.Ldarg_0);
+                        il.Emit(OpCodes.Isinst, TypeZXEntity);
+                        il.Emit(OpCodes.Stloc, locEnt);
+                        il.Emit(OpCodes.Ldloc, locEnt);
+                        il.Emit(OpCodes.Brfalse, lblFalse);
+
+                        il.Emit(OpCodes.Ldloc, locEnt);
+                        il.Emit(OpCodes.Callvirt, _mGetEntityBehaviour);
+                        il.Emit(OpCodes.Stloc, locComp);
+                        il.Emit(OpCodes.Ldloc, locComp);
+                        il.Emit(OpCodes.Brfalse, lblFalse);
+
+                        il.Emit(OpCodes.Ldloc, locComp);
+                        il.Emit(OpCodes.Callvirt, gBeh);
+                        il.Emit(OpCodes.Stloc, locBeh);
+                        il.Emit(OpCodes.Ldloc, locBeh);
+                        il.Emit(OpCodes.Brfalse, lblFalse);
+
+                        il.Emit(OpCodes.Ldloc, locBeh);
+                        il.Emit(OpCodes.Callvirt, gData);
+                        il.Emit(OpCodes.Isinst, typeof(DXBehaviourData));
+                        il.Emit(OpCodes.Stloc, locData);
+                        il.Emit(OpCodes.Ldloc, locData);
+                        il.Emit(OpCodes.Brfalse, lblFalse);
+
+                        il.Emit(OpCodes.Ldloc, locData);
+                        il.Emit(OpCodes.Ldloc, locData);
+                        il.Emit(OpCodes.Callvirt, gWait);
+                        il.Emit(OpCodes.Ldarg_1);
+                        il.Emit(OpCodes.Add);
+                        il.Emit(OpCodes.Callvirt, sWait);
+
+                        il.Emit(OpCodes.Ldc_I4_1);
+                        il.Emit(OpCodes.Ret);
+
+                        il.MarkLabel(lblFalse);
+                        il.Emit(OpCodes.Ldc_I4_0);
+                        il.Emit(OpCodes.Ret);
+
+                        _fastZombieAddWaitMs = (Func<DXEntity, int, bool>)dm.CreateDelegate(typeof(Func<DXEntity, int, bool>));
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[GameBridge] Failed to compile _fastZombieAddWaitMs: {ex.Message}");
+                _fastZombieAddWaitMs = null;
+            }
+        }
+
+        public static bool IsGameLanguageChinese()
+        {
+            try
+            {
+                object val = _fZXGameLanguage?.GetValue(null);
+                if (val == null) return false;
+                string s = val.ToString();
+                return s == "CHS" || s == "CHT";
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static IList GetAllGameCommandsList()
+        {
+            object game = DXGame.Current;
+            if (game == null || _fieldZXGameAllCommands == null) return null;
+            return _fieldZXGameAllCommands.GetValue(game) as IList;
+        }
+
+        public static object CreateCoopTechCommandInstance(int fixedCommandId)
+        {
+            if (TypeTechnology == null || _pCmdId == null) return null;
+            try
+            {
+                object inst = Activator.CreateInstance(TypeTechnology, nonPublic: true);
+                if (inst != null)
+                    _pCmdId.SetValue(inst, fixedCommandId, null);
+                return inst;
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Error($"[GameBridge] CreateCoopTechCommandInstance(0x{fixedCommandId:X}) failed", ex);
+                return null;
+            }
+        }
+
+        public static bool PopulateCoopTechDefaultParams(
+            object cmd,
+            int goldCost,
+            float buildingTimeFactor,
+            int order,
+            int panelPosition,
+            Type availableFor,
+            Type buildingRequisite,
+            string description)
+        {
+            if (cmd == null || TypeZXCommandDefaultParams == null || _mCmdSetDefaultParams == null)
+                return false;
+
+            try
+            {
+                object CreateParamsObj()
+                {
+                    object p = Activator.CreateInstance(TypeZXCommandDefaultParams, nonPublic: true);
+                    _pCmdDefOrder?.SetValue(p, order, null);
+                    _pCmdDefPanelPos?.SetValue(p, panelPosition, null);
+                    _pCmdDefDesc?.SetValue(p, description ?? string.Empty, null);
+                    _pCmdDefAvailableFor?.SetValue(p, availableFor != null ? new List<Type> { availableFor } : new List<Type>(), null);
+                    _pCmdDefShowAsCmd?.SetValue(p, true, null);
+                    _pCmdDefOnlyOne?.SetValue(p, true, null);
+                    _pCmdDefBuildTimeFactor?.SetValue(p, buildingTimeFactor, null);
+                    _pCmdDefGoldCost?.SetValue(p, goldCost, null);
+                    _pCmdDefWoodCost?.SetValue(p, 0, null);
+                    _pCmdDefStoneCost?.SetValue(p, 0, null);
+                    _pCmdDefIronCost?.SetValue(p, 0, null);
+                    _pCmdDefOilCost?.SetValue(p, 0, null);
+                    _pCmdDefBuildingRequisite?.SetValue(p, buildingRequisite, null);
+                    return p;
+                }
+
+                object dp = CreateParamsObj();
+                object defClone = CreateParamsObj();
+                _pCmdDefDefaultValues?.SetValue(dp, defClone, null);
+
+                _mCmdSetDefaultParams.Invoke(cmd, new[] { dp });
+                _mCmdRefreshCostCache?.Invoke(cmd, null);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Error("[GameBridge] PopulateCoopTechDefaultParams failed", ex);
+                return false;
+            }
+        }
+
+        public static int GetCommandPanelPosition(object cmd)
+        {
+            if (cmd == null) return 0;
+            try
+            {
+                var p = cmd.GetType().GetProperty("PanelPosition", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                if (p != null)
+                {
+                    object v = p.GetValue(cmd, null);
+                    if (v is int iv) return iv;
+                }
+            }
+            catch { }
+            try
+            {
+                object dp = _mCmdGetDefaultParams?.Invoke(cmd, null);
+                if (dp != null && _pCmdDefPanelPos != null)
+                {
+                    object v = _pCmdDefPanelPos.GetValue(dp, null);
+                    if (v is int iv) return iv;
+                }
+            }
+            catch { }
+            return 0;
+        }
+
+        public static void SetCommandPanelPosition(object cmd, int panelPosition)
+        {
+            if (cmd == null || _mCmdGetDefaultParams == null || _pCmdDefPanelPos == null) return;
+            try
+            {
+                object dp = _mCmdGetDefaultParams.Invoke(cmd, null);
+                if (dp != null)
+                {
+                    _pCmdDefPanelPos.SetValue(dp, panelPosition, null);
+                    object defVals = _pCmdDefDefaultValues?.GetValue(dp, null);
+                    if (defVals != null)
+                        _pCmdDefPanelPos.SetValue(defVals, panelPosition, null);
+                }
+            }
+            catch { }
+        }
+
+        public static void SetCommandDescription(object cmd, string description)
+        {
+            if (cmd == null || _mCmdGetDefaultParams == null || _pCmdDefDesc == null) return;
+            try
+            {
+                object dp = _mCmdGetDefaultParams.Invoke(cmd, null);
+                if (dp != null)
+                    _pCmdDefDesc.SetValue(dp, description ?? string.Empty, null);
+            }
+            catch { }
+        }
+
+        public static DXProjectImage GetEntityPortraitImageByType(Type entityType)
+        {
+            if (entityType == null) return null;
+            try
+            {
+                var game = DXGame.Current;
+                var ent = game?.GetEntityFromType(entityType);
+                if (ent == null || _mEntityGetPortraitImage == null) return null;
+                return _mEntityGetPortraitImage.Invoke(ent, null) as DXProjectImage;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        public static void RemoveOnlyOnceCommandFromBuilding(DXEntity building, int commandId)
+        {
+            if (building == null || _pBldgOnlyOnceCmdsExecuted == null || TypeBuilding == null || !TypeBuilding.IsInstanceOfType(building))
+                return;
+            try
+            {
+                if (_pBldgOnlyOnceCmdsExecuted.GetValue(building, null) is IList<int> list)
+                {
+                    for (int i = list.Count - 1; i >= 0; i--)
+                    {
+                        if (list[i] == commandId)
+                            list.RemoveAt(i);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        public static float GetMovableDefaultSpeedRatio(object movableComp)
+        {
+            if (movableComp == null) return 1f;
+            var fast = _fastMovableDefaultSpeedRatio;
+            if (fast != null) return fast(movableComp);
+            return 1f;
+        }
+
+        public static int TryGetCommandAttackCycleMs(object zxCmd)
+        {
+            if (zxCmd == null) return 0;
+            if (_cmdAttackCycleMsCache.TryGetValue(zxCmd, out int cached))
+                return cached;
+
+            int cycle = 0;
+            try
+            {
+                object dp = _mCmdGetDefaultParams?.Invoke(zxCmd, null);
+                if (dp != null)
+                {
+                    int pre = _pCmdDefTimePreAction != null ? (int)_pCmdDefTimePreAction.GetValue(dp, null) : 0;
+                    int act = _pCmdDefTimeAction != null ? (int)_pCmdDefTimeAction.GetValue(dp, null) : 0;
+                    int post = _pCmdDefTimePostAction != null ? (int)_pCmdDefTimePostAction.GetValue(dp, null) : 0;
+                    int load = _pCmdDefTimeLoad != null ? (int)_pCmdDefTimeLoad.GetValue(dp, null) : 0;
+                    cycle = Math.Max(0, pre + act + post + load);
+                }
+            }
+            catch { cycle = 0; }
+
+            _cmdAttackCycleMsCache[zxCmd] = cycle;
+            return cycle;
+        }
+
+        public static void ClearCommandAttackCycleCache()
+        {
+            _cmdAttackCycleMsCache.Clear();
+        }
+
+        public static bool TryAddZombieWaitDurationMs(DXEntity zombie, int extraMs)
+        {
+            if (zombie == null || extraMs <= 0) return false;
+            var fast = _fastZombieAddWaitMs;
+            if (fast != null)
+                return fast(zombie, extraMs);
+            return false;
+        }
+
+        public static bool IsShockingTowerEntity(object ent) =>
+            ent != null && TypeShockingTower != null && TypeShockingTower.IsInstanceOfType(ent);
+
+        public static bool IsMechanicalOilUnit(DXEntity ent, out int rawOilUpkeep)
+        {
+            rawOilUpkeep = 0;
+            if (ent == null || ent.Disposed) return false;
+            if (_typeUnit == null || !_typeUnit.IsInstanceOfType(ent)) return false;
+            object dp = GetEntityDefaultParamsBoxed(ent);
+            if (dp == null || _pDefOilGen == null) return false;
+            int og = (int)_pDefOilGen.GetValue(dp, null);
+            if (og < 0)
+            {
+                rawOilUpkeep = -og;
+                return true;
+            }
+            return false;
+        }
+
+        public static int GetTrainCommandOilUpkeep(object trainCmd)
+        {
+            if (trainCmd == null || TypeTrain == null || !TypeTrain.IsInstanceOfType(trainCmd)) return 0;
+            try
+            {
+                object tmplEnt = _pTrainEntity?.GetValue(trainCmd, null);
+                if (tmplEnt is DXEntity ent && IsMechanicalOilUnit(ent, out int raw))
+                    return raw;
+            }
+            catch { }
+            return 0;
+        }
+
+        public static int GetLevelStateOilProduction()
+        {
+            object ls = CurrentLevelState;
+            if (ls == null || _pLsOilProd == null) return 0;
+            try { return (int)_pLsOilProd.GetValue(ls, null); }
+            catch { return 0; }
+        }
+
+        public static void SetLevelStateOilProduction(int val)
+        {
+            object ls = CurrentLevelState;
+            if (ls == null || _pLsOilProd == null) return;
+            try { _pLsOilProd.SetValue(ls, val, null); }
+            catch { }
+        }
+
+        public static int GetLevelStateOilProductionReserved()
+        {
+            object ls = CurrentLevelState;
+            if (ls == null || _pLsOilProdRes == null) return 0;
+            try { return (int)_pLsOilProdRes.GetValue(ls, null); }
+            catch { return 0; }
+        }
+
+        public static void SetLevelStateOilProductionReserved(int val)
+        {
+            object ls = CurrentLevelState;
+            if (ls == null || _pLsOilProdRes == null) return;
+            try { _pLsOilProdRes.SetValue(ls, val, null); }
+            catch { }
+        }
+
+        public static void AdjustLevelStateOilDirect(int delta)
+        {
+            if (delta == 0) return;
+            object ls = CurrentLevelState;
+            if (ls == null || _fLsOil == null || _fLsStorage == null) return;
+            try
+            {
+                int cur = (int)_fLsOil.GetValue(ls);
+                int cap = Math.Max(50, (int)_fLsStorage.GetValue(ls));
+                int next = Math.Max(0, Math.Min(cap, cur + delta));
+                _fLsOil.SetValue(ls, next);
+            }
+            catch { }
+        }
+
+        public static string GetHelpExtraDescription(object zxHelp)
+        {
+            if (zxHelp == null || _pHelpExtraDesc == null) return null;
+            try { return _pHelpExtraDesc.GetValue(zxHelp, null) as string; }
+            catch { return null; }
+        }
+
+        public static void SetHelpExtraDescription(object zxHelp, string text)
+        {
+            if (zxHelp == null || _pHelpExtraDesc == null) return;
+            try { _pHelpExtraDesc.SetValue(zxHelp, text, null); }
+            catch { }
+        }
+
+        public static void EnqueueLevelNotification(Point? cell, string message, Color color, DXProjectImage icon = null)
+        {
+            if (string.IsNullOrEmpty(message) || _mLevelSysEnqueueNotif == null) return;
+            object sys = LevelSystemInstance;
+            if (sys == null) return;
+            try
+            {
+                _mLevelSysEnqueueNotif.Invoke(sys, new object[] { cell, message, color, icon });
+            }
+            catch { }
+        }
+
+        public static void DumpCoopTechBaselineParamsToLog()
+        {
+            try
+            {
+                var game = DXGame.Current;
+                if (game == null) return;
+
+                string[] probeEntities =
+                {
+                    "ZX.Entities.ZombieVenom",
+                    "ZX.Entities.ZombieStrongA",
+                    "ZX.Entities.ZombieHarpy",
+                    "ZX.Entities.ZombieGiant",
+                    "ZX.Entities.ZombieMutant",
+                    "ZX.Entities.Ranger",
+                    "ZX.Entities.SoldierRegular",
+                    "ZX.Entities.Sniper",
+                    "ZX.Entities.Lucifer",
+                    "ZX.Entities.Thanatos",
+                    "ZX.Entities.Titan",
+                    "ZX.Entities.WallWood",
+                    "ZX.Entities.WallStone",
+                    "ZX.Entities.Ballista",
+                    "ZX.Entities.ShockingTower",
+                    "ZX.Entities.Executor",
+                    "ZX.Entities.TheTransmutator"
+                };
+
+                var sb = new System.Text.StringBuilder(1024);
+                sb.Append("[CoopTechBaseline] Vanilla Entity Params:");
+                for (int i = 0; i < probeEntities.Length; i++)
+                {
+                    Type t = GameAssembly?.GetType(probeEntities[i]);
+                    if (t == null) continue;
+                    var ent = game.GetEntityFromType(t) as DXEntity;
+                    object dp = ent != null ? GetEntityDefaultParamsBoxed(ent) : null;
+                    if (dp == null) continue;
+
+                    int life = _pDefLife != null ? (int)_pDefLife.GetValue(dp, null) : 0;
+                    int defLife = _pDefDeffensesLife != null ? (int)_pDefDeffensesLife.GetValue(dp, null) : 0;
+                    float armor = _pDefArmor != null ? (float)_pDefArmor.GetValue(dp, null) : 0f;
+                    float vdf = _pDefVenomDamageFactor != null ? (float)_pDefVenomDamageFactor.GetValue(dp, null) : 1f;
+                    int oilGen = _pDefOilGen != null ? (int)_pDefOilGen.GetValue(dp, null) : 0;
+                    float runSpd = _pDefRunSpeed != null ? (float)_pDefRunSpeed.GetValue(dp, null) : 0f;
+                    sb.Append($" | {t.Name}(HP={life},Def={defLife},Arm={armor:F2},VDF={vdf:F2},Oil={oilGen},Spd={runSpd:F2})");
+                }
+                ModLogger.Info(sb.ToString());
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[CoopTechBaseline] Dump failed: {ex.Message}");
+            }
         }
     }
 }

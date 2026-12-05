@@ -535,9 +535,17 @@ namespace TABCoopMod.Sync
                         // "Swarm Hard" (Waves 5..9), gated purely by wave event structure instead of ColonyHours.
                         mult = profile.PlayerCount >= 3 ? 0.82f : 0.92f;
                     }
+                    else if (!showCountdown)
+                    {
+                        // Roaming harassment waves spawn from all four borders at once (vanilla
+                        // "N & S & E & W") and split toward the nearest live bases, so scale the whole
+                        // event to N player-shares of 68% (2P) / 58% (3P) each: 1.36x / 1.74x total.
+                        float perPlayer = profile.PlayerCount >= 3 ? 0.58f : 0.68f;
+                        mult = perPlayer * Math.Max(2, Math.Min(3, profile.PlayerCount));
+                    }
                     else
                     {
-                        // "Swarm Easy" (Waves 1..4, maxReps == 4) and ambient mini-waves (maxReps > 5).
+                        // "Swarm Easy" (Waves 1..4, maxReps == 4): per-stream scale for N parallel streams.
                         mult = profile.PlayerCount >= 3 ? 0.58f : 0.68f;
                     }
                 }

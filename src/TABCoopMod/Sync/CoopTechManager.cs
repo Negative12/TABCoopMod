@@ -1,0 +1,1113 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Drawing;
+using System.IO;
+using System.Linq;
+using DXVision;
+using TABCoopMod.Commands;
+using TABCoopMod.Core;
+using TABCoopMod.Determinism;
+using TABCoopMod.Patches;
+using ZX;
+
+namespace TABCoopMod.Sync
+{
+    public enum CoopTechKind : byte
+    {
+        GridMobility = 0,
+        ShockSuppression = 1,
+        MechOilEfficiency = 2,
+        AcidResistantCoating = 3
+    }
+
+    public static class CoopTechBit
+    {
+        public const byte GridMobility         = 1 << 0;
+        public const byte ShockSuppression     = 1 << 1;
+        public const byte MechOilEfficiency    = 1 << 2;
+        public const byte AcidResistantCoating = 1 << 3;
+    }
+
+    public sealed class CoopTechSpec
+    {
+        public CoopTechKind Kind;
+        public byte Bit;
+        public int CommandId;
+        public int GoldCost;
+        public float BuildingTimeFactor; // Technology duration(s) = Round(1.4 * BuildingTimeFactor * 50)
+        public int ResearchSeconds;
+        public int Order;
+        public int PreferredPanelPosition;
+        public int AssignedPanelPosition;
+        public bool HasResolvedPanelPosition;
+        public Func<Type> GetAvailableForType;
+        public Func<Type> GetBuildingRequisiteType;
+        public Func<Type> GetCommandRequisiteType;
+        public Func<Type> GetIconEntityType;
+        public Func<Type> GetFallbackIconEntityType;
+        public string TitleEn;
+        public string TitleZh;
+        public string DescEn;
+        public string DescZh;
+        public string CompleteEn;
+        public string CompleteZh;
+        public object CommandInstance;
+    }
+
+    /// <summary>
+    /// Central state, registry, deterministic energy-grid mirror, and persistence manager for
+    /// the Co-op Extended Tech Tree (Doc 25):
+    ///   1. Grid Mobility (SoldiersCenter, prereq StoneWorkshop, 800g/40s): +15% unit speed in allied
+    ///      energy grid (additive with Sniper speed Mayor), permanently +30% after TheAcademy is built.
+    ///   2. Electromagnetic Suppression (Foundry, prereq TechShockingTower, 1600g/50s): ShockingTower
+    ///      hits reduce target attack frequency by 30% (period * 10/7) for 5s (150 ticks); permanently
+    ///      affects Bosses (ZombieGiant / ZombieMutant) after TheSpire is built.
+    ///   3. Oil Conservation (AdvancedUnitCenter, 2000g/55s): halves mechanical unit ongoing oil
+    ///      upkeep via exact integer aggregation Ceil(rawOil / 2) (units only, buildings unchanged).
+    ///   4. Acid-Resistant Coating (TheTransmutator, 1200g/45s): 40% multiplicative ZombieVenom
+    ///      damage reduction (damage * 60 / 100, min 1) for all player units and buildings.
+    ///
+    /// Strictly gated to Mod-created survival maps under:
+    ///   - Multi-Faction Balanced / BalancedPlus
+    ///   - Archon BalancedPlus
+    /// Completely inert for Vanilla presets, Archon Balanced, singleplayer, and non-Mod maps.
+    /// </summary>
+    public static class CoopTechManager
+    {
+        public const string ScriptVarKey = "TABCoop_CoopTechState";
+        private const byte StateFormatVersion = 1;
+
+        // Deterministic fixed command IDs (positive, unique, collision-free with vanilla DXHelper_HashCode)
+        public const int CmdId_GridMobility         = 0x6C4A1001;
+        public const int CmdId_ShockSuppression     = 0x6C4A1002;
+        public const int CmdId_MechOilEfficiency    = 0x6C4A1003;
+        public const int CmdId_AcidResistantCoating = 0x6C4A1004;
+
+        // Balance tuning constants (Doc 25)
+        public const float GridSpeedBonusBase       = 0.15f;
+        public const float GridSpeedBonusAcademy    = 0.30f;
+        public const int ShockSlowDurationTicks     = 150;  // 5.0 seconds @ 30 Hz
+        public const int VenomDamageRetainedPct     = 60;   // 40% resistance => 60% damage retained
+
+        private static readonly CoopTechSpec[] _specs =
+        {
+            new CoopTechSpec
+            {
+                Kind = CoopTechKind.GridMobility,
+                Bit = CoopTechBit.GridMobility,
+                CommandId = CmdId_GridMobility,
+                GoldCost = 800,
+                BuildingTimeFactor = 40f / 70f,
+                ResearchSeconds = 40,
+                Order = 910,
+                PreferredPanelPosition = 6,
+                GetAvailableForType = () => GameBridge.TypeSoldiersCenter,
+                GetBuildingRequisiteType = () => GameBridge.TypeStoneWorkshop,
+                GetCommandRequisiteType = () => null,
+                GetIconEntityType = () => GameBridge.TypeEnergyWoodTower,
+                GetFallbackIconEntityType = () => GameBridge.TypeTheSpire,
+                TitleEn = "Grid Mobility",
+                TitleZh = "电网机动",
+                DescEn = "Increases movement speed of all your units by +15% inside the allied energy grid (additive with Mayor bonuses). Permanently upgrades to +30% once the team builds The Academy of Immortals.",
+                DescZh = "我方所有单位（步兵与机械）在己方及盟友联合电网内移动速度 +15%（与移速市长加算生效）。团队建成不朽学院后永久自动提升至 +30%。",
+                CompleteEn = "Grid Mobility researched! Units now move faster inside the allied energy grid.",
+                CompleteZh = "「电网机动」研发完成！我方单位在联合电网内获得移速加成。"
+            },
+            new CoopTechSpec
+            {
+                Kind = CoopTechKind.ShockSuppression,
+                Bit = CoopTechBit.ShockSuppression,
+                CommandId = CmdId_ShockSuppression,
+                GoldCost = 1600,
+                BuildingTimeFactor = 50f / 70f,
+                ResearchSeconds = 50,
+                Order = 920,
+                // Slot 5 (top-right, col 4 row 0) is strictly mutually exclusive with UndoBuilding
+                // (UndoBuilding only shows while IsBeingBuilt && BuildingFactor==0; custom techs hide while building),
+                // avoiding Foundry's slot 11 (TechAdvancedUnitCenter / TechMutant) and slot 10 (Repair).
+                PreferredPanelPosition = 5,
+                GetAvailableForType = () => GameBridge.TypeFoundry,
+                GetBuildingRequisiteType = () => null,
+                GetCommandRequisiteType = () => GameBridge.TypeTechShockingTower,
+                GetIconEntityType = () => GameBridge.TypeShockingTower,
+                GetFallbackIconEntityType = () => GameBridge.TypeTheSpire,
+                TitleEn = "Electromagnetic Suppression",
+                TitleZh = "电磁压制",
+                DescEn = "Your Shocking Towers reduce hit enemies' attack frequency by 30% for 5s. Permanently affects Bosses (Giants & Mutants) once the team builds The Lightning Spire.",
+                DescZh = "我方震荡塔命中目标后，使其攻击频率降低 30%，持续 5 秒。团队建成闪电尖塔后永久对 Boss（巨人与变异体）生效。",
+                CompleteEn = "Electromagnetic Suppression researched! Shocking Towers now slow enemy attack frequency by 30%.",
+                CompleteZh = "「电磁压制」研发完成！我方震荡塔现可降低受击目标 30% 攻击频率。"
+            },
+            new CoopTechSpec
+            {
+                Kind = CoopTechKind.MechOilEfficiency,
+                Bit = CoopTechBit.MechOilEfficiency,
+                CommandId = CmdId_MechOilEfficiency,
+                GoldCost = 2000,
+                BuildingTimeFactor = 55f / 70f,
+                ResearchSeconds = 55,
+                Order = 930,
+                PreferredPanelPosition = 6,
+                GetAvailableForType = () => GameBridge.TypeAdvancedUnitCenter,
+                GetBuildingRequisiteType = () => null,
+                GetCommandRequisiteType = () => null,
+                GetIconEntityType = () => GameBridge.TypeOilPlatform,
+                GetFallbackIconEntityType = () => GameBridge.TypeTheTransmutator,
+                TitleEn = "Oil Conservation",
+                TitleZh = "机械节油",
+                DescEn = "Halves ongoing Oil upkeep for all your mechanical units (Lucifer, Thanatos, Titan; aggregated and rounded up to whole Oil). Applies to existing and future units.",
+                DescZh = "我方所有机械单位（路西法、死神、泰坦）的石油持续消耗减半（按总消耗聚合向上取整，对存量与新造单位均生效；暂不影响建筑）。",
+                CompleteEn = "Oil Conservation researched! Mechanical unit Oil upkeep halved.",
+                CompleteZh = "「机械节油」研发完成！我方机械单位石油持续消耗已减半。"
+            },
+            new CoopTechSpec
+            {
+                Kind = CoopTechKind.AcidResistantCoating,
+                Bit = CoopTechBit.AcidResistantCoating,
+                CommandId = CmdId_AcidResistantCoating,
+                GoldCost = 1200,
+                BuildingTimeFactor = 45f / 70f,
+                ResearchSeconds = 45,
+                Order = 940,
+                PreferredPanelPosition = 1,
+                GetAvailableForType = () => GameBridge.TypeTheTransmutator,
+                GetBuildingRequisiteType = () => null,
+                GetCommandRequisiteType = () => null,
+                GetIconEntityType = () => GameBridge.TypeZombieVenom,
+                GetFallbackIconEntityType = () => GameBridge.TypeTheTransmutator,
+                TitleEn = "Acid-Resistant Coating",
+                TitleZh = "抗酸涂层",
+                DescEn = "Grants 40% Acid/Venom damage resistance (multiplicative) to all your units and buildings against Infected Venom attacks.",
+                DescZh = "我方全部单位与建筑获得 40% 酸液抗性（对喷毒者伤害乘算减免 40%）。",
+                CompleteEn = "Acid-Resistant Coating researched! All units and buildings now resist 40% Venom damage.",
+                CompleteZh = "「抗酸涂层」研发完成！我方全单位与建筑获得 40% 酸液抗性。"
+            }
+        };
+
+        private static readonly Dictionary<int, CoopTechSpec> _specById = new Dictionary<int, CoopTechSpec>(4);
+        private static readonly Dictionary<object, CoopTechSpec> _specByInstance = new Dictionary<object, CoopTechSpec>(4);
+        private static bool _commandsRegistered;
+        private static bool _baselineDumped;
+
+        // Per-match deterministic state
+        private static readonly byte[] _unlockedMask = new byte[4]; // index 1..3 (Archon uses index 1)
+        public static bool AcademyEverCompleted { get; private set; }
+        public static bool SpireEverCompleted { get; private set; }
+
+        // ShockingTower slow-attack debuff table (simulation-thread owned; EntityId -> ExpireSimTick)
+        private static readonly Dictionary<ulong, int> _shockSlowExpireTicks = new Dictionary<ulong, int>(256);
+        private static int _lastShockPruneTick;
+
+        // Pure deterministic energy grid mirror (immune to local OCellAreaCursor hover preview mutations)
+        private static ushort[,] _realEnergyGrid;
+        private static int _realEnergyGridNCells;
+        private static readonly object _energyGridLock = new object();
+
+        static CoopTechManager()
+        {
+            for (int i = 0; i < _specs.Length; i++)
+                _specById[_specs[i].CommandId] = _specs[i];
+        }
+
+        /// <summary>
+        /// Authoritative gate (Doc 25 Ch.2):
+        /// Active ONLY on Mod-created survival levels under:
+        ///   - Multi-Faction Balanced / BalancedPlus
+        ///   - Archon BalancedPlus
+        /// </summary>
+        public static bool IsFeatureEnabled
+        {
+            get
+            {
+                if (!FactionOwnershipTracker.IsModCreatedLevel)
+                    return false;
+
+                CoopBalancePreset preset = MultiWaveSwarmContext.ResolveEffectiveBalancePreset();
+                bool isMultiFaction = CoopSessionManager.IsMultiFactionActive || MultiWaveSwarmContext.IsActive;
+                if (isMultiFaction)
+                    return preset == CoopBalancePreset.Balanced || preset == CoopBalancePreset.BalancedPlus;
+
+                // Single-faction Archon BalancedPlus (including resumed Mod-created Archon BalancedPlus saves)
+                return preset == CoopBalancePreset.BalancedPlus;
+            }
+        }
+
+        public static bool AreCommandsRegistered => _commandsRegistered;
+
+        public static CoopTechSpec[] AllSpecs => _specs;
+
+        public static bool IsCustomTechCommandId(int commandId) => _specById.ContainsKey(commandId);
+
+        public static bool TryGetSpecById(int commandId, out CoopTechSpec spec) =>
+            _specById.TryGetValue(commandId, out spec);
+
+        public static bool TryGetSpec(object cmd, out CoopTechSpec spec)
+        {
+            if (cmd == null)
+            {
+                spec = null;
+                return false;
+            }
+            if (_specByInstance.TryGetValue(cmd, out spec))
+                return true;
+            return false;
+        }
+
+        public static CoopTechSpec GetSpec(CoopTechKind kind) => _specs[(int)kind];
+
+        public static string GetLocalizedTitle(CoopTechSpec spec)
+        {
+            if (spec == null) return string.Empty;
+            return GameBridge.IsGameLanguageChinese() ? spec.TitleZh : spec.TitleEn;
+        }
+
+        public static string GetLocalizedDescription(CoopTechSpec spec)
+        {
+            if (spec == null) return string.Empty;
+            bool zh = GameBridge.IsGameLanguageChinese();
+            string baseDesc = zh ? spec.DescZh : spec.DescEn;
+
+            if (spec.Kind == CoopTechKind.GridMobility && AcademyEverCompleted)
+            {
+                baseDesc += zh
+                    ? "\n[不朽学院已激活：研发后直接获得 +30% 联合电网移速]"
+                    : "\n[Academy Active: Immediately grants +30% allied grid speed]";
+            }
+            else if (spec.Kind == CoopTechKind.ShockSuppression && SpireEverCompleted)
+            {
+                baseDesc += zh
+                    ? "\n[闪电尖塔已激活：对巨人与变异体 Boss 同样生效]"
+                    : "\n[Lightning Spire Active: Also affects Giant & Mutant Bosses]";
+            }
+            return baseDesc;
+        }
+
+        public static string GetLocalizedCompleteText(CoopTechSpec spec)
+        {
+            if (spec == null) return string.Empty;
+            bool zh = GameBridge.IsGameLanguageChinese();
+            if (spec.Kind == CoopTechKind.GridMobility && AcademyEverCompleted)
+                return zh
+                    ? "「电网机动」研发完成！（不朽学院联动：联合电网移速 +30%）"
+                    : "Grid Mobility researched! (+30% speed in allied energy grid via Academy)";
+            if (spec.Kind == CoopTechKind.ShockSuppression && SpireEverCompleted)
+                return zh
+                    ? "「电磁压制」研发完成！（闪电尖塔联动：对 Boss 同步生效）"
+                    : "Electromagnetic Suppression researched! (-30% attack speed incl. Bosses via Spire)";
+            return zh ? spec.CompleteZh : spec.CompleteEn;
+        }
+
+        public static DXProjectImage GetTechIcon(CoopTechSpec spec)
+        {
+            if (spec == null) return null;
+            DXProjectImage img = GameBridge.GetEntityPortraitImageByType(spec.GetIconEntityType?.Invoke());
+            if (img == null && spec.GetFallbackIconEntityType != null)
+                img = GameBridge.GetEntityPortraitImageByType(spec.GetFallbackIconEntityType.Invoke());
+            return img;
+        }
+
+        /// <summary>
+        /// Instantiates and registers the 4 native ZX.Commands.Technology instances into ZXGame.#=zCj$vlp8=
+        /// without cross-assembly inheritance of internal types (CLR 4.6 rule #3).
+        /// Safe to call multiple times (idempotent).
+        /// </summary>
+        public static void EnsureCommandsRegistered()
+        {
+            var allCmds = GameBridge.GetAllGameCommandsList();
+            if (allCmds == null) return;
+
+            if (!_commandsRegistered)
+            {
+                _specByInstance.Clear();
+                for (int i = 0; i < _specs.Length; i++)
+                {
+                    var spec = _specs[i];
+                    object existing = GameBridge.GetCommandById(spec.CommandId);
+                    object cmd = existing ?? GameBridge.CreateCoopTechCommandInstance(spec.CommandId);
+                    if (cmd == null)
+                    {
+                        ModLogger.Error($"[CoopTech] Failed to instantiate command for {spec.Kind} (ID=0x{spec.CommandId:X}).");
+                        continue;
+                    }
+
+                    spec.CommandInstance = cmd;
+                    _specByInstance[cmd] = spec;
+                    ApplyParamsForSpec(spec);
+
+                    if (existing == null)
+                        allCmds.Add(cmd);
+                }
+
+                _commandsRegistered = true;
+                ModLogger.Info($"[CoopTech] Registered {_specByInstance.Count}/4 custom Technology commands into ZXGame command catalog.");
+            }
+            else
+            {
+                // Re-ensure instances are still present and params populated after rule reloads
+                for (int i = 0; i < _specs.Length; i++)
+                {
+                    var spec = _specs[i];
+                    if (spec.CommandInstance == null) continue;
+                    if (!allCmds.Contains(spec.CommandInstance))
+                        allCmds.Add(spec.CommandInstance);
+                    ApplyParamsForSpec(spec);
+                }
+            }
+
+            if (!_baselineDumped)
+            {
+                _baselineDumped = true;
+                GameBridge.DumpCoopTechBaselineParamsToLog();
+            }
+        }
+
+        public static void ApplyParamsForSpec(CoopTechSpec spec)
+        {
+            if (spec?.CommandInstance == null) return;
+            int effectivePanelPos = spec.HasResolvedPanelPosition
+                ? spec.AssignedPanelPosition
+                : spec.PreferredPanelPosition;
+            GameBridge.PopulateCoopTechDefaultParams(
+                spec.CommandInstance,
+                spec.GoldCost,
+                spec.BuildingTimeFactor,
+                spec.Order,
+                effectivePanelPos,
+                spec.GetAvailableForType?.Invoke(),
+                spec.GetBuildingRequisiteType?.Invoke(),
+                GetLocalizedDescription(spec));
+        }
+
+        public static void Reset()
+        {
+            Array.Clear(_unlockedMask, 0, _unlockedMask.Length);
+            AcademyEverCompleted = false;
+            SpireEverCompleted = false;
+            _shockSlowExpireTicks.Clear();
+            _lastShockPruneTick = 0;
+            ClearDeterministicEnergyGrid();
+            GameBridge.ClearCommandAttackCycleCache();
+        }
+
+        public static byte ResolveOwnerSlot(DXEntity entity)
+        {
+            if (CoopSessionManager.IsMultiFactionActive && FactionOwnershipTracker.IsInitialized)
+            {
+                byte pid = entity != null ? FactionOwnershipTracker.GetOwner(entity.ID) : (byte)0;
+                if (pid >= 1 && pid <= 3) return pid;
+                pid = entity != null ? FactionOwnershipTracker.ResolveOrAssignOwner(entity) : (byte)0;
+                if (pid >= 1 && pid <= 3) return pid;
+            }
+            return 1;
+        }
+
+        public static bool HasTechFast(byte playerSlot, byte techBit)
+        {
+            if (playerSlot < 1 || playerSlot > 3) playerSlot = 1;
+            return (_unlockedMask[playerSlot] & techBit) != 0;
+        }
+
+        public static bool HasTech(byte playerSlot, CoopTechKind kind)
+        {
+            return HasTechFast(playerSlot, _specs[(int)kind].Bit);
+        }
+
+        public static void MarkTechUnlocked(byte playerSlot, CoopTechKind kind)
+        {
+            if (playerSlot < 1 || playerSlot > 3) playerSlot = 1;
+            var spec = _specs[(int)kind];
+            bool wasSet = (_unlockedMask[playerSlot] & spec.Bit) != 0;
+            _unlockedMask[playerSlot] |= spec.Bit;
+
+            if (CoopSessionManager.IsMultiFactionActive && FactionContextManager.IsInitialized)
+            {
+                var ledger = FactionContextManager.GetLedger(playerSlot);
+                if (ledger != null && (!ledger.OnlyOneExecutedCommands.TryGetValue(spec.CommandId, out int c) || c <= 0))
+                    ledger.OnlyOneExecutedCommands[spec.CommandId] = 1;
+            }
+            else
+            {
+                var dict = GameBridge.GetLevelOnlyOneCommandsDict();
+                if (dict != null && (!dict.TryGetValue(spec.CommandId, out int c) || c <= 0))
+                    dict[spec.CommandId] = 1;
+            }
+
+            if (!wasSet)
+                ModLogger.Info($"[CoopTech] P{playerSlot} unlocked {spec.Kind} (ID=0x{spec.CommandId:X}).");
+        }
+
+        /// <summary>
+        /// Re-synchronizes fast bitmasks with authoritative OnlyOneExecutedCommandsFinished dicts
+        /// (both Multi-Faction ledgers and Archon ZXLevelState).
+        /// </summary>
+        public static void SyncUnlockedMasksFromAuthority()
+        {
+            if (CoopSessionManager.IsMultiFactionActive && FactionContextManager.IsInitialized)
+            {
+                for (byte p = 1; p <= 3; p++)
+                {
+                    var ledger = FactionContextManager.GetLedger(p);
+                    if (ledger == null) continue;
+                    for (int i = 0; i < _specs.Length; i++)
+                    {
+                        var sp = _specs[i];
+                        bool inDict = ledger.OnlyOneExecutedCommands.TryGetValue(sp.CommandId, out int v) && v > 0;
+                        bool inMask = (_unlockedMask[p] & sp.Bit) != 0;
+                        if (inDict && !inMask)
+                            _unlockedMask[p] |= sp.Bit;
+                        else if (inMask && !inDict)
+                            ledger.OnlyOneExecutedCommands[sp.CommandId] = 1;
+                    }
+                }
+            }
+            else
+            {
+                var dict = GameBridge.GetLevelOnlyOneCommandsDict();
+                if (dict == null) return;
+                for (int i = 0; i < _specs.Length; i++)
+                {
+                    var sp = _specs[i];
+                    bool inDict = dict.TryGetValue(sp.CommandId, out int v) && v > 0;
+                    bool inMask = (_unlockedMask[1] & sp.Bit) != 0;
+                    if (inDict && !inMask)
+                        _unlockedMask[1] |= sp.Bit;
+                    else if (inMask && !inDict)
+                        dict[sp.CommandId] = 1;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Checks whether any alive building belonging to <paramref name="ownerSlot"/> is already
+        /// actively researching or has queued the given custom tech ID (prevents duplicate research
+        /// across multiple SoldiersCenters / AdvancedUnitCenters).
+        /// </summary>
+        public static bool IsTechAlreadyInProgressForOwner(byte ownerSlot, int commandId, Type buildingType)
+        {
+            var game = DXGame.Current;
+            if (game == null || buildingType == null) return false;
+
+            bool isMultiFaction = CoopSessionManager.IsMultiFactionActive && FactionOwnershipTracker.IsInitialized;
+            foreach (var ent in game.EntitiesOfType(buildingType))
+            {
+                if (ent == null || ent.Disposed) continue;
+                if (!GameBridge.IsPlayerEntity(ent)) continue;
+                if (isMultiFaction && FactionOwnershipTracker.ResolveOrAssignOwner(ent) != ownerSlot)
+                    continue;
+
+                object cmdable = GameBridge.GetCommandableObject(ent);
+                if (cmdable == null) continue;
+
+                object curCmd = GameBridge.GetCurrentCommandObject(cmdable);
+                if (curCmd != null && GameBridge.GetCommandId(curCmd) == commandId)
+                    return true;
+
+                IList queued = GameBridge.GetOrdersQueued(cmdable);
+                if (queued != null && queued.Count > 0)
+                {
+                    for (int i = 0; i < queued.Count; i++)
+                    {
+                        if (GameBridge.GetOrderCommandId(queued[i]) == commandId)
+                            return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        public static bool HasOwnerUnlockedCommandType(byte ownerSlot, Type cmdType)
+        {
+            if (cmdType == null) return true;
+            object cmd = GameBridge.GetCommandInstanceByType(cmdType);
+            if (cmd == null) return false;
+            int cmdId = GameBridge.GetCommandId(cmd);
+            if (cmdId == 0) return false;
+
+            if (CoopSessionManager.IsMultiFactionActive && FactionContextManager.IsInitialized)
+                return FactionContextManager.HasUnlockedOnlyOneCommandForPlayer(ownerSlot, cmdId);
+
+            var dict = GameBridge.GetLevelOnlyOneCommandsDict();
+            return dict != null && dict.TryGetValue(cmdId, out int v) && v > 0;
+        }
+
+        // ====================================================================
+        // Permanent Shared Wonder Milestones (Never Reverted on Destruction)
+        // ====================================================================
+
+        public static void MarkAcademyCompletedPermanently(bool notifyBanner = true)
+        {
+            if (AcademyEverCompleted) return;
+            AcademyEverCompleted = true;
+            ModLogger.Info("[CoopTech] Permanent milestone achieved: The Academy of Immortals completed -> Grid Mobility permanently upgraded to +30%!");
+
+            if (notifyBanner && IsFeatureEnabled && !LockstepClock.LoadingLevel)
+            {
+                bool zh = GameBridge.IsGameLanguageChinese();
+                string msg = zh
+                    ? "不朽学院完工！「电网机动」联合电网移速永久提升至 +30%"
+                    : "The Academy Completed! Grid Mobility permanently upgraded to +30%!";
+                CommandExecutor.ShowBannerOutsideDet(msg, Color.Gold, 4500);
+                CommandExecutor.RequestCommandPanelRefresh();
+            }
+        }
+
+        public static void MarkSpireCompletedPermanently(bool notifyBanner = true)
+        {
+            if (SpireEverCompleted) return;
+            SpireEverCompleted = true;
+            ModLogger.Info("[CoopTech] Permanent milestone achieved: The Lightning Spire completed -> Electromagnetic Suppression now permanently affects Bosses!");
+
+            if (notifyBanner && IsFeatureEnabled && !LockstepClock.LoadingLevel)
+            {
+                bool zh = GameBridge.IsGameLanguageChinese();
+                string msg = zh
+                    ? "闪电尖塔完工！「电磁压制」现已永久对巨人与变异体 Boss 生效"
+                    : "The Lightning Spire Completed! Electromagnetic Suppression now permanently affects Bosses!";
+                CommandExecutor.ShowBannerOutsideDet(msg, Color.Gold, 4500);
+                CommandExecutor.RequestCommandPanelRefresh();
+            }
+        }
+
+        /// <summary>
+        /// Scans the loaded scene for already-completed TheAcademy / TheSpire so older saves
+        /// seamlessly inherit the permanent Wonder upgrades.
+        /// </summary>
+        public static void ScanSceneForCompletedWonders()
+        {
+            var game = DXGame.Current;
+            if (game == null) return;
+
+            if (!AcademyEverCompleted && GameBridge.TypeTheAcademy != null)
+            {
+                foreach (var ent in game.EntitiesOfType(GameBridge.TypeTheAcademy))
+                {
+                    if (ent != null && !ent.Disposed && GameBridge.IsPlayerEntity(ent) && !GameBridge.IsBuildingBeingBuilt(ent))
+                    {
+                        MarkAcademyCompletedPermanently(notifyBanner: false);
+                        break;
+                    }
+                }
+            }
+
+            if (!SpireEverCompleted && GameBridge.TypeTheSpire != null)
+            {
+                foreach (var ent in game.EntitiesOfType(GameBridge.TypeTheSpire))
+                {
+                    if (ent != null && !ent.Disposed && GameBridge.IsPlayerEntity(ent) && !GameBridge.IsBuildingBeingBuilt(ent))
+                    {
+                        MarkSpireCompletedPermanently(notifyBanner: false);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // ====================================================================
+        // ShockingTower -30% Attack Frequency Debuff Table
+        // ====================================================================
+
+        public static void ApplyShockSlowAtk(DXEntity shockingTower, DXEntity zombieTarget)
+        {
+            if (!IsFeatureEnabled || shockingTower == null || zombieTarget == null)
+                return;
+
+            byte owner = ResolveOwnerSlot(shockingTower);
+            if (!HasTechFast(owner, CoopTechBit.ShockSuppression))
+                return;
+
+            if (GameBridge.IsBossZombieType(zombieTarget.GetType()) && !SpireEverCompleted)
+                return;
+
+            int curTick = DXGame.Current?.IAIterationInt ?? 0;
+            _shockSlowExpireTicks[zombieTarget.ID] = curTick + ShockSlowDurationTicks;
+
+            if (curTick - _lastShockPruneTick >= 300 || curTick < _lastShockPruneTick)
+            {
+                _lastShockPruneTick = curTick;
+                PruneExpiredShockDebuffs(curTick);
+            }
+        }
+
+        public static bool IsShockSlowAtkActive(ulong zombieEntityId, int curTick)
+        {
+            if (_shockSlowExpireTicks.Count == 0)
+                return false;
+            if (_shockSlowExpireTicks.TryGetValue(zombieEntityId, out int expireTick))
+            {
+                if (curTick <= expireTick)
+                    return true;
+                _shockSlowExpireTicks.Remove(zombieEntityId);
+            }
+            return false;
+        }
+
+        public static void NotifyEntityDeadOrDisposed(ulong entityId)
+        {
+            if (entityId != 0UL && _shockSlowExpireTicks.Count > 0)
+                _shockSlowExpireTicks.Remove(entityId);
+        }
+
+        private static void PruneExpiredShockDebuffs(int curTick)
+        {
+            if (_shockSlowExpireTicks.Count == 0) return;
+            var expired = new List<ulong>(32);
+            foreach (var kv in _shockSlowExpireTicks)
+            {
+                if (kv.Value < curTick)
+                    expired.Add(kv.Key);
+            }
+            for (int i = 0; i < expired.Count; i++)
+                _shockSlowExpireTicks.Remove(expired[i]);
+        }
+
+        // ====================================================================
+        // Deterministic Preview-Free Allied Energy Grid Mirror
+        // ====================================================================
+
+        public static void ClearDeterministicEnergyGrid()
+        {
+            lock (_energyGridLock)
+            {
+                _realEnergyGrid = null;
+                _realEnergyGridNCells = 0;
+            }
+        }
+
+        /// <summary>
+        /// Copies a clean (preview-free) engine energyGrid snapshot right after RebuildEnergyGrid /
+        /// InitEnergyConnectivity completes.
+        /// </summary>
+        public static void SnapshotCleanEnergyGridFrom(uint[,] sourceEnergyGrid)
+        {
+            if (sourceEnergyGrid == null) return;
+            int w = sourceEnergyGrid.GetLength(0);
+            int h = sourceEnergyGrid.GetLength(1);
+            if (w <= 0 || h <= 0) return;
+
+            lock (_energyGridLock)
+            {
+                if (_realEnergyGrid == null || _realEnergyGrid.GetLength(0) != w || _realEnergyGrid.GetLength(1) != h)
+                    _realEnergyGrid = new ushort[w, h];
+                _realEnergyGridNCells = Math.Min(w, h);
+
+                for (int x = 0; x < w; x++)
+                {
+                    for (int y = 0; y < h; y++)
+                    {
+                        uint v = sourceEnergyGrid[x, y];
+                        _realEnergyGrid[x, y] = v >= ushort.MaxValue ? ushort.MaxValue : (ushort)v;
+                    }
+                }
+            }
+        }
+
+        /// <summary>
+        /// Applies an incremental non-preview (isPreview == false) energy update matching engine
+        /// ZXSystemMapLayers.#=zMxZdonzH58cOsMui6Q== semantics, completely ignoring local cursor previews.
+        /// </summary>
+        public static void ApplyRealEnergyCellsDelta(
+            object mapLayersInstance,
+            DXEntity sourceEntity,
+            Point center,
+            int delta,
+            int radius,
+            bool isPreview)
+        {
+            if (isPreview)
+                return;
+
+            var terrain = GameBridge.GetTerrainResourceCells();
+            int nCells = DXWorldGrid.NCells;
+            if (terrain == null || nCells <= 0)
+                return;
+
+            bool isCc = sourceEntity != null && GameBridge.IsCommandCenter(sourceEntity);
+            int effRadius = radius + 1;
+
+            lock (_energyGridLock)
+            {
+                if (_realEnergyGrid == null || _realEnergyGrid.GetLength(0) != nCells || _realEnergyGrid.GetLength(1) != nCells)
+                {
+                    _realEnergyGrid = new ushort[nCells, nCells];
+                    _realEnergyGridNCells = nCells;
+                }
+
+                DXHelper_Circle.ProcessCells(center, effRadius, nCells, (int x, int y) =>
+                {
+                    var terr = terrain[x, y];
+                    if (terr == ZXTerrainResourceType.Sea || terr == ZXTerrainResourceType.Mountain || terr == ZXTerrainResourceType.Wood
+                        || (!GameBridge.InvokeLevelSysIsCellPlayableForEnergy(x, y) && !isCc))
+                    {
+                        _realEnergyGrid[x, y] = 0;
+                    }
+                    else
+                    {
+                        int next = _realEnergyGrid[x, y] + delta;
+                        if (next <= 0) _realEnergyGrid[x, y] = 0;
+                        else if (next >= ushort.MaxValue) _realEnergyGrid[x, y] = ushort.MaxValue;
+                        else _realEnergyGrid[x, y] = (ushort)next;
+                    }
+                });
+
+                if (mapLayersInstance != null && GameBridge.GetMapLayersEnergyInitDone(mapLayersInstance) && delta > 0)
+                {
+                    Point lastValid = new Point(-10, -10);
+                    DXHelper_Circle.ProcessCells(center, effRadius, nCells, (int x, int y) =>
+                    {
+                        if (_realEnergyGrid[x, y] != 1)
+                            return;
+
+                        Point pt = new Point(x, y);
+                        if (lastValid.DistanceManhattan(pt) <= 1)
+                        {
+                            lastValid = pt;
+                            return;
+                        }
+
+                        if (lastValid.X >= 0 && GameBridge.InvokeMapLayersHasPathBetween(mapLayersInstance, pt, lastValid))
+                        {
+                            lastValid = pt;
+                            return;
+                        }
+
+                        if (GameBridge.InvokeMapLayersHasPathToAnyCC(mapLayersInstance, pt))
+                        {
+                            lastValid = pt;
+                            return;
+                        }
+
+                        _realEnergyGrid[x, y] = 0;
+                    });
+                }
+            }
+        }
+
+        /// <summary>
+        /// Lock-free O(1) deterministic energy coverage query for CMovable speed hot path.
+        /// </summary>
+        public static bool IsCellInDeterministicEnergyGrid(int cellX, int cellY)
+        {
+            var grid = _realEnergyGrid;
+            if (grid == null) return false;
+            int n = _realEnergyGridNCells;
+            if ((uint)cellX >= (uint)n || (uint)cellY >= (uint)n)
+                return false;
+            return grid[cellX, cellY] > 0;
+        }
+
+        /// <summary>
+        /// Ensures _realEnergyGrid is populated from the current map layers if not yet snapshotted
+        /// (e.g. after CoopTechManager.Reset() ran during OnLevelLoadComplete after InitEnergyConnectivity).
+        /// Always suspends any local build-cursor preview before snapshotting.
+        /// </summary>
+        public static void EnsureEnergyGridSnapshotted(bool forceRefresh = false)
+        {
+            if (!forceRefresh && _realEnergyGrid != null)
+                return;
+
+            object mapLayers = GameBridge.GetMapLayersInstance();
+            if (mapLayers == null) return;
+            uint[,] grid = GameBridge.GetMapLayersEnergyGrid(mapLayers);
+            if (grid == null) return;
+
+            object savedCursor = GameBridge.SuspendLocalBuildCursorEnergyPreview();
+            try
+            {
+                SnapshotCleanEnergyGridFrom(grid);
+            }
+            finally
+            {
+                if (savedCursor != null)
+                    GameBridge.RestoreLocalBuildCursorEnergyPreview(savedCursor);
+            }
+        }
+
+        /// <summary>
+        /// Refreshes command registration, fast unlock masks, existing completed Wonders, and the
+        /// deterministic energy grid mirror right after a level finishes loading or reloading.
+        /// </summary>
+        public static void RefreshSceneStateAfterLoad()
+        {
+            EnsureCommandsRegistered();
+            SyncUnlockedMasksFromAuthority();
+            ScanSceneForCompletedWonders();
+            EnsureEnergyGridSnapshotted(forceRefresh: true);
+        }
+
+        /// <summary>
+        /// Applies halved mechanical unit Oil upkeep in Archon BalancedPlus mode right after
+        /// vanilla ZXLevelState.#=zBpC6By32LAqv() has freshly recomputed OilProduction.
+        /// </summary>
+        public static void ApplyArchonHalfOilAdjustmentAfterVanillaRecalc()
+        {
+            if (CoopSessionManager.IsMultiFactionActive)
+                return;
+            if (!IsMechOilHalvedForPlayer(1))
+                return;
+
+            ComputePlayerMechanicalOilRaw(1, out int aliveRaw, out int queuedRaw);
+            int aliveHalved = ComputeHalvedOilUpkeep(aliveRaw);
+            int totalHalved = ComputeHalvedOilUpkeep(aliveRaw + queuedRaw);
+            int queuedHalved = Math.Max(0, totalHalved - aliveHalved);
+
+            int curRes = GameBridge.GetLevelStateOilProductionReserved();
+            int curProd = GameBridge.GetLevelStateOilProduction();
+
+            // Vanilla computed: curProd = buildingOil - curRes - aliveRaw.
+            // Replace (-curRes - aliveRaw) with (-queuedHalved - aliveHalved).
+            int deltaProd = (curRes - queuedHalved) + (aliveRaw - aliveHalved);
+            if (curRes != queuedHalved)
+                GameBridge.SetLevelStateOilProductionReserved(queuedHalved);
+            if (deltaProd != 0)
+                GameBridge.SetLevelStateOilProduction(curProd + deltaProd);
+        }
+
+        // ====================================================================
+        // Mechanical Unit Oil Upkeep Halving (Exact Integer Aggregation)
+        // ====================================================================
+
+        /// <summary>
+        /// Exact integer half-upkeep: Ceil(rawOilUpkeep / 2).
+        /// 0->0, 1->1, 2->1, 3->2, 4->2, ...
+        /// </summary>
+        public static int ComputeHalvedOilUpkeep(int rawOilUpkeep)
+        {
+            if (rawOilUpkeep <= 0) return 0;
+            return (rawOilUpkeep + 1) / 2;
+        }
+
+        public static bool IsMechOilHalvedForPlayer(byte playerSlot)
+        {
+            return IsFeatureEnabled && HasTechFast(playerSlot, CoopTechBit.MechOilEfficiency);
+        }
+
+        /// <summary>
+        /// Computes total raw (un-halved) ongoing Oil upkeep for all alive mechanical units
+        /// and all currently training / queued mechanical units owned by <paramref name="playerSlot"/>.
+        /// Units only (buildings excluded).
+        /// </summary>
+        public static void ComputePlayerMechanicalOilRaw(byte playerSlot, out int aliveMechRawOil, out int queuedMechRawOil)
+        {
+            aliveMechRawOil = 0;
+            queuedMechRawOil = 0;
+
+            var game = DXGame.Current;
+            if (game == null) return;
+
+            bool isMultiFaction = CoopSessionManager.IsMultiFactionActive && FactionOwnershipTracker.IsInitialized;
+
+            Type tUnit = GameBridge.TypeUnit;
+            if (tUnit != null)
+            {
+                foreach (var u in game.EntitiesOfType(tUnit))
+                {
+                    if (u == null || u.Disposed || !GameBridge.IsPlayerEntity(u) || !GameBridge.IsEntityAlive(u))
+                        continue;
+                    if (isMultiFaction && FactionOwnershipTracker.ResolveOrAssignOwner(u) != playerSlot)
+                        continue;
+                    if (GameBridge.IsMechanicalOilUnit(u, out int rawOil))
+                        aliveMechRawOil += rawOil;
+                }
+            }
+
+            Type tStructure = GameBridge.TypeStructure;
+            Type tTrain = GameBridge.TypeTrain;
+            if (tStructure != null && tTrain != null)
+            {
+                foreach (var s in game.EntitiesOfType(tStructure))
+                {
+                    if (s == null || s.Disposed || !GameBridge.HasActiveOrQueuedOrders(s))
+                        continue;
+                    if (!GameBridge.IsPlayerEntity(s) || !GameBridge.IsEntityAlive(s) || GameBridge.IsBuildingInfected(s))
+                        continue;
+                    if (isMultiFaction && FactionOwnershipTracker.ResolveOrAssignOwner(s) != playerSlot)
+                        continue;
+
+                    object cmdable = GameBridge.GetCommandableObject(s);
+                    if (cmdable == null) continue;
+
+                    object curCmd = GameBridge.GetCurrentCommandObject(cmdable);
+                    if (curCmd != null && tTrain.IsInstanceOfType(curCmd))
+                    {
+                        int oil = GameBridge.GetTrainCommandOilUpkeep(curCmd);
+                        if (oil > 0) queuedMechRawOil += oil;
+                    }
+
+                    IList orders = GameBridge.GetOrdersQueued(cmdable);
+                    if (orders != null && orders.Count > 0)
+                    {
+                        for (int i = 0; i < orders.Count; i++)
+                        {
+                            int cid = GameBridge.GetOrderCommandId(orders[i]);
+                            object qCmd = cid != 0 ? GameBridge.GetCommandById(cid) : null;
+                            if (qCmd != null && tTrain.IsInstanceOfType(qCmd))
+                            {
+                                int oil = GameBridge.GetTrainCommandOilUpkeep(qCmd);
+                                if (oil > 0) queuedMechRawOil += oil;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        /// <summary>
+        /// Marginal OilProduction required to queue one new mechanical unit with raw upkeep <paramref name="newUnitRawOil"/>.
+        /// Guarantees 100% consistency between CanExecute, OilProductionReserved, and alive upkeep.
+        /// </summary>
+        public static int ComputeMarginalTrainOilNeed(byte playerSlot, int newUnitRawOil)
+        {
+            if (newUnitRawOil <= 0) return 0;
+            if (!IsMechOilHalvedForPlayer(playerSlot))
+                return newUnitRawOil;
+
+            ComputePlayerMechanicalOilRaw(playerSlot, out int aliveRaw, out int queuedRaw);
+            int curTotal = ComputeHalvedOilUpkeep(aliveRaw + queuedRaw);
+            int nextTotal = ComputeHalvedOilUpkeep(aliveRaw + queuedRaw + newUnitRawOil);
+            return Math.Max(0, nextTotal - curTotal);
+        }
+
+        // ====================================================================
+        // Persistence (ScriptVariables["TABCoop_CoopTechState"]) & StateHasher
+        // ====================================================================
+
+        public static void SaveToLevelScriptVariables()
+        {
+            if (!FactionOwnershipTracker.IsModCreatedLevel)
+                return;
+            var vars = GameBridge.GetLevelScriptVariables();
+            if (vars == null) return;
+
+            SyncUnlockedMasksFromAuthority();
+            int curTick = DXGame.Current?.IAIterationInt ?? 0;
+
+            using (var ms = new MemoryStream(128))
+            using (var w = new BinaryWriter(ms))
+            {
+                w.Write(StateFormatVersion);
+                byte wonderFlags = (byte)((AcademyEverCompleted ? 1 : 0) | (SpireEverCompleted ? 2 : 0));
+                w.Write(wonderFlags);
+                w.Write(_unlockedMask[1]);
+                w.Write(_unlockedMask[2]);
+                w.Write(_unlockedMask[3]);
+
+                var activeShock = new List<KeyValuePair<ulong, int>>(_shockSlowExpireTicks.Count);
+                foreach (var kv in _shockSlowExpireTicks)
+                {
+                    if (kv.Value > curTick)
+                        activeShock.Add(kv);
+                }
+                activeShock.Sort((a, b) => a.Key.CompareTo(b.Key));
+
+                w.Write(activeShock.Count);
+                for (int i = 0; i < activeShock.Count; i++)
+                {
+                    w.Write(activeShock[i].Key);
+                    w.Write(activeShock[i].Value);
+                }
+
+                vars[ScriptVarKey] = Convert.ToBase64String(ms.ToArray());
+            }
+        }
+
+        public static bool TryLoadFromLevelScriptVariables()
+        {
+            // Reset per-match tech/debuff state without wiping _realEnergyGrid (already snapshotted
+            // during InitEnergyConnectivity before OnLevelLoadComplete restores ScriptVariables).
+            Array.Clear(_unlockedMask, 0, _unlockedMask.Length);
+            AcademyEverCompleted = false;
+            SpireEverCompleted = false;
+            _shockSlowExpireTicks.Clear();
+            _lastShockPruneTick = 0;
+
+            var vars = GameBridge.GetLevelScriptVariables();
+            if (vars != null && vars.Contains(ScriptVarKey) && vars[ScriptVarKey] is string b64 && !string.IsNullOrEmpty(b64))
+            {
+                try
+                {
+                    byte[] raw = Convert.FromBase64String(b64);
+                    using (var ms = new MemoryStream(raw))
+                    using (var r = new BinaryReader(ms))
+                    {
+                        byte ver = r.ReadByte();
+                        if (ver >= 1)
+                        {
+                            byte wonderFlags = r.ReadByte();
+                            AcademyEverCompleted = (wonderFlags & 1) != 0;
+                            SpireEverCompleted = (wonderFlags & 2) != 0;
+                            _unlockedMask[1] = r.ReadByte();
+                            _unlockedMask[2] = r.ReadByte();
+                            _unlockedMask[3] = r.ReadByte();
+
+                            int shockCount = r.ReadInt32();
+                            if (shockCount >= 0 && shockCount <= 65536)
+                            {
+                                for (int i = 0; i < shockCount; i++)
+                                {
+                                    ulong eid = r.ReadUInt64();
+                                    int exp = r.ReadInt32();
+                                    if (eid != 0UL)
+                                        _shockSlowExpireTicks[eid] = exp;
+                                }
+                            }
+                        }
+                    }
+
+                    RefreshSceneStateAfterLoad();
+                    ModLogger.Info($"[CoopTech] Restored state from ScriptVariables: Academy={AcademyEverCompleted}, Spire={SpireEverCompleted}, Masks=[P1=0x{_unlockedMask[1]:X}, P2=0x{_unlockedMask[2]:X}, P3=0x{_unlockedMask[3]:X}], ActiveShock={_shockSlowExpireTicks.Count}.");
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    ModLogger.Warn($"[CoopTech] Failed to load ScriptVariables[{ScriptVarKey}]: {ex.Message}");
+                }
+            }
+
+            // Fallback for existing saves created before Doc 25: sync from dicts & scene wonders
+            RefreshSceneStateAfterLoad();
+            return false;
+        }
+
+        /// <summary>
+        /// Order-independent 64-bit hash folded into StateHasher so any divergence in custom tech
+        /// unlocks, permanent Wonder flags, or active ShockingTower slow-attack debuffs is caught immediately.
+        /// </summary>
+        public static ulong ComputeHash()
+        {
+            if (!IsFeatureEnabled) return 0UL;
+
+            int curTick = DXGame.Current?.IAIterationInt ?? 0;
+            ulong h = 0x7F4A7C159E3779B9UL;
+            h = Mix(h, (ulong)((AcademyEverCompleted ? 1 : 0) | (SpireEverCompleted ? 2 : 0)));
+            h = Mix(h, _unlockedMask[1]);
+            h = Mix(h, _unlockedMask[2]);
+            h = Mix(h, _unlockedMask[3]);
+
+            ulong sum = 0UL;
+            ulong xor = 0UL;
+            int activeCount = 0;
+            foreach (var kv in _shockSlowExpireTicks)
+            {
+                if (kv.Value <= curTick) continue;
+                activeCount++;
+                ulong entry = (kv.Key * 0x9E3779B97F4A7C15UL) ^ ((ulong)(uint)kv.Value * 0xBF58476D1CE4E5B9UL);
+                entry ^= entry >> 30;
+                entry *= 0xBF58476D1CE4E5B9UL;
+                sum = unchecked(sum + entry);
+                xor ^= entry;
+            }
+            h = Mix(h, (uint)activeCount);
+            h = Mix(h, sum);
+            h = Mix(h, xor);
+            return h;
+        }
+
+        private static ulong Mix(ulong h, ulong v)
+        {
+            h ^= v;
+            h *= 1099511628211UL;
+            return h;
+        }
+    }
+}

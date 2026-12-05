@@ -57,6 +57,8 @@ namespace TABCoopMod.Networking
         StateChecksumDetailResponse = 0x35,
         ManualResyncRequest = 0x36,
         ZombieMidpointSync = 0x37,
+        FactionUnitPosSync = 0x38,
+        ClientZombieKill = 0x39,
         AllyCursorAndCamera = 0x40,
         TacticalPing = 0x41,
         RttPing = 0x42,
@@ -410,10 +412,18 @@ namespace TABCoopMod.Networking
                 if (!IsHost && !string.IsNullOrEmpty(ConnectedRemoteAddress)
                     && !string.Equals(ConnectedRemoteAddress, JoinAddress, StringComparison.Ordinal))
                     target += $" [{ConnectedRemoteAddress}]";
+                if (_direct != null && _direct.TryGetActiveSummary(out string directSummary, out _, out bool isDirect)
+                    && isDirect && !string.IsNullOrEmpty(directSummary))
+                {
+                    return $"LAN TCP ({target}) + {directSummary}";
+                }
                 return $"LAN TCP ({target})";
             }
         }
-        public double ActiveDirectRttMs => 0.0;
+        public double ActiveDirectRttMs =>
+            (IsLanMode && _direct != null && _direct.TryGetActiveSummary(out _, out double rttMs, out bool isDirect) && isDirect)
+                ? rttMs
+                : 0.0;
         public string GetDebugStatsLine()
         {
             long totalBulkPending = 0;
@@ -439,12 +449,27 @@ namespace TABCoopMod.Networking
         public bool TryGetPeerDiagnostics(byte peerPlayerId, out PeerConnectionDiag diag)
         {
             ResolvePeerBulkRoute(peerPlayerId, out _, out string bulkPath, out uint bulkKbps);
+            string directSummary = null;
+            double directRtt = -1.0;
+            bool hasDirect = IsLanMode
+                && _direct != null
+                && _direct.TryGetPeerSummary(peerPlayerId, out directSummary, out directRtt, out bool isDirect)
+                && isDirect
+                && directRtt > 0.0;
+            string pathSummary = ActivePathSummary;
+            if (IsLanMode && IsHost)
+            {
+                string tcpBase = $"LAN TCP ({BindAddress}:{ListenPort})";
+                pathSummary = hasDirect && !string.IsNullOrEmpty(directSummary)
+                    ? $"{tcpBase} + {directSummary}"
+                    : tcpBase;
+            }
             diag = new PeerConnectionDiag
             {
                 PlayerId = peerPlayerId,
-                IsDirectUdp = false,
-                PathSummary = ActivePathSummary,
-                DirectRttMs = -1.0,
+                IsDirectUdp = hasDirect,
+                PathSummary = pathSummary,
+                DirectRttMs = hasDirect ? directRtt : -1.0,
                 BulkPathSummary = bulkPath,
                 BulkKbps = bulkKbps
             };
@@ -707,6 +732,26 @@ namespace TABCoopMod.Networking
         {
             if (!IsActive) return;
 
+            if (IsLanMode && _direct != null)
+            {
+                byte udpPeerId = IsHost ? targetPlayerId : (byte)1;
+                if (channel == SendChannel.UnreliableSequenced
+                    && _direct.IsPeerDirectActive(udpPeerId)
+                    && _direct.TrySendPacket(udpPeerId, SendChannel.UnreliableSequenced, type, payload))
+                {
+                    return;
+                }
+
+                // Offload in-game PosDriftSyncChunk bulk bursts onto DirectUDP BulkTx whenever active so
+                // 70..280KB drift chunks never sit behind or ahead of TurnInputBroadcast on the TCP socket.
+                if (IsHost && type == PacketType.PosDriftSyncChunk
+                    && _direct.IsPeerDirectActive(targetPlayerId)
+                    && _direct.TrySendPacket(targetPlayerId, SendChannel.ReliableOrdered, type, payload))
+                {
+                    return;
+                }
+            }
+
             bool isSnapshotBulk = type == PacketType.SnapshotBegin || type == PacketType.SnapshotChunk;
             if (IsHost && isSnapshotBulk && !forceTcpForSnapshot && _direct != null)
             {
@@ -755,18 +800,23 @@ namespace TABCoopMod.Networking
         {
             if (!IsActive) return;
             byte[] payload = SerializePayload(writePayload);
-            byte[] sharedTcpFrame = BuildFrameFromPayload(LocalPlayerId, type, payload);
+            byte[] sharedTcpFrame = null;
 
             if (IsHost)
             {
                 for (int i = 0; i < _clients.Count; i++)
                 {
-                    SendToPeerPayload(_clients[i].PeerId, channel, type, payload, sharedTcpFrame, forceTcpForSnapshot: false);
+                    byte pid = _clients[i].PeerId;
+                    bool canBypassTcp = IsLanMode && _direct != null && _direct.IsPeerDirectActive(pid)
+                        && (channel == SendChannel.UnreliableSequenced || type == PacketType.PosDriftSyncChunk);
+                    if (!canBypassTcp && sharedTcpFrame == null)
+                        sharedTcpFrame = BuildFrameFromPayload(LocalPlayerId, type, payload);
+                    SendToPeerPayload(pid, channel, type, payload, sharedTcpFrame, forceTcpForSnapshot: false);
                 }
             }
             else
             {
-                _hostSendWorker?.Enqueue(channel, sharedTcpFrame);
+                SendToPeerPayload(1, channel, type, payload, prebuiltTcpFrame: null, forceTcpForSnapshot: false);
             }
         }
 
@@ -1676,9 +1726,10 @@ namespace TABCoopMod.Networking
                 if (sinceConnectMs < 900.0) continue;
 
                 double sinceLastProbeMs = st.LastProbeSentTs > 0 ? (nowTs - st.LastProbeSentTs) * swToMs : double.MaxValue;
+                bool inActiveMatch = Sync.CoopSessionManager.IsInSyncedLevel;
                 bool needsWarmup = !st.WarmupDone && sinceLastProbeMs >= 4000.0;
-                bool needsBurst = st.WarmupDone && st.MeasuredBulkKbps == 0 && sinceLastProbeMs >= 6000.0;
-                bool needsRefresh = st.MeasuredBulkKbps > 0 && sinceLastProbeMs >= 90000.0;
+                bool needsBurst = !inActiveMatch && st.WarmupDone && st.MeasuredBulkKbps == 0 && sinceLastProbeMs >= 6000.0;
+                bool needsRefresh = !inActiveMatch && st.MeasuredBulkKbps > 0 && sinceLastProbeMs >= 90000.0;
                 if (!needsWarmup && !needsBurst && !needsRefresh) continue;
 
                 st.LastProbeSentTs = nowTs;

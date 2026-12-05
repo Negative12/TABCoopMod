@@ -494,7 +494,14 @@ namespace TABCoopMod.Testing
             if (__instance == null)
                 return true;
             var ent = __instance.Entity;
-            if (ent == null || GameBridge.TypeCommandCenter == null || !GameBridge.TypeCommandCenter.IsInstanceOfType(ent))
+            if (ent == null)
+                return true;
+            if (RingBench.IsActive && RingBench.ProtectBenchUnits && RingBench.IsProtectedBenchEntity(ent.ID))
+            {
+                __result = false;
+                return false;
+            }
+            if (GameBridge.TypeCommandCenter == null || !GameBridge.TypeCommandCenter.IsInstanceOfType(ent))
                 return true;
 
             if (CommandCenterInvulnerability.IsActive)

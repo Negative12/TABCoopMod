@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Reflection;
+using System.Threading;
 using DXVision;
 using DXVision.GUI;
 using HarmonyLib;
@@ -10,22 +12,53 @@ using TABCoopMod.Core;
 using TABCoopMod.Determinism;
 using TABCoopMod.Networking;
 using TABCoopMod.Sync;
+using TABCoopMod.Testing;
 using ZX;
 using ZX.GUI;
 
 namespace TABCoopMod.UI
 {
+    public enum UnitRingUpdateMode
+    {
+        Option1 = 0,
+        Legacy50ms = 1,
+        LegacyFullFps = 2
+    }
+
     /// <summary>
     /// Renders ally viewport rectangles on OMiniMap and handles Tactical Pings (Alt + Left Click).
     /// </summary>
     public static class AllyOverlayRenderer
     {
+        public static volatile UnitRingUpdateMode RingMode = UnitRingUpdateMode.Option1;
+        public static volatile int RingCapOverride = -1;
+        public static int EffectiveRingCap => RingCapOverride >= 0 ? RingCapOverride : int.MaxValue;
+
+        private struct RingCandidate
+        {
+            public DXEntity Entity;
+            public byte Owner;
+            public float Diameter;
+            public bool IsArchon;
+        }
+
+        private static RingCandidate[][] _candidateBuffers =
+        {
+            new RingCandidate[512],
+            new RingCandidate[512]
+        };
+        private static readonly int[] _candidateCounts = new int[2];
+        private static int _activeCandidateIdx;
+        private static readonly List<DXEntity> _simHumanScratch = new List<DXEntity>(512);
+        private static byte[] _simOwnerScratch = new byte[512];
+        private static readonly double _swToMs = 1000.0 / Stopwatch.Frequency;
+
         private static FieldInfo _miniMapField;
         private static MethodInfo _pingCellMethod;
         private static readonly Dictionary<long, DXObject> _pendingBuildGhosts = new Dictionary<long, DXObject>();
         private static readonly object _ghostsSync = new object();
 
-        // Pooled world-space faction foot-rings for mobile player units in Multi-Faction mode
+        // Pooled world-space faction foot-rings for mobile player units
         private static readonly Dictionary<byte, DXImage> _ringImages = new Dictionary<byte, DXImage>();
         private static readonly List<DXObject> _unitRingPool = new List<DXObject>();
         private static readonly List<KeyValuePair<ulong, byte>> _trackedOwnersBuffer = new List<KeyValuePair<ulong, byte>>(256);
@@ -195,22 +228,386 @@ namespace TABCoopMod.UI
             _unitRingPool.Clear();
             _activeRingCount = 0;
             _ringParent = null;
+            Volatile.Write(ref _candidateCounts[0], 0);
+            Volatile.Write(ref _candidateCounts[1], 0);
+        }
+
+        public static bool ShowArchonOwnershipRings = true;
+        private static readonly Dictionary<byte, DXImage> _archonRingImages = new Dictionary<byte, DXImage>();
+        private static readonly HashSet<ulong> _archonRingVisitedIds = new HashSet<ulong>();
+
+        private static DXObject GetOrCreatePooledRing(int slotIdx, DXObject middle)
+        {
+            if (slotIdx < _unitRingPool.Count)
+                return _unitRingPool[slotIdx];
+
+            var ring = new DXObject
+            {
+                // Sit underneath native CSelectable selection/hover rings (Z = 0) inside IsometricMiddle.
+                Z = -10,
+                InheritImageAttributes = false,
+                MouseClickInteractionEnabled = false,
+                PixelVisibilityMode = DXObject.TPixelVisibilityMode.Invisible,
+                ImageFilter = DXObject.TImageFilter.Linear
+            };
+            _unitRingPool.Add(ring);
+            middle.AddObject(ring);
+            return ring;
+        }
+
+        private static bool IsMultiFactionRingsEnabled() =>
+            (CoopSessionManager.IsMultiFactionActive || RingBench.IsActive)
+            && (CoopSessionManager.IsInSyncedLevel || RingBench.IsActive)
+            && FactionOwnershipTracker.IsInitialized
+            && !LockstepClock.LoadingLevel;
+
+        private static bool IsArchonRingsEnabled() =>
+            !CoopSessionManager.IsMultiFactionActive
+            && ShowArchonOwnershipRings
+            && CoopSessionManager.IsArchonStickyOwnerRingsActive
+            && !LockstepClock.LoadingLevel;
+
+        /// <summary>
+        /// Option 1 producer: runs on DedicatedSimWorker (or sync tick fallback) at tick end,
+        /// filtering only live mobile player units under DXGame.SyncLogic and publishing into a
+        /// lock-free double buffer so the render thread never scans buildings/walls or acquires
+        /// ownership locks.
+        /// </summary>
+        public static void PublishUnitFactionRingCandidates(DXGame game)
+        {
+            if (RingMode != UnitRingUpdateMode.Option1 || game == null || game.Disposing)
+                return;
+
+            bool isMultiFaction = IsMultiFactionRingsEnabled();
+            bool isArchon = !isMultiFaction && IsArchonRingsEnabled();
+            int writeIdx = 1 - Volatile.Read(ref _activeCandidateIdx);
+
+            if (!isMultiFaction && !isArchon)
+            {
+                Volatile.Write(ref _candidateCounts[writeIdx], 0);
+                Volatile.Write(ref _activeCandidateIdx, writeIdx);
+                return;
+            }
+
+            long t0 = RingBench.IsActive ? Stopwatch.GetTimestamp() : 0L;
+            try
+            {
+                _simHumanScratch.Clear();
+                Type humanType = GameBridge.TypeHuman;
+                lock (DXGame.SyncLogic)
+                {
+                    var src = humanType != null ? game.EntitiesOfType(humanType) : game.Entities;
+                    if (src != null)
+                    {
+                        foreach (DXEntity ent in src)
+                        {
+                            if (ent == null || ent.Disposed || !ent.InScene) continue;
+                            if (ent.PhysicalType != DXBodyType.Dynamic) continue;
+                            if ((ent.ID & 0x8000000000000000UL) != 0) continue;
+                            if (!GameBridge.IsPlayerEntity(ent)) continue;
+                            if (!GameBridge.IsEntityAlive(ent)) continue;
+                            _simHumanScratch.Add(ent);
+                        }
+                    }
+                }
+
+                int humanCount = _simHumanScratch.Count;
+                if (humanCount == 0)
+                {
+                    Volatile.Write(ref _candidateCounts[writeIdx], 0);
+                    Volatile.Write(ref _activeCandidateIdx, writeIdx);
+                    if (t0 != 0L) RingBench.RecordPublishWork(Stopwatch.GetTimestamp() - t0, 0);
+                    return;
+                }
+
+                if (_simOwnerScratch.Length < humanCount)
+                    _simOwnerScratch = new byte[Math.Max(humanCount, _simOwnerScratch.Length * 2)];
+
+                if (isMultiFaction)
+                    FactionOwnershipTracker.FillOwnersForEntities(_simHumanScratch, _simOwnerScratch, humanCount);
+                else
+                    CoopSessionManager.FillArchonOwnersForEntities(_simHumanScratch, _simOwnerScratch, humanCount);
+
+                RingCandidate[] dst = _candidateBuffers[writeIdx];
+                if (dst.Length < humanCount)
+                {
+                    dst = new RingCandidate[Math.Max(humanCount, dst.Length * 2)];
+                    Volatile.Write(ref _candidateBuffers[writeIdx], dst);
+                }
+
+                int outCount = 0;
+                for (int i = 0; i < humanCount; i++)
+                {
+                    byte owner = _simOwnerScratch[i];
+                    if (owner < 1 || owner > 3) continue;
+
+                    DXEntity ent = _simHumanScratch[i];
+                    float unitSpan = Math.Max(ent.Width, ent.Height);
+                    float diameter = isArchon
+                        ? Math.Max(1.05f, unitSpan * 1.45f)
+                        : (unitSpan > 0.01f ? Math.Max(0.95f, unitSpan * 1.35f) : 1.0f);
+
+                    dst[outCount++] = new RingCandidate
+                    {
+                        Entity = ent,
+                        Owner = owner,
+                        Diameter = diameter,
+                        IsArchon = isArchon
+                    };
+                }
+
+                Volatile.Write(ref _candidateCounts[writeIdx], outCount);
+                Volatile.Write(ref _activeCandidateIdx, writeIdx);
+                if (t0 != 0L) RingBench.RecordPublishWork(Stopwatch.GetTimestamp() - t0, outCount);
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[AllyOverlayRenderer] PublishUnitFactionRingCandidates failed: {ex.Message}");
+            }
+        }
+
+        /// <summary>
+        /// Option 1 consumer: invoked on the main thread inside DXGame.SetCamera while
+        /// RenderVisualInterpolationPatch holds full-FPS interpolated entity positions.
+        /// </summary>
+        public static void OnSetCameraVisualWindow()
+        {
+            if (RingMode != UnitRingUpdateMode.Option1)
+                return;
+
+            bool isMultiFaction = IsMultiFactionRingsEnabled();
+            bool isArchon = !isMultiFaction && IsArchonRingsEnabled();
+            if (!isMultiFaction && !isArchon)
+            {
+                if (_unitRingPool.Count > 0) ClearUnitFactionRings();
+                return;
+            }
+
+            var grid = DXIsometricGridObject.Current;
+            var middle = grid?.IsometricMiddle;
+            var game = DXGame.Current;
+            if (middle == null || game == null)
+            {
+                if (_unitRingPool.Count > 0) ClearUnitFactionRings();
+                return;
+            }
+
+            long t0 = RingBench.IsActive ? Stopwatch.GetTimestamp() : 0L;
+            LockstepClock.EnterVisualVfxContext();
+            try
+            {
+                if (!object.ReferenceEquals(_ringParent, middle))
+                {
+                    ClearUnitFactionRings();
+                    _ringParent = middle;
+                }
+
+                int readIdx = Volatile.Read(ref _activeCandidateIdx);
+                int candCount = Volatile.Read(ref _candidateCounts[readIdx]);
+                RingCandidate[] candidates = Volatile.Read(ref _candidateBuffers[readIdx]);
+
+                RectangleF camScene = DXScene.Current != null ? DXScene.Current.CameraArea : RectangleF.Empty;
+                if (!camScene.IsEmpty) camScene.Inflate(4f, 4f);
+
+                int maxCap = EffectiveRingCap;
+                int used = 0;
+
+                if (candidates != null && candCount > 0 && maxCap > 0)
+                {
+                    int safeCount = Math.Min(candCount, candidates.Length);
+                    for (int i = 0; i < safeCount && used < maxCap; i++)
+                    {
+                        RingCandidate item = candidates[i];
+                        DXEntity ent = item.Entity;
+                        if (ent == null || ent.Disposed || !ent.InScene) continue;
+                        if (ent.SceneObject != null && !ent.SceneObject.Visible) continue;
+
+                        PointF pos = ent.Position;
+                        PointF scenePos = DXWorldGrid.ScenePointFromWorldPoint(pos);
+                        if (!camScene.IsEmpty && !camScene.Contains(scenePos)) continue;
+
+                        DXObject ring = GetOrCreatePooledRing(used, middle);
+                        DXImage targetImg = item.IsArchon
+                            ? GetOrCreateArchonRingImage(item.Owner)
+                            : GetOrCreateFactionRingImage(item.Owner);
+                        if (!object.ReferenceEquals(ring.Image, targetImg))
+                            ring.Image = targetImg;
+
+                        float diameter = item.Diameter;
+                        float half = diameter * 0.5f;
+                        ring.Area = new RectangleF(pos.X - half, pos.Y - half, diameter, diameter);
+                        ring.Visible = true;
+                        used++;
+                    }
+                }
+
+                for (int i = used; i < _activeRingCount && i < _unitRingPool.Count; i++)
+                    _unitRingPool[i].Visible = false;
+                _activeRingCount = used;
+
+                if (t0 != 0L)
+                {
+                    double ms = (Stopwatch.GetTimestamp() - t0) * _swToMs;
+                    RingBench.RecordMainRingWork(ms, true, used, _unitRingPool.Count, candCount);
+                }
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[AllyOverlayRenderer] OnSetCameraVisualWindow failed: {ex.Message}");
+            }
+            finally
+            {
+                LockstepClock.ExitVisualVfxContext();
+            }
+        }
+
+        private static DXImage GetOrCreateArchonRingImage(byte playerId)
+        {
+            if (_archonRingImages.TryGetValue(playerId, out var img) && img != null)
+                return img;
+
+            Color c = GetPlayerColor(playerId);
+            img = DXImage.FromFunction(() =>
+            {
+                var bmp = new Bitmap(64, 64, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                using (var g = Graphics.FromImage(bmp))
+                {
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.Clear(Color.Transparent);
+                    using (var fillBrush = new SolidBrush(Color.FromArgb(24, c.R, c.G, c.B)))
+                        g.FillEllipse(fillBrush, 5f, 5f, 54f, 54f);
+                    using (var shadowPen = new Pen(Color.FromArgb(120, 0, 0, 0), 6.2f))
+                        g.DrawEllipse(shadowPen, 5f, 5f, 54f, 54f);
+                    using (var ringPen = new Pen(Color.FromArgb(215, c.R, c.G, c.B), 3.6f))
+                        g.DrawEllipse(ringPen, 5f, 5f, 54f, 54f);
+                }
+                return bmp;
+            });
+            _archonRingImages[playerId] = img;
+            return img;
+        }
+
+        private static void UpdateArchonUnitOwnershipRings()
+        {
+            if (!ShowArchonOwnershipRings || !CoopSessionManager.IsArchonStickyOwnerRingsActive || LockstepClock.LoadingLevel)
+            {
+                if (_unitRingPool.Count > 0) ClearUnitFactionRings();
+                return;
+            }
+
+            try
+            {
+                var game = DXGame.Current;
+                var middle = DXIsometricGridObject.Current?.IsometricMiddle;
+                if (game == null || middle == null)
+                {
+                    if (_unitRingPool.Count > 0) ClearUnitFactionRings();
+                    return;
+                }
+
+                if (!object.ReferenceEquals(_ringParent, middle))
+                {
+                    if (_unitRingPool.Count > 0) ClearUnitFactionRings();
+                    _ringParent = middle;
+                }
+
+                double nowMs = DXHelper_Environment.Ticks;
+                if (RingMode == UnitRingUpdateMode.Legacy50ms && _lastRingUpdateMs >= 0 && (nowMs - _lastRingUpdateMs) < 50.0)
+                {
+                    if (RingBench.IsActive)
+                        RingBench.RecordMainRingWork(0.0, false, _activeRingCount, _unitRingPool.Count, _trackedOwnersBuffer.Count);
+                    return;
+                }
+                _lastRingUpdateMs = nowMs;
+
+                long t0 = RingBench.IsActive ? Stopwatch.GetTimestamp() : 0L;
+                CoopSessionManager.CopyArchonUnitRingOwners(_trackedOwnersBuffer);
+                RectangleF camScene = DXScene.Current != null ? DXScene.Current.CameraArea : RectangleF.Empty;
+                RectangleF worldView = camScene.Width > 0f && camScene.Height > 0f
+                    ? DXWorldGrid.WorldAreaContainingSceneArea(camScene)
+                    : RectangleF.Empty;
+                if (worldView.Width > 0f)
+                    worldView.Inflate(3.0f, 3.0f);
+
+                _archonRingVisitedIds.Clear();
+                int idx = 0;
+                int maxRings = EffectiveRingCap;
+                for (int i = 0; i < _trackedOwnersBuffer.Count && idx < maxRings; i++)
+                {
+                    var kv = _trackedOwnersBuffer[i];
+                    if (kv.Value < 1 || kv.Value > 3 || !_archonRingVisitedIds.Add(kv.Key))
+                        continue;
+
+                    DXEntity ent = game.GetEntityByID(kv.Key);
+                    if (ent == null || ent.Disposed || !ent.InScene) continue;
+                    if (ent.SceneObject != null && !ent.SceneObject.Visible) continue;
+
+                    PointF pos = ent.Position;
+                    if (worldView.Width > 0f && !worldView.Contains(pos)) continue;
+
+                    DXObject ring;
+                    if (idx < _unitRingPool.Count)
+                    {
+                        ring = _unitRingPool[idx];
+                    }
+                    else
+                    {
+                        ring = new DXObject($"CoopArchonRing_{idx}", DXImage.FromColor(Color.Transparent))
+                        {
+                            Z = -10,
+                            InheritImageAttributes = false,
+                            MouseClickInteractionEnabled = false
+                        };
+                        _unitRingPool.Add(ring);
+                        middle.AddObject(ring);
+                    }
+
+                    DXImage targetImg = GetOrCreateArchonRingImage(kv.Value);
+                    if (!object.ReferenceEquals(ring.Image, targetImg))
+                        ring.Image = targetImg;
+
+                    float size = Math.Max(1.05f, Math.Max(ent.Width, ent.Height) * 1.45f);
+                    ring.Width = size;
+                    ring.Height = size;
+                    ring.Center = pos;
+                    ring.Z = -10;
+                    ring.Visible = true;
+                    idx++;
+                }
+
+                for (int i = idx; i < _unitRingPool.Count; i++)
+                    _unitRingPool[i].Visible = false;
+                _activeRingCount = idx;
+                if (t0 != 0L)
+                    RingBench.RecordMainRingWork((Stopwatch.GetTimestamp() - t0) * _swToMs, true, idx, _unitRingPool.Count, _trackedOwnersBuffer.Count);
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[AllyOverlayRenderer] UpdateArchonUnitOwnershipRings failed: {ex.Message}");
+            }
         }
 
         public static void UpdateUnitFactionRings()
         {
-            if (!CoopSessionManager.IsMultiFactionActive
-                || !CoopSessionManager.IsInSyncedLevel
-                || !FactionOwnershipTracker.IsInitialized
-                || LockstepClock.LoadingLevel)
+            if (!CoopSessionManager.IsMultiFactionActive && !RingBench.IsActive)
+            {
+                UpdateArchonUnitOwnershipRings();
+                return;
+            }
+
+            if (!IsMultiFactionRingsEnabled())
             {
                 if (_unitRingPool.Count > 0) ClearUnitFactionRings();
                 return;
             }
 
             double now = DXHelper_Environment.Ticks;
-            if (now - _lastRingUpdateMs < 50.0 && now >= _lastRingUpdateMs)
+            if (RingMode == UnitRingUpdateMode.Legacy50ms && now - _lastRingUpdateMs < 50.0 && now >= _lastRingUpdateMs)
+            {
+                if (RingBench.IsActive)
+                    RingBench.RecordMainRingWork(0.0, false, _activeRingCount, _unitRingPool.Count, _trackedOwnersBuffer.Count);
                 return;
+            }
             _lastRingUpdateMs = now;
 
             var grid = DXIsometricGridObject.Current;
@@ -218,6 +615,7 @@ namespace TABCoopMod.UI
             var game = DXGame.Current;
             if (middle == null || game == null) return;
 
+            long t0 = RingBench.IsActive ? Stopwatch.GetTimestamp() : 0L;
             LockstepClock.EnterVisualVfxContext();
             try
             {
@@ -233,9 +631,9 @@ namespace TABCoopMod.UI
                 FactionOwnershipTracker.CopyTrackedOwners(_trackedOwnersBuffer);
                 Type movableType = GameBridge.TypeCMovable;
                 int used = 0;
-                const int MaxRings = 350;
+                int maxRings = EffectiveRingCap;
 
-                for (int i = 0; i < _trackedOwnersBuffer.Count && used < MaxRings; i++)
+                for (int i = 0; i < _trackedOwnersBuffer.Count && used < maxRings; i++)
                 {
                     var kv = _trackedOwnersBuffer[i];
                     byte owner = kv.Value;
@@ -289,6 +687,8 @@ namespace TABCoopMod.UI
                 for (int i = used; i < _activeRingCount && i < _unitRingPool.Count; i++)
                     _unitRingPool[i].Visible = false;
                 _activeRingCount = used;
+                if (t0 != 0L)
+                    RingBench.RecordMainRingWork((Stopwatch.GetTimestamp() - t0) * _swToMs, true, used, _unitRingPool.Count, _trackedOwnersBuffer.Count);
             }
             catch (Exception ex)
             {

@@ -51,7 +51,8 @@ namespace TABCoopMod.Determinism
 
         // Keep far-field idle zombies periodically active so wilderness random roaming still exists.
         // Refresh slots are spread by entity HashCode, so roughly 1/60 of dormant zombies wake each tick.
-        private const int DormantRefreshTicks = 60;
+        private static readonly int DormantRefreshTicks =
+            int.TryParse(Environment.GetEnvironmentVariable("TABCOOP_DORM_REFRESH_TICKS"), out int _drt) && _drt > 0 ? _drt : 60;
 
         private delegate int InspectZombieDel(DXEntity entity, bool checkDormantGoals, out int cellX, out int cellY, out int rawIndex);
 
@@ -147,6 +148,40 @@ namespace TABCoopMod.Determinism
                 && ReferenceEquals(_builtLevel, DXLevel.Current);
         }
 
+        /// <summary>
+        /// Deterministic gate for ZXBehaviour.PickRoamingCell: prevents undamaged, un-aggroed non-Boss
+        /// zombies standing on completely silent far-field tiles (_tileFlags == 0: &gt;32 cells from all
+        /// player structures/humans, outside all LayerActivity noise and AttackCommandCenter wave tiles)
+        /// from acquiring random short wander targets after initial spawn overlap separation, allowing
+        /// outer-ring clusters on dense 3P maps to settle cleanly into Zone 2D dormancy and Chipmunk sleep.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static bool ShouldSuppressFarFieldIdleRoam(DXEntity owner)
+        {
+            if (!_fieldReadyForTick || _bypassDormancyEndgame || !EffectiveDormancyEnabled || owner == null || owner.Disposed)
+                return false;
+
+            byte kind = ClassifyZombieType(owner.GetType());
+            if (kind != ZombieKind_StandardMelee && kind != ZombieKind_SpecialRanged)
+                return false;
+
+            Point rawCell = _fastGetRawCell(owner);
+            int tx = rawCell.X >> TileShift;
+            int ty = rawCell.Y >> TileShift;
+            int dim = _tileDim;
+            if ((uint)tx >= (uint)dim || (uint)ty >= (uint)dim)
+                return false;
+
+            if (_tileFlags[ty * dim + tx] != 0)
+                return false;
+
+            if (!DXWorldGrid.IsCellAvailableAndPlayable(rawCell))
+                return false;
+
+            int stateMask = _fastInspectZombie(owner, false, out _, out _, out _);
+            return (stateMask & (StateBit_UrgentActive | StateBit_AttackCC)) == 0;
+        }
+
         internal static void ResetPerfCounters()
         {
             DiagWindowDormantTicks = 0;
@@ -171,6 +206,7 @@ namespace TABCoopMod.Determinism
             LastTickTotalZombieCount = 0;
             Array.Clear(_prevSwarmTiles, 0, _prevSwarmTiles.Length);
             Array.Clear(_nextSwarmTiles, 0, _nextSwarmTiles.Length);
+            Array.Clear(_entityDormantSimTick, 0, _entityDormantSimTick.Length);
         }
 
         internal static void EnsureInitialized() => EnsureMeta();
@@ -641,6 +677,17 @@ namespace TABCoopMod.Determinism
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static bool IsZombieEntityFast(DXEntity entity)
+        {
+            if (entity == null) return false;
+            if (!_metaInit) EnsureMeta();
+            byte kind = ClassifyZombieType(entity.GetType());
+            return kind == ZombieKind_StandardMelee
+                || kind == ZombieKind_SpecialRanged
+                || kind == ZombieKind_BossExempt;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static byte ClassifyZombieType(Type t)
         {
             RuntimeTypeHandle h = t.TypeHandle;
@@ -1035,7 +1082,7 @@ namespace TABCoopMod.Determinism
                                 _curTickDormantCount++;
                                 int rIdx = ActiveUpdateEntityManager.SlotRawIndex[j];
                                 if ((uint)rIdx < (uint)_entityDormantSimTick.Length)
-                                    _entityDormantSimTick[rIdx] = simTick;
+                                    _entityDormantSimTick[rIdx] = simTick + 1;
                                 continue;
                             }
                         }
@@ -1099,7 +1146,7 @@ namespace TABCoopMod.Determinism
                             {
                                 if (cRawIdx >= _entityDormantSimTick.Length)
                                     Array.Resize(ref _entityDormantSimTick, Math.Max(cRawIdx + 16384, _entityDormantSimTick.Length * 2));
-                                _entityDormantSimTick[cRawIdx] = cSimTick;
+                                _entityDormantSimTick[cRawIdx] = cSimTick + 1;
                             }
                             return;
                         }
@@ -1183,7 +1230,7 @@ namespace TABCoopMod.Determinism
                     {
                         if (rawIndex >= _entityDormantSimTick.Length)
                             Array.Resize(ref _entityDormantSimTick, Math.Max(rawIndex + 16384, _entityDormantSimTick.Length * 2));
-                        _entityDormantSimTick[rawIndex] = simTick;
+                        _entityDormantSimTick[rawIndex] = simTick + 1;
                     }
 
                     if ((uint)slotIdx < (uint)ActiveUpdateEntityManager.ParkedTilePlusOne.Length && tileIdx >= 0 && tileIdx < 65534)
@@ -1359,7 +1406,7 @@ namespace TABCoopMod.Determinism
             if (bodies == null || start < 0 || end < start || end > bodies.Count)
                 return false;
 
-            int simTick = _builtSimTick;
+            int dormStamp = _builtSimTick + 1;
             int[] dormArr = _entityDormantSimTick;
             int dormLen = dormArr.Length;
             bool samplePerf = DeterministicSandboxPatches.DiagPerfSamplingActive;
@@ -1375,7 +1422,7 @@ namespace TABCoopMod.Determinism
                 {
                     int rawIdx = _fastGetRawIndex(ent);
                     if ((uint)rawIdx < (uint)dormLen
-                        && dormArr[rawIdx] == simTick
+                        && dormArr[rawIdx] == dormStamp
                         && LockstepClock.NativePhysicsDirectAccessor.IsBodyAtRestZeroVelAndForce(b.Handle))
                     {
                         skipped++;

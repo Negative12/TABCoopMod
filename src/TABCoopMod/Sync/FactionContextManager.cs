@@ -679,7 +679,7 @@ namespace TABCoopMod.Sync
                 e.Colonists += ledger.TestExtraColonists;
 
                 int armyFoodPen = 0;
-                int uWood = 0, uStone = 0, uIron = 0, uOil = 0;
+                int uWood = 0, uStone = 0, uIron = 0, uOtherOil = 0, mechAliveRawOil = 0;
                 for (int i = 0; i < allUnits.Count; i++)
                 {
                     var u = allUnits[i];
@@ -704,13 +704,32 @@ namespace TABCoopMod.Sync
                     uWood += wg;
                     uStone += sg;
                     uIron += ig;
-                    uOil += og;
+                    if (og < 0 && GameBridge.IsUnitEntity(u))
+                        mechAliveRawOil += -og;
+                    else
+                        uOtherOil += og;
                 }
 
                 e.WoodProd += uWood;
                 e.StoneProd += uStone;
                 e.IronProd += uIron;
-                e.OilProd += uOil;
+                if (CoopTechManager.IsMechOilHalvedForPlayer(pid))
+                {
+                    int aliveHalved = CoopTechManager.ComputeHalvedOilUpkeep(mechAliveRawOil);
+                    if (!Patches.CommandInterceptor.InQueueAutoAdvance)
+                    {
+                        int totalHalved = CoopTechManager.ComputeHalvedOilUpkeep(mechAliveRawOil + resOilProd[pid]);
+                        int queuedHalved = Math.Max(0, totalHalved - aliveHalved);
+                        // Replace raw -e.OilProdRes with -queuedHalved
+                        e.OilProd += e.OilProdRes - queuedHalved;
+                        e.OilProdRes = queuedHalved;
+                    }
+                    e.OilProd += uOtherOil - aliveHalved;
+                }
+                else
+                {
+                    e.OilProd += uOtherOil - mechAliveRawOil;
+                }
                 e.TotalStock = e.Wood + e.Stone + e.Iron + e.Oil;
                 e.NMarkets = nMarkets;
                 e.ArmyGold = armyGoldCost;
@@ -813,7 +832,7 @@ namespace TABCoopMod.Sync
                 if (ledger == null) return;
                 GameBridge.ReadRawLevelEconomyState(out var e);
 
-                int hw = 0, hs = 0, hi = 0, ho = 0;
+                int hw = 0, hs = 0, hi = 0, hoOther = 0, mechRawOil = 0;
                 var game = DXGame.Current;
                 Type tHuman = GameBridge.TypeHuman;
                 if (game != null && tHuman != null)
@@ -826,9 +845,16 @@ namespace TABCoopMod.Sync
                         if (dp == null) continue;
                         GameBridge.ReadDefaultParamsStats(dp, out _, out _, out _, out _, out _, out _, out _, out _, out _, out _,
                             out int wg, out int sg, out int ig, out int og, out _, out _, out _, out _, out _);
-                        hw += wg; hs += sg; hi += ig; ho += og;
+                        hw += wg; hs += sg; hi += ig;
+                        if (og < 0 && GameBridge.IsUnitEntity(h))
+                            mechRawOil += -og;
+                        else
+                            hoOther += og;
                     }
                 }
+                int ho = CoopTechManager.IsMechOilHalvedForPlayer(pid)
+                    ? (hoOther - CoopTechManager.ComputeHalvedOilUpkeep(mechRawOil))
+                    : (hoOther - mechRawOil);
                 e.Wood = Math.Max(0, Math.Min(e.ResourceStorage, e.Wood + hw));
                 e.Stone = Math.Max(0, Math.Min(e.ResourceStorage, e.Stone + hs));
                 e.Iron = Math.Max(0, Math.Min(e.ResourceStorage, e.Iron + hi));

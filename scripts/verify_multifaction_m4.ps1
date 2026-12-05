@@ -1,7 +1,9 @@
 param(
     [string]$GameDir = "",
     [int]$BootTimeoutSec = 45,
-    [int]$LoadTimeoutSec = 75
+    [int]$LoadTimeoutSec = 75,
+    # Skip Part 1 (dual-client Clustered 2P session) and run only the MapGen + Swarm Audit matrix.
+    [switch]$SkipClusteredSession
 )
 
 $ErrorActionPreference = "Stop"
@@ -86,6 +88,7 @@ try {
     # =====================================================================
     # Part 1: Dual-Client Lobby SpawnMode Sync + Clustered 2P End-to-End Match
     # =====================================================================
+    if (-not $SkipClusteredSession) {
     Write-Host "[1/6] Launching Host (27901) & Client (27902) for Clustered 2P sync test..."
     $null = Start-TabInstance -Role "m4_host" -Port 27901
     Start-Sleep -Milliseconds 1400
@@ -185,6 +188,7 @@ try {
     $matchLine = Select-String -Path (Join-Path $GameDir "TABCoopMod.m4_host.log") -Pattern "StateChecksum.*MATCH" | Select-Object -First 1
     Assert-True ($null -ne $matchLine) "Expected StateChecksum MATCH in m4_host log!"
     Write-Host "      Dual-Client Clustered match synced cleanly ($($matchLine.Line.Trim()))."
+    }
 
     # =====================================================================
     # Part 2: M4 MapGen + N-Stream Swarm & Late-Wave Compression Matrix
@@ -260,6 +264,8 @@ try {
         Assert-True ($swAudit.wave1Distinct -eq $true) "$($c.label): Wave 1 must split across distinct generators (got $($swAudit.wave1Edges))"
         Assert-True ($swAudit.wave2Distinct -eq $true) "$($c.label): Wave 2 must split across distinct generators (got $($swAudit.wave2Edges))"
         Assert-True ($swAudit.mergedWavesAcross23LateTrials -ge 1) "$($c.label): Expected >=1 merged wave across Waves 3..25 trials (got $($swAudit.mergedWavesAcross23LateTrials))"
+        Write-Host ("      SwarmAudit edge histogram (25 waves): {0} (distinct={1})" -f $swAudit.edgeHistogram25, $swAudit.distinctEdgesAcross25)
+        Assert-True ([int]$swAudit.distinctEdgesAcross25 -ge 4) "$($c.label): Countdown swarms must reach all 4 borders across 25 waves (got $($swAudit.edgeHistogram25))"
 
         if ($c.triggerLive) {
             Assert-True ($swAudit.livePeriodicDeltaStreams -ge $c.players) "$($c.label): Live periodic wave trigger must dispatch >= $($c.players) streams (got $($swAudit.livePeriodicDeltaStreams))"

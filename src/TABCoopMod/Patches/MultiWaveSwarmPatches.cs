@@ -17,9 +17,11 @@ namespace TABCoopMod.Patches
     /// deterministic merge/pass-through routing, and CUnitGenerator target tagging.
     ///
     /// Hook chain:
-    ///   1. ZXLevelEvent.#=zUMCW0sQ=()        -> Pick N outward edge generators (Wave 1-2 100% split,
-    ///                                           Wave 3+ 75% split / 20% 2-merge / 5% 3-merge,
-    ///                                           Mini-waves round-robin rotation).
+    ///   1. ZXLevelEvent.#=zUMCW0sQ=()        -> Countdown periodic swarms: one stream per alive player, each
+    ///                                           stream's edge drawn per wave from all 4 borders weighted by
+    ///                                           distance rank (40/30/20/10; Waves 1-2 distinct & limited to
+    ///                                           the 2 nearest edges, Wave 3+ 75% split / 20% 2-merge /
+    ///                                           5% 3-merge). Roaming waves keep vanilla "N & S & E & W".
     ///   2. ZXLevelEvent.#=zHI6D76EGh68R()    -> Compress late/FinalSwarm T1/T2 overflow past per-stream
     ///                                           unit cap (850 periodic / 1400 FinalSwarm) into
     ///                                           tendency-weighted elites (7:1) + ZombieMutants (180:1)
@@ -1031,7 +1033,21 @@ namespace TABCoopMod.Patches
             return 0;
         }
 
-        internal static string PickNearestEdgeForCc(Point ccCell, int mapNCells, Dictionary<string, object> byDir, HashSet<string> forbidden = null)
+        /// <summary>
+        /// Relative selection weights by distance rank (nearest -> farthest map edge) for a
+        /// sub-swarm stream. Nearest edge is most likely, but every edge stays possible so no
+        /// border remains permanently safe for the whole match.
+        /// </summary>
+        internal static readonly int[] EdgeRankWeights = { 40, 30, 20, 10 };
+
+        /// <summary>Waves 1-2 restrict each stream to the player's two nearest edges (no early cross-map borrowing).</summary>
+        internal const int EarlyWaveMaxEdgeRank = 2;
+
+        /// <summary>
+        /// Returns the available N/E/S/W edge generators ordered from nearest to farthest for the
+        /// given CommandCenter cell (ties broken by ordinal direction name for determinism).
+        /// </summary>
+        internal static List<string> RankEdgesByDistance(Point ccCell, int mapNCells, Dictionary<string, object> byDir)
         {
             int n = Math.Max(128, mapNCells);
             var candidates = new List<(string Dir, int Dist)>
@@ -1047,26 +1063,63 @@ namespace TABCoopMod.Patches
                 return cmp != 0 ? cmp : string.CompareOrdinal(a.Dir, b.Dir);
             });
 
+            var ranked = new List<string>(4);
             for (int i = 0; i < candidates.Count; i++)
             {
-                string d = candidates[i].Dir;
-                if (byDir.ContainsKey(d) && (forbidden == null || !forbidden.Contains(d)))
-                    return d;
+                if (byDir.ContainsKey(candidates[i].Dir))
+                    ranked.Add(candidates[i].Dir);
             }
-            foreach (var kv in byDir)
+            return ranked;
+        }
+
+        /// <summary>
+        /// Deterministically draws one edge from the first <paramref name="maxRank"/> entries of
+        /// <paramref name="rankedDirs"/> using <see cref="EdgeRankWeights"/>, skipping forbidden edges.
+        /// Returns null when no eligible edge remains.
+        /// </summary>
+        internal static string PickWeightedEdge(List<string> rankedDirs, int maxRank, HashSet<string> forbidden, Random rng)
+        {
+            if (rankedDirs == null || rankedDirs.Count == 0 || rng == null) return null;
+            int limit = Math.Min(Math.Max(1, maxRank), rankedDirs.Count);
+
+            int total = 0;
+            for (int i = 0; i < limit; i++)
             {
-                if (forbidden == null || !forbidden.Contains(kv.Key))
-                    return kv.Key;
+                if (forbidden != null && forbidden.Contains(rankedDirs[i])) continue;
+                total += EdgeRankWeights[Math.Min(i, EdgeRankWeights.Length - 1)];
             }
-            foreach (var kv in byDir)
-                return kv.Key;
+            if (total <= 0) return null;
+
+            int roll = rng.Next(total);
+            for (int i = 0; i < limit; i++)
+            {
+                if (forbidden != null && forbidden.Contains(rankedDirs[i])) continue;
+                roll -= EdgeRankWeights[Math.Min(i, EdgeRankWeights.Length - 1)];
+                if (roll < 0) return rankedDirs[i];
+            }
             return null;
         }
 
+        private static string PickStreamEdge(List<string> rankedDirs, int preferredMaxRank, HashSet<string> used, Random rng)
+        {
+            return PickWeightedEdge(rankedDirs, preferredMaxRank, used, rng)
+                ?? PickWeightedEdge(rankedDirs, 4, used, rng)
+                ?? PickWeightedEdge(rankedDirs, 4, null, rng);
+        }
+
+        /// <summary>
+        /// Builds the per-player stream plan for a countdown periodic swarm ("Swarm Easy/Hard").
+        /// Each stream's spawn edge is drawn per wave from all four borders weighted by distance
+        /// rank to its target base (40/30/20/10), seeded purely by MapSeed + EventID + WaveIndex so
+        /// every peer computes the identical plan. Waves 1-2 keep 100% distinct directions limited
+        /// to each player's two nearest edges; Wave 3+ keeps 75% distinct / 20% 2-merge / 5% 3-merge.
+        /// Roaming harassment waves (<paramref name="isRoamingWave"/>) return an empty plan so the
+        /// vanilla "N &amp; S &amp; E &amp; W" all-border generation is preserved.
+        /// </summary>
         internal static PlannedDispatch BuildDispatchPlan(
             int eventId,
             int waveIdxZeroBased,
-            bool isMiniWave,
+            bool isRoamingWave,
             List<byte> alivePids,
             Dictionary<string, object> edgeGensByDir,
             int mapNCells,
@@ -1074,38 +1127,8 @@ namespace TABCoopMod.Patches
         {
             orderedGenerators = new List<object>();
             var plan = new PlannedDispatch();
-            if (alivePids == null || alivePids.Count == 0 || edgeGensByDir == null || edgeGensByDir.Count == 0)
+            if (isRoamingWave || alivePids == null || alivePids.Count == 0 || edgeGensByDir == null || edgeGensByDir.Count == 0)
                 return plan;
-
-            // Resolve outward edge per alive player
-            var outwardDirByPid = new Dictionary<byte, string>();
-            var usedDistinct = new HashSet<string>(StringComparer.Ordinal);
-            foreach (byte pid in alivePids)
-            {
-                var ccs = FactionOwnershipTracker.GetAliveCommandCentersForPlayer(pid);
-                Point ccCell = ccs.Count > 0 ? ccs[0].Cell : new Point(mapNCells / 2, mapNCells / 2);
-                string dir = PickNearestEdgeForCc(ccCell, mapNCells, edgeGensByDir, usedDistinct);
-                if (dir == null)
-                    dir = PickNearestEdgeForCc(ccCell, mapNCells, edgeGensByDir, null);
-                if (dir != null)
-                {
-                    outwardDirByPid[pid] = dir;
-                    usedDistinct.Add(dir);
-                }
-            }
-
-            if (alivePids.Count == 1 || isMiniWave)
-            {
-                byte pid = alivePids[(waveIdxZeroBased + Math.Abs(eventId)) % alivePids.Count];
-                string dir = outwardDirByPid.TryGetValue(pid, out string d) ? d : null;
-                if (dir != null && edgeGensByDir.TryGetValue(dir, out object gen))
-                {
-                    plan.TargetPids.Add(pid);
-                    plan.EdgeDirs.Add(dir);
-                    orderedGenerators.Add(gen);
-                }
-                return plan;
-            }
 
             // Deterministic PRNG driven purely by MapSeed + EventID + WaveIndex
             int seed = FactionOwnershipTracker.ActiveMapSeed ^ (eventId * 7919) ^ (waveIdxZeroBased * 104729) ^ 0x51F04A17;
@@ -1123,51 +1146,72 @@ namespace TABCoopMod.Patches
                     mergeMode = 1;
             }
 
+            var rankedByPid = new Dictionary<byte, List<string>>();
+            foreach (byte pid in alivePids)
+            {
+                var ccs = FactionOwnershipTracker.GetAliveCommandCentersForPlayer(pid);
+                Point ccCell = ccs.Count > 0 ? ccs[0].Cell : new Point(mapNCells / 2, mapNCells / 2);
+                rankedByPid[pid] = RankEdgesByDistance(ccCell, mapNCells, edgeGensByDir);
+            }
+
+            int preferredMaxRank = waveIdxZeroBased < 2 ? EarlyWaveMaxEdgeRank : 4;
+            var dirByPid = new Dictionary<byte, string>();
+            var used = new HashSet<string>(StringComparer.Ordinal);
+
             if (mergeMode == 2 && alivePids.Count >= 3)
             {
                 byte anchorPid = alivePids[rng.Next(alivePids.Count)];
-                string anchorDir = outwardDirByPid[anchorPid];
-                object anchorGen = edgeGensByDir[anchorDir];
-                plan.MergeFactor = alivePids.Count;
-                for (int i = 0; i < alivePids.Count; i++)
+                string anchorDir = PickStreamEdge(rankedByPid[anchorPid], 4, null, rng);
+                if (anchorDir != null)
                 {
-                    plan.TargetPids.Add(alivePids[i]);
-                    plan.EdgeDirs.Add(anchorDir);
-                    orderedGenerators.Add(anchorGen);
+                    plan.MergeFactor = alivePids.Count;
+                    foreach (byte pid in alivePids)
+                        dirByPid[pid] = anchorDir;
                 }
-                return plan;
             }
-
-            if (mergeMode == 1 && alivePids.Count >= 2)
+            else if (mergeMode == 1 && alivePids.Count >= 2)
             {
                 int idxA = rng.Next(alivePids.Count);
                 int idxB = (idxA + 1 + rng.Next(alivePids.Count - 1)) % alivePids.Count;
                 byte pidA = alivePids[idxA];
                 byte pidB = alivePids[idxB];
-                string mergeDir = outwardDirByPid[pidA];
-                object mergeGen = edgeGensByDir[mergeDir];
-                plan.MergeFactor = 2;
-
-                for (int i = 0; i < alivePids.Count; i++)
+                string mergeDir = PickStreamEdge(rankedByPid[pidA], 4, null, rng);
+                if (mergeDir != null)
                 {
-                    byte pid = alivePids[i];
-                    string dir = (pid == pidB || pid == pidA) ? mergeDir : outwardDirByPid[pid];
-                    object gen = (pid == pidB || pid == pidA) ? mergeGen : edgeGensByDir[dir];
-                    plan.TargetPids.Add(pid);
-                    plan.EdgeDirs.Add(dir);
-                    orderedGenerators.Add(gen);
+                    plan.MergeFactor = 2;
+                    dirByPid[pidA] = mergeDir;
+                    dirByPid[pidB] = mergeDir;
+                    used.Add(mergeDir);
                 }
-                return plan;
             }
 
-            // Distinct streams for all alive players
+            // Remaining (distinct) streams: shuffle draw order so no slot always gets first pick.
+            var order = new List<byte>(alivePids);
+            for (int i = order.Count - 1; i > 0; i--)
+            {
+                int j = rng.Next(i + 1);
+                byte tmp = order[i];
+                order[i] = order[j];
+                order[j] = tmp;
+            }
+            foreach (byte pid in order)
+            {
+                if (dirByPid.ContainsKey(pid)) continue;
+                string dir = PickStreamEdge(rankedByPid[pid], preferredMaxRank, used, rng);
+                if (dir == null) continue;
+                dirByPid[pid] = dir;
+                used.Add(dir);
+            }
+
+            // Emit in alivePids order (EndTrigger maps Generators[i] <-> TargetPids[i]).
             for (int i = 0; i < alivePids.Count; i++)
             {
                 byte pid = alivePids[i];
-                if (!outwardDirByPid.TryGetValue(pid, out string dir)) continue;
+                if (!dirByPid.TryGetValue(pid, out string dir)) continue;
+                if (!edgeGensByDir.TryGetValue(dir, out object gen)) continue;
                 plan.TargetPids.Add(pid);
                 plan.EdgeDirs.Add(dir);
-                orderedGenerators.Add(edgeGensByDir[dir]);
+                orderedGenerators.Add(gen);
             }
             return plan;
         }
@@ -1207,11 +1251,14 @@ namespace TABCoopMod.Patches
             bool w2Distinct = false;
             string w1Edges = "";
             string w2Edges = "";
+            var edgeHistogram = new SortedDictionary<string, int>(StringComparer.Ordinal);
             if (byDir.Count > 0)
             {
                 for (int w = 0; w < 25; w++)
                 {
                     var plan = BuildDispatchPlan(1000 + (w * 17), w, false, alivePids, byDir, mapNCells, out _);
+                    foreach (string d in plan.EdgeDirs)
+                        edgeHistogram[d] = (edgeHistogram.TryGetValue(d, out int c) ? c : 0) + 1;
                     int uniqueDirs = new HashSet<string>(plan.EdgeDirs, StringComparer.Ordinal).Count;
                     bool isSplit = uniqueDirs == Math.Min(alivePids.Count, byDir.Count) && !plan.IsMerged;
                     if (w == 0) { w1Distinct = isSplit; w1Edges = string.Join(",", plan.EdgeDirs); }
@@ -1224,6 +1271,10 @@ namespace TABCoopMod.Patches
             res["wave1Edges"] = w1Edges;
             res["wave2Edges"] = w2Edges;
             res["mergedWavesAcross23LateTrials"] = mergedIn25;
+            var histParts = new List<string>(edgeHistogram.Count);
+            foreach (var kv in edgeHistogram) histParts.Add($"{kv.Key}:{kv.Value}");
+            res["edgeHistogram25"] = string.Join(",", histParts);
+            res["distinctEdgesAcross25"] = edgeHistogram.Count;
 
             var events = GameBridge.GetCurrentLevelEvents();
             object periodicEv = null;
@@ -1432,8 +1483,15 @@ namespace TABCoopMod.Patches
 
             try
             {
-                bool isPeriodic = GameBridge.IsLevelEventPeriodicSwarm(__instance, out bool isFinalSwarm, out _, out bool attackCC, out int maxReps);
+                bool isPeriodic = GameBridge.IsLevelEventPeriodicSwarm(__instance, out bool isFinalSwarm, out bool showCountdown, out bool attackCC, out int maxReps);
                 if (!isPeriodic || isFinalSwarm || !attackCC) return;
+
+                // Roaming harassment waves ("Roaming Infected Weak/Medium": no countdown, vanilla
+                // generators "N & S & E & W") keep the vanilla simultaneous all-border spawn.
+                // Keyed on ShowCountdown rather than MaxRepetitions because the generator lowers
+                // their MaxRepetitions to 5 when FactorZombiePopulation < 0.5.
+                bool isRoamingWave = !showCountdown;
+                if (isRoamingWave) return;
 
                 var allEdgeGens = GameBridge.GetAllEdgeUnitGenerators();
                 if (allEdgeGens == null || allEdgeGens.Count == 0) return;
@@ -1454,13 +1512,12 @@ namespace TABCoopMod.Patches
                     ? Math.Max(0, rawTriggered - 1)
                     : rawTriggered;
                 int eventId = MultiWaveSwarmContext.GetLevelEventId(__instance);
-                bool isMiniWave = maxReps > 5;
                 int mapNCells = GameBridge.GridNCells > 0 ? GameBridge.GridNCells : 360;
 
                 var plan = MultiWaveSwarmContext.BuildDispatchPlan(
                     eventId,
                     nTriggered,
-                    isMiniWave,
+                    false,
                     alivePids,
                     byDir,
                     mapNCells,
@@ -1475,7 +1532,7 @@ namespace TABCoopMod.Patches
                     {
                         __result = typed;
                         MultiWaveSwarmContext.SetPlannedDispatch(__instance, plan);
-                        ModLogger.Verbose($"[M4Swarm] Event#{eventId} waveIdx={nTriggered} (mini={isMiniWave}): edges=[{string.Join(",", plan.EdgeDirs)}] pids=[{string.Join(",", plan.TargetPids)}] merge={plan.MergeFactor}");
+                        ModLogger.Verbose($"[M4Swarm] Event#{eventId} waveIdx={nTriggered} (maxReps={maxReps}): edges=[{string.Join(",", plan.EdgeDirs)}] pids=[{string.Join(",", plan.TargetPids)}] merge={plan.MergeFactor}");
                     }
                 }
             }
