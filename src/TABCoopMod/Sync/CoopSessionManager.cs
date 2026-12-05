@@ -3790,6 +3790,13 @@ namespace TABCoopMod.Sync
                 SyncedPhysicsPosQuantScale = Math.Max(0, Math.Min(32768, TestHarnessConfig.PhysicsQuantScale));
                 SyncedPhysicsVelQuantScale = Math.Max(0, Math.Min(32768, TestHarnessConfig.PhysicsVelQuantScale));
                 BroadcastLobbyRoster();
+
+                // The campaign tech tree (ZXCampaignState) lives in a separate per-campaign file, OUTSIDE
+                // the level snapshot. A client loading the host's level snapshot therefore keeps its own
+                // (possibly older/empty) tech tree, and a later "unlock → broadcast full state" could
+                // overwrite the host with that stale state. Re-broadcast the authoritative host tech state
+                // on level entry so Host & Client converge before anyone can unlock again.
+                BroadcastCampaignTechState();
             }
             LobbyStateChanged?.Invoke();
 
