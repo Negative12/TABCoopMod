@@ -34,6 +34,7 @@
 - **症状**：执政官战役，主客机科技点（ResearchPoints）、科技树解锁状态不同步。
 - **根因**：科技点存在 `ZXCampaignState`（世界地图系统 `ZXSystemCampaign` 的全局状态，运行在锁步沙盒**之外**），mod 从不同步它。
 - **修复**：拦截解锁/撤销科技的方法，操作后广播**全量状态**；远程应用后刷新科技树 UI。
+- **重要补充（修复 6，2026-12-06）**：`ZXCampaignState`（含科技树 `IDResearchUnlocked`、科技点 `ResearchPoints`）存在**单独的 per-campaign 文件**里，不在关卡快照 `.zxsav` 里（`ZXGame.WriteSaveFile` 只存 ZXGameState；ZXCampaignState 用 `ZipSerializer.Write` 单独存，文件名由 campaign ID 生成）。所以客机加载主机关卡快照后，客机的科技树还是它自己那份（可能是旧的/空的）。此后客机一解锁，`BroadcastCampaignTechState` 就会把这份旧状态**覆盖**到主机上 → 主机科技树被清空、但 ResearchPoints 已是花过的值，表现为「科技树全丢、科技点却花出去了」。修复：在 `EnterSyncedLevel`（进入关卡）时由**主机重新广播一次权威科技树**，让主客机在对齐后再解锁，避免旧状态覆盖。
 
 ### 修复 3：英雄特长（HeroPerks）同步
 - **症状**：执政官战役，主客机英雄特长界面不同步（主机点升级客机不显示，反之亦然）。
@@ -311,3 +312,4 @@ dotnet build src/TABCoopMod/TABCoopMod.csproj -c Release
 | 2026-12-06 | 新增修复 5：帝国点数布防命令 NSlot 越界（ContractEmpireResource 纳入槽位敏感命令序列化 + ResolveReplayCommand 重建实例），编译 0 错误 |
 | 2026-12-06 | 撤销修复 4 第 3 点（EmitHostTurns 把布防当会话暂停）——实测布防阶段 Paused=false、tick 在推进，该改动会让客机 ReadyThrough 停住而脱节；布防摆放命令走正常广播路径即可同步 |
 | 2026-12-06 | 修复 4 最终收敛：布防阶段改为 `EnterSyncedLevel` 以「会话暂停」进入（startPaused=true），「开始」两端 `SetSessionPause(false)`；撤销 LockstepClock 守卫，恢复原状 |
+| 2026-12-06 | 修复 6：科技树丢失——ZXCampaignState 存在单独 per-campaign 文件（不在关卡快照里），客机加载快照后科技树是旧值，解锁时用旧状态覆盖主机导致科技树清空；`EnterSyncedLevel` 时主机重新广播权威科技树对齐 |
