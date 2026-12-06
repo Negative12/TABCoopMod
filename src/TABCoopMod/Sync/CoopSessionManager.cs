@@ -4578,13 +4578,6 @@ namespace TABCoopMod.Sync
             _pendingResyncSelectionGroups = null;
             _networkGate = new TurnInputTickGate();
             LockstepClock.TickGate = null;
-
-            // Exiting a level back to the Campaign World Map: the level snapshot does NOT carry the
-            // tech tree (ZXCampaignState lives in a separate per-campaign file), so the Client may have
-            // reverted to its own stale campaign file. Re-broadcast the authoritative host tech state so
-            // the next client unlock can't overwrite the host's full tree with that stale state.
-            if (Transport != null && Transport.IsHost)
-                BroadcastCampaignTechState();
         }
 
         /// <summary>Records the snapshot seed so the post-load calibration uses the Host's seed.</summary>

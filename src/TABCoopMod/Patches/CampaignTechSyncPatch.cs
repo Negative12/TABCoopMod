@@ -7,18 +7,31 @@ using TABCoopMod.Sync;
 namespace TABCoopMod.Patches
 {
     /// <summary>
-    /// Syncs the campaign tech tree (ResearchPoints / EmpirePoints / research unlocks) across
-    /// peers in Archon campaign.
+    /// Syncs the campaign tech tree (ResearchPoints / EmpirePoints / research unlocks) and hero perks
+    /// across peers in Archon campaign.
     ///
     /// The world map (ZXSystemCampaign) runs OUTSIDE the lockstep sandbox, so vanilla never
     /// deterministically shares ZXCampaignState between Host and Client — yet in Archon both players
-    /// share one campaign and therefore one tech tree. We intercept the two ZXCampaignState mutators
-    /// (unlock research / undo research) and broadcast a full tech-state snapshot after every change;
-    /// the receiving peer applies it by writing the fields directly (via GameBridge.ApplyCampaignTechState),
-    /// which does NOT re-enter these mutators, so there is no echo loop.
+    /// share one campaign and therefore one tech tree.
+    ///
+    /// Authority model (2026-12-06): the tech tree lives in a separate per-campaign file that the
+    /// CLIENT does NOT have (its own file is stale/empty). If the client were allowed to mutate its own
+    /// ZXCampaignState and broadcast the full state back, it would overwrite the host's full tree with
+    /// that stale state (observed as "tech tree wiped but points remain"). Therefore ONLY the Host may
+    /// mutate the tech tree / hero perks; the Client's mutation calls are blocked. After every Host
+    /// mutation we broadcast the authoritative full state, and the Client applies it by writing fields
+    /// directly (via GameBridge.ApplyCampaignTechState) — which does NOT re-enter these mutators, so
+    /// there is no echo loop.
     /// </summary>
     internal static class CampaignTechSyncPatch
     {
+        private static bool IsClientInActiveSession()
+        {
+            return CoopSessionManager.IsSessionActive
+                && CoopSessionManager.Transport != null
+                && !CoopSessionManager.Transport.IsHost;
+        }
+
         [HarmonyPatch]
         public static class Patch_CampaignState_UnlockResearch_Sync
         {
@@ -28,6 +41,13 @@ namespace TABCoopMod.Patches
                     typeof(ZX.ZXCampaignState),
                     ObfuscatedSymbols.Method_CampaignState_UnlockResearch,
                     new[] { typeof(string) });
+            }
+
+            [HarmonyPrefix]
+            public static bool Prefix()
+            {
+                // Tech tree is host-authoritative; block client-side mutation.
+                return !IsClientInActiveSession();
             }
 
             [HarmonyPostfix]
@@ -48,6 +68,12 @@ namespace TABCoopMod.Patches
                     new[] { typeof(string) });
             }
 
+            [HarmonyPrefix]
+            public static bool Prefix()
+            {
+                return !IsClientInActiveSession();
+            }
+
             [HarmonyPostfix]
             public static void Postfix()
             {
@@ -66,6 +92,12 @@ namespace TABCoopMod.Patches
                     new[] { typeof(ZX.ZXHeroPerk) });
             }
 
+            [HarmonyPrefix]
+            public static bool Prefix()
+            {
+                return !IsClientInActiveSession();
+            }
+
             [HarmonyPostfix]
             public static void Postfix()
             {
@@ -82,6 +114,12 @@ namespace TABCoopMod.Patches
                     typeof(ZX.ZXCampaignState),
                     ObfuscatedSymbols.Method_CampaignState_UndoHeroPerk,
                     new[] { typeof(ZX.ZXHeroPerk) });
+            }
+
+            [HarmonyPrefix]
+            public static bool Prefix()
+            {
+                return !IsClientInActiveSession();
             }
 
             [HarmonyPostfix]
