@@ -102,6 +102,8 @@ namespace TABCoopMod.Core
         public const string Method_LevelSys_InitLevel          = "#=zmTU4kueQctVr";
         /// <summary>Main-thread finish action of the async save loader (level fully restored incl. GameTime/entities).</summary>
         public const string Method_LevelSys_OnLevelLoadComplete = "#=zwK_pUIeRBpbp";
+        /// <summary>Applies campaign tech/hero mods to default params and sanitizes IDResearchUnlocked / HeroPerksTaken via RemoveAll.</summary>
+        public const string Method_LevelSys_ApplyTechMods       = "#=zB8xK4iijq1wdkfSfM5ISXTg=";
         public const string Method_LevelSys_ShowWonderCompleted = "#=zt0ix_4G8xUnfVBHt8A==";
         public const string Method_LevelSys_OnSceneRightClick  = "#=zGxTz6vGn2dxDprCE7A==";
         public const string Method_LevelSys_OnSceneLeftClick   = "#=zX9V39sQYkQxr95dJ7A==";
@@ -304,6 +306,7 @@ namespace TABCoopMod.Core
         public const string Method_CampaignState_UndoResearch   = "#=zbkVHqZ9cKv04ViPqdDFWadE=";
         public const string Method_CampaignState_SelectHeroPerk = "#=znl8geUq8H$xB";
         public const string Method_CampaignState_UndoHeroPerk   = "#=zwrsw9ZH2_NKyfHF$cQ==";
+        public const string Field_ZXResearch_Dict               = "#=zoTuFkHI=";
         public const string Method_ZXSystemCampaign_RefreshResearchPanel = "#=zrP3F5pMF_YpL4hPZKg==";
         public const string Method_ZXSystemCampaign_RefreshHeroPanel = "#=zOdOGS0vo1owb";
         public const string Method_ZXLevelState_SetCurrent     = "#=z2SXmL2Q=";

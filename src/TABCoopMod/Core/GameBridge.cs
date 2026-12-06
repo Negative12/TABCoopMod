@@ -1707,6 +1707,61 @@ namespace TABCoopMod.Core
             try { return prop?.GetValue(gs); } catch { return null; }
         }
 
+        /// <summary>Logs the live ZXCampaignState tech values for diagnosing the level-transition wipe.</summary>
+        public static void DumpCampaignTechState(string context)
+        {
+            object cs = GetCampaignStateObject();
+            if (cs == null)
+            {
+                ModLogger.Info($"[TechSync] DUMP[{context}] cs=NULL");
+                return;
+            }
+            int research = Convert.ToInt32(GetCampaignStateValue(cs, "ResearchPoints"));
+            int empire = Convert.ToInt32(GetCampaignStateValue(cs, "EmpirePoints"));
+            int heroPerks = Convert.ToInt32(GetCampaignStateValue(cs, "HeroPerksAvailable"));
+            IList unlocked = GetCampaignStateValue(cs, "IDResearchUnlocked") as IList;
+            IList perksTaken = GetCampaignStateValue(cs, "HeroPerksTaken") as IList;
+            ModLogger.Info($"[TechSync] DUMP[{context}] research={research} empire={empire} heroPerks={heroPerks} unlocked={unlocked?.Count ?? -1} perksTaken={perksTaken?.Count ?? -1}");
+        }
+
+        // Snapshot of the host's unlocked research, taken on level entry. The vanilla
+        // ZXSystemGameLevel applies tech-tree mods on level load with a sanitize step
+        // "IDResearchUnlocked.RemoveAll(id => !ZXResearch.dict.ContainsKey(id))"; in co-op the
+        // ZXResearch static dictionary can be empty at that point, wiping every unlocked tech.
+        // We snapshot on entry and restore on exit (research is only ever unlocked on the world
+        // map, never inside a level, so restoring the entry list is lossless).
+        private static List<string> _researchUnlockSnapshot;
+
+        public static void SnapshotResearchUnlocks()
+        {
+            object cs = GetCampaignStateObject();
+            IList unlocked = GetCampaignStateValue(cs, "IDResearchUnlocked") as IList;
+            if (unlocked == null)
+            {
+                _researchUnlockSnapshot = null;
+            }
+            else
+            {
+                _researchUnlockSnapshot = new List<string>(unlocked.Count);
+                foreach (object item in unlocked)
+                    _researchUnlockSnapshot.Add(item as string);
+            }
+            ModLogger.Info($"[TechSync] SNAPSHOT unlocked={_researchUnlockSnapshot?.Count ?? -1}");
+        }
+
+        public static bool RestoreResearchUnlocksIfWiped()
+        {
+            if (_researchUnlockSnapshot == null || _researchUnlockSnapshot.Count == 0) return false;
+            object cs = GetCampaignStateObject();
+            if (cs == null) return false;
+            IList current = GetCampaignStateValue(cs, "IDResearchUnlocked") as IList;
+            int cur = current?.Count ?? 0;
+            if (cur >= _researchUnlockSnapshot.Count) return false; // not wiped
+            SetCampaignStateValue(cs, "IDResearchUnlocked", new List<string>(_researchUnlockSnapshot));
+            ModLogger.Info($"[TechSync] RESTORE unlocked {cur} -> {_researchUnlockSnapshot.Count}");
+            return true;
+        }
+
         private static object GetCampaignStateValue(object cs, string name)
         {
             if (cs == null) return null;
@@ -1735,12 +1790,15 @@ namespace TABCoopMod.Core
             int research = cs != null ? Convert.ToInt32(GetCampaignStateValue(cs, "ResearchPoints")) : 0;
             int empire = cs != null ? Convert.ToInt32(GetCampaignStateValue(cs, "EmpirePoints")) : 0;
             int heroPerks = cs != null ? Convert.ToInt32(GetCampaignStateValue(cs, "HeroPerksAvailable")) : 0;
+            IList unlocked = GetCampaignStateValue(cs, "IDResearchUnlocked") as IList;
+            IList perksTaken = GetCampaignStateValue(cs, "HeroPerksTaken") as IList;
+            ModLogger.Info($"[TechSync] SEND research={research} empire={empire} heroPerks={heroPerks} unlocked={unlocked?.Count ?? -1} perksTaken={perksTaken?.Count ?? -1}");
             w.Write(research);
             w.Write(empire);
             w.Write(heroPerks);
-            WriteCampaignStringList(w, GetCampaignStateValue(cs, "IDResearchUnlocked") as IList);
+            WriteCampaignStringList(w, unlocked);
             WriteCampaignStringList(w, GetCampaignStateValue(cs, "IDResearchsRecentUnlocked") as IList);
-            WriteCampaignStringList(w, GetCampaignStateValue(cs, "HeroPerksTaken") as IList);
+            WriteCampaignStringList(w, perksTaken);
             WriteCampaignStringList(w, GetCampaignStateValue(cs, "HeroPerksTakenNow") as IList);
         }
 
@@ -1765,6 +1823,7 @@ namespace TABCoopMod.Core
                 SetCampaignStateValue(cs, "IDResearchsRecentUnlocked", recent);
                 SetCampaignStateValue(cs, "HeroPerksTaken", perksTaken);
                 SetCampaignStateValue(cs, "HeroPerksTakenNow", perksTakenNow);
+                ModLogger.Info($"[TechSync] APPLY research={research} empire={empire} heroPerks={heroPerks} unlocked={unlocked?.Count ?? -1} perksTaken={perksTaken?.Count ?? -1}");
                 return true;
             }
             catch (Exception ex)

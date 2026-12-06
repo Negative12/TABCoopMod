@@ -44,10 +44,13 @@ namespace TABCoopMod.Patches
             }
 
             [HarmonyPrefix]
-            public static bool Prefix()
+            public static bool Prefix(string __0)
             {
                 // Tech tree is host-authoritative; block client-side mutation.
-                return !IsClientInActiveSession();
+                bool block = IsClientInActiveSession();
+                if (!block)
+                    ModLogger.Info($"[TechSync] UNLOCK id={__0}");
+                return !block;
             }
 
             [HarmonyPostfix]
@@ -60,6 +63,8 @@ namespace TABCoopMod.Patches
         [HarmonyPatch]
         public static class Patch_CampaignState_UndoResearch_Sync
         {
+            private static int _undoDepth = 0;
+
             public static MethodBase TargetMethod()
             {
                 return AccessTools.Method(
@@ -69,14 +74,25 @@ namespace TABCoopMod.Patches
             }
 
             [HarmonyPrefix]
-            public static bool Prefix()
+            public static bool Prefix(string __0)
             {
-                return !IsClientInActiveSession();
+                bool block = IsClientInActiveSession();
+                if (!block)
+                {
+                    _undoDepth++;
+                    ModLogger.Info(_undoDepth == 1
+                        ? $"[TechSync] UNDO-TOP id={__0}"
+                        : $"[TechSync] UNDO-REC depth={_undoDepth} id={__0}");
+                }
+                return !block;
             }
 
             [HarmonyPostfix]
             public static void Postfix()
             {
+                if (IsClientInActiveSession()) return;
+                _undoDepth--;
+                if (_undoDepth < 0) _undoDepth = 0;
                 CoopSessionManager.BroadcastCampaignTechState();
             }
         }
@@ -126,6 +142,57 @@ namespace TABCoopMod.Patches
             public static void Postfix()
             {
                 CoopSessionManager.BroadcastCampaignTechState();
+            }
+        }
+
+        /// <summary>
+        /// Diagnostic-only patch: logs the unlocked-research count BEFORE and AFTER the vanilla
+        /// tech-mod application method (which runs the
+        /// `IDResearchUnlocked.RemoveAll(id => !ZXResearch.dict.ContainsKey(id))` sanitize). This tells
+        /// us definitively whether this method is the one wiping the tree on a level transition, or
+        /// whether the wipe happens elsewhere during level play.
+        /// </summary>
+        [HarmonyPatch]
+        public static class Patch_LevelSys_ApplyTechMods_Diagnostic
+        {
+            public static MethodBase TargetMethod()
+            {
+                if (GameBridge.TypeZXSystemGameLevel == null) return null;
+                return AccessTools.Method(
+                    GameBridge.TypeZXSystemGameLevel,
+                    ObfuscatedSymbols.Method_LevelSys_ApplyTechMods,
+                    Type.EmptyTypes);
+            }
+
+            [HarmonyPrefix]
+            public static void Prefix()
+            {
+                LogUnlockedCount("before");
+            }
+
+            [HarmonyPostfix]
+            public static void Postfix()
+            {
+                LogUnlockedCount("after");
+            }
+
+            private static void LogUnlockedCount(string when)
+            {
+                try
+                {
+                    int unlocked = -1;
+                    object cs = GameBridge.GetCampaignStateObject();
+                    if (cs != null)
+                    {
+                        var list = cs.GetType().GetProperty("IDResearchUnlocked", BindingFlags.Public | BindingFlags.Instance)?.GetValue(cs) as System.Collections.IList;
+                        unlocked = list?.Count ?? -1;
+                    }
+                    ModLogger.Info($"[TechSync] APPLY-TECH-MODS {when}: unlocked={unlocked}");
+                }
+                catch (Exception ex)
+                {
+                    ModLogger.Info($"[TechSync] APPLY-TECH-MODS diag failed: {ex.Message}");
+                }
             }
         }
     }

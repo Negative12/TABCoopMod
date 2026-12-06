@@ -3777,6 +3777,8 @@ namespace TABCoopMod.Sync
             _hasEnteredSyncedLevelInMatch = true;
             IsInSyncedLevel = true;
             CommandInterceptor.IsInterceptionEnabled = true;
+            GameBridge.DumpCampaignTechState(Transport.IsHost ? "EnterLevel-Host" : "EnterLevel-Client");
+            GameBridge.SnapshotResearchUnlocks();
             if (!IsMultiFactionActive && EnableArchonStickyOwnerSync)
                 SeedArchonTrackedPlayerUnitsAfterLoad();
             RoomPhase = LobbyRoomPhase.InGame;
@@ -4552,6 +4554,20 @@ namespace TABCoopMod.Sync
         private static void OnExitedSyncedLevelToNonMainMenu()
         {
             ModLogger.Info("[CoopSessionManager] Left ZXSystemGameLevel without ReturnToMainMenu (e.g. Campaign World Map) -> clearing per-level sync state while preserving session.");
+            GameBridge.DumpCampaignTechState(Transport != null && Transport.IsHost ? "ExitLevel-Host" : "ExitLevel-Client");
+            bool hostChanged = false;
+            if (Transport != null && Transport.IsHost)
+            {
+                // If the vanilla sanitize wiped the unlocked list during the level, restore the snapshot
+                // taken on entry (research is only unlocked on the world map, never in-level).
+                if (GameBridge.RestoreResearchUnlocksIfWiped())
+                    hostChanged = true;
+            }
+            if (hostChanged)
+            {
+                // Push the authoritative host state to the client so both converge.
+                BroadcastCampaignTechState();
+            }
             IsInSyncedLevel = false;
             CommandInterceptor.IsInterceptionEnabled = false;
             CommandInterceptor.SuppressIndividualMoveExecution = false;
@@ -7634,6 +7650,13 @@ namespace TABCoopMod.Sync
 
                 case PacketType.CampaignTechSync:
                 {
+                    // Host-authoritative: the host must never apply a client's (possibly stale) tech
+                    // state over its own. Only the client applies the host's broadcast.
+                    if (Transport != null && Transport.IsHost)
+                    {
+                        ModLogger.Info("[CoopSessionManager] Ignored CampaignTechSync from client (host is authoritative).");
+                        break;
+                    }
                     if (GameBridge.ApplyCampaignTechState(r))
                     {
                         ModLogger.Info($"[CoopSessionManager] Applied campaign tech state from P{senderId}.");
