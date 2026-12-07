@@ -952,6 +952,7 @@ namespace TABCoopMod.Sync
             _hostTurnBuffer.Clear();
             _hostSymmetricQueue.Clear();
             _pendingTurnCommands.Clear();
+            CommandInterceptor.ClearPendingLocalBuilds();
             UI.MultiFactionPanel.Reset();
             UI.ManualSyncButton.Reset();
             UI.ResumeCountdownToggleButton.Reset();
@@ -1085,6 +1086,7 @@ namespace TABCoopMod.Sync
             _hostTurnBuffer.Clear();
             _hostSymmetricQueue.Clear();
             _pendingTurnCommands.Clear();
+            CommandInterceptor.ClearPendingLocalBuilds();
             UI.MultiFactionPanel.Reset();
             UI.ManualSyncButton.Reset();
             UI.ResumeCountdownToggleButton.Reset();

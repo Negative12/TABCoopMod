@@ -299,6 +299,12 @@ namespace TABCoopMod.Testing
                     return StartCampaignTool(args);
                 case "test_dwelling_train_guard":
                     return TestDwellingTrainGuardTool(args);
+                case "batch_upgrade_probe":
+                    return BatchUpgradeProbeTool(args);
+                case "build_probe":
+                    return BuildProbeTool(args);
+                case "test_stall_turns":
+                    return TestStallTurnsTool(args);
                 default: throw new InvalidOperationException($"unknown tool '{tool}'");
             }
         }
@@ -3091,6 +3097,278 @@ namespace TABCoopMod.Testing
             }
 
             throw new ArgumentException($"Unknown test_dwelling_train_guard action '{action}'");
+        }
+
+        private static object BatchUpgradeProbeTool(Dictionary<string, object> args)
+        {
+            string action = (GetStr(args, "action") ?? "inspect").ToLowerInvariant();
+            string filterType = GetStr(args, "buildingType") ?? string.Empty;
+            var game = DXGame.Current;
+            if (game == null || GameBridge.CurrentLevelState == null)
+                throw new InvalidOperationException("No active level loaded");
+
+            if (TABCoopMod.Sync.CoopSessionManager.IsMultiFactionActive
+                && TABCoopMod.Sync.FactionContextManager.IsInitialized)
+            {
+                TABCoopMod.Sync.FactionContextManager.SyncRestingOwnerIfIdle();
+            }
+
+            if (action == "batch_upgrade")
+            {
+                ulong[] ids = GetULongArray(args, "ids");
+                if (ids == null || ids.Length == 0)
+                    throw new ArgumentException("ids is required for batch_upgrade");
+
+                GameBridge.ReadRawLevelEconomyState(out var ecoBefore);
+                int attempted = 0;
+                int skippedNotUpgradeable = 0;
+                int capturedDelta = 0;
+                var attemptedIds = new List<string>();
+                var capturedIds = new List<string>();
+                object cmdTarget = GameBridge.CreateCommandTarget(PointF.Empty, SizeF.Empty, PointF.Empty, 0UL);
+                Action<NetCommand> captureHook = cmd =>
+                {
+                    capturedDelta++;
+                    if (cmd?.ExecutorEntityIds != null)
+                    {
+                        foreach (ulong cid in cmd.ExecutorEntityIds)
+                            capturedIds.Add(cid.ToString(CultureInfo.InvariantCulture));
+                    }
+                };
+
+                CommandInterceptor.OnLocalCommandCaptured += captureHook;
+                try
+                {
+                    foreach (ulong id in ids)
+                    {
+                        DXEntity ent = game.GetEntityByID(id);
+                        if (ent == null || ent.Disposed)
+                        {
+                            skippedNotUpgradeable++;
+                            continue;
+                        }
+
+                        object upgradeCmd = FindUpgradeCommand(ent);
+                        if (upgradeCmd == null || !GameBridge.CanExecuteCommandOnEntity(upgradeCmd, ent))
+                        {
+                            skippedNotUpgradeable++;
+                            continue;
+                        }
+
+                        // Mirrors ZXSystemGameLevel.#=zN0jTYBQMVgRf per-selected-entity loop.
+                        attempted++;
+                        attemptedIds.Add(id.ToString(CultureInfo.InvariantCulture));
+                        GameBridge.ExecuteCommandOnEntity(upgradeCmd, ent, cmdTarget);
+                    }
+                }
+                finally
+                {
+                    CommandInterceptor.OnLocalCommandCaptured -= captureHook;
+                }
+
+                return new Dictionary<string, object>
+                {
+                    ["ok"] = true,
+                    ["attempted"] = attempted,
+                    ["skippedNotUpgradeable"] = skippedNotUpgradeable,
+                    ["capturedDelta"] = capturedDelta,
+                    ["capturedIds"] = capturedIds,
+                    ["attemptedIds"] = attemptedIds,
+                    ["pendingCountAfterLoop"] = Patch_ZXCommand_Execute.PendingLedgerCountForTest,
+                    ["economyBefore"] = EconomyToDict(ecoBefore)
+                };
+            }
+
+            GameBridge.ReadRawLevelEconomyState(out var eco);
+            var candidates = new List<Dictionary<string, object>>();
+            var sorted = new List<DXEntity>();
+            if (game.Entities != null)
+            {
+                foreach (var e in game.Entities)
+                {
+                    if (e == null || e.Disposed || !GameBridge.IsPlayerEntity(e)) continue;
+                    if (!TABCoopMod.Sync.FactionOwnershipTracker.CanPlayerControl(CommandInterceptor.LocalPlayerId, e)) continue;
+                    if (!string.IsNullOrEmpty(filterType)
+                        && !string.Equals(e.GetType().Name, filterType, StringComparison.OrdinalIgnoreCase)
+                        && !string.Equals(e.GetType().FullName, filterType, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    sorted.Add(e);
+                }
+            }
+            sorted.Sort((a, b) => a.ID.CompareTo(b.ID));
+
+            foreach (var e in sorted)
+            {
+                object upgradeCmd = FindUpgradeCommand(e);
+                if (upgradeCmd == null) continue;
+                bool canExec = GameBridge.CanExecuteCommandOnEntity(upgradeCmd, e);
+                GameBridge.TryGetCommandResourceCost(upgradeCmd, e, out var cost);
+                candidates.Add(new Dictionary<string, object>
+                {
+                    ["id"] = e.ID.ToString(CultureInfo.InvariantCulture),
+                    ["type"] = e.GetType().Name,
+                    ["canExecute"] = canExec,
+                    ["costGold"] = cost.Gold,
+                    ["costWood"] = cost.Wood,
+                    ["costStone"] = cost.Stone,
+                    ["costIron"] = cost.Iron,
+                    ["costOil"] = cost.Oil,
+                    ["costEnergy"] = cost.Energy
+                });
+            }
+
+            return new Dictionary<string, object>
+            {
+                ["ok"] = true,
+                ["economy"] = EconomyToDict(eco),
+                ["candidateCount"] = candidates.Count,
+                ["candidates"] = candidates
+            };
+        }
+
+        private static object FindUpgradeCommand(DXEntity entity)
+        {
+            if (entity == null || GameBridge.TypeUpgrade == null) return null;
+            var cmds = GameBridge.GetAvailableCommandsForEntity(entity);
+            if (cmds == null) return null;
+            foreach (object cmd in cmds)
+            {
+                if (cmd != null && GameBridge.TypeUpgrade.IsInstanceOfType(cmd))
+                    return cmd;
+            }
+            return null;
+        }
+
+        private static Dictionary<string, object> EconomyToDict(GameBridge.RawLevelEconomyState eco)
+        {
+            return new Dictionary<string, object>
+            {
+                ["gold"] = eco.Gold,
+                ["wood"] = eco.Wood,
+                ["stone"] = eco.Stone,
+                ["iron"] = eco.Iron,
+                ["oil"] = eco.Oil,
+                ["colonists"] = eco.Colonists,
+                ["energyFree"] = eco.EnergySupply - eco.EnergyNeeded,
+                ["foodFree"] = eco.FoodSupply - eco.FoodNeeded,
+                ["workersFree"] = eco.WorkersSupply - eco.WorkersNeeded
+            };
+        }
+
+        private static object TestStallTurnsTool(Dictionary<string, object> args)
+        {
+            double durationMs = Math.Max(0.0, Math.Min(30000.0, GetFloat(args, "durationMs", 0f)));
+            double nowMs = DXHelper_Environment.Ticks;
+            TestHarnessConfig.StallTurnsUntilMs = durationMs > 0.0 ? nowMs + durationMs : 0.0;
+            return new Dictionary<string, object>
+            {
+                ["ok"] = true,
+                ["durationMs"] = durationMs,
+                ["untilMs"] = TestHarnessConfig.StallTurnsUntilMs,
+                ["tick"] = CurrentTick()
+            };
+        }
+
+        private static object BuildProbeTool(Dictionary<string, object> args)
+        {
+            string typeName = GetStr(args, "buildingType") ?? "ZX.Entities.WallWood";
+            int requestedCount = Math.Max(1, Math.Min(100, GetInt(args, "count", 10)));
+            int maxR = Math.Max(4, Math.Min(48, GetInt(args, "maxRadius", 32)));
+            var game = DXGame.Current;
+            if (game == null || GameBridge.CurrentLevelState == null)
+                throw new InvalidOperationException("No active level loaded");
+
+            if (TABCoopMod.Sync.CoopSessionManager.IsMultiFactionActive
+                && TABCoopMod.Sync.FactionContextManager.IsInitialized)
+            {
+                TABCoopMod.Sync.FactionContextManager.SyncRestingOwnerIfIdle();
+            }
+
+            Type bt = GameBridge.GameAssembly?.GetType(typeName);
+            if (bt == null) throw new ArgumentException($"unknown building type '{typeName}'");
+            object buildCmd = GameBridge.GetBuildCommandForType(bt);
+            if (buildCmd == null) throw new InvalidOperationException($"no Build command for '{typeName}'");
+
+            byte playerId = CommandInterceptor.LocalPlayerId;
+            DXEntity cc = TABCoopMod.Sync.CoopSessionManager.IsMultiFactionActive
+                ? TABCoopMod.Sync.FactionOwnershipTracker.GetPrimaryCommandCenterForPlayer(playerId)
+                : GameBridge.GetCommandCenterEntity();
+            if (cc == null || cc.Disposed)
+                throw new InvalidOperationException("CommandCenter not found");
+
+            DXEntity tmpl = game.GetEntityFromType(bt) as DXEntity;
+            int w = (tmpl != null && tmpl.CellSize.Width > 0) ? tmpl.CellSize.Width : 1;
+            int h = (tmpl != null && tmpl.CellSize.Height > 0) ? tmpl.CellSize.Height : 1;
+            var size = new SizeF(w, h);
+
+            GameBridge.TryGetCommandResourceCost(buildCmd, cc, out var unitCost);
+            GameBridge.ReadRawLevelEconomyState(out var ecoBefore);
+
+            int cx = cc.Cell.X;
+            int cy = cc.Cell.Y;
+            var picked = new List<(PointF Pt, Rectangle Area)>();
+            for (int r = 4; r <= maxR && picked.Count < requestedCount; r++)
+            {
+                for (int dx = -r; dx <= r && picked.Count < requestedCount; dx++)
+                {
+                    for (int dy = -r; dy <= r && picked.Count < requestedCount; dy++)
+                    {
+                        if (Math.Max(Math.Abs(dx), Math.Abs(dy)) != r) continue;
+                        int ix = cx + dx;
+                        int iy = cy + dy;
+                        if (!DXWorldGrid.ExistCell(ix, iy) || !DXWorldGrid.IsCellAvailable(ix, iy))
+                            continue;
+                        var pt = new PointF(ix, iy);
+                        if (!GameBridge.CanPlaceBuildingAtTarget(bt, pt, size, pt, playerId))
+                            continue;
+                        Rectangle rect = GameBridge.ResolveBuildCellArea(tmpl, pt, size, pt);
+                        bool overlaps = false;
+                        for (int k = 0; k < picked.Count; k++)
+                        {
+                            if (!rect.IsEmpty && picked[k].Area.IntersectsWith(rect))
+                            {
+                                overlaps = true;
+                                break;
+                            }
+                        }
+                        if (!overlaps)
+                            picked.Add((pt, rect));
+                    }
+                }
+            }
+
+            int attempted = 0;
+            int capturedDelta = 0;
+            Action<NetCommand> captureHook = _ => capturedDelta++;
+            CommandInterceptor.OnLocalCommandCaptured += captureHook;
+            try
+            {
+                for (int i = 0; i < picked.Count; i++)
+                {
+                    attempted++;
+                    object target = GameBridge.CreateCommandTarget(picked[i].Pt, size, picked[i].Pt, 0UL);
+                    GameBridge.ExecuteCommandOnEntity(buildCmd, cc, target);
+                }
+            }
+            finally
+            {
+                CommandInterceptor.OnLocalCommandCaptured -= captureHook;
+            }
+
+            return new Dictionary<string, object>
+            {
+                ["ok"] = true,
+                ["buildingType"] = typeName,
+                ["spotsFound"] = picked.Count,
+                ["attempted"] = attempted,
+                ["capturedDelta"] = capturedDelta,
+                ["pendingCountAfterLoop"] = Patch_ZXCommand_Execute.PendingLedgerCountForTest,
+                ["unitCostGold"] = unitCost.Gold,
+                ["unitCostWood"] = unitCost.Wood,
+                ["unitCostStone"] = unitCost.Stone,
+                ["unitCostEnergy"] = unitCost.Energy,
+                ["economyBefore"] = EconomyToDict(ecoBefore)
+            };
         }
     }
 }

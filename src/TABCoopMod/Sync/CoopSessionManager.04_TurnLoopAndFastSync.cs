@@ -603,6 +603,12 @@ namespace TABCoopMod.Sync
         private static void EmitHostTurns(int cur)
         {
             if (!Transport.IsHost || _levelEndedSynced || GameBridge.IsLevelEnded()) return;
+            if (Testing.TestHarnessConfig.ControlEnabled
+                && Testing.TestHarnessConfig.StallTurnsUntilMs > 0.0
+                && DXHelper_Environment.Ticks < Testing.TestHarnessConfig.StallTurnsUntilMs)
+            {
+                return;
+            }
 
             bool sessionPaused = LockstepClock.PausedBySession;
             bool engineModalPaused = !sessionPaused && DXGame.Current != null && DXGame.Current.Paused;
@@ -1456,6 +1462,13 @@ namespace TABCoopMod.Sync
             if (LockstepClock.PausedBySession || _awaitingClientSnapshotAck || _hostWaitingOwnReload
                 || Testing.DeterministicReplayVerifier.IsRunning)
                 return;
+            if (Testing.TestHarnessConfig.ControlEnabled
+                && Testing.TestHarnessConfig.StallTurnsUntilMs > 0.0
+                && DXHelper_Environment.Ticks < Testing.TestHarnessConfig.StallTurnsUntilMs)
+            {
+                maxTicks = 0;
+                return;
+            }
             if (!TryGetSlowestClientLagInfo(out byte slowPid, out int netLagTicks, out _, out _, out double slowPeerMspt))
                 return;
 

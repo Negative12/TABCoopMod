@@ -242,6 +242,7 @@ namespace TABCoopMod.Sync
                 _hostTurnBuffer.Clear();
                 _hostSymmetricQueue.Clear();
                 _localOutgoingQueue.Clear();
+                CommandInterceptor.ClearPendingLocalBuilds();
                 _hostSealedPauseAtTick = -1;
 
                 bool hasRemotePeers = Transport.ConnectedPeers != null && Transport.ConnectedPeers.Count > 1;
@@ -1982,6 +1983,7 @@ namespace TABCoopMod.Sync
             _hostTurnBuffer.Clear();
             _hostSymmetricQueue.Clear();
             _pendingTurnCommands.Clear();
+            CommandInterceptor.ClearPendingLocalBuilds();
             _hostLastBroadcastSimTick = -1;
             _hostLastBroadcastTargetTick = -1;
             _hostSealedPauseAtTick = -1;

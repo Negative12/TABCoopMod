@@ -12,6 +12,315 @@ using ZX;
 
 namespace TABCoopMod.Patches
 {
+    internal enum PendingOrderUniqueKind
+    {
+        None = 0,
+        PerExecutor = 1,
+        PerCommand = 2,
+        PerExecutorSlot = 3
+    }
+
+    /// <summary>
+    /// Thread-safe ledger reserving local build and order resource costs between local UI capture
+    /// and deterministic Lockstep execution so rapid/batch commands cannot overspend stock.
+    /// </summary>
+    internal sealed class LocalPendingResourceLedger
+    {
+        public const double PendingTimeoutMs = 3000.0;
+        public const int PendingTimeoutTicks = 120;
+
+        private struct PendingEntry
+        {
+            public bool IsBuild;
+            public long GhostId;
+            public byte PlayerId;
+            public int Tick;
+            public double TimestampMs;
+            public Rectangle Area;
+            public string TypeName;
+            public ulong ExecutorId;
+            public int CommandId;
+            public byte SlotIndex;
+            public PendingOrderUniqueKind UniqueKind;
+            public GameBridge.PendingResourceCost Cost;
+        }
+
+        private readonly object _sync = new object();
+        private readonly List<PendingEntry> _entries = new List<PendingEntry>();
+        private long _nextGhostId;
+
+        public int Count
+        {
+            get
+            {
+                lock (_sync) return _entries.Count;
+            }
+        }
+
+        public bool TryReserveBuild(
+            byte playerId,
+            Rectangle footprint,
+            string typeName,
+            bool isBonus,
+            GameBridge.PendingResourceCost cost,
+            int currentTick,
+            double nowMs,
+            bool isPaused,
+            Func<GameBridge.PendingResourceCost, GameBridge.PendingResourceCost, bool> canAfford,
+            out long ghostId,
+            out List<long> expiredGhostIds,
+            out GameBridge.PendingResourceCost pendingBefore,
+            bool requireTickProgress = true)
+        {
+            ghostId = 0;
+            pendingBefore = default;
+
+            lock (_sync)
+            {
+                PruneExpiredLocked(currentTick, nowMs, isPaused, requireTickProgress, out expiredGhostIds);
+
+                for (int i = 0; i < _entries.Count; i++)
+                {
+                    var entry = _entries[i];
+                    if (entry.IsBuild)
+                    {
+                        if (!footprint.IsEmpty)
+                        {
+                            if (!entry.Area.IsEmpty && entry.Area.IntersectsWith(footprint))
+                                return false;
+                        }
+                        else if (entry.Area.IsEmpty && string.Equals(entry.TypeName, typeName, StringComparison.Ordinal))
+                        {
+                            return false;
+                        }
+                    }
+
+                    if (entry.PlayerId == playerId)
+                        pendingBefore = pendingBefore + entry.Cost;
+                }
+
+                if (!isBonus && canAfford != null && !canAfford(cost, pendingBefore))
+                    return false;
+
+                ghostId = ++_nextGhostId;
+                _entries.Add(new PendingEntry
+                {
+                    IsBuild = true,
+                    GhostId = ghostId,
+                    PlayerId = playerId,
+                    Tick = currentTick,
+                    TimestampMs = nowMs,
+                    Area = footprint,
+                    TypeName = typeName,
+                    Cost = isBonus ? default : cost
+                });
+                return true;
+            }
+        }
+
+        public bool TryReserveOrder(
+            byte playerId,
+            ulong executorId,
+            int commandId,
+            byte slotIndex,
+            PendingOrderUniqueKind uniqueKind,
+            GameBridge.PendingResourceCost cost,
+            int currentTick,
+            double nowMs,
+            bool isPaused,
+            Func<GameBridge.PendingResourceCost, GameBridge.PendingResourceCost, bool> canAfford,
+            out List<long> expiredGhostIds,
+            out GameBridge.PendingResourceCost pendingBefore,
+            out string rejectReason,
+            bool requireTickProgress = true)
+        {
+            pendingBefore = default;
+            rejectReason = null;
+
+            lock (_sync)
+            {
+                PruneExpiredLocked(currentTick, nowMs, isPaused, requireTickProgress, out expiredGhostIds);
+
+                for (int i = 0; i < _entries.Count; i++)
+                {
+                    var entry = _entries[i];
+                    if (entry.PlayerId != playerId)
+                        continue;
+
+                    if (!entry.IsBuild)
+                    {
+                        bool duplicate = false;
+                        switch (uniqueKind)
+                        {
+                            case PendingOrderUniqueKind.PerExecutor:
+                                duplicate = entry.ExecutorId == executorId && entry.CommandId == commandId;
+                                break;
+                            case PendingOrderUniqueKind.PerCommand:
+                                duplicate = entry.CommandId == commandId;
+                                break;
+                            case PendingOrderUniqueKind.PerExecutorSlot:
+                                duplicate = entry.ExecutorId == executorId
+                                    && entry.CommandId == commandId
+                                    && entry.SlotIndex == slotIndex;
+                                break;
+                        }
+
+                        if (duplicate)
+                        {
+                            rejectReason = $"duplicate pending order ({uniqueKind})";
+                            return false;
+                        }
+                    }
+
+                    pendingBefore = pendingBefore + entry.Cost;
+                }
+
+                if (canAfford != null && !canAfford(cost, pendingBefore))
+                {
+                    rejectReason = "insufficient resources after pending pre-deduction";
+                    return false;
+                }
+
+                _entries.Add(new PendingEntry
+                {
+                    IsBuild = false,
+                    PlayerId = playerId,
+                    Tick = currentTick,
+                    TimestampMs = nowMs,
+                    ExecutorId = executorId,
+                    CommandId = commandId,
+                    SlotIndex = slotIndex,
+                    UniqueKind = uniqueKind,
+                    Cost = cost
+                });
+                return true;
+            }
+        }
+
+        public void ConfirmBuild(string typeName, Rectangle footprint, out long removedGhostId)
+        {
+            removedGhostId = 0;
+            lock (_sync)
+            {
+                int matchIdx = -1;
+                for (int i = 0; i < _entries.Count; i++)
+                {
+                    var entry = _entries[i];
+                    if (!entry.IsBuild)
+                        continue;
+                    if (!footprint.IsEmpty && !entry.Area.IsEmpty && entry.Area == footprint)
+                    {
+                        matchIdx = i;
+                        break;
+                    }
+                }
+                if (matchIdx < 0 && !string.IsNullOrEmpty(typeName))
+                {
+                    for (int i = 0; i < _entries.Count; i++)
+                    {
+                        var entry = _entries[i];
+                        if (entry.IsBuild && string.Equals(entry.TypeName, typeName, StringComparison.Ordinal))
+                        {
+                            matchIdx = i;
+                            break;
+                        }
+                    }
+                }
+                if (matchIdx >= 0)
+                {
+                    removedGhostId = _entries[matchIdx].GhostId;
+                    _entries.RemoveAt(matchIdx);
+                }
+            }
+        }
+
+        public bool ConfirmOrder(byte playerId, ulong executorId, int commandId, byte slotIndex)
+        {
+            lock (_sync)
+            {
+                for (int i = 0; i < _entries.Count; i++)
+                {
+                    var entry = _entries[i];
+                    if (entry.IsBuild || entry.PlayerId != playerId || entry.CommandId != commandId)
+                        continue;
+
+                    bool executorMatches = entry.ExecutorId == executorId
+                        || entry.UniqueKind == PendingOrderUniqueKind.PerCommand;
+                    if (!executorMatches)
+                        continue;
+
+                    if (entry.UniqueKind == PendingOrderUniqueKind.PerExecutorSlot && entry.SlotIndex != slotIndex)
+                        continue;
+
+                    _entries.RemoveAt(i);
+                    return true;
+                }
+                return false;
+            }
+        }
+
+        public void PruneExpired(int currentTick, double nowMs, bool isPaused, out List<long> expiredGhostIds, bool requireTickProgress = true)
+        {
+            lock (_sync)
+            {
+                PruneExpiredLocked(currentTick, nowMs, isPaused, requireTickProgress, out expiredGhostIds);
+            }
+        }
+
+        public void Clear()
+        {
+            lock (_sync)
+            {
+                _entries.Clear();
+            }
+        }
+
+        private void PruneExpiredLocked(int currentTick, double nowMs, bool isPaused, bool requireTickProgress, out List<long> expiredGhostIds)
+        {
+            expiredGhostIds = null;
+            if (_entries.Count == 0)
+                return;
+
+            for (int i = _entries.Count - 1; i >= 0; i--)
+            {
+                var entry = _entries[i];
+
+                // Defensive rollback guard (e.g. if level tick went backwards without resetting ledger).
+                if (currentTick < entry.Tick)
+                {
+                    if (entry.GhostId > 0)
+                        (expiredGhostIds ?? (expiredGhostIds = new List<long>())).Add(entry.GhostId);
+                    _entries.RemoveAt(i);
+                    continue;
+                }
+
+                if (nowMs < entry.TimestampMs)
+                {
+                    entry.TimestampMs = nowMs;
+                    _entries[i] = entry;
+                    continue;
+                }
+
+                if (isPaused)
+                    continue;
+
+                bool wallExpired = (nowMs - entry.TimestampMs) > PendingTimeoutMs;
+                bool tickExpired = (currentTick - entry.Tick) > PendingTimeoutTicks;
+
+                // When simulation ticks are stalled (e.g. waiting on a lagging teammate via TurnInputTickGate
+                // or Host backpressure), queued NetCommands are still awaiting delivery/execution and have NOT
+                // deducted resources yet. Only expire if BOTH wall-clock AND sim-ticks moved past timeout.
+                bool expired = requireTickProgress ? (wallExpired && tickExpired) : (wallExpired || tickExpired);
+                if (expired)
+                {
+                    if (entry.GhostId > 0)
+                        (expiredGhostIds ?? (expiredGhostIds = new List<long>())).Add(entry.GhostId);
+                    _entries.RemoveAt(i);
+                }
+            }
+        }
+    }
+
     /// <summary>
     /// Intercepts local player gameplay commands when Lockstep / Recording mode is active,
     /// converts them into NetCommand packets, and routes them through the active CommandRouter.
@@ -44,6 +353,11 @@ namespace TABCoopMod.Patches
         public static void ConfirmLocalPendingBuild(string typeName, Rectangle footprint)
         {
             Patch_ZXCommand_Execute.ConfirmPendingBuild(typeName, footprint);
+        }
+
+        public static void ConfirmLocalPendingOrder(ulong executorId, int commandId, byte playerId, byte slotIndex = 0)
+        {
+            Patch_ZXCommand_Execute.ConfirmPendingOrder(executorId, commandId, playerId, slotIndex);
         }
 
         public static void ClearPendingLocalBuilds()
@@ -138,98 +452,70 @@ namespace TABCoopMod.Patches
     [HarmonyPatch]
     public static class Patch_ZXCommand_Execute
     {
-        private struct PendingBuildFootprint
+        private static readonly LocalPendingResourceLedger _pendingLedger = new LocalPendingResourceLedger();
+        private static readonly object _pendingRepairsSync = new object();
+        private static readonly Func<GameBridge.PendingResourceCost, GameBridge.PendingResourceCost, bool> _canAffordPending =
+            (candidate, pending) => GameBridge.CanAffordWithPending(candidate, pending);
+
+        private static void RemovePendingBuildGhosts(List<long> ghostIds)
         {
-            public long GhostId;
-            public int Tick;
-            public double TimestampMs;
-            public Rectangle Area;
-            public string TypeName;
-            public GameBridge.PendingResourceCost Cost;
+            if (ghostIds == null)
+                return;
+            for (int i = 0; i < ghostIds.Count; i++)
+            {
+                if (ghostIds[i] > 0)
+                    AllyOverlayRenderer.RemovePendingBuildGhost(ghostIds[i]);
+            }
         }
 
-        private const double PendingBuildTimeoutMs = 2500.0;
-        private const double PendingBuildPausedTimeoutMs = 10000.0;
-        private const int PendingBuildTimeoutTicks = 45;
-        private static readonly List<PendingBuildFootprint> _recentLocalBuilds = new List<PendingBuildFootprint>();
-        private static readonly object _pendingBuildsSync = new object();
-        private static long _nextGhostId;
+        internal static int PendingLedgerCountForTest => _pendingLedger.Count;
 
         internal static void ConfirmPendingBuild(string typeName, Rectangle footprint)
         {
-            long removedGhostId = 0;
-            lock (_pendingBuildsSync)
-            {
-                int matchIdx = -1;
-                for (int i = 0; i < _recentLocalBuilds.Count; i++)
-                {
-                    var entry = _recentLocalBuilds[i];
-                    if (!footprint.IsEmpty && !entry.Area.IsEmpty && entry.Area == footprint)
-                    {
-                        matchIdx = i;
-                        break;
-                    }
-                }
-                if (matchIdx < 0 && !string.IsNullOrEmpty(typeName))
-                {
-                    for (int i = 0; i < _recentLocalBuilds.Count; i++)
-                    {
-                        if (string.Equals(_recentLocalBuilds[i].TypeName, typeName, StringComparison.Ordinal))
-                        {
-                            matchIdx = i;
-                            break;
-                        }
-                    }
-                }
-                if (matchIdx >= 0)
-                {
-                    removedGhostId = _recentLocalBuilds[matchIdx].GhostId;
-                    _recentLocalBuilds.RemoveAt(matchIdx);
-                }
-            }
+            _pendingLedger.ConfirmBuild(typeName, footprint, out long removedGhostId);
             if (removedGhostId > 0)
                 AllyOverlayRenderer.RemovePendingBuildGhost(removedGhostId);
         }
 
+        internal static void ConfirmPendingOrder(ulong executorId, int commandId, byte playerId, byte slotIndex)
+        {
+            _pendingLedger.ConfirmOrder(playerId, executorId, commandId, slotIndex);
+        }
+
         internal static void PruneExpiredPendingBuilds()
         {
-            List<long> expiredGhosts = null;
-            lock (_pendingBuildsSync)
-            {
-                if (_recentLocalBuilds.Count == 0)
-                    return;
-                double nowMs = DXHelper_Environment.Ticks;
-                int curTick = DXGame.Current?.IAIterationInt ?? 0;
-                bool isPaused = LockstepClock.PausedBySession || (DXGame.Current != null && DXGame.Current.Paused);
-                double timeoutMs = isPaused ? PendingBuildPausedTimeoutMs : PendingBuildTimeoutMs;
-                for (int i = _recentLocalBuilds.Count - 1; i >= 0; i--)
-                {
-                    var entry = _recentLocalBuilds[i];
-                    bool expiredByTime = nowMs - entry.TimestampMs > timeoutMs || nowMs < entry.TimestampMs;
-                    bool expiredByTick = !isPaused && (curTick < entry.Tick || (curTick - entry.Tick > PendingBuildTimeoutTicks));
-                    if (expiredByTime || expiredByTick)
-                    {
-                        if (entry.GhostId > 0)
-                            (expiredGhosts ?? (expiredGhosts = new List<long>())).Add(entry.GhostId);
-                        _recentLocalBuilds.RemoveAt(i);
-                    }
-                }
-            }
-            if (expiredGhosts != null)
-            {
-                for (int i = 0; i < expiredGhosts.Count; i++)
-                    AllyOverlayRenderer.RemovePendingBuildGhost(expiredGhosts[i]);
-            }
+            double nowMs = DXHelper_Environment.Ticks;
+            int curTick = DXGame.Current?.IAIterationInt ?? 0;
+            bool isPaused = LockstepClock.PausedBySession || (DXGame.Current != null && DXGame.Current.Paused);
+            bool requireTickProgress = TABCoopMod.Sync.CoopSessionManager.IsSessionActive
+                && TABCoopMod.Sync.CoopSessionManager.IsInSyncedLevel;
+            _pendingLedger.PruneExpired(curTick, nowMs, isPaused, out List<long> expiredGhosts, requireTickProgress);
+            RemovePendingBuildGhosts(expiredGhosts);
         }
 
         internal static void ClearPendingBuilds()
         {
-            lock (_pendingBuildsSync)
+            _pendingLedger.Clear();
+            lock (_pendingRepairsSync)
             {
-                _recentLocalBuilds.Clear();
                 _recentLocalRepairsByEntity.Clear();
             }
             AllyOverlayRenderer.ClearPendingBuildGhosts();
+        }
+
+        private static PendingOrderUniqueKind ClassifyPendingOrderUniqueKind(object command, bool isMercenary)
+        {
+            if (isMercenary)
+                return PendingOrderUniqueKind.PerExecutorSlot;
+            if (GameBridge.IsRepairCommand(command))
+                return PendingOrderUniqueKind.PerExecutor;
+            if (GameBridge.TypeTrain != null && GameBridge.TypeTrain.IsInstanceOfType(command))
+                return PendingOrderUniqueKind.None;
+            if (GameBridge.TypeUpgrade != null && GameBridge.TypeUpgrade.IsInstanceOfType(command))
+                return PendingOrderUniqueKind.PerExecutor;
+            if (GameBridge.TypeTechnology != null && GameBridge.TypeTechnology.IsInstanceOfType(command))
+                return PendingOrderUniqueKind.PerCommand;
+            return PendingOrderUniqueKind.PerExecutor;
         }
 
         private static readonly Dictionary<ulong, (int Tick, double TimestampMs)> _recentLocalRepairsByEntity =
@@ -298,76 +584,35 @@ namespace TABCoopMod.Patches
                     Rectangle footprint = GameBridge.ResolveBuildCellArea(null, targetPos, targetSize, targetOrigin);
                     double nowMs = DXHelper_Environment.Ticks;
                     bool isPausedNow = LockstepClock.PausedBySession || (DXGame.Current != null && DXGame.Current.Paused);
-                    double timeoutMs = isPausedNow ? PendingBuildPausedTimeoutMs : PendingBuildTimeoutMs;
                     GameBridge.PendingResourceCost candidateCost = default;
                     if (!isBonus)
                         GameBridge.TryGetCommandResourceCost(__instance, executor, out candidateCost);
 
-                    List<long> expiredGhosts = null;
-                    long newGhostId = 0;
+                    bool requireTickProgress = TABCoopMod.Sync.CoopSessionManager.IsSessionActive
+                        && TABCoopMod.Sync.CoopSessionManager.IsInSyncedLevel;
+                    bool reserved = _pendingLedger.TryReserveBuild(
+                        CommandInterceptor.LocalPlayerId,
+                        footprint,
+                        buildingType.FullName,
+                        isBonus,
+                        candidateCost,
+                        curTick,
+                        nowMs,
+                        isPausedNow,
+                        _canAffordPending,
+                        out long newGhostId,
+                        out List<long> expiredGhosts,
+                        out var pendingSum,
+                        requireTickProgress);
 
-                    lock (_pendingBuildsSync)
+                    RemovePendingBuildGhosts(expiredGhosts);
+                    if (!reserved)
                     {
-                        for (int i = _recentLocalBuilds.Count - 1; i >= 0; i--)
-                        {
-                            var entry = _recentLocalBuilds[i];
-                            bool expiredByTime = nowMs - entry.TimestampMs > timeoutMs || nowMs < entry.TimestampMs;
-                            bool expiredByTick = !isPausedNow && (curTick < entry.Tick || (curTick - entry.Tick > PendingBuildTimeoutTicks));
-                            if (expiredByTime || expiredByTick)
-                            {
-                                if (entry.GhostId > 0)
-                                    (expiredGhosts ?? (expiredGhosts = new List<long>())).Add(entry.GhostId);
-                                _recentLocalBuilds.RemoveAt(i);
-                            }
-                        }
-
-                        GameBridge.PendingResourceCost pendingSum = default;
-                        for (int i = 0; i < _recentLocalBuilds.Count; i++)
-                        {
-                            var entry = _recentLocalBuilds[i];
-                            if (!footprint.IsEmpty)
-                            {
-                                if (!entry.Area.IsEmpty && entry.Area.IntersectsWith(footprint))
-                                {
-                                    if (expiredGhosts != null)
-                                        foreach (var gid in expiredGhosts) AllyOverlayRenderer.RemovePendingBuildGhost(gid);
-                                    return false;
-                                }
-                            }
-                            else if (entry.Area.IsEmpty && string.Equals(entry.TypeName, buildingType.FullName, StringComparison.Ordinal))
-                            {
-                                if (expiredGhosts != null)
-                                    foreach (var gid in expiredGhosts) AllyOverlayRenderer.RemovePendingBuildGhost(gid);
-                                return false;
-                            }
-                            pendingSum = pendingSum + entry.Cost;
-                        }
-
                         if (!isBonus && !GameBridge.CanAffordWithPending(candidateCost, pendingSum))
-                        {
-                            if (expiredGhosts != null)
-                                foreach (var gid in expiredGhosts) AllyOverlayRenderer.RemovePendingBuildGhost(gid);
                             ModLogger.Info($"[CommandInterceptor] Rejected local build {buildingType.Name}: insufficient resources after pending pre-deduction (pendingGold={pendingSum.Gold}, newGold={candidateCost.Gold}).");
-                            return false;
-                        }
-
-                        newGhostId = ++_nextGhostId;
-                        _recentLocalBuilds.Add(new PendingBuildFootprint
-                        {
-                            GhostId = newGhostId,
-                            Tick = curTick,
-                            TimestampMs = nowMs,
-                            Area = footprint,
-                            TypeName = buildingType.FullName,
-                            Cost = isBonus ? default : candidateCost
-                        });
+                        return false;
                     }
 
-                    if (expiredGhosts != null)
-                    {
-                        foreach (var gid in expiredGhosts)
-                            AllyOverlayRenderer.RemovePendingBuildGhost(gid);
-                    }
                     if (!footprint.IsEmpty && newGhostId > 0)
                         AllyOverlayRenderer.SetPendingBuildGhost(newGhostId, footprint, CommandInterceptor.LocalPlayerId);
 
@@ -445,7 +690,7 @@ namespace TABCoopMod.Patches
                 double nowRepairMs = DXHelper_Environment.Ticks;
                 bool pausedRepair = LockstepClock.PausedBySession || (DXGame.Current != null && DXGame.Current.Paused);
                 int debounceTicks = Math.Max(3, TABCoopMod.Sync.CoopSessionManager.InputDelayTicks + 2);
-                lock (_pendingBuildsSync)
+                lock (_pendingRepairsSync)
                 {
                     if (_recentLocalRepairsByEntity.Count > 256)
                         _recentLocalRepairsByEntity.Clear();
@@ -457,6 +702,60 @@ namespace TABCoopMod.Patches
                             return false;
                     }
                     _recentLocalRepairsByEntity[executor.ID] = (curTick, nowRepairMs);
+                }
+            }
+
+            if (!isBonusUnit
+                && !GameBridge.IsGroupRoutedCommand(__instance)
+                && GameBridge.IsResourceSpendingCommand(__instance, executor))
+            {
+                if (TABCoopMod.Sync.CoopSessionManager.IsMultiFactionActive
+                    && TABCoopMod.Sync.FactionContextManager.IsInitialized)
+                {
+                    TABCoopMod.Sync.FactionContextManager.SyncRestingOwnerIfIdle();
+                }
+
+                DXEntity prevMercInn = GameBridge.ActiveContractMercenaryInn;
+                if (isMercenary)
+                    GameBridge.ActiveContractMercenaryInn = executor;
+                try
+                {
+                    if (!GameBridge.CanExecuteCommandOnEntity(__instance, executor))
+                        return false;
+
+                    GameBridge.TryGetCommandResourceCost(__instance, executor, out var candidateOrderCost);
+                    PendingOrderUniqueKind uniqueKind = ClassifyPendingOrderUniqueKind(__instance, isMercenary);
+                    double nowOrderMs = DXHelper_Environment.Ticks;
+                    bool isPausedOrder = LockstepClock.PausedBySession || (DXGame.Current != null && DXGame.Current.Paused);
+
+                    bool requireTickProgressOrder = TABCoopMod.Sync.CoopSessionManager.IsSessionActive
+                        && TABCoopMod.Sync.CoopSessionManager.IsInSyncedLevel;
+                    bool reservedOrder = _pendingLedger.TryReserveOrder(
+                        CommandInterceptor.LocalPlayerId,
+                        executor.ID,
+                        cmdId,
+                        extraSlotIndex,
+                        uniqueKind,
+                        candidateOrderCost,
+                        curTick,
+                        nowOrderMs,
+                        isPausedOrder,
+                        _canAffordPending,
+                        out List<long> expiredOrderGhosts,
+                        out var pendingOrderBefore,
+                        out string rejectReason,
+                        requireTickProgressOrder);
+
+                    RemovePendingBuildGhosts(expiredOrderGhosts);
+                    if (!reservedOrder)
+                    {
+                        ModLogger.Info($"[CommandInterceptor] Rejected local {__instance.GetType().Name} on {executor.ID}: {rejectReason} (pendingGold={pendingOrderBefore.Gold}, newGold={candidateOrderCost.Gold}).");
+                        return false;
+                    }
+                }
+                finally
+                {
+                    GameBridge.ActiveContractMercenaryInn = prevMercInn;
                 }
             }
 

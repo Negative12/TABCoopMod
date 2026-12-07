@@ -828,6 +828,10 @@ namespace TABCoopMod.Core
             public int Food;
             public int Workers;
 
+            public bool IsZero =>
+                Gold == 0 && Wood == 0 && Stone == 0 && Iron == 0
+                && Oil == 0 && Energy == 0 && Food == 0 && Workers == 0;
+
             public static PendingResourceCost operator +(PendingResourceCost a, PendingResourceCost b)
             {
                 return new PendingResourceCost
@@ -893,133 +897,76 @@ namespace TABCoopMod.Core
             }
         }
 
+        /// <summary>
+        /// Evaluates whether the provided stockpile and fixed supplies cover <paramref name="candidate"/>
+        /// on top of <paramref name="pendingTotal"/>. Only dimensions where <paramref name="candidate"/>
+        /// has a positive cost are checked (matching vanilla ZXLevelState.CanAfford).
+        /// </summary>
+        public static bool CanAffordWithPendingAmounts(
+            in PendingResourceCost candidate,
+            in PendingResourceCost pendingTotal,
+            int curGold,
+            int curWood,
+            int curStone,
+            int curIron,
+            int curOil,
+            int availEnergy,
+            int availFood,
+            int availWorkers)
+        {
+            PendingResourceCost total = candidate + pendingTotal;
+            if (candidate.Gold > 0 && curGold < total.Gold) return false;
+            if (candidate.Wood > 0 && curWood < total.Wood) return false;
+            if (candidate.Stone > 0 && curStone < total.Stone) return false;
+            if (candidate.Iron > 0 && curIron < total.Iron) return false;
+            if (candidate.Oil > 0 && curOil < total.Oil) return false;
+            if (candidate.Energy > 0 && availEnergy < total.Energy) return false;
+            if (candidate.Food > 0 && availFood < total.Food) return false;
+            if (candidate.Workers > 0 && availWorkers < total.Workers) return false;
+            return true;
+        }
+
         public static bool CanAffordWithPending(PendingResourceCost candidate, PendingResourceCost pendingTotal)
         {
+            if (candidate.IsZero) return true;
+            if (Sync.CoopSessionManager.IsMultiFactionActive && Sync.FactionContextManager.IsInitialized)
+                Sync.FactionContextManager.SyncRestingOwnerIfIdle();
+
             object ls = CurrentLevelState;
             if (ls == null) return true;
 
-            PendingResourceCost total = candidate + pendingTotal;
             try
             {
-                if (total.Gold > 0 && GetLevelInt("Gold") < total.Gold) return false;
-                if (total.Wood > 0 && GetLevelInt("Wood") < total.Wood) return false;
-                if (total.Stone > 0 && GetLevelInt("Stone") < total.Stone) return false;
-                if (total.Iron > 0 && GetLevelInt("Iron") < total.Iron) return false;
-                if (total.Oil > 0 && GetLevelInt("Oil") < total.Oil) return false;
+                int curGold = candidate.Gold > 0 ? GetLevelInt("Gold") : 0;
+                int curWood = candidate.Wood > 0 ? GetLevelInt("Wood") : 0;
+                int curStone = candidate.Stone > 0 ? GetLevelInt("Stone") : 0;
+                int curIron = candidate.Iron > 0 ? GetLevelInt("Iron") : 0;
+                int curOil = candidate.Oil > 0 ? GetLevelInt("Oil") : 0;
+                int availEnergy = candidate.Energy > 0 && _methodLevelStateAvailEnergy != null
+                    ? Convert.ToInt32(_methodLevelStateAvailEnergy.Invoke(ls, null))
+                    : int.MaxValue;
+                int availFood = candidate.Food > 0 && _methodLevelStateAvailFood != null
+                    ? Convert.ToInt32(_methodLevelStateAvailFood.Invoke(ls, null))
+                    : int.MaxValue;
+                int availWorkers = candidate.Workers > 0 && _methodLevelStateAvailWorkers != null
+                    ? Convert.ToInt32(_methodLevelStateAvailWorkers.Invoke(ls, null))
+                    : int.MaxValue;
 
-                if (total.Energy > 0 && _methodLevelStateAvailEnergy != null
-                    && Convert.ToInt32(_methodLevelStateAvailEnergy.Invoke(ls, null)) < total.Energy)
-                    return false;
-                if (total.Food > 0 && _methodLevelStateAvailFood != null
-                    && Convert.ToInt32(_methodLevelStateAvailFood.Invoke(ls, null)) < total.Food)
-                    return false;
-                if (total.Workers > 0 && _methodLevelStateAvailWorkers != null
-                    && Convert.ToInt32(_methodLevelStateAvailWorkers.Invoke(ls, null)) < total.Workers)
-                    return false;
-
-                return true;
+                return CanAffordWithPendingAmounts(
+                    in candidate,
+                    in pendingTotal,
+                    curGold,
+                    curWood,
+                    curStone,
+                    curIron,
+                    curOil,
+                    availEnergy,
+                    availFood,
+                    availWorkers);
             }
             catch
             {
                 return true;
-            }
-        }
-
-        /// <summary>
-        /// In async-alignment multiplayer sessions, an 8h market/colonist tick or micro-combat bounty
-        /// can leave one peer behind at the exact command tick (up to 500G / 150W/S/I/O within
-        /// async_align's smallInFlightStockOnly tolerance, or 80G / 20W/S / 15I/O for routine orders).
-        /// When a command's tech/building prerequisites and Energy/Food/Workers supplies are satisfied
-        /// and only a raw stock shortfall blocks CanExecuteCommandOnEntity, bridges that exact
-        /// shortfall (with a revert callback if a downstream placement check fails) so research,
-        /// building, or unit orders execute symmetrically instead of causing tech/structural divergence;
-        /// AsyncEconAlign reconciles the remaining stock delta within 2 seconds.
-        /// </summary>
-        public static bool TryBridgeSmallStockShortfallForReplay(
-            object command,
-            object executor,
-            out Action rollbackIfAborted,
-            out string bridgeDiag)
-        {
-            rollbackIfAborted = null;
-            bridgeDiag = null;
-            if (command == null || executor == null)
-                return false;
-
-            object ls = CurrentLevelState;
-            if (ls == null)
-                return false;
-
-            try
-            {
-                if (_methodIsVisibleCmd != null && !(bool)_methodIsVisibleCmd.Invoke(command, new[] { executor }))
-                    return false;
-                if (!TryGetCommandResourceCost(command, executor, out PendingResourceCost cost))
-                    return false;
-
-                if (cost.Energy > 0 && _methodLevelStateAvailEnergy != null
-                    && Convert.ToInt32(_methodLevelStateAvailEnergy.Invoke(ls, null)) < cost.Energy)
-                    return false;
-                if (cost.Food > 0 && _methodLevelStateAvailFood != null
-                    && Convert.ToInt32(_methodLevelStateAvailFood.Invoke(ls, null)) < cost.Food)
-                    return false;
-                if (cost.Workers > 0 && _methodLevelStateAvailWorkers != null
-                    && Convert.ToInt32(_methodLevelStateAvailWorkers.Invoke(ls, null)) < cost.Workers)
-                    return false;
-
-                int curGold = GetLevelInt("Gold");
-                int curWood = GetLevelInt("Wood");
-                int curStone = GetLevelInt("Stone");
-                int curIron = GetLevelInt("Iron");
-                int curOil = GetLevelInt("Oil");
-
-                int needGold = cost.Gold > 0 && curGold < cost.Gold ? cost.Gold - curGold : 0;
-                int needWood = cost.Wood > 0 && curWood < cost.Wood ? cost.Wood - curWood : 0;
-                int needStone = cost.Stone > 0 && curStone < cost.Stone ? cost.Stone - curStone : 0;
-                int needIron = cost.Iron > 0 && curIron < cost.Iron ? cost.Iron - curIron : 0;
-                int needOil = cost.Oil > 0 && curOil < cost.Oil ? cost.Oil - curOil : 0;
-
-                if (needGold + needWood + needStone + needIron + needOil <= 0)
-                    return false;
-
-                bool isTechnology = TypeTechnology != null && TypeTechnology.IsInstanceOfType(command);
-                bool asyncAlignActive = Sync.CoopSessionManager.EnableAsyncPosAlign && !Sync.CoopSessionManager.IsStrictMode;
-                int maxGoldBridge = isTechnology ? 500 : (asyncAlignActive ? 350 : 80);
-                int maxWoodBridge = isTechnology ? 150 : (asyncAlignActive ? 100 : 20);
-                int maxStoneBridge = isTechnology ? 150 : (asyncAlignActive ? 100 : 20);
-                int maxIronBridge = isTechnology ? 150 : (asyncAlignActive ? 100 : 15);
-                int maxOilBridge = isTechnology ? 150 : (asyncAlignActive ? 100 : 15);
-                if (needGold > maxGoldBridge || needWood > maxWoodBridge || needStone > maxStoneBridge || needIron > maxIronBridge || needOil > maxOilBridge)
-                    return false;
-
-                if (needGold > 0) AddLevelResourceDelta("Gold", needGold);
-                if (needWood > 0) AddLevelResourceDelta("Wood", needWood);
-                if (needStone > 0) AddLevelResourceDelta("Stone", needStone);
-                if (needIron > 0) AddLevelResourceDelta("Iron", needIron);
-                if (needOil > 0) AddLevelResourceDelta("Oil", needOil);
-
-                Action revert = () =>
-                {
-                    if (needGold > 0) AddLevelResourceDelta("Gold", curGold - GetLevelInt("Gold"));
-                    if (needWood > 0) AddLevelResourceDelta("Wood", curWood - GetLevelInt("Wood"));
-                    if (needStone > 0) AddLevelResourceDelta("Stone", curStone - GetLevelInt("Stone"));
-                    if (needIron > 0) AddLevelResourceDelta("Iron", curIron - GetLevelInt("Iron"));
-                    if (needOil > 0) AddLevelResourceDelta("Oil", curOil - GetLevelInt("Oil"));
-                };
-
-                if (!CanExecuteCommandOnEntity(command, executor))
-                {
-                    revert();
-                    return false;
-                }
-
-                rollbackIfAborted = revert;
-                bridgeDiag = $"G+{needGold},W+{needWood},S+{needStone},I+{needIron},O+{needOil}";
-                return true;
-            }
-            catch
-            {
-                return false;
             }
         }
 

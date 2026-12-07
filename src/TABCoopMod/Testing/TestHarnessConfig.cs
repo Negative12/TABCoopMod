@@ -32,6 +32,9 @@ namespace TABCoopMod.Testing
         /// <summary>Auto-save a PNG after every mutating control tool (default on; TABCOOP_AUTO_SHOT=0 disables).</summary>
         public static bool AutoShot { get; private set; }
 
+        /// <summary>Optional test-only wall-clock deadline (DXHelper_Environment.Ticks) until which Host stalls turns to simulate peer lag.</summary>
+        public static double StallTurnsUntilMs { get; set; }
+
         /// <summary>Directory screenshots are written to (TABCOOP_SHOT_DIR). Set by the launcher to the workspace folder.</summary>
         public static string ShotDir { get; private set; }
 
