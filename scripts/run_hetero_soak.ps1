@@ -69,8 +69,9 @@ Get-Process *TheyAreBillions* -ErrorAction SilentlyContinue | Stop-Process -Forc
 Start-Sleep -Milliseconds 600
 
 $tag = "soak_$($SaveName)_$($CoopMode)"
-$hostLog = Join-Path $GameDir "TABCoopMod.${tag}_host.log"
-$clientLog = Join-Path $GameDir "TABCoopMod.${tag}_client.log"
+$logDir = Join-Path $GameDir "TABCoopMod_Logs"
+$hostLog = Join-Path $logDir "TABCoopMod.${tag}_host.log"
+$clientLog = Join-Path $logDir "TABCoopMod.${tag}_client.log"
 Remove-Item $hostLog, $clientLog -Force -ErrorAction SilentlyContinue
 
 $logicalCores = [Environment]::ProcessorCount
