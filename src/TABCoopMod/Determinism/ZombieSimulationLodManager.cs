@@ -1656,7 +1656,7 @@ namespace TABCoopMod.Determinism
                 {
                     uint phase = unchecked((uint)(simTick + entity.HashCode));
                     skipLodStep = (flags & TileFlag_Zone1Crowd) != 0
-                        ? (phase % 6u) != 0u   // Zone 1 (13..32 cells): every 6 ticks (3x reduction)
+                        ? (phase % 12u) != 0u  // Zone 1 (13..32 cells): every 12 ticks (6x reduction)
                         : (phase & 7u) != 0u;  // Zone 2M (>32 cells):   every 8 ticks (4x reduction)
                 }
             }
@@ -1774,7 +1774,7 @@ namespace TABCoopMod.Determinism
             uint phase = unchecked((uint)(simTick + entity.HashCode));
             bool dormantRefreshTick = (phase % DormantRefreshTicks) == 0u;
             bool wantLodSkip = EffectiveBehaviourLodEnabled
-                && ((flags & TileFlag_Zone1Crowd) != 0 ? (phase % 6u) != 0u : (phase & 7u) != 0u);
+                && ((flags & TileFlag_Zone1Crowd) != 0 ? (phase % 12u) != 0u : (phase & 7u) != 0u);
             if (!wantDormantCheck && !wantLodSkip)
                 return false;
 
