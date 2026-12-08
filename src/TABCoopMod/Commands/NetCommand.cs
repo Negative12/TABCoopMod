@@ -70,42 +70,6 @@ namespace TABCoopMod.Commands
         public bool IsMayorFinalDecision { get; set; }
         public uint TraceId { get; set; }
 
-        /// <summary>Compact human-readable operation summary for [CmdTrace] logs (no state/checksums).</summary>
-        public static string Describe(NetCommand c)
-        {
-            if (c == null) return "(null)";
-            var sb = new System.Text.StringBuilder();
-            sb.Append(c.Type);
-            if (!string.IsNullOrEmpty(c.BuildingTypeName))
-                sb.Append(" bld=").Append(ShortName(c.BuildingTypeName));
-            if (c.ExecutorEntityIds != null && c.ExecutorEntityIds.Length > 0)
-            {
-                sb.Append(" units=").Append(c.ExecutorEntityIds.Length).Append('[');
-                int n = Math.Min(c.ExecutorEntityIds.Length, 6);
-                for (int i = 0; i < n; i++)
-                {
-                    if (i > 0) sb.Append(',');
-                    sb.Append(c.ExecutorEntityIds[i]);
-                }
-                if (c.ExecutorEntityIds.Length > n) sb.Append(",..");
-                sb.Append(']');
-            }
-            if (c.TargetEntityId != 0UL) sb.Append(" target=").Append(c.TargetEntityId);
-            if (c.TargetPosition.X != 0f || c.TargetPosition.Y != 0f)
-                sb.Append(" pos=(").Append(c.TargetPosition.X.ToString("F1")).Append(',').Append(c.TargetPosition.Y.ToString("F1")).Append(')');
-            if (c.QueueSlotIndex != 0) sb.Append(" slot=").Append(c.QueueSlotIndex);
-            sb.Append(" tgtTick=").Append(c.TargetSimTick);
-            sb.Append(" trace=").Append(c.TraceId);
-            return sb.ToString();
-        }
-
-        private static string ShortName(string full)
-        {
-            if (string.IsNullOrEmpty(full)) return full ?? string.Empty;
-            int i = full.LastIndexOf('.');
-            return i >= 0 ? full.Substring(i + 1) : full;
-        }
-
         public static bool UseCompactWireFormat { get; set; } = true;
 
         public void WriteTo(BinaryWriter w)
@@ -463,8 +427,6 @@ namespace TABCoopMod.Commands
             if (netCmd == null || netCmd.Type == NetCommandType.None)
                 return;
 
-            ModLogger.Info($"[CmdTrace] EXEC tick={DXGame.Current?.IAIterationInt ?? -1} local=P{CommandInterceptor.LocalPlayerId} sender=P{netCmd.PlayerId} {NetCommand.Describe(netCmd)}");
-
             bool prevReplaying = IsReplayingCommand;
             bool prevLocalBuild = IsReplayingLocalBuild;
             bool prevDet = LockstepClock.InDeterministicContext;
@@ -818,8 +780,6 @@ namespace TABCoopMod.Commands
                     }
                 }
 
-                string unitType = executor is DXEntity dxu ? dxu.GetType().Name : "?";
-                ModLogger.Info($"[CmdTrace] DO   tick={DXGame.Current?.IAIterationInt ?? -1} sender=P{netCmd.PlayerId} cmd={cmd.GetType().Name} unit={unitType}#{entityId} target={netCmd.TargetEntityId} pos=({netCmd.TargetPosition.X:F1},{netCmd.TargetPosition.Y:F1}) trace={netCmd.TraceId}");
                 GameBridge.ExecuteCommandOnEntity(cmd, executor, target);
                 GameBridge.NotifyUnitCommandExecuted(executor, cmd);
                 string execCmdTypeName = cmd.GetType().FullName;
