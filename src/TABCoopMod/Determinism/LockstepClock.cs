@@ -3396,6 +3396,7 @@ namespace TABCoopMod.Determinism
         // Detailed deterministic hotspot telemetry (gated by DiagPerfSamplingActive so normal play pays zero overhead;
         // automatically enables for a 60-tick burst with 30s cooldown whenever slow ticks > 45ms are detected).
         internal static volatile bool DiagPerfSamplingActive;
+        internal static readonly bool DiagPerfDetail = string.Equals(Environment.GetEnvironmentVariable("TABCOOP_PERF_DETAIL"), "1", StringComparison.Ordinal);
         private static double _diagSlowSampleCooldownUntilMs = -100000.0;
         internal static long DiagTickMovableSyncTicks;
         internal static long DiagTickMovableSyncCalls;

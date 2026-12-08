@@ -1415,7 +1415,7 @@ namespace TABCoopMod.Determinism
         private static void UpdateEntitySlotInDeterministicLoop(DXEntity entity, int slotIdx)
         {
             if (entity == null) return;
-            bool samplePerf = DeterministicSandboxPatches.DiagPerfSamplingActive;
+            bool samplePerf = DeterministicSandboxPatches.DiagPerfSamplingActive && DeterministicSandboxPatches.DiagPerfDetail;
             long tLoop0 = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
             if (!_fieldReadyForTick || !LockstepClock.IsDeterministicModeActive || LockstepClock.LoadingLevel)
             {
@@ -1838,7 +1838,7 @@ namespace TABCoopMod.Determinism
             int dormStamp = _builtSimTick + 1;
             int[] dormArr = _entityDormantSimTick;
             int dormLen = dormArr.Length;
-            bool samplePerf = DeterministicSandboxPatches.DiagPerfSamplingActive;
+            bool samplePerf = DeterministicSandboxPatches.DiagPerfSamplingActive && DeterministicSandboxPatches.DiagPerfDetail;
             long skipped = 0;
 
             for (int i = start; i < end; i++)
