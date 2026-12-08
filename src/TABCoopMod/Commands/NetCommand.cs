@@ -30,7 +30,8 @@ namespace TABCoopMod.Commands
         SyncEntityIdCounter = 15,     // Lockstep forward-alignment of _syncedEntityIdCounter across all peers
         SyncPhysicsIterations = 16,   // Host-authoritative lockstep cpSpace->iterations tier sync (10/7/6)
         SyncCommandCenterState = 17,  // Host-authoritative CommandCenter infection/destruction/repair state sync
-        SetShowFullMap = 18           // 6P: deterministic full-map visibility (The Silent Beholder / FinalSwarm)
+        SetShowFullMap = 18,          // 6P: deterministic full-map visibility (The Silent Beholder / FinalSwarm)
+        CustomScriptChoice = 19       // Custom map ZXAction_ChooseOption lockstep decision
     }
 
     /// <summary>
@@ -556,6 +557,10 @@ namespace TABCoopMod.Commands
 
                     case NetCommandType.SetShowFullMap:
                         TABCoopMod.Sync.CoopSessionManager.ApplyShowFullMap(netCmd.TargetPausedState, netCmd.PlayerId);
+                        break;
+
+                    case NetCommandType.CustomScriptChoice:
+                        TABCoopMod.Patches.CustomMapSyncManager.ExecuteSyncedScriptChoice(netCmd.CommandId, netCmd.MayorOptionIndex);
                         break;
 
                     case NetCommandType.SetGameSpeed:

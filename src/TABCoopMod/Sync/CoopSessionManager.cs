@@ -2826,6 +2826,7 @@ namespace TABCoopMod.Sync
             RenderVisualInterpolationPatch.Reset();
 
             ResetSyncTrackingState();
+            Patches.CustomMapSyncManager.ResetForLevelBoundary(resetDefaultParams: true);
             AllyStates.Clear();
             _localOutgoingQueue.Clear();
             _hostTurnBuffer.Clear();
@@ -5322,6 +5323,7 @@ namespace TABCoopMod.Sync
             RenderVisualInterpolationPatch.ExitVisualSceneUpdate(DXGame.Current);
             RenderVisualInterpolationPatch.Reset();
             ResetSyncTrackingState();
+            Patches.CustomMapSyncManager.ResetForLevelBoundary(resetDefaultParams: true);
             AllyStates.Clear();
             _localOutgoingQueue.Clear();
             _hostTurnBuffer.Clear();

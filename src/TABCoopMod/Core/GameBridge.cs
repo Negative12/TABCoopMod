@@ -2412,7 +2412,13 @@ namespace TABCoopMod.Core
         // NOTE: ZXCommand and ZXCommandTarget are internal types. Never cast to / `is`-check them here —
         // the Desktop CLR throws TypeAccessException on castclass/isinst of an inaccessible type
         // (铁律#3). All command execution paths therefore use object + reflection.
-        public static object GetCommandById(int id) => _mCmdById.Invoke(null, new object[] { id });
+        public static object GetCommandById(int id)
+        {
+            object cmd = _mCmdById.Invoke(null, new object[] { id });
+            if (cmd == null && id != 0)
+                cmd = Patches.CustomMapSyncManager.TryResolveCustomCommand(id);
+            return cmd;
+        }
         public static object GetCommandByName(string typeName) => _mCmdByName.Invoke(null, new object[] { typeName });
 
         private static Action<object, object, object> _fastCmdExec;
