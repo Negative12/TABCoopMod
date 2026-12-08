@@ -106,7 +106,7 @@ namespace TABCoopMod.UI
         private static DXTextObject _probeCardText;
         private static DXButton _btnCreateLan;
         private static DXButton _btnJoinLan;
-        private static DXButton _btnJoinLast;
+        private static CompactLobbyButton _btnJoinLast;
         private static DXTextObject _lastLanAddressText;
         private static DXButton _btnJoinLoopback;
         private static DXButton _btnRefreshProbe;
@@ -116,10 +116,10 @@ namespace TABCoopMod.UI
         private static DXTextObject _rosterHeaderText;
         private static readonly PlayerSlotRow[] _slots = new PlayerSlotRow[CoopLimits.MaxPlayers];
         private static DXTextObject _roomStatusBanner;
-        private static DXButton _btnInviteSteam;
-        private static DXButton _btnHostLoadSave;
-        private static DXButton _btnHostNewSurvival;
-        private static DXButton _btnHostCustomMap;
+        private static CompactLobbyButton _btnInviteSteam;
+        private static CompactLobbyButton _btnHostLoadSave;
+        private static CompactLobbyButton _btnHostNewSurvival;
+        private static CompactLobbyButton _btnHostCustomMap;
         private static DXTextObject _roomSettingsPanelBg;
         private static DXTextObject _lblGameMode;
         private static DXTextObject _lblBalancePreset;
@@ -139,10 +139,10 @@ namespace TABCoopMod.UI
         private static bool _suppressComboEvents;
         private static bool _comboThemeApplied;
         private static System.Reflection.FieldInfo _comboTextField;
-        private static DXButton _btnDisbandRoom;
-        private static DXButton _btnClientReady;
+        private static CompactLobbyButton _btnDisbandRoom;
+        private static CompactLobbyButton _btnClientReady;
         private static DXTextObject _clientHintText;
-        private static DXButton _btnLeaveRoom;
+        private static CompactLobbyButton _btnLeaveRoom;
 
         // Local loopback network chaos simulator panel (inside Room View)
         private static DXObject _chaosPanel;
@@ -516,8 +516,8 @@ namespace TABCoopMod.UI
 
             float bodyY = 66f * u;
             float bodyH = ch - bodyY;
-            float gap = 28f * u;
-            float leftW = cw * 0.54f;
+            float gap = 22f * u;
+            float leftW = cw * 0.48f;
             float rightX = leftW + gap;
             float rightW = cw - rightX;
 
@@ -551,7 +551,8 @@ namespace TABCoopMod.UI
             _entryView.AddObject(leftTitle);
 
             float padLeft = 10f * u;
-            _btnCreateSteam = CreateNativeButton("创建 Steam 房间", padLeft, 40f * u, 0, () =>
+            float btnGap = 14f * u;
+            _btnCreateSteam = CreateNativeButton("创建 Steam 房间", padLeft, 36f * u, 0, () =>
             {
                 _entryStatusMessage = string.Empty;
                 try
@@ -576,12 +577,7 @@ namespace TABCoopMod.UI
             });
             _entryView.AddObject(_btnCreateSteam);
 
-            var steamDesc = CreateTextBox(padLeft, 40f * u + _btnCreateSteam.Height + 6f * u, leftW - padLeft * 2f, 44f * u,
-                10.5f * u, FontStyle.Regular, Color.Silver, ContentAlignment.TopLeft, Color.Transparent, Color.Transparent, 0f);
-            steamDesc.Text = $"创建仅 Steam 好友可见的 2~{CoopLimits.MaxPlayers} 人合作大厅，\n进入等候房间后可通过 Shift+Tab 邀请好友。";
-            _entryView.AddObject(steamDesc);
-
-            float secondBtnY = steamDesc.Y + steamDesc.Height + 18f * u;
+            float secondBtnY = _btnCreateSteam.Y + _btnCreateSteam.Height + btnGap;
             _btnCreateLoopback = CreateNativeButton("创建本地测试房间", padLeft, secondBtnY, 0, () =>
             {
                 _entryStatusMessage = string.Empty;
@@ -600,22 +596,63 @@ namespace TABCoopMod.UI
             _entryView.AddObject(_btnCreateLoopback);
 
             // LAN / frp TCP room (same wire protocol, host listens on 0.0.0.0).
-            float lanBtnY = secondBtnY + _btnCreateLoopback.Height + 18f * u;
+            float lanBtnY = secondBtnY + _btnCreateLoopback.Height + btnGap;
             _btnCreateLan = CreateNativeButton("创建局域网房间", padLeft, lanBtnY, 0, CreateLanRoomClicked);
             _entryView.AddObject(_btnCreateLan);
 
-            float lanJoinY = lanBtnY + _btnCreateLan.Height + 22f * u;
+            float lanJoinY = lanBtnY + _btnCreateLan.Height + btnGap;
             _btnJoinLan = CreateNativeButton("加入局域网房间", padLeft, lanJoinY, -30, JoinLanRoomClicked);
             _entryView.AddObject(_btnJoinLan);
 
-            float lastBtnX = padLeft + Math.Max(190f * u, _btnJoinLan.Width + 8f * u);
-            float maxLastBtnX = leftW - 110f * u;
-            if (lastBtnX > maxLastBtnX)
-                lastBtnX = Math.Max(padLeft + 170f * u, maxLastBtnX);
-            _btnJoinLast = CreateNativeButton("加入上次", lastBtnX, lanJoinY, 0, JoinLastLanRoomClicked, smallFont: true);
+            // Compact "Join Last" button clamped strictly inside leftW so it never misaligns or overflows.
+            float joinLastGap = 10f * u;
+            float sideLastX = padLeft + _btnJoinLan.Width + joinLastGap;
+            float availSideW = leftW - sideLastX;
+            float lastBtnX;
+            float lastBtnY;
+            float lastBtnW;
+            float lastBtnH;
+            float lastAddrX;
+            float lastAddrY;
+            float lastAddrW;
+            float lastAddrH;
+            if (availSideW >= 96f * u)
+            {
+                lastBtnW = Math.Min(136f * u, availSideW);
+                lastBtnH = Math.Min(Math.Max(34f * u, _btnJoinLan.Height - 16f * u), 44f * u);
+                lastBtnX = sideLastX;
+                lastBtnY = lanJoinY + (_btnJoinLan.Height - lastBtnH) * 0.5f;
+                lastAddrX = padLeft;
+                lastAddrY = lanJoinY + _btnJoinLan.Height + 6f * u;
+                lastAddrW = leftW - padLeft * 2f;
+                lastAddrH = 20f * u;
+            }
+            else
+            {
+                lastBtnW = Math.Min(136f * u, Math.Max(96f * u, leftW * 0.32f));
+                lastBtnH = 34f * u;
+                lastBtnX = padLeft;
+                lastBtnY = lanJoinY + _btnJoinLan.Height + 8f * u;
+                lastAddrX = lastBtnX + lastBtnW + 10f * u;
+                lastAddrY = lastBtnY;
+                lastAddrW = Math.Max(80f * u, leftW - lastAddrX - padLeft);
+                lastAddrH = lastBtnH;
+            }
+
+            _btnJoinLast = CreateCompactButton(
+                "加入上次",
+                lastBtnX,
+                lastBtnY,
+                lastBtnW,
+                lastBtnH,
+                10.5f * u,
+                Color.FromArgb(230, 32, 54, 72),
+                BorderGoldColor,
+                Color.WhiteSmoke,
+                JoinLastLanRoomClicked);
             _entryView.AddObject(_btnJoinLast);
 
-            _lastLanAddressText = CreateTextBox(padLeft, lanJoinY + _btnJoinLan.Height + 6f * u, leftW - padLeft * 2f, 18f * u,
+            _lastLanAddressText = CreateTextBox(lastAddrX, lastAddrY, lastAddrW, lastAddrH,
                 9f * u, FontStyle.Regular, Color.Silver, ContentAlignment.MiddleLeft,
                 Color.Transparent, Color.Transparent, 0f);
             _entryView.AddObject(_lastLanAddressText);
@@ -656,14 +693,14 @@ namespace TABCoopMod.UI
 
         private static void BuildRoomView(float leftW, float rightX, float rightW, float bodyH, float u)
         {
-            _rosterHeaderText = CreateTextBox(0f, 0f, leftW, 28f * u, 13.5f * u, FontStyle.Bold, Color.Gold,
+            _rosterHeaderText = CreateTextBox(0f, 0f, leftW, 26f * u, 12.5f * u, FontStyle.Bold, Color.Gold,
                 ContentAlignment.MiddleLeft, Color.Transparent, Color.Transparent, 0f);
             _roomView.AddObject(_rosterHeaderText);
 
-            float slotY = 34f * u;
+            float slotY = 30f * u;
             bool compactSlots = CoopLimits.MaxPlayers > 3;
-            float slotH = (compactSlots ? 38f : 50f) * u;
-            float slotGap = (compactSlots ? 6f : 8f) * u;
+            float slotH = (compactSlots ? 34f : 48f) * u;
+            float slotGap = (compactSlots ? 5f : 7f) * u;
 
             for (int i = 0; i < CoopLimits.MaxPlayers; i++)
             {
@@ -672,14 +709,14 @@ namespace TABCoopMod.UI
                 _roomView.AddObject(bg);
 
                 // Child coordinates are relative to bg so swatches/labels render in front of slot card bg.
-                var swatch = CreateSolidBox(2f * u, 2f * u, 8f * u, slotH - 4f * u, CoopLimits.GetPlayerColor(i + 1), Color.Transparent, 0f);
+                var swatch = CreateSolidBox(2f * u, 2f * u, 7f * u, slotH - 4f * u, CoopLimits.GetPlayerColor(i + 1), Color.Transparent, 0f);
                 bg.AddObject(swatch);
 
-                var nameLbl = CreateTextBox(18f * u, 0f, leftW - 196f * u, slotH, 11.5f * u, FontStyle.Bold, Color.WhiteSmoke,
+                var nameLbl = CreateTextBox(14f * u, 0f, leftW - 164f * u, slotH, 10.5f * u, FontStyle.Bold, Color.WhiteSmoke,
                     ContentAlignment.MiddleLeft, Color.Transparent, Color.Transparent, 0f);
                 bg.AddObject(nameLbl);
 
-                var badgeLbl = CreateTextBox(leftW - 174f * u, 0f, 92f * u, slotH, 10.5f * u, FontStyle.Bold, Color.Gray,
+                var badgeLbl = CreateTextBox(leftW - 148f * u, 0f, 74f * u, slotH, 9.8f * u, FontStyle.Bold, Color.Gray,
                     ContentAlignment.MiddleRight, Color.Transparent, Color.Transparent, 0f);
                 bg.AddObject(badgeLbl);
 
@@ -687,11 +724,11 @@ namespace TABCoopMod.UI
                 byte targetSlot = (byte)(i + 1);
                 var swapBtn = CreateCompactButton(
                     "移至此",
-                    leftW - 76f * u,
-                    6f * u,
-                    68f * u,
-                    slotH - 12f * u,
-                    9.5f * u,
+                    leftW - 70f * u,
+                    4f * u,
+                    64f * u,
+                    slotH - 8f * u,
+                    9.2f * u,
                     Color.FromArgb(225, 28, 42, 58),
                     BorderDimColor,
                     Color.WhiteSmoke,
@@ -709,70 +746,99 @@ namespace TABCoopMod.UI
             }
 
             float bannerY = slotY + CoopLimits.MaxPlayers * slotH + (CoopLimits.MaxPlayers - 1) * slotGap + 8f * u;
-            float bannerH = 52f * u;
+            float bannerH = 48f * u;
             _roomStatusBanner = CreateTextBox(0f, bannerY, leftW, bannerH,
-                10.5f * u, FontStyle.Bold, Color.Gold, ContentAlignment.MiddleCenter, PanelBgColor, BorderGoldColor, 1.5f);
+                10f * u, FontStyle.Bold, Color.Gold, ContentAlignment.MiddleCenter, PanelBgColor, BorderGoldColor, 1.5f);
             _roomView.AddObject(_roomStatusBanner);
 
             float bottomPanelY = bannerY + bannerH + 8f * u;
             BuildLocalChaosPanel(leftW, bottomPanelY, bodyH, u);
             BuildLanTipPanel(leftW, bottomPanelY, bodyH, u);
 
-            // Right column: Host & Client actions using native ZXButtonSteam + native ZXComboBox selectors
+            // Right column: Host 2x2 action grid + settings panel + bottom disband/leave button
             _comboThemeApplied = false;
-            var rightHeader = CreateTextBox(rightX, 0f, rightW, 22f * u, 13.5f * u, FontStyle.Bold, Color.Gold,
+            var rightHeader = CreateTextBox(rightX, 0f, rightW, 24f * u, 13f * u, FontStyle.Bold, Color.Gold,
                 ContentAlignment.MiddleLeft, Color.Transparent, Color.Transparent, 0f);
             rightHeader.Text = "房间操作";
             _roomView.AddObject(rightHeader);
 
-            float ry = 22f * u;
-            float gapY = -2f * u;
+            float gridTop = 28f * u;
+            float gridColGap = 10f * u;
+            float gridRowGap = 8f * u;
+            float gridBtnW = (rightW - gridColGap) * 0.5f;
+            float gridBtnH = 38f * u;
+            float gridCol1X = rightX;
+            float gridCol2X = rightX + gridBtnW + gridColGap;
+            float gridRow1Y = gridTop;
+            float gridRow2Y = gridTop + gridBtnH + gridRowGap;
 
-            _btnInviteSteam = CreateNativeButton("邀请 Steam 好友", rightX, ry, 0, InviteSteamClicked);
-            _roomView.AddObject(_btnInviteSteam);
-
-            ry += _btnInviteSteam.Height + gapY;
-            _btnHostLoadSave = CreateNativeButton("从存档加载...", rightX, ry, -30, () =>
-            {
-                OpenHostSingleplayerMenu("房主正在选择存档...", GameBridge.OpenMainMenuLoadSave, rollSeed: false, HostLaunchKind.LoadSave);
-            });
-            _roomView.AddObject(_btnHostLoadSave);
-
-            ry += _btnHostLoadSave.Height + gapY;
-            _btnHostNewSurvival = CreateNativeButton("新建生存游戏...", rightX, ry, -30, () =>
-            {
-                OpenHostSingleplayerMenu("房主正在配置新生存地图...", GameBridge.OpenMainMenuNewSurvival, rollSeed: true, HostLaunchKind.NewSurvival);
-            });
+            _btnHostNewSurvival = CreateCompactButton(
+                "新建生存游戏...",
+                gridCol1X, gridRow1Y, gridBtnW, gridBtnH, 11f * u,
+                Color.FromArgb(235, 26, 62, 52),
+                Color.FromArgb(220, 120, 210, 160),
+                Color.White,
+                () =>
+                {
+                    OpenHostSingleplayerMenu("房主正在配置新生存地图...", GameBridge.OpenMainMenuNewSurvival, rollSeed: true, HostLaunchKind.NewSurvival);
+                });
             _roomView.AddObject(_btnHostNewSurvival);
 
-            ry += _btnHostNewSurvival.Height + gapY;
-            _btnHostCustomMap = CreateNativeButton("自定义地图...", rightX, ry, -30, () =>
-            {
-                OpenHostSingleplayerMenu("房主正在选择自定义地图...", GameBridge.OpenMainMenuCustomMap, rollSeed: true, HostLaunchKind.CustomMap);
-            });
+            _btnHostLoadSave = CreateCompactButton(
+                "从存档加载...",
+                gridCol2X, gridRow1Y, gridBtnW, gridBtnH, 11f * u,
+                Color.FromArgb(235, 26, 62, 52),
+                Color.FromArgb(220, 120, 210, 160),
+                Color.White,
+                () =>
+                {
+                    OpenHostSingleplayerMenu("房主正在选择存档...", GameBridge.OpenMainMenuLoadSave, rollSeed: false, HostLaunchKind.LoadSave);
+                });
+            _roomView.AddObject(_btnHostLoadSave);
+
+            _btnHostCustomMap = CreateCompactButton(
+                "自定义地图...",
+                gridCol1X, gridRow2Y, gridBtnW, gridBtnH, 11f * u,
+                Color.FromArgb(235, 26, 62, 52),
+                Color.FromArgb(220, 120, 210, 160),
+                Color.White,
+                () =>
+                {
+                    OpenHostSingleplayerMenu("房主正在选择自定义地图...", GameBridge.OpenMainMenuCustomMap, rollSeed: true, HostLaunchKind.CustomMap);
+                });
             _roomView.AddObject(_btnHostCustomMap);
 
-            float settingsPadX = 8f * u;
-            float colGap = 10f * u;
+            _btnInviteSteam = CreateCompactButton(
+                "邀请 Steam 好友",
+                gridCol2X, gridRow2Y, gridBtnW, gridBtnH, 11f * u,
+                Color.FromArgb(235, 28, 52, 78),
+                Color.SteelBlue,
+                Color.WhiteSmoke,
+                InviteSteamClicked);
+            _roomView.AddObject(_btnInviteSteam);
+
+            float settingsPadX = 10f * u;
+            float colGap = 12f * u;
             float colW = (rightW - settingsPadX * 2f - colGap) * 0.5f;
             float col1X = rightX + settingsPadX;
             float col2X = col1X + colW + colGap;
 
-            float lblH = 14f * u;
-            float cmbH = 22f * u;
-            float settingsTop = ry + _btnHostCustomMap.Height + 6f * u;
-            float row1LblY = settingsTop + 5f * u;
+            float lblH = 15f * u;
+            float cmbH = 24f * u;
+            float settingsTop = gridRow2Y + gridBtnH + 12f * u;
+            float row1LblY = settingsTop + 8f * u;
             float row1CmbY = row1LblY + lblH + 2f * u;
-            float row2LblY = row1CmbY + cmbH + 5f * u;
+            float row2LblY = row1CmbY + cmbH + 8f * u;
             float row2CmbY = row2LblY + lblH + 2f * u;
-            float row3LblY = row2CmbY + cmbH + 5f * u;
+            float row3LblY = row2CmbY + cmbH + 8f * u;
             float row3CmbY = row3LblY + lblH + 2f * u;
-            float settingsH = (row3CmbY + cmbH + 6f * u) - settingsTop;
+            float settingsH = (row3CmbY + cmbH + 10f * u) - settingsTop;
 
-            float leaveY = bodyH - _btnInviteSteam.Height + 2f * u;
+            float leaveBtnH = 38f * u;
+            float leaveY = bodyH - leaveBtnH - 18f * u;
             float settingsBottom = settingsTop + settingsH;
-            if (leaveY < settingsBottom + 8f * u)
-                leaveY = settingsBottom + 8f * u;
+            if (leaveY < settingsBottom + 10f * u)
+                leaveY = settingsBottom + 10f * u;
 
             _roomSettingsPanelBg = CreateSolidBox(rightX, settingsTop, rightW, settingsH, PanelBgColor, BorderGoldColor, 1f);
             _roomSettingsPanelBg.Z = -10;
@@ -906,14 +972,29 @@ namespace TABCoopMod.UI
             _cmbBalanceEnhance.Z = 10;
             _roomView.AddObject(_cmbBalanceEnhance);
 
-            _btnDisbandRoom = CreateNativeButton("解散房间", rightX, leaveY, -120, LeaveOrDisbandClicked);
+            _btnDisbandRoom = CreateCompactButton(
+                "解散房间",
+                rightX, leaveY, rightW, leaveBtnH, 11.5f * u,
+                Color.FromArgb(235, 86, 28, 28),
+                Color.IndianRed,
+                Color.MistyRose,
+                LeaveOrDisbandClicked);
+            _btnDisbandRoom.HoverBg = Color.FromArgb(248, 122, 40, 40);
+            _btnDisbandRoom.HoverBorder = Color.OrangeRed;
             _roomView.AddObject(_btnDisbandRoom);
 
             // Client controls share the right column when !IsHost
-            _btnClientReady = CreateNativeButton("进入准备状态", rightX, 40f * u, -30, ClientReadyClicked);
+            float readyBtnH = 42f * u;
+            _btnClientReady = CreateCompactButton(
+                "进入准备状态",
+                rightX, gridTop, rightW, readyBtnH, 12f * u,
+                Color.FromArgb(235, 26, 74, 52),
+                Color.SpringGreen,
+                Color.White,
+                ClientReadyClicked);
             _roomView.AddObject(_btnClientReady);
 
-            float clientFactionY = 40f * u + _btnClientReady.Height + 10f * u;
+            float clientFactionY = gridTop + readyBtnH + 14f * u;
             _lblClientMyFaction = CreateTextBox(rightX, clientFactionY, rightW, lblH + 2f * u, 9.5f * u, FontStyle.Bold, Color.Gold,
                 ContentAlignment.MiddleLeft, Color.Transparent, Color.Transparent, 0f);
             _lblClientMyFaction.Text = "选择我的阵营 (同阵营共控同一基地)";
@@ -935,12 +1016,21 @@ namespace TABCoopMod.UI
             _cmbClientMyFaction.Z = 12;
             _roomView.AddObject(_cmbClientMyFaction);
 
-            float hintY = clientFactionY + lblH + cmbH + 16f * u;
-            _clientHintText = CreateTextBox(rightX, hintY, rightW, 150f * u, 10f * u, FontStyle.Regular, Color.LightGray,
+            float hintY = clientFactionY + lblH + cmbH + 18f * u;
+            float hintH = Math.Max(120f * u, leaveY - hintY - 14f * u);
+            _clientHintText = CreateTextBox(rightX, hintY, rightW, hintH, 10f * u, FontStyle.Regular, Color.LightGray,
                 ContentAlignment.MiddleLeft, PanelBgColor, BorderDimColor, 1f);
             _roomView.AddObject(_clientHintText);
 
-            _btnLeaveRoom = CreateNativeButton("退出房间", rightX, leaveY, -120, LeaveOrDisbandClicked);
+            _btnLeaveRoom = CreateCompactButton(
+                "退出房间",
+                rightX, leaveY, rightW, leaveBtnH, 11.5f * u,
+                Color.FromArgb(235, 86, 28, 28),
+                Color.IndianRed,
+                Color.MistyRose,
+                LeaveOrDisbandClicked);
+            _btnLeaveRoom.HoverBg = Color.FromArgb(248, 122, 40, 40);
+            _btnLeaveRoom.HoverBorder = Color.OrangeRed;
             _roomView.AddObject(_btnLeaveRoom);
         }
 
@@ -1095,12 +1185,25 @@ namespace TABCoopMod.UI
             GameBridge.SetZXButtonSteamText(_btnCreateLoopback, "创建本地测试房间");
             GameBridge.SetZXButtonSteamText(_btnCreateLan, "创建局域网房间");
             GameBridge.SetZXButtonSteamText(_btnJoinLan, "加入局域网房间");
-            GameBridge.SetZXButtonSteamText(_btnJoinLast, "加入上次");
 
             string lastAddress = LanEndpointStore.LastJoinAddress;
             bool hasLastAddress = !string.IsNullOrWhiteSpace(lastAddress);
             if (_btnJoinLast != null)
+            {
                 _btnJoinLast.Enabled = hasLastAddress;
+                if (hasLastAddress)
+                {
+                    SetCompactButtonStyle(_btnJoinLast, "加入上次",
+                        Color.FromArgb(230, 32, 54, 72), Color.FromArgb(245, 48, 82, 108),
+                        BorderGoldColor, Color.Gold, Color.WhiteSmoke);
+                }
+                else
+                {
+                    SetCompactButtonStyle(_btnJoinLast, "加入上次",
+                        Color.FromArgb(210, 26, 32, 38), Color.FromArgb(210, 26, 32, 38),
+                        BorderDimColor, BorderDimColor, Color.Gray);
+                }
+            }
             SetDynamicText(_lastLanAddressText,
                 hasLastAddress ? $"上次地址: {lastAddress}" : "上次地址: 无",
                 textColor: hasLastAddress ? Color.LightGreen : Color.Silver);
@@ -1360,7 +1463,20 @@ namespace TABCoopMod.UI
             if (_btnRandomFactions != null)
             {
                 _btnRandomFactions.Visible = isHost && isMultiFaction;
-                _btnRandomFactions.Enabled = inLobbyEditable && peers.Count >= 2;
+                bool canRandom = inLobbyEditable && peers.Count >= 2;
+                _btnRandomFactions.Enabled = canRandom;
+                if (canRandom)
+                {
+                    SetCompactButtonStyle(_btnRandomFactions, "随机均匀分配",
+                        Color.FromArgb(230, 38, 52, 68), Color.FromArgb(245, 56, 78, 102),
+                        BorderGoldColor, Color.Gold, Color.Gold);
+                }
+                else
+                {
+                    SetCompactButtonStyle(_btnRandomFactions, "随机均匀分配",
+                        Color.FromArgb(210, 24, 30, 36), Color.FromArgb(210, 24, 30, 36),
+                        BorderDimColor, BorderDimColor, Color.Gray);
+                }
             }
             if (_lblBalanceEnhance != null) _lblBalanceEnhance.Visible = isHost && isBalanced && !isMultiFaction;
             if (_cmbBalanceEnhance != null) _cmbBalanceEnhance.Visible = isHost && isBalanced && !isMultiFaction;
@@ -1404,24 +1520,45 @@ namespace TABCoopMod.UI
                 if (string.IsNullOrEmpty(lobbyErr))
                     lobbyErr = CoopSessionManager.SteamLobbyError;
                 bool hasLobbyErr = isSteam && !lobbyValid && !string.IsNullOrEmpty(lobbyErr);
-                _btnInviteSteam.Enabled = isSteam && (lobbyValid || hasLobbyErr);
-                GameBridge.SetZXButtonSteamText(_btnInviteSteam,
-                    hasLobbyErr
-                        ? "大厅创建失败"
-                        : ((isSteam && !lobbyValid) ? "正在创建大厅..." : "邀请 Steam 好友"));
-                GameBridge.SetZXButtonSteamHue(_btnInviteSteam, hasLobbyErr ? 140 : 0);
+                bool inviteEnabled = isSteam && (lobbyValid || hasLobbyErr);
+                _btnInviteSteam.Enabled = inviteEnabled;
+                string inviteText = hasLobbyErr
+                    ? "大厅创建失败"
+                    : ((isSteam && !lobbyValid) ? "正在创建大厅..." : "邀请 Steam 好友");
+                if (hasLobbyErr)
+                {
+                    SetCompactButtonStyle(_btnInviteSteam, inviteText,
+                        Color.FromArgb(235, 96, 30, 28), Color.FromArgb(248, 130, 42, 38),
+                        Color.OrangeRed, Color.Gold, Color.White);
+                }
+                else if (inviteEnabled)
+                {
+                    SetCompactButtonStyle(_btnInviteSteam, inviteText,
+                        Color.FromArgb(235, 28, 52, 78), Color.FromArgb(248, 42, 76, 112),
+                        Color.SteelBlue, Color.Gold, Color.WhiteSmoke);
+                }
+                else
+                {
+                    SetCompactButtonStyle(_btnInviteSteam, inviteText,
+                        Color.FromArgb(210, 24, 30, 36), Color.FromArgb(210, 24, 30, 36),
+                        BorderDimColor, BorderDimColor, Color.Gray);
+                }
 
                 bool canStart = CoopSessionManager.CanHostStartGame;
                 bool modeReady = CoopSessionManager.CanLaunchCurrentMode(out _);
                 bool hasSaves = GameBridge.HasAnySaveGames();
 
-                _btnHostLoadSave.Enabled = canStart && hasSaves;
-                _btnHostNewSurvival.Enabled = canStart && modeReady;
-                _btnHostCustomMap.Enabled = canStart && modeReady;
+                bool canLoadSave = canStart && hasSaves;
+                bool canNewSurvival = canStart && modeReady;
+                bool canCustomMap = canStart && modeReady;
 
-                GameBridge.SetZXButtonSteamHue(_btnHostLoadSave, (canStart && hasSaves) ? -30 : 0);
-                GameBridge.SetZXButtonSteamHue(_btnHostNewSurvival, (canStart && modeReady) ? -30 : 0);
-                GameBridge.SetZXButtonSteamHue(_btnHostCustomMap, (canStart && modeReady) ? -30 : 0);
+                _btnHostLoadSave.Enabled = canLoadSave;
+                _btnHostNewSurvival.Enabled = canNewSurvival;
+                _btnHostCustomMap.Enabled = canCustomMap;
+
+                ApplyHostLaunchButtonStyle(_btnHostNewSurvival, "新建生存游戏...", canNewSurvival);
+                ApplyHostLaunchButtonStyle(_btnHostLoadSave, "从存档加载...", canLoadSave);
+                ApplyHostLaunchButtonStyle(_btnHostCustomMap, "自定义地图...", canCustomMap);
 
                 _suppressComboEvents = true;
                 try
@@ -1492,9 +1629,24 @@ namespace TABCoopMod.UI
                 bool ready = localPeer != null && localPeer.IsReady;
                 bool joined = CoopSessionManager.Transport.LocalPlayerId != 0;
                 _btnClientReady.Enabled = joined;
-                GameBridge.SetZXButtonSteamText(_btnClientReady,
-                    !joined ? "正在连接房主..." : (ready ? "取消准备" : "进入准备状态"));
-                GameBridge.SetZXButtonSteamHue(_btnClientReady, ready ? 0 : -30);
+                if (!joined)
+                {
+                    SetCompactButtonStyle(_btnClientReady, "正在连接房主...",
+                        Color.FromArgb(210, 24, 30, 36), Color.FromArgb(210, 24, 30, 36),
+                        BorderDimColor, BorderDimColor, Color.Gray);
+                }
+                else if (ready)
+                {
+                    SetCompactButtonStyle(_btnClientReady, "取消准备",
+                        Color.FromArgb(235, 92, 68, 24), Color.FromArgb(248, 124, 92, 34),
+                        Color.Goldenrod, Color.Gold, Color.White);
+                }
+                else
+                {
+                    SetCompactButtonStyle(_btnClientReady, "进入准备状态",
+                        Color.FromArgb(235, 26, 74, 52), Color.FromArgb(248, 38, 104, 74),
+                        Color.SpringGreen, Color.Gold, Color.White);
+                }
 
                 if (_cmbClientMyFaction != null && isMultiFaction)
                 {
@@ -2325,6 +2477,23 @@ namespace TABCoopMod.UI
                 }
             };
             return btn;
+        }
+
+        private static void ApplyHostLaunchButtonStyle(CompactLobbyButton btn, string text, bool enabled)
+        {
+            if (btn == null) return;
+            if (enabled)
+            {
+                SetCompactButtonStyle(btn, text,
+                    Color.FromArgb(235, 26, 62, 52), Color.FromArgb(248, 38, 90, 74),
+                    Color.FromArgb(220, 120, 210, 160), Color.Gold, Color.White);
+            }
+            else
+            {
+                SetCompactButtonStyle(btn, text,
+                    Color.FromArgb(210, 24, 30, 36), Color.FromArgb(210, 24, 30, 36),
+                    BorderDimColor, BorderDimColor, Color.Gray);
+            }
         }
 
         private static void SetCompactButtonStyle(
