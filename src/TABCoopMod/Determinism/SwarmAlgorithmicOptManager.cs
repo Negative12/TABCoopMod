@@ -1709,7 +1709,9 @@ namespace TABCoopMod.Determinism
 
             int signedSum = simTick + entity.HashCode;
             // 3 divides 3 (ZXEntity minimap), 15 (CLife terrain/regen), and 30 (Zombie.OnUpdate).
-            if ((signedSum % 3) == 0)
+            // For skipLodStep (far/mid-march) zombies, relax minimap-only %3 ticks to %15 (0.5s) while keeping CLife(%15) & Zombie.OnUpdate(%30) exact.
+            int cadenceDiv = skipLodStep ? 15 : 3;
+            if ((signedSum % cadenceDiv) == 0)
                 return false;
 
             // Even ticks (%2 == 0) execute CBehaviour & CMovable gate unless skipLodStep, and CInvisibleWhenNotWatched unless showFullMap || !hideEnemies.
