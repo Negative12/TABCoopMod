@@ -33,7 +33,7 @@ function Invoke-ReplayPass {
     )
     Stop-Game
     $logName = "TABCoopMod.tier0_$Label.log"
-    $logPath = Join-Path $GameDir $logName
+    $logPath = Join-Path (Join-Path $GameDir "TABCoopMod_Logs") $logName
     Remove-Item $logPath -Force -ErrorAction SilentlyContinue
 
     $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -101,11 +101,12 @@ if ($baseRes.Verdict -ne "DONE") {
     exit 1
 }
 
-$baseTimeline = Join-Path $GameDir "coop_replay_base.timeline"
-$basePos = Join-Path $GameDir "coop_pos_base.txt"
-Copy-Item (Join-Path $GameDir "coop_replay_run1.timeline") $baseTimeline -Force
-if (Test-Path (Join-Path $GameDir "coop_pos_run1.txt")) {
-    Copy-Item (Join-Path $GameDir "coop_pos_run1.txt") $basePos -Force
+$logDir = Join-Path $GameDir "TABCoopMod_Logs"
+$baseTimeline = Join-Path $logDir "coop_replay_base.timeline"
+$basePos = Join-Path $logDir "coop_pos_base.txt"
+Copy-Item (Join-Path $logDir "coop_replay_run1.timeline") $baseTimeline -Force
+if (Test-Path (Join-Path $logDir "coop_pos_run1.txt")) {
+    Copy-Item (Join-Path $logDir "coop_pos_run1.txt") $basePos -Force
 }
 
 $probeDefs = @{
@@ -141,8 +142,8 @@ foreach ($pName in $Probes) {
         continue
     }
     $res = Invoke-ReplayPass -Label $pName -RunIdx 2 -ExtraEnv $probeDefs[$pName]
-    $run2Timeline = Join-Path $GameDir "coop_replay_run2.timeline"
-    $run2Pos = Join-Path $GameDir "coop_pos_run2.txt"
+    $run2Timeline = Join-Path $logDir "coop_replay_run2.timeline"
+    $run2Pos = Join-Path $logDir "coop_pos_run2.txt"
 
     $hashOut = ""
     $hashOk = $false

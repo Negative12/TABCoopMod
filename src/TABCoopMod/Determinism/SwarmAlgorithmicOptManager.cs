@@ -2441,6 +2441,31 @@ namespace TABCoopMod.Determinism
         private static byte[] _crowdCellCount = Array.Empty<byte>();
         private static byte[] _farZone10Mask = new byte[128 * 128]; // 1 when Chebyshev <= 10 tiles (40 cells) from player
 
+        private const byte KinStepSkip = 0;
+        private const byte KinStepDone = 1;
+        private const byte KinStepUnpark = 2;
+        private const byte KinStepCrossCell = 3;
+
+        private struct KinStepItem
+        {
+            public byte Action;
+            public DXEntity Ent;
+            public ParkedKinematicBody Parked;
+            public PointF CurPos;
+            public Point CurCell;
+            public float Dx;
+            public float Dy;
+            public float StepDist;
+            public float CandX;
+            public float CandY;
+            public int NextCellX;
+            public int NextCellY;
+            public uint PathMask;
+            public float LaneShift;
+        }
+
+        private static KinStepItem[] _kinStepBuffer = Array.Empty<KinStepItem>();
+
         internal static void RebuildFarZone10Mask(byte[] playerSrcMask, byte playerBit, int tileDim, byte[] horizScratch)
         {
             if (!OptFarKinematicActive)
@@ -2716,6 +2741,9 @@ namespace TABCoopMod.Determinism
                 _kinematicOrderDirty = false;
             }
 
+            int count = _kinematicOrdered.Count;
+            if (count == 0) return;
+
             int nCells = DXWorldGrid.NCells;
             if (nCells <= 1) return;
 
@@ -2727,21 +2755,157 @@ namespace TABCoopMod.Determinism
             int posScaleInt = LockstepClock.EffectivePhysicsPosQuantScale;
             double scale = posScaleInt > 0 ? posScaleInt : 1024.0;
             double invScale = 1.0 / scale;
-            long queuedSteps = 0;
+            float maxCoord = nCells - (float)invScale;
 
-            int writeIdx = 0;
-            for (int i = 0; i < _kinematicOrdered.Count; i++)
+            if (_kinStepBuffer.Length < count)
+                _kinStepBuffer = new KinStepItem[Math.Max(count, _kinStepBuffer.Length * 2)];
+
+            int workers = count >= 256 ? Math.Min(MaxWorkers, Math.Max(1, Testing.TestHarnessConfig.ParallelWorkers)) : 1;
+
+            // Phase A: Evaluate steering & handle same-cell moves in parallel (zero DXWorldGrid contention).
+            if (workers <= 1)
             {
-                DXEntity ent = _kinematicOrdered[i];
-                if (ent == null || ent.Disposed || !_kinematicByEntity.TryGetValue(ent, out var parked))
+                AdvanceKinematicPhaseA(0, count, g0, g1, nCells, scale, invScale, maxCoord);
+            }
+            else
+            {
+                Parallel.For(0, workers, w =>
+                {
+                    int wStart = (int)(((long)count * w) / workers);
+                    int wEnd = (int)(((long)count * (w + 1)) / workers);
+                    AdvanceKinematicPhaseA(wStart, wEnd, g0, g1, nCells, scale, invScale, maxCoord);
+                });
+            }
+
+            // Phase B: Sequential commit for unparks and cross-cell moves in ascending Entity.ID order.
+            long queuedSteps = 0;
+            int writeIdx = 0;
+            for (int i = 0; i < count; i++)
+            {
+                var item = _kinStepBuffer[i];
+                if (item.Action == KinStepSkip)
                     continue;
 
-                _kinematicOrdered[writeIdx++] = ent;
-                if (!_fastGetKinematicInfo(ent, out PointF dest, out float speed, out uint pathMask, out bool hasWaypoints))
+                DXEntity ent = item.Ent;
+                if (item.Action == KinStepUnpark)
                 {
                     UnparkKinematicBodyOnPhysicsThread(ent);
                     lock (_kinematicStagingLock) { _stagedKinematicDesired.Remove(ent); }
-                    writeIdx--;
+                    continue;
+                }
+
+                _kinematicOrdered[writeIdx++] = ent;
+                if (item.Action == KinStepDone)
+                    continue;
+
+                // KinStepCrossCell: check target cell density & lateral flanking sequentially
+                var parked = item.Parked;
+                PointF curPos = item.CurPos;
+                Point curCell = item.CurCell;
+                float candX = item.CandX;
+                float candY = item.CandY;
+                int nextCellX = item.NextCellX;
+                int nextCellY = item.NextCellY;
+                bool accepted = false;
+
+                if ((uint)nextCellX < (uint)g0 && (uint)nextCellY < (uint)g1)
+                {
+                    var dstList = grid[nextCellX, nextCellY];
+                    int dstCnt = dstList != null ? dstList.Count : 0;
+                    if (dstCnt < MaxCellCrowdDensity
+                        && DXWorldGrid.IsCellAvailable(new Point(nextCellX, nextCellY), item.PathMask))
+                    {
+                        accepted = true;
+                    }
+                    else
+                    {
+                        int sx = nextCellX > curCell.X ? 1 : (nextCellX < curCell.X ? -1 : (item.Dx >= 0f ? 1 : -1));
+                        int sy = nextCellY > curCell.Y ? 1 : (nextCellY < curCell.Y ? -1 : (item.Dy >= 0f ? 1 : -1));
+                        bool tryXFirst = (ent.HashCode & 1) == 0;
+                        for (int attempt = 0; attempt < 2 && !accepted; attempt++)
+                        {
+                            bool doX = (attempt == 0) ? tryXFirst : !tryXFirst;
+                            int fx = doX ? (curCell.X + sx) : curCell.X;
+                            int fy = doX ? curCell.Y : (curCell.Y + sy);
+                            if ((uint)fx >= (uint)g0 || (uint)fy >= (uint)g1) continue;
+                            var fList = grid[fx, fy];
+                            int fCnt = fList != null ? fList.Count : 0;
+                            if (fCnt < MaxCellCrowdDensity
+                                && DXWorldGrid.IsCellAvailable(new Point(fx, fy), item.PathMask))
+                            {
+                                float fTargetX = fx + 0.5f + item.LaneShift * 0.5f;
+                                float fTargetY = fy + 0.5f - item.LaneShift * 0.5f;
+                                float fdx = fTargetX - curPos.X;
+                                float fdy = fTargetY - curPos.Y;
+                                float fLen = (float)Math.Sqrt(fdx * fdx + fdy * fdy);
+                                if (fLen > 1e-4f)
+                                {
+                                    float s = Math.Min(item.StepDist, fLen) / fLen;
+                                    candX = curPos.X + fdx * s;
+                                    candY = curPos.Y + fdy * s;
+                                    accepted = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (!accepted)
+                {
+                    queuedSteps++;
+                    parked.Body.LastPositionComputed = curPos;
+                    parked.Body.PositionComputed = curPos;
+                    _fastSetRawLastPos(ent, curPos);
+                    continue;
+                }
+
+                float qx = (float)(Math.Round(candX * scale) * invScale);
+                float qy = (float)(Math.Round(candY * scale) * invScale);
+                if (qx < 0f) qx = 0f; else if (qx >= nCells) qx = maxCoord;
+                if (qy < 0f) qy = 0f; else if (qy >= nCells) qy = maxCoord;
+                PointF finalPos = new PointF(qx, qy);
+                int finalCx = (int)qx;
+                int finalCy = (int)qy;
+
+                parked.Body.LastPositionComputed = parked.Body.PositionComputed;
+                parked.Body.PositionComputed = finalPos;
+                _fastSetRawLastPos(ent, curPos);
+                if (finalCx != curCell.X || finalCy != curCell.Y)
+                    ent.Position = finalPos;
+                else
+                    _fastSetRawPos(ent, finalPos);
+            }
+
+            if (writeIdx < _kinematicOrdered.Count)
+                _kinematicOrdered.RemoveRange(writeIdx, _kinematicOrdered.Count - writeIdx);
+
+            if (DeterministicSandboxPatches.DiagPerfSamplingActive)
+                DiagFarKinematicQueuedSteps += queuedSteps;
+        }
+
+        private static void AdvanceKinematicPhaseA(
+            int start,
+            int end,
+            int g0,
+            int g1,
+            int nCells,
+            double scale,
+            double invScale,
+            float maxCoord)
+        {
+            for (int i = start; i < end; i++)
+            {
+                DXEntity ent = _kinematicOrdered[i];
+                if (ent == null || ent.Disposed || !_kinematicByEntity.TryGetValue(ent, out var parked))
+                {
+                    _kinStepBuffer[i].Action = KinStepSkip;
+                    continue;
+                }
+
+                if (!_fastGetKinematicInfo(ent, out PointF dest, out float speed, out uint pathMask, out bool hasWaypoints))
+                {
+                    _kinStepBuffer[i].Action = KinStepUnpark;
+                    _kinStepBuffer[i].Ent = ent;
                     continue;
                 }
 
@@ -2763,6 +2927,8 @@ namespace TABCoopMod.Determinism
                     parked.Body.LastPositionComputed = curPos;
                     parked.Body.PositionComputed = curPos;
                     _fastSetRawLastPos(ent, curPos);
+                    _kinStepBuffer[i].Action = KinStepDone;
+                    _kinStepBuffer[i].Ent = ent;
                     continue;
                 }
 
@@ -2771,7 +2937,6 @@ namespace TABCoopMod.Determinism
                 float dirX = dx * invDist;
                 float dirY = dy * invDist;
 
-                // Subtle deterministic lane offset (-0.26, 0, +0.26) perpendicular to march direction for natural horde width
                 int lane = (ent.HashCode & 3);
                 float laneShift = lane == 1 ? 0.26f : (lane == 2 ? -0.26f : 0f);
                 float candX = dist <= stepDist ? dest.X : (curPos.X + dirX * stepDist - dirY * laneShift * 0.15f);
@@ -2779,92 +2944,47 @@ namespace TABCoopMod.Determinism
 
                 int nextCellX = (int)candX;
                 int nextCellY = (int)candY;
-                bool accepted = false;
 
-                if ((uint)nextCellX < (uint)g0 && (uint)nextCellY < (uint)g1)
+                if ((uint)nextCellX < (uint)g0 && (uint)nextCellY < (uint)g1
+                    && nextCellX == curCell.X && nextCellY == curCell.Y)
                 {
-                    if (nextCellX == curCell.X && nextCellY == curCell.Y)
+                    float qx = (float)(Math.Round(candX * scale) * invScale);
+                    float qy = (float)(Math.Round(candY * scale) * invScale);
+                    if (qx < 0f) qx = 0f; else if (qx >= nCells) qx = maxCoord;
+                    if (qy < 0f) qy = 0f; else if (qy >= nCells) qy = maxCoord;
+                    int finalCx = (int)qx;
+                    int finalCy = (int)qy;
+                    if (finalCx == curCell.X && finalCy == curCell.Y)
                     {
-                        accepted = true;
-                    }
-                    else
-                    {
-                        var dstList = grid[nextCellX, nextCellY];
-                        int dstCnt = dstList != null ? dstList.Count : 0;
-                        if (dstCnt < MaxCellCrowdDensity
-                            && DXWorldGrid.IsCellAvailable(new Point(nextCellX, nextCellY), pathMask))
-                        {
-                            accepted = true;
-                        }
-                        else
-                        {
-                            // Chokepoint lateral flanking: try cardinal step along X or Y if open & below density cap
-                            int sx = nextCellX > curCell.X ? 1 : (nextCellX < curCell.X ? -1 : (dx >= 0f ? 1 : -1));
-                            int sy = nextCellY > curCell.Y ? 1 : (nextCellY < curCell.Y ? -1 : (dy >= 0f ? 1 : -1));
-                            bool tryXFirst = (ent.HashCode & 1) == 0;
-                            for (int attempt = 0; attempt < 2 && !accepted; attempt++)
-                            {
-                                bool doX = (attempt == 0) ? tryXFirst : !tryXFirst;
-                                int fx = doX ? (curCell.X + sx) : curCell.X;
-                                int fy = doX ? curCell.Y : (curCell.Y + sy);
-                                if ((uint)fx >= (uint)g0 || (uint)fy >= (uint)g1) continue;
-                                var fList = grid[fx, fy];
-                                int fCnt = fList != null ? fList.Count : 0;
-                                if (fCnt < MaxCellCrowdDensity
-                                    && DXWorldGrid.IsCellAvailable(new Point(fx, fy), pathMask))
-                                {
-                                    float fTargetX = fx + 0.5f + laneShift * 0.5f;
-                                    float fTargetY = fy + 0.5f - laneShift * 0.5f;
-                                    float fdx = fTargetX - curPos.X;
-                                    float fdy = fTargetY - curPos.Y;
-                                    float fLen = (float)Math.Sqrt(fdx * fdx + fdy * fdy);
-                                    if (fLen > 1e-4f)
-                                    {
-                                        float s = Math.Min(stepDist, fLen) / fLen;
-                                        candX = curPos.X + fdx * s;
-                                        candY = curPos.Y + fdy * s;
-                                        nextCellX = (int)candX;
-                                        nextCellY = (int)candY;
-                                        accepted = true;
-                                    }
-                                }
-                            }
-                        }
+                        PointF finalPos = new PointF(qx, qy);
+                        parked.Body.LastPositionComputed = parked.Body.PositionComputed;
+                        parked.Body.PositionComputed = finalPos;
+                        _fastSetRawLastPos(ent, curPos);
+                        _fastSetRawPos(ent, finalPos);
+                        _kinStepBuffer[i].Action = KinStepDone;
+                        _kinStepBuffer[i].Ent = ent;
+                        continue;
                     }
                 }
 
-                if (!accepted)
+                _kinStepBuffer[i] = new KinStepItem
                 {
-                    // Canyon saturated at MaxCellCrowdDensity: queue smoothly in place (preserves Chokepoint Metering!)
-                    queuedSteps++;
-                    parked.Body.LastPositionComputed = curPos;
-                    parked.Body.PositionComputed = curPos;
-                    _fastSetRawLastPos(ent, curPos);
-                    continue;
-                }
-
-                float qx = (float)(Math.Round(candX * scale) * invScale);
-                float qy = (float)(Math.Round(candY * scale) * invScale);
-                if (qx < 0f) qx = 0f; else if (qx >= nCells) qx = nCells - (float)invScale;
-                if (qy < 0f) qy = 0f; else if (qy >= nCells) qy = nCells - (float)invScale;
-                PointF finalPos = new PointF(qx, qy);
-                int finalCx = (int)qx;
-                int finalCy = (int)qy;
-
-                parked.Body.LastPositionComputed = parked.Body.PositionComputed;
-                parked.Body.PositionComputed = finalPos;
-                _fastSetRawLastPos(ent, curPos);
-                if (finalCx != curCell.X || finalCy != curCell.Y)
-                    ent.Position = finalPos; // Updates DXWorldGrid._EntitiesAtCell
-                else
-                    _fastSetRawPos(ent, finalPos);
+                    Action = KinStepCrossCell,
+                    Ent = ent,
+                    Parked = parked,
+                    CurPos = curPos,
+                    CurCell = curCell,
+                    Dx = dx,
+                    Dy = dy,
+                    StepDist = stepDist,
+                    CandX = candX,
+                    CandY = candY,
+                    NextCellX = nextCellX,
+                    NextCellY = nextCellY,
+                    PathMask = pathMask,
+                    LaneShift = laneShift
+                };
             }
-
-            if (writeIdx < _kinematicOrdered.Count)
-                _kinematicOrdered.RemoveRange(writeIdx, _kinematicOrdered.Count - writeIdx);
-
-            if (DeterministicSandboxPatches.DiagPerfSamplingActive)
-                DiagFarKinematicQueuedSteps += queuedSteps;
         }
 
         internal static void Invalidate()
