@@ -142,6 +142,14 @@ namespace TABCoopMod.Determinism
         internal static long DiagLogicNotZCount;
         internal static long DiagLogicZUpdCount;
         internal static long DiagLogicZSkipUpdCount;
+        internal static long DiagLogicZU0Ticks;
+        internal static long DiagLogicZU0Count;
+        internal static long DiagLogicZU1Ticks;
+        internal static long DiagLogicZU1Count;
+        internal static long DiagLogicZU2Ticks;
+        internal static long DiagLogicZU2Count;
+        internal static long DiagLogicZUOtherTicks;
+        internal static long DiagLogicZUOtherCount;
 
         internal static bool EffectiveDormancyEnabled =>
             Sync.CoopSessionManager.IsInSyncedLevel
@@ -217,6 +225,10 @@ namespace TABCoopMod.Determinism
             DiagLogicNotZCount = 0;
             DiagLogicZUpdCount = 0;
             DiagLogicZSkipUpdCount = 0;
+            DiagLogicZU0Ticks = 0; DiagLogicZU0Count = 0;
+            DiagLogicZU1Ticks = 0; DiagLogicZU1Count = 0;
+            DiagLogicZU2Ticks = 0; DiagLogicZU2Count = 0;
+            DiagLogicZUOtherTicks = 0; DiagLogicZUOtherCount = 0;
         }
 
         internal static void Invalidate()
@@ -1451,7 +1463,18 @@ namespace TABCoopMod.Determinism
                     if ((stBoss & StateBit_AttackCC) != 0)
                         StampNextTickSwarmPresence(bx, by);
                 }
+                long tB0 = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
                 InvokeEntityUpdate(entity);
+                if (samplePerf)
+                {
+                    long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
+                    long dt = t1 - tB0;
+                    DiagLogicZUpdTicks += dt;
+                    DiagLogicZUpdCount++;
+                    DiagLogicZUOtherTicks += dt;
+                    DiagLogicZUOtherCount++;
+                    DiagLogicLoopTicks += t1 - tLoop0;
+                }
                 return;
             }
 
@@ -1557,12 +1580,20 @@ namespace TABCoopMod.Determinism
 
             // Stage 5B: Precompute single-pass phase-congruent LOD decision for both CMovable & ZXBehaviour
             bool skipLodStep = false;
-            if (EffectiveBehaviourLodEnabled
-                && (stateMask & StateBit_UrgentActive) == 0
-                && (stateMask & StateBit_MovableMarchFar) != 0)
+            int zUBucket = 3; // 0=Zone0/Urgent, 1=Zone1 wake, 2=Zone2M wake, 3=Other(non-march)
+            byte zone0Bit = kind == ZombieKind_SpecialRanged ? TileFlag_Zone0Special : TileFlag_Zone0Inner;
+            if ((stateMask & StateBit_UrgentActive) != 0 || (flags & zone0Bit) != 0)
             {
-                byte zone0Bit = kind == ZombieKind_SpecialRanged ? TileFlag_Zone0Special : TileFlag_Zone0Inner;
-                if ((flags & zone0Bit) == 0)
+                zUBucket = 0;
+            }
+            else if ((stateMask & StateBit_MovableMarchFar) != 0)
+            {
+                if ((flags & TileFlag_Zone1Crowd) != 0)
+                    zUBucket = 1;
+                else
+                    zUBucket = 2;
+
+                if (EffectiveBehaviourLodEnabled)
                 {
                     uint phase = unchecked((uint)(simTick + entity.HashCode));
                     skipLodStep = (flags & TileFlag_Zone1Crowd) != 0
@@ -1608,9 +1639,14 @@ namespace TABCoopMod.Determinism
                 if (samplePerf)
                 {
                     long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
-                    DiagLogicZUpdTicks += t1 - tZ0;
+                    long dt = t1 - tZ0;
+                    DiagLogicZUpdTicks += dt;
                     DiagLogicLoopTicks += t1 - tLoop0;
                     DiagLogicZUpdCount++;
+                    if (zUBucket == 0) { DiagLogicZU0Ticks += dt; DiagLogicZU0Count++; }
+                    else if (zUBucket == 1) { DiagLogicZU1Ticks += dt; DiagLogicZU1Count++; }
+                    else if (zUBucket == 2) { DiagLogicZU2Ticks += dt; DiagLogicZU2Count++; }
+                    else { DiagLogicZUOtherTicks += dt; DiagLogicZUOtherCount++; }
                 }
             }
         }

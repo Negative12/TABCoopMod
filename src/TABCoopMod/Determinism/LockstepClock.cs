@@ -4000,6 +4000,14 @@ namespace TABCoopMod.Determinism
                 long lNotZCnt = ZombieSimulationLodManager.DiagLogicNotZCount / tc;
                 long lZUpdCnt = ZombieSimulationLodManager.DiagLogicZUpdCount / tc;
                 long lZSkipCnt = ZombieSimulationLodManager.DiagLogicZSkipUpdCount / tc;
+                double zU0Ms = ZombieSimulationLodManager.DiagLogicZU0Ticks * _swTickToMs / tc;
+                double zU1Ms = ZombieSimulationLodManager.DiagLogicZU1Ticks * _swTickToMs / tc;
+                double zU2Ms = ZombieSimulationLodManager.DiagLogicZU2Ticks * _swTickToMs / tc;
+                double zUOMs = ZombieSimulationLodManager.DiagLogicZUOtherTicks * _swTickToMs / tc;
+                long zU0Cnt = ZombieSimulationLodManager.DiagLogicZU0Count / tc;
+                long zU1Cnt = ZombieSimulationLodManager.DiagLogicZU1Count / tc;
+                long zU2Cnt = ZombieSimulationLodManager.DiagLogicZU2Count / tc;
+                long zUOCnt = ZombieSimulationLodManager.DiagLogicZUOtherCount / tc;
                 double pQuantMs = DiagPhysQuantTicks * _swTickToMs / Math.Max(1, DiagPhysStepWindowCount);
                 long pQuantMod = DiagPhysQuantModified / Math.Max(1, DiagPhysStepWindowCount);
                 long pQuantDyn = DiagPhysQuantDynTotal / Math.Max(1, DiagPhysStepWindowCount);
@@ -4014,7 +4022,7 @@ namespace TABCoopMod.Determinism
                     $"| movSync={movMs:F2}ms({DiagTickMovableSyncCalls / tc}/t) pullSync={pullMs:F2}ms({DiagTickPullSyncCalls / Math.Max(1, DiagPhysStepWindowCount)}/p) " +
                     $"physFor1={pFor1Ms:F2}ms(skip={p1SkipAvg}/p) physFor2={pFor2Ms:F2}ms quant={pQuantMs:F2}ms({pQuantMod}/{pQuantDyn}) pIter={AdaptivePhysicsStepPatch.CurrentIterations} path={pathMs:F2}ms({DiagTickPathfindCalls / tc}/t,hit={DiagTickPathfindCacheHits / tc}/t) p1uFast={DiagTickPath1uBypassed / tc}+{DiagTickPath1uRejected / tc}/t " +
                     $"watch={watchMs:F2}ms({DiagTickWatcherCalls / tc}/t,pre={DiagTickWatcherPrecompHits / tc}/t,skip={DiagTickWatcherBypassed / tc}/t) precomp={preMs:F2}ms({DiagTickPrecompBuilt / tc}/t) zDorm={zDormAvg}/{zTotAvg} behSkip={behSkipAvg}/t actEnt={DiagActiveUpdateEntitiesCount}/{DiagTotalEntitiesCount} coopTick={hashMs:F2}ms drain={drainMs:F2}ms " +
-                    $"| calls/t: rngG={DiagRngGlobalCalls / tc} scoped={DiagRngScopedCalls / tc} gen={DiagRngGenCalls / tc} ctor={DiagRngCtorCalls / tc} guid={DiagGuidCalls / tc} post={DiagPostWrapCalls / tc} want={DiagLastWantedTicks} ran={ranThisFrame} {optSuffix} p2=({p2ParMs:F2}/{p2NatMs:F2}/{p2XMs:F2}[{p2XCnt}]/{p2M6Ms:F2}) lg=(prep={lPrepMs:F2},loop={lLoopMs:F2},notZ={lNotZMs:F2}[{lNotZCnt}],flat={lFlatMs:F2},zU={lZUpdMs:F2}[{lZUpdCnt}],zSU={lZSkipMs:F2}[{lZSkipCnt}])");
+                    $"| calls/t: rngG={DiagRngGlobalCalls / tc} scoped={DiagRngScopedCalls / tc} gen={DiagRngGenCalls / tc} ctor={DiagRngCtorCalls / tc} guid={DiagGuidCalls / tc} post={DiagPostWrapCalls / tc} want={DiagLastWantedTicks} ran={ranThisFrame} {optSuffix} p2=({p2ParMs:F2}/{p2NatMs:F2}/{p2XMs:F2}[{p2XCnt}]/{p2M6Ms:F2}) lg=(prep={lPrepMs:F2},loop={lLoopMs:F2},notZ={lNotZMs:F2}[{lNotZCnt}],flat={lFlatMs:F2},zU={lZUpdMs:F2}[{lZUpdCnt}],zSU={lZSkipMs:F2}[{lZSkipCnt}]) zU=({zU0Ms:F2}[{zU0Cnt}]+{zU1Ms:F2}[{zU1Cnt}]+{zU2Ms:F2}[{zU2Cnt}]+{zUOMs:F2}[{zUOCnt}])");
                 if (!Testing.TestHarnessConfig.Enabled && !Testing.TestHarnessConfig.ForcePerfDiag)
                 {
                     DiagPerfSamplingActive = false;
