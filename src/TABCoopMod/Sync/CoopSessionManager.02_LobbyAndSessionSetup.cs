@@ -50,8 +50,16 @@ namespace TABCoopMod.Sync
             }
         }
 
+        public static bool AreLobbySettingsLocked =>
+            IsSessionActive && (IsInSyncedLevel || RoomPhase != LobbyRoomPhase.InLobby);
+
         public static bool CanHostStartGame =>
-            IsSessionActive && Transport.IsHost && AreAllClientsReady && !HasVersionMismatch && !HasLocalExternalModsConflict;
+            IsSessionActive
+            && Transport.IsHost
+            && RoomPhase == LobbyRoomPhase.InLobby
+            && AreAllClientsReady
+            && !HasVersionMismatch
+            && !HasLocalExternalModsConflict;
 
         public static void RefreshLocalExternalModsConflictIfDue()
         {
@@ -180,6 +188,11 @@ namespace TABCoopMod.Sync
         public static void SetLocalReady(bool ready)
         {
             if (!IsSessionActive || Transport.IsHost) return;
+            if (!ready && (IsInSyncedLevel || RoomPhase == LobbyRoomPhase.HostLoadingLevel))
+            {
+                ModLogger.Info("[CoopSessionManager] Ignored SetLocalReady(false) while Host is loading synced level.");
+                return;
+            }
             byte localId = Transport.LocalPlayerId;
             if (localId == 0) return;
 
@@ -225,7 +238,7 @@ namespace TABCoopMod.Sync
 
         public static void SetBalancePreset(CoopBalancePreset preset)
         {
-            if (!IsSessionActive || !Transport.IsHost) return;
+            if (!IsSessionActive || !Transport.IsHost || AreLobbySettingsLocked) return;
             if (BalancePreset == preset) return;
             BalancePreset = preset;
             ModLogger.Info($"[CoopSessionManager] BalancePreset changed to {preset}.");
@@ -259,7 +272,7 @@ namespace TABCoopMod.Sync
 
         public static void SetGameMode(CoopGameMode mode)
         {
-            if (!IsSessionActive || !Transport.IsHost) return;
+            if (!IsSessionActive || !Transport.IsHost || AreLobbySettingsLocked) return;
             if (GameMode == mode) return;
             GameMode = mode;
             ModLogger.Info($"[CoopSessionManager] GameMode changed to {mode}.");
@@ -275,7 +288,7 @@ namespace TABCoopMod.Sync
 
         public static void SetDefeatRule(MultiFactionDefeatRule rule)
         {
-            if (!IsSessionActive || !Transport.IsHost) return;
+            if (!IsSessionActive || !Transport.IsHost || AreLobbySettingsLocked) return;
             if (DefeatRule == rule) return;
             DefeatRule = rule;
             ModLogger.Info($"[CoopSessionManager] DefeatRule changed to {rule}.");
@@ -299,7 +312,7 @@ namespace TABCoopMod.Sync
 
         public static void SetSpawnMode(MultiFactionSpawnMode mode)
         {
-            if (!IsSessionActive || !Transport.IsHost) return;
+            if (!IsSessionActive || !Transport.IsHost || AreLobbySettingsLocked) return;
             if (SpawnMode == mode) return;
             SpawnMode = mode;
             ModLogger.Info($"[CoopSessionManager] SpawnMode changed to {mode}.");
@@ -546,6 +559,17 @@ namespace TABCoopMod.Sync
             return transportPlayerId;
         }
 
+        public static byte GetOccupiedFactionSlotsMask()
+        {
+            byte mask = 0;
+            foreach (byte s in GetOccupiedFactionSlotsSorted())
+            {
+                if (s >= 1 && s <= 3)
+                    mask |= (byte)(1 << (s - 1));
+            }
+            return mask;
+        }
+
         public static byte[] GetOccupiedFactionSlotsSorted()
         {
             var set = new SortedSet<byte>();
@@ -721,7 +745,7 @@ namespace TABCoopMod.Sync
         public static void RequestSeatSwap(byte targetSlot)
         {
             if (targetSlot < 1 || targetSlot > 3) return;
-            if (!IsSessionActive || Transport == null || IsInSyncedLevel || RoomPhase != LobbyRoomPhase.InLobby)
+            if (!IsSessionActive || Transport == null || AreLobbySettingsLocked)
                 return;
             if (Transport.LocalPlayerId == 0) return;
 
@@ -740,7 +764,7 @@ namespace TABCoopMod.Sync
         private static void ApplyHostSeatSwap(byte requesterTransportId, byte targetSlot)
         {
             if (!IsSessionActive || Transport == null || !Transport.IsHost) return;
-            if (IsInSyncedLevel || RoomPhase != LobbyRoomPhase.InLobby || targetSlot < 1 || targetSlot > 3) return;
+            if (AreLobbySettingsLocked || targetSlot < 1 || targetSlot > 3) return;
 
             var requester = _lobbyRoster.Find(p => p.PlayerId == requesterTransportId);
             if (requester == null) return;

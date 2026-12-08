@@ -305,6 +305,12 @@ namespace TABCoopMod.Testing
                     return BuildProbeTool(args);
                 case "test_stall_turns":
                     return TestStallTurnsTool(args);
+                case "test_spawn_units":
+                    return TestSpawnUnitsTool(args);
+                case "economy_state":
+                    return EconomyStateTool();
+                case "map_layout_probe":
+                    return GameBridge.CollectLayoutProbeData();
                 default: throw new InvalidOperationException($"unknown tool '{tool}'");
             }
         }
@@ -355,10 +361,25 @@ namespace TABCoopMod.Testing
                 : Sync.CoopSessionManager.ClassifyTpsBottleneck(
                     perfMspt, perfTps, targetTps, Determinism.DeterministicSandboxPatches.DiagAvgFrameMs);
 
+            int gameMs = game?.GameTimeInt ?? 0;
+            int daysToWin = 0;
+            if (survivalParams != null)
+            {
+                try
+                {
+                    object dv = HarmonyLib.AccessTools.Property(survivalParams.GetType(), "NDaysToWin")?.GetValue(survivalParams);
+                    if (dv != null) daysToWin = Convert.ToInt32(dv);
+                }
+                catch { }
+            }
+
             return new Dictionary<string, object>
             {
                 ["tick"] = game?.IAIterationInt ?? 0,
-                ["gameTimeMs"] = game?.GameTimeInt ?? 0,
+                ["gameTimeMs"] = gameMs,
+                ["colonyDay"] = gameMs / 60000,
+                ["colonyHour"] = (gameMs % 60000) * 24 / 60000,
+                ["survivalDaysToWin"] = daysToWin,
                 ["paused"] = game?.Paused ?? false,
                 ["pausedBySession"] = Determinism.LockstepClock.PausedBySession,
                 ["inputEnabled"] = game?.InputEnabled ?? false,
@@ -770,13 +791,28 @@ namespace TABCoopMod.Testing
             string id = GetStr(args, "mayorId");
             if (string.IsNullOrEmpty(id)) throw new ArgumentException("mayorId is required");
 
+            int curTick = DXGame.Current?.IAIterationInt ?? 0;
+            int currentCount = GameBridge.GetLevelCollectionCount("MayorStates");
+            int nextTier = Math.Min(4, Math.Max(1, currentCount + 1));
+            if (CommandInterceptor.IsInterceptionEnabled
+                && !Patches.MayorSyncPatch.TryBeginLocalMayorDispatch(nextTier, curTick))
+            {
+                return new Dictionary<string, object>
+                {
+                    ["dispatched"] = false,
+                    ["duplicateSuppressed"] = true,
+                    ["mayorId"] = id,
+                    ["mayorCount"] = currentCount
+                };
+            }
+
             var cmd = new NetCommand { Type = NetCommandType.MayorVoteOrSelect, PlayerId = CommandInterceptor.LocalPlayerId, MayorId = id };
             CommandInterceptor.Dispatch(cmd);
             return new Dictionary<string, object>
             {
                 ["dispatched"] = true,
                 ["mayorId"] = id,
-                ["mayorCount"] = GameBridge.GetLevelCollectionCount("MayorStates")
+                ["mayorCount"] = currentCount
             };
         }
 
@@ -1837,10 +1873,17 @@ namespace TABCoopMod.Testing
         private static object _cachedResCalcSystem;
         private static MethodInfo _cachedCalcYieldMethod;
         private static PropertyInfo _cachedCostWoodProp;
+        private static PropertyInfo _cachedCostFoodProp;
 
         private static bool TryComputeWoodYield(Rectangle rect, DXEntity templateEntity, out int woodYield)
         {
+            return TryComputeResourceYield(rect, templateEntity, out woodYield, out _);
+        }
+
+        private static bool TryComputeResourceYield(Rectangle rect, DXEntity templateEntity, out int woodYield, out int foodYield)
+        {
             woodYield = 0;
+            foodYield = 0;
             DXGame game = DXGame.Current;
             if (game == null || templateEntity == null) return false;
             try
@@ -1851,6 +1894,7 @@ namespace TABCoopMod.Testing
                     _cachedResCalcSystem = null;
                     _cachedCalcYieldMethod = null;
                     _cachedCostWoodProp = null;
+                    _cachedCostFoodProp = null;
                     foreach (DXSystem sys in game.Systems)
                     {
                         if (sys == null) continue;
@@ -1863,18 +1907,20 @@ namespace TABCoopMod.Testing
                                 _cachedResCalcSystem = sys;
                                 _cachedCalcYieldMethod = m;
                                 _cachedCostWoodProp = m.ReturnType.GetProperty("Wood", BindingFlags.Public | BindingFlags.Instance);
+                                _cachedCostFoodProp = m.ReturnType.GetProperty("Food", BindingFlags.Public | BindingFlags.Instance);
                                 break;
                             }
                         }
                         if (_cachedCalcYieldMethod != null) break;
                     }
                 }
-                if (_cachedResCalcSystem == null || _cachedCalcYieldMethod == null || _cachedCostWoodProp == null)
+                if (_cachedResCalcSystem == null || _cachedCalcYieldMethod == null)
                     return false;
                 object costObj = _cachedCalcYieldMethod.Invoke(_cachedResCalcSystem, new object[] { rect, templateEntity });
                 if (costObj == null) return false;
-                woodYield = (int)_cachedCostWoodProp.GetValue(costObj, null);
-                return true;
+                if (_cachedCostWoodProp != null) woodYield = (int)_cachedCostWoodProp.GetValue(costObj, null);
+                if (_cachedCostFoodProp != null) foodYield = (int)_cachedCostFoodProp.GetValue(costObj, null);
+                return _cachedCostWoodProp != null || _cachedCostFoodProp != null;
             }
             catch
             {
@@ -1924,6 +1970,8 @@ namespace TABCoopMod.Testing
             int maxR = Math.Max(4, Math.Min(64, GetInt(args, "maxRadius", 28)));
             bool isSawmill = string.Equals(typeName, "ZX.Entities.Sawmill", StringComparison.Ordinal);
             int minWood = GetInt(args, "minWood", isSawmill ? 4 : 0);
+            int minFood = GetInt(args, "minFood", 0);
+            int idealFood = GetInt(args, "idealFood", Math.Max(minFood, 48));
             bool towardWood = GetBool(args, "towardWood", false);
 
             Type bt = GameBridge.GameAssembly?.GetType(typeName);
@@ -1942,6 +1990,7 @@ namespace TABCoopMod.Testing
             bool foundAny = false;
             PointF bestPt = PointF.Empty;
             int bestWood = int.MinValue;
+            int bestFood = int.MinValue;
             double bestDistSq = double.MaxValue;
 
             for (int r = 4; r <= maxR; r++)
@@ -1988,6 +2037,33 @@ namespace TABCoopMod.Testing
                             continue;
                         }
 
+                        if (minFood > 0 && tmpl != null)
+                        {
+                            Rectangle rect = GameBridge.ResolveBuildCellArea(tmpl, pt, size, pt);
+                            if (rect.Width > 0 && rect.Height > 0 && TryComputeResourceYield(rect, tmpl, out _, out int fy))
+                            {
+                                if (fy > bestFood)
+                                {
+                                    bestFood = fy;
+                                    bestPt = pt;
+                                    if (fy >= minFood) foundAny = true;
+                                }
+                                if (fy >= idealFood)
+                                {
+                                    return new Dictionary<string, object>
+                                    {
+                                        ["found"] = true,
+                                        ["x"] = pt.X,
+                                        ["y"] = pt.Y,
+                                        ["sizeW"] = w,
+                                        ["sizeH"] = h,
+                                        ["foodYield"] = fy
+                                    };
+                                }
+                            }
+                            continue;
+                        }
+
                         if (hasWoodGoal)
                         {
                             double d2 = (double)(ix - targetTreeX) * (ix - targetTreeX) + (double)(iy - targetTreeY) * (iy - targetTreeY);
@@ -2023,6 +2099,7 @@ namespace TABCoopMod.Testing
                     ["sizeH"] = h
                 };
                 if (bestWood > int.MinValue) res["woodYield"] = bestWood;
+                if (bestFood > int.MinValue) res["foodYield"] = bestFood;
                 return res;
             }
 
@@ -3368,6 +3445,91 @@ namespace TABCoopMod.Testing
                 ["unitCostStone"] = unitCost.Stone,
                 ["unitCostEnergy"] = unitCost.Energy,
                 ["economyBefore"] = EconomyToDict(ecoBefore)
+            };
+        }
+
+        private static object TestSpawnUnitsTool(Dictionary<string, object> args)
+        {
+            string unitType = GetStr(args, "unitType") ?? "ZX.Entities.Sniper";
+            if (GameBridge.GameAssembly?.GetType(unitType) == null)
+                throw new ArgumentException($"unknown unit type '{unitType}'");
+
+            int count = Math.Max(1, Math.Min(2000, GetInt(args, "count", 50)));
+            byte pid = (byte)GetInt(args, "playerId", CommandInterceptor.LocalPlayerId);
+            int minR = Math.Max(2, GetInt(args, "minRadius", 4));
+            int maxR = Math.Max(minR + 4, Math.Min(96, GetInt(args, "maxRadius", 38)));
+
+            float x = GetFloat(args, "x", 0f);
+            float y = GetFloat(args, "y", 0f);
+            if (x <= 1f || y <= 1f)
+            {
+                DXEntity cc = Sync.CoopSessionManager.IsMultiFactionActive
+                    ? Sync.FactionOwnershipTracker.GetPrimaryCommandCenterForPlayer(pid)
+                    : GameBridge.GetCommandCenterEntity();
+                if (cc == null || cc.Disposed)
+                    throw new InvalidOperationException("CommandCenter not found and no x/y provided");
+                x = cc.Position.X;
+                y = cc.Position.Y;
+            }
+
+            var cmd = new NetCommand
+            {
+                Type = NetCommandType.TestSpawnUnits,
+                PlayerId = pid,
+                CommandId = count,
+                BuildingTypeName = unitType,
+                TargetPosition = new PointF(x, y),
+                TargetSize = new SizeF(minR, maxR)
+            };
+            CommandInterceptor.Dispatch(cmd);
+            return new Dictionary<string, object>
+            {
+                ["dispatched"] = true,
+                ["unitType"] = unitType,
+                ["count"] = count,
+                ["playerId"] = pid,
+                ["x"] = x,
+                ["y"] = y,
+                ["command"] = cmd.ToString()
+            };
+        }
+
+        private static object EconomyStateTool()
+        {
+            if (!GameBridge.ReadRawLevelEconomyState(out var eco))
+                return new Dictionary<string, object> { ["ok"] = false };
+
+            return new Dictionary<string, object>
+            {
+                ["ok"] = true,
+                ["gold"] = eco.Gold,
+                ["goldProd"] = eco.GoldProd,
+                ["goldByCc"] = eco.GoldByCc,
+                ["armyGold"] = eco.ArmyGold,
+                ["structGold"] = eco.StructGold,
+                ["wood"] = eco.Wood,
+                ["stone"] = eco.Stone,
+                ["iron"] = eco.Iron,
+                ["oil"] = eco.Oil,
+                ["woodProd"] = eco.WoodProd,
+                ["stoneProd"] = eco.StoneProd,
+                ["ironProd"] = eco.IronProd,
+                ["oilProd"] = eco.OilProd,
+                ["storage"] = eco.ResourceStorage,
+                ["colonists"] = eco.Colonists,
+                ["maxColonists"] = eco.MaxColonists,
+                ["foodSupply"] = eco.FoodSupply,
+                ["foodNeeded"] = eco.FoodNeeded,
+                ["foodFree"] = eco.FoodSupply - eco.FoodNeeded,
+                ["workersSupply"] = eco.WorkersSupply,
+                ["workersNeeded"] = eco.WorkersNeeded,
+                ["workersFree"] = eco.WorkersSupply - eco.WorkersNeeded,
+                ["energySupply"] = eco.EnergySupply,
+                ["energyNeeded"] = eco.EnergyNeeded,
+                ["energyFree"] = eco.EnergySupply - eco.EnergyNeeded,
+                ["negGoldTurns"] = eco.NegGoldTurns,
+                ["negFoodTurns"] = eco.NegFoodTurns,
+                ["nMarkets"] = eco.NMarkets
             };
         }
     }

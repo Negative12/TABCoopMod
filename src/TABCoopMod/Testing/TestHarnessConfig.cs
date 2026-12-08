@@ -53,6 +53,14 @@ namespace TABCoopMod.Testing
         public const int DefaultPhysicsQuantScale = 1024;
         public const int DefaultPhysicsVelQuantScale = 0;
 
+        /// <summary>Stage C test harness: run N warmup ticks then save checkpoint cleanly before continuous tail.</summary>
+        public static int ReplayCheckpointTicks { get; private set; }
+        public static string ReplayCheckpointSave { get; private set; }
+        public static bool ReplayPreserveSavedState { get; private set; }
+
+        /// <summary>Opt-out switch for Stage C (#70) exact multiplication timestamps (TABCOOP_DISABLE_EXACT_MUL_TIME=1).</summary>
+        public static bool DisableExactMulTime { get; private set; }
+
         /// <summary>When true (TABCOOP_DISABLE_ASYNC_TICK=1), forces synchronous single-thread simulation ticks even in co-op.</summary>
         public static bool DisableAsyncTick { get; private set; }
 
@@ -164,6 +172,12 @@ namespace TABCoopMod.Testing
 
         public static string OutputDirectory { get; private set; }
 
+        public static bool TraceTickEnabled => TraceTickEnd >= TraceTickStart && TraceTickEnd > 0;
+        public static int TraceTickStart { get; private set; }
+        public static int TraceTickEnd { get; private set; }
+        public static int TraceDetailStart { get; private set; }
+        public static int TraceDetailEnd { get; private set; }
+
         public static void Initialize()
         {
             if (Initialized) return;
@@ -205,6 +219,26 @@ namespace TABCoopMod.Testing
             DisableZombieDormancy = Env("TABCOOP_DISABLE_ZOMBIE_DORMANCY") == "1";
             DisableBehaviourLod = Env("TABCOOP_DISABLE_BEHAVIOUR_LOD") == "1";
             DisablePhys1Bypass = Env("TABCOOP_DISABLE_PHYS1_BYPASS") == "1";
+            ReplayCheckpointTicks = Math.Max(0, ParseInt(Env("TABCOOP_REPLAY_CHECKPOINT_TICKS"), 0));
+            ReplayCheckpointSave = Env("TABCOOP_REPLAY_CHECKPOINT_SAVE");
+            ReplayPreserveSavedState = Env("TABCOOP_REPLAY_PRESERVE_SAVED_STATE") == "1";
+            DisableExactMulTime = Env("TABCOOP_DISABLE_EXACT_MUL_TIME") == "1";
+
+            string traceSpec = Env("TABCOOP_TRACE_TICK_WINDOW");
+            if (!string.IsNullOrWhiteSpace(traceSpec))
+            {
+                string[] parts = traceSpec.Split(':');
+                if (parts.Length >= 2)
+                {
+                    TraceTickStart = Math.Max(0, ParseInt(parts[0], 0));
+                    TraceTickEnd = Math.Max(0, ParseInt(parts[1], 0));
+                    if (parts.Length >= 4)
+                    {
+                        TraceDetailStart = Math.Max(0, ParseInt(parts[2], 0));
+                        TraceDetailEnd = Math.Max(0, ParseInt(parts[3], 0));
+                    }
+                }
+            }
 
             string rawOptPreset = Env("TABCOOP_SWARM_OPT_PRESET");
             ResolveSwarmOptPresetDefaults(

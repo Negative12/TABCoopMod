@@ -348,5 +348,79 @@ namespace TABCoopMod.Tests
                 try { Directory.Delete(tempRoot, recursive: true); } catch { }
             }
         }
+
+        [Fact]
+        public void CompareSymmetricTurnCommand_SortsDeterministicallyAcrossPeersInAllModes()
+        {
+            var cmds = new List<NetCommand>
+            {
+                new NetCommand { TargetSimTick = 120, PlayerId = 2, TraceId = 40, Type = NetCommandType.GroupMoveOrPatrol, CommandId = 2 },
+                new NetCommand { TargetSimTick = 120, PlayerId = 1, TraceId = 99, Type = NetCommandType.PlaceBuilding, CommandId = 5 },
+                new NetCommand { TargetSimTick = 120, PlayerId = 2, TraceId = 12, Type = NetCommandType.CancelQueuedOrder, CommandId = 3 },
+                new NetCommand { TargetSimTick = 119, PlayerId = 3, TraceId = 5, Type = NetCommandType.ExecuteCommand, CommandId = 1 },
+                // Identical (Tick, PlayerId, TraceId) falls back to (Type, CommandId)
+                new NetCommand { TargetSimTick = 120, PlayerId = 1, TraceId = 99, Type = NetCommandType.ExecuteCommand, CommandId = 8 },
+            };
+
+            cmds.Sort(Sync.CoopSessionManager.CompareSymmetricTurnCommand);
+
+            Assert.Equal(119, cmds[0].TargetSimTick);
+            Assert.Equal((byte)1, cmds[1].PlayerId);
+            Assert.Equal(NetCommandType.ExecuteCommand, cmds[1].Type);
+            Assert.Equal((byte)1, cmds[2].PlayerId);
+            Assert.Equal(NetCommandType.PlaceBuilding, cmds[2].Type);
+            Assert.Equal(12u, cmds[3].TraceId);
+            Assert.Equal(40u, cmds[4].TraceId);
+        }
+
+        [Fact]
+        public void SessionStartConfigDigest_DetectsAnyParameterDifference()
+        {
+            ulong baseline = Sync.CoopSessionManager.ComputeSessionStartConfigDigest(
+                startTick: 100,
+                seed: 20261208,
+                idCounter: 500000L,
+                protoFlags: 0x3D,
+                posQuant: 1024,
+                velQuant: 0,
+                balancePreset: Sync.CoopBalancePreset.Balanced,
+                gameMode: Sync.CoopGameMode.Archon,
+                spawnMode: Sync.MultiFactionSpawnMode.Separated,
+                defeatRule: Sync.MultiFactionDefeatRule.AllBasesLost,
+                isModCreatedLevel: true,
+                swarmOptFlags: 7,
+                waveCapDiv10: 2500,
+                farKinMinDiv10: 1000,
+                occupiedSlotMask: 0b011);
+
+            ulong identical = Sync.CoopSessionManager.ComputeSessionStartConfigDigest(
+                100, 20261208, 500000L, 0x3D, 1024, 0,
+                Sync.CoopBalancePreset.Balanced, Sync.CoopGameMode.Archon,
+                Sync.MultiFactionSpawnMode.Separated, Sync.MultiFactionDefeatRule.AllBasesLost,
+                true, 7, 2500, 1000, 0b011);
+            Assert.Equal(baseline, identical);
+
+            // Mutating any lobby/session field must produce a different digest.
+            Assert.NotEqual(baseline, Sync.CoopSessionManager.ComputeSessionStartConfigDigest(
+                100, 20261208, 500000L, 0x3D, 1024, 0,
+                Sync.CoopBalancePreset.BalancedPlus, Sync.CoopGameMode.Archon,
+                Sync.MultiFactionSpawnMode.Separated, Sync.MultiFactionDefeatRule.AllBasesLost,
+                true, 7, 2500, 1000, 0b011));
+            Assert.NotEqual(baseline, Sync.CoopSessionManager.ComputeSessionStartConfigDigest(
+                100, 20261208, 500000L, 0x3D, 1024, 0,
+                Sync.CoopBalancePreset.Balanced, Sync.CoopGameMode.MultiFaction,
+                Sync.MultiFactionSpawnMode.Separated, Sync.MultiFactionDefeatRule.AllBasesLost,
+                true, 7, 2500, 1000, 0b011));
+            Assert.NotEqual(baseline, Sync.CoopSessionManager.ComputeSessionStartConfigDigest(
+                100, 20261208, 500000L, 0x3D, 1024, 0,
+                Sync.CoopBalancePreset.Balanced, Sync.CoopGameMode.Archon,
+                Sync.MultiFactionSpawnMode.Separated, Sync.MultiFactionDefeatRule.AllBasesLost,
+                false, 7, 2500, 1000, 0b011));
+            Assert.NotEqual(baseline, Sync.CoopSessionManager.ComputeSessionStartConfigDigest(
+                100, 20261208, 500000L, 0x3D, 1024, 0,
+                Sync.CoopBalancePreset.Balanced, Sync.CoopGameMode.Archon,
+                Sync.MultiFactionSpawnMode.Separated, Sync.MultiFactionDefeatRule.AllBasesLost,
+                true, 7, 2500, 1000, 0b111));
+        }
     }
 }

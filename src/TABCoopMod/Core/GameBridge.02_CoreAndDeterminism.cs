@@ -1204,7 +1204,28 @@ namespace TABCoopMod.Core
             return _mCurCmd?.Invoke(commandable, null);
         }
         public static void CancelCurrentOrderObject(object commandable) => _mCancelCur?.Invoke(commandable, null);
-        public static void CancelQueueSlotObject(object commandable, int slotIndex) => _mCancelSlot?.Invoke(commandable, new object[] { slotIndex });
+        public static bool TryCancelQueueSlotObject(object commandable, int slotIndex)
+        {
+            if (commandable == null || slotIndex < 0 || _mCancelSlot == null)
+                return false;
+
+            IList orders = GetOrdersQueued(commandable);
+            if (orders == null)
+                return false;
+
+            lock (orders)
+            {
+                if (slotIndex >= orders.Count)
+                    return false;
+                _mCancelSlot.Invoke(commandable, new object[] { slotIndex });
+                return true;
+            }
+        }
+
+        public static void CancelQueueSlotObject(object commandable, int slotIndex)
+        {
+            TryCancelQueueSlotObject(commandable, slotIndex);
+        }
 
         private static PropertyInfo _propSelectedSetData;
 
@@ -1305,6 +1326,431 @@ namespace TABCoopMod.Core
         private static readonly Dictionary<Type, PropertyInfo> _lifePropCache = new Dictionary<Type, PropertyInfo>();
         private static readonly Dictionary<Type, PropertyInfo> _ordersPropCache = new Dictionary<Type, PropertyInfo>();
         private static PropertyInfo _ccProp;
+
+        internal sealed class DeterministicEntityComparer<T> : IComparer<T> where T : DXEntity
+        {
+            public static readonly DeterministicEntityComparer<T> Instance = new DeterministicEntityComparer<T>();
+            public int Compare(T x, T y) => CompareEntitiesDeterministically(x, y);
+        }
+
+        internal sealed class DeterministicEntityDescendingComparer<T> : IComparer<T> where T : DXEntity
+        {
+            public static readonly DeterministicEntityDescendingComparer<T> Instance = new DeterministicEntityDescendingComparer<T>();
+            public int Compare(T x, T y) => CompareEntitiesDeterministically(y, x);
+        }
+
+        [ThreadStatic]
+        private static List<DXEntity> _tlsIListEntitySortBuf;
+
+        public static void SortEntityListAscendingById<T>(List<T> list) where T : DXEntity
+        {
+            if (list != null && list.Count > 1 && TABCoopMod.Determinism.LockstepClock.IsDeterministicModeActive)
+                list.Sort(DeterministicEntityComparer<T>.Instance);
+        }
+
+        public static void SortEntityListDescendingById<T>(List<T> list) where T : DXEntity
+        {
+            if (list != null && list.Count > 1 && TABCoopMod.Determinism.LockstepClock.IsDeterministicModeActive)
+                list.Sort(DeterministicEntityDescendingComparer<T>.Instance);
+        }
+
+        /// <summary>
+        /// Safely sorts any internal-type List&lt;ZXEntity&gt; (such as List&lt;ZX.Entities.ZXEntity&gt;)
+        /// in-place via non-generic IList without cross-assembly generic IL tokens that trigger
+        /// Desktop CLR 4.6 TypeAccessException.
+        /// </summary>
+        public static void SortZxEntityIListAscending(object listObj)
+        {
+            if (!TABCoopMod.Determinism.LockstepClock.IsDeterministicModeActive)
+                return;
+            if (!(listObj is IList rawList) || rawList.Count <= 1)
+                return;
+
+            List<DXEntity> buf = _tlsIListEntitySortBuf;
+            if (buf == null)
+            {
+                buf = new List<DXEntity>(32);
+                _tlsIListEntitySortBuf = buf;
+            }
+            buf.Clear();
+            int n = rawList.Count;
+            for (int i = 0; i < n; i++)
+                buf.Add(rawList[i] as DXEntity);
+
+            buf.Sort(DeterministicEntityComparer<DXEntity>.Instance);
+            for (int i = 0; i < n; i++)
+                rawList[i] = buf[i];
+            buf.Clear();
+        }
+
+        /// <summary>
+        /// Stage C (#53): Orders PickableItem proximity candidates strictly by ascending
+        /// squared distance to the pickable, breaking equal distances by ascending Entity.ID.
+        /// Keeps selection identical regardless of spatial bucket enumeration order.
+        /// </summary>
+        public static int ComparePickableCandidate(DXEntity a, DXEntity b, float originX, float originY)
+        {
+            if (ReferenceEquals(a, b)) return 0;
+            if (a == null) return 1;
+            if (b == null) return -1;
+
+            double adx = a.Position.X - originX;
+            double ady = a.Position.Y - originY;
+            double bdx = b.Position.X - originX;
+            double bdy = b.Position.Y - originY;
+            double da = adx * adx + ady * ady;
+            double db = bdx * bdx + bdy * bdy;
+            int cmp = da.CompareTo(db);
+            if (cmp != 0) return cmp;
+            return CompareEntitiesDeterministically(a, b);
+        }
+
+        /// <summary>
+        /// Zero-allocation in-place insertion sort used after DXWorldGrid.GetEntitiesInCircle
+        /// inside PickableItem.OnUpdate.
+        /// </summary>
+        public static void SortPickableCandidatesByDistSqAndId(List<DXEntity> list, DXEntity pickable)
+        {
+            if (list == null || list.Count <= 1 || pickable == null || !TABCoopMod.Determinism.LockstepClock.IsDeterministicModeActive)
+                return;
+
+            float ox = pickable.Position.X;
+            float oy = pickable.Position.Y;
+            int count = list.Count;
+            for (int i = 1; i < count; i++)
+            {
+                DXEntity key = list[i];
+                int j = i - 1;
+                while (j >= 0 && ComparePickableCandidate(list[j], key, ox, oy) > 0)
+                {
+                    list[j + 1] = list[j];
+                    j--;
+                }
+                list[j + 1] = key;
+            }
+        }
+
+        private static bool _triedCompileWorldGridLocksGetter;
+        private static Func<DXSimpleReadWriteLock[]> _fastGetWorldGridLocks;
+
+        internal static DXSimpleReadWriteLock[] GetWorldGridLocksFast()
+        {
+            if (!_triedCompileWorldGridLocksGetter)
+            {
+                _triedCompileWorldGridLocksGetter = true;
+                try
+                {
+                    FieldInfo fi = _fieldWorldGridLocksEntitiesAtCell ?? AccessTools.Field(typeof(DXWorldGrid), "_LocksEntitiesAtCell");
+                    if (fi != null && fi.IsStatic && fi.FieldType == typeof(DXSimpleReadWriteLock[]))
+                    {
+                        var dm = new DynamicMethod(
+                            "TABCoop_FastGetWorldGridLocks",
+                            typeof(DXSimpleReadWriteLock[]),
+                            Type.EmptyTypes,
+                            typeof(GameBridge).Module,
+                            skipVisibility: true);
+                        var il = dm.GetILGenerator();
+                        il.Emit(OpCodes.Ldsfld, fi);
+                        il.Emit(OpCodes.Ret);
+                        _fastGetWorldGridLocks = (Func<DXSimpleReadWriteLock[]>)dm.CreateDelegate(typeof(Func<DXSimpleReadWriteLock[]>));
+                    }
+                }
+                catch { }
+            }
+            if (_fastGetWorldGridLocks != null)
+                return _fastGetWorldGridLocks();
+            return _fieldWorldGridLocksEntitiesAtCell?.GetValue(null) as DXSimpleReadWriteLock[];
+        }
+
+        private static FieldInfo _cachedCWallGridField;
+        private static Func<bool[,]> _fastGetCWallGrid;
+        private static bool _triedCWallGridCompile;
+
+        internal static FieldInfo GetCWallPlacementGridField()
+        {
+            if (_cachedCWallGridField != null)
+                return _cachedCWallGridField;
+            Type tCWall = GameAssembly?.GetType("ZX.Components.CWall");
+            if (tCWall == null) return null;
+            FieldInfo[] fields = tCWall.GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+            for (int i = 0; i < fields.Length; i++)
+            {
+                if (fields[i].FieldType == typeof(bool[,]))
+                {
+                    _cachedCWallGridField = fields[i];
+                    break;
+                }
+            }
+            return _cachedCWallGridField;
+        }
+
+        internal static bool[,] GetCWallPlacementGrid()
+        {
+            if (!_triedCWallGridCompile)
+            {
+                _triedCWallGridCompile = true;
+                try
+                {
+                    FieldInfo fi = GetCWallPlacementGridField();
+                    if (fi != null)
+                    {
+                        var dm = new DynamicMethod(
+                            "TABCoop_FastGetCWallGrid",
+                            typeof(bool[,]),
+                            Type.EmptyTypes,
+                            typeof(GameBridge).Module,
+                            skipVisibility: true);
+                        var il = dm.GetILGenerator();
+                        il.Emit(OpCodes.Ldsfld, fi);
+                        il.Emit(OpCodes.Ret);
+                        _fastGetCWallGrid = (Func<bool[,]>)dm.CreateDelegate(typeof(Func<bool[,]>));
+                    }
+                }
+                catch { }
+            }
+            if (_fastGetCWallGrid != null)
+                return _fastGetCWallGrid();
+            return GetCWallPlacementGridField()?.GetValue(null) as bool[,];
+        }
+
+        /// <summary>
+        /// Keeps DXWorldGrid._EntitiesAtCell lists sorted deterministically by Entity.ID whenever an
+        /// entity enters a grid cell via SetNewCellFor(DXEntity), eliminating list-insertion tie drift
+        /// in FirstEntityAtCell / EntitiesAtCellArea / GetNearestEntityAtCell.
+        /// </summary>
+        internal static void SortWorldGridCellsForEntity(DXEntity entity)
+        {
+            if (entity == null || !TABCoopMod.Determinism.LockstepClock.IsDeterministicModeActive)
+                return;
+
+            List<DXEntity>[,] cellGrid = GetWorldGridEntitiesAtCellFast();
+            DXSimpleReadWriteLock[] locks = GetWorldGridLocksFast();
+            if (cellGrid == null || locks == null)
+                return;
+
+            int n0 = cellGrid.GetLength(0);
+            int n1 = cellGrid.GetLength(1);
+            if (n0 <= 0 || n1 <= 0) return;
+
+            if (!entity.IsOneCellSize)
+            {
+                Rectangle area = entity.CellArea;
+                int x0 = Math.Max(0, area.X);
+                int x1 = Math.Min(n0, area.Right);
+                int y0 = Math.Max(0, area.Y);
+                int y1 = Math.Min(n1, area.Bottom);
+                for (int x = x0; x < x1; x++)
+                {
+                    DXSimpleReadWriteLock colLock = (uint)x < (uint)locks.Length ? locks[x] : null;
+                    colLock?.EnterWriteLock();
+                    try
+                    {
+                        for (int y = y0; y < y1; y++)
+                        {
+                            List<DXEntity> list = cellGrid[x, y];
+                            if (list != null && list.Count > 1)
+                                list.Sort(DeterministicEntityComparer<DXEntity>.Instance);
+                        }
+                    }
+                    finally
+                    {
+                        colLock?.ExitWriteLock();
+                    }
+                }
+            }
+            else
+            {
+                Point cell = entity.Cell;
+                int x = cell.X;
+                int y = cell.Y;
+                if ((uint)x >= (uint)n0 || (uint)y >= (uint)n1)
+                    return;
+
+                DXSimpleReadWriteLock colLock = (uint)x < (uint)locks.Length ? locks[x] : null;
+                colLock?.EnterWriteLock();
+                try
+                {
+                    List<DXEntity> list = cellGrid[x, y];
+                    if (list != null && list.Count > 1)
+                        list.Sort(DeterministicEntityComparer<DXEntity>.Instance);
+                }
+                finally
+                {
+                    colLock?.ExitWriteLock();
+                }
+            }
+        }
+
+        internal static MethodInfo ResolveZXCommandGetTargetsMethod()
+        {
+            Type tCmd = typeof(ZXCommand);
+            MethodInfo m = AccessTools.DeclaredMethod(tCmd, ObfuscatedSymbols.Method_ZXCommand_GetTargetsInAttackArea,
+                new[] { typeof(ZXEntity), typeof(PointF), typeof(ZXEntity) });
+            if (m != null) return m;
+
+            if (ModLoaderCompat.IsModLoaderRuntime)
+            {
+                foreach (MethodInfo cand in tCmd.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly))
+                {
+                    ParameterInfo[] ps = cand.GetParameters();
+                    if (ps.Length == 3
+                        && ps[0].ParameterType == typeof(ZXEntity)
+                        && ps[1].ParameterType == typeof(PointF)
+                        && ps[2].ParameterType == typeof(ZXEntity)
+                        && cand.ReturnType == typeof(List<ZXEntity>))
+                        return cand;
+                }
+            }
+            return null;
+        }
+
+        internal static MethodInfo ResolveZombieOnAttackedMethod()
+        {
+            Type tZombie = TypeZombie ?? GameAssembly?.GetType(ObfuscatedSymbols.Type_Zombie);
+            if (tZombie == null) return null;
+            MethodInfo m = AccessTools.DeclaredMethod(tZombie, ObfuscatedSymbols.Method_Zombie_OnAttacked, new[] { typeof(ZXEntity) });
+            if (m != null) return m;
+
+            if (ModLoaderCompat.IsModLoaderRuntime)
+            {
+                foreach (MethodInfo cand in tZombie.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly))
+                {
+                    ParameterInfo[] ps = cand.GetParameters();
+                    if (ps.Length == 1 && ps[0].ParameterType == typeof(ZXEntity) && cand.ReturnType == typeof(void))
+                        return cand;
+                }
+            }
+            return null;
+        }
+
+        internal static MethodInfo ResolveCEntityWatcherGetWallInRouteMethod()
+        {
+            Type tWatcher = GameAssembly?.GetType(ObfuscatedSymbols.Type_CEntityWatcher);
+            if (tWatcher == null) return null;
+            MethodInfo m = AccessTools.DeclaredMethod(tWatcher, ObfuscatedSymbols.Method_CEntityWatcher_GetWallInRoute,
+                new[] { typeof(PointF), typeof(int) });
+            if (m != null) return m;
+
+            if (ModLoaderCompat.IsModLoaderRuntime && TypeDeffensiveStructure != null)
+            {
+                foreach (MethodInfo cand in tWatcher.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly))
+                {
+                    ParameterInfo[] ps = cand.GetParameters();
+                    if (ps.Length == 2
+                        && ps[0].ParameterType == typeof(PointF)
+                        && ps[1].ParameterType == typeof(int)
+                        && cand.ReturnType == TypeDeffensiveStructure)
+                        return cand;
+                }
+            }
+            return null;
+        }
+
+        internal static MethodInfo ResolveCEntityWatcherAlertOnAttackMethod()
+        {
+            Type tWatcher = GameAssembly?.GetType(ObfuscatedSymbols.Type_CEntityWatcher);
+            if (tWatcher == null) return null;
+            MethodInfo m = AccessTools.DeclaredMethod(tWatcher, ObfuscatedSymbols.Method_CEntityWatcher_AlertOnAttack, new[] { typeof(ZXEntity) });
+            if (m != null) return m;
+
+            if (ModLoaderCompat.IsModLoaderRuntime)
+            {
+                MethodInfo mWall = ResolveCEntityWatcherGetWallInRouteMethod();
+                foreach (MethodInfo cand in tWatcher.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly))
+                {
+                    ParameterInfo[] ps = cand.GetParameters();
+                    if (ps.Length == 1 && ps[0].ParameterType == typeof(ZXEntity) && cand.ReturnType == typeof(void) && mWall != null)
+                    {
+                        try
+                        {
+                            var ins = PatchProcessor.GetOriginalInstructions(cand);
+                            for (int i = 0; i < ins.Count; i++)
+                            {
+                                if (Equals(ins[i].operand, mWall))
+                                    return cand;
+                            }
+                        }
+                        catch { }
+                    }
+                }
+            }
+            return null;
+        }
+
+        private static Action<object> _fastSortColonistsWorkingBuildings;
+        private static bool _colonistSortCompiled;
+
+        /// <summary>
+        /// Sorts SysColonists._WorkingBuildings deterministically by Entity.ID ascending
+        /// with zero per-call allocations or reflection overhead.
+        /// </summary>
+        public static void SortColonistsWorkingBuildings(object sysColonistsInst)
+        {
+            if (sysColonistsInst == null) return;
+
+            if (!_colonistSortCompiled)
+            {
+                _colonistSortCompiled = true;
+                try
+                {
+                    Type tSys = GameAssembly?.GetType(ObfuscatedSymbols.Type_SysColonists);
+                    if (tSys != null && _fSysColonistsList != null && TypeBuilding != null)
+                    {
+                        Type listType = _fSysColonistsList.FieldType;
+                        Type comparerType = typeof(DeterministicEntityComparer<>).MakeGenericType(TypeBuilding);
+                        Type icomparerType = typeof(IComparer<>).MakeGenericType(TypeBuilding);
+                        MethodInfo sortMethod = listType.GetMethod("Sort", new[] { icomparerType });
+                        FieldInfo instanceField = comparerType.GetField("Instance", BindingFlags.Public | BindingFlags.Static);
+                        if (sortMethod != null && instanceField != null)
+                        {
+                            var dm = new System.Reflection.Emit.DynamicMethod(
+                                "TABCoop_SortColonistsWorkingBuildings",
+                                typeof(void),
+                                new[] { typeof(object) },
+                                typeof(GameBridge).Module,
+                                skipVisibility: true);
+                            var il = dm.GetILGenerator();
+                            var lblDone = il.DefineLabel();
+                            il.Emit(System.Reflection.Emit.OpCodes.Ldarg_0);
+                            il.Emit(System.Reflection.Emit.OpCodes.Castclass, tSys);
+                            il.Emit(System.Reflection.Emit.OpCodes.Ldfld, _fSysColonistsList);
+                            il.Emit(System.Reflection.Emit.OpCodes.Dup);
+                            il.Emit(System.Reflection.Emit.OpCodes.Brfalse_S, lblDone);
+                            il.Emit(System.Reflection.Emit.OpCodes.Ldsfld, instanceField);
+                            il.Emit(System.Reflection.Emit.OpCodes.Callvirt, sortMethod);
+                            il.Emit(System.Reflection.Emit.OpCodes.Ret);
+                            il.MarkLabel(lblDone);
+                            il.Emit(System.Reflection.Emit.OpCodes.Pop);
+                            il.Emit(System.Reflection.Emit.OpCodes.Ret);
+                            _fastSortColonistsWorkingBuildings = (Action<object>)dm.CreateDelegate(typeof(Action<object>));
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    ModLogger.Warn($"[GameBridge] Failed to compile SortColonistsWorkingBuildings: {ex.Message}");
+                }
+            }
+
+            if (_fastSortColonistsWorkingBuildings != null)
+            {
+                _fastSortColonistsWorkingBuildings(sysColonistsInst);
+                return;
+            }
+
+            if (_fSysColonistsList?.GetValue(sysColonistsInst) is IList rawList && rawList.Count > 1)
+            {
+                var copy = new List<DXEntity>(rawList.Count);
+                for (int i = 0; i < rawList.Count; i++)
+                {
+                    if (rawList[i] is DXEntity e) copy.Add(e);
+                }
+                copy.Sort(CompareEntitiesDeterministically);
+                rawList.Clear();
+                for (int i = 0; i < copy.Count; i++)
+                    rawList.Add(copy[i]);
+            }
+        }
 
         internal static int CompareEntitiesDeterministically(DXEntity a, DXEntity b)
         {
@@ -1621,6 +2067,203 @@ namespace TABCoopMod.Core
             }
         }
 
+        public static DXRandom GetGameStateRandom()
+        {
+            try
+            {
+                object gs = CurrentGameStateObject;
+                if (gs == null) return null;
+                if (_propGameStateRandom == null)
+                    _propGameStateRandom = _typeZXGameState?.GetProperty("Random", BindingFlags.Public | BindingFlags.Instance);
+                return _propGameStateRandom?.GetValue(gs, null) as DXRandom;
+            }
+            catch { return null; }
+        }
+
+        private static PropertyInfo _propLevelStateLevelEvents;
+        private static PropertyInfo _propLevelEventId;
+        private static PropertyInfo _propLevelEventRandom;
+
+        internal static void EnumerateLevelEventRandoms(Action<int, int, DXRandom> visitor)
+        {
+            if (visitor == null) return;
+            try
+            {
+                object ls = CurrentLevelState;
+                if (ls == null || _typeZXLevelEvent == null) return;
+                if (_propLevelStateLevelEvents == null)
+                    _propLevelStateLevelEvents = ls.GetType().GetProperty("LevelEvents", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                if (!(_propLevelStateLevelEvents?.GetValue(ls, null) is IList events) || events.Count == 0)
+                    return;
+
+                if (_propLevelEventId == null)
+                    _propLevelEventId = _typeZXLevelEvent.GetProperty("ID", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                if (_propLevelEventRandom == null)
+                    _propLevelEventRandom = _typeZXLevelEvent.GetProperty("Random", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+
+                for (int i = 0; i < events.Count; i++)
+                {
+                    object ev = events[i];
+                    if (ev == null) continue;
+                    int evId = 0;
+                    try { if (_propLevelEventId != null) evId = Convert.ToInt32(_propLevelEventId.GetValue(ev, null)); } catch { }
+                    if (!(_propLevelEventRandom?.GetValue(ev, null) is DXRandom rng)) continue;
+                    visitor(i, evId, rng);
+                }
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[GameBridge] EnumerateLevelEventRandoms failed: {ex.Message}");
+            }
+        }
+
+        private static bool IsValidTargetInGame(DXGame game, DXEntity target)
+        {
+            if (game == null || target == null || target.Disposed || !target.InScene)
+                return false;
+            return ReferenceEquals(game.GetEntityByID(target.ID), target);
+        }
+
+        private static bool SanitizeBoxedEntityRef(DXGame game, ref object boxedRef)
+        {
+            if (boxedRef == null) return false;
+            Type refType = boxedRef.GetType();
+            if (_propEntityRefId == null)
+                _propEntityRefId = refType.GetProperty("IDEntity", BindingFlags.Public | BindingFlags.Instance);
+            if (_propEntityRefEntity == null)
+                _propEntityRefEntity = refType.GetProperty("Entity", BindingFlags.Public | BindingFlags.Instance);
+
+            ulong id = 0UL;
+            try { if (_propEntityRefId != null) id = (ulong)_propEntityRefId.GetValue(boxedRef, null); } catch { }
+
+            DXEntity resolved = null;
+            if (id != 0UL)
+                resolved = game.GetEntityByID(id);
+
+            bool valid = resolved != null && !resolved.Disposed && resolved.InScene
+                && (TypeZXEntity == null || TypeZXEntity.IsInstanceOfType(resolved));
+            if (id != 0UL && !valid)
+            {
+                object cleared = Activator.CreateInstance(refType);
+                _propEntityRefId?.SetValue(cleared, 0UL, null);
+                boxedRef = cleared;
+                return true;
+            }
+
+            // Touch Entity getter cleanly only to check/clear dangling cached reference when id == 0.
+            if (id == 0UL)
+            {
+                try
+                {
+                    if (_propEntityRefEntity?.GetValue(boxedRef, null) != null)
+                    {
+                        object cleared = Activator.CreateInstance(refType);
+                        _propEntityRefId?.SetValue(cleared, 0UL, null);
+                        boxedRef = cleared;
+                        return true;
+                    }
+                }
+                catch { }
+            }
+            else if (valid)
+            {
+                // Eagerly resolve Entity inside DXEntityRef so both Host and Client bind _Entity synchronously.
+                try { _ = _propEntityRefEntity?.GetValue(boxedRef, null); } catch { }
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Stage C (#68): Scans loaded entities cleanly after save/snapshot load to purge stale
+        /// CEntityWatcher and BData target references pointing to disposed/missing entities from
+        /// previous scenes.
+        /// </summary>
+        public static void NormalizeBehaviourAndWatcherTargets(DXGame game = null)
+        {
+            try
+            {
+                game = game ?? DXGame.Current;
+                if (game == null) return;
+                var entities = GetEntitiesList(game);
+                if (entities == null || entities.Count == 0) return;
+
+                int watchersCleared = 0;
+                int bdataRefsCleared = 0;
+                int actionRefsCleared = 0;
+
+                for (int i = 0; i < entities.Count; i++)
+                {
+                    DXEntity ent = entities[i];
+                    if (ent == null || ent.Disposed) continue;
+
+                    object watcher = GetWatcherObject(ent);
+                    if (watcher != null)
+                    {
+                        bool clearedThis = false;
+                        if (_fieldWatcherTargetEntity != null)
+                        {
+                            if (_fieldWatcherTargetEntity.GetValue(watcher) is DXEntity wt && !IsValidTargetInGame(game, wt))
+                            {
+                                _fieldWatcherTargetEntity.SetValue(watcher, null);
+                                clearedThis = true;
+                            }
+                        }
+                        if (_fieldWatcherTargetId != null)
+                        {
+                            ulong tid = 0UL;
+                            try { tid = (ulong)_fieldWatcherTargetId.GetValue(watcher); } catch { }
+                            if (tid != 0UL)
+                            {
+                                DXEntity resolved = game.GetEntityByID(tid);
+                                if (resolved == null || resolved.Disposed || !resolved.InScene
+                                    || (TypeZXEntity != null && !TypeZXEntity.IsInstanceOfType(resolved)))
+                                {
+                                    _fieldWatcherTargetId.SetValue(watcher, 0UL);
+                                    clearedThis = true;
+                                }
+                            }
+                        }
+                        if (clearedThis) watchersCleared++;
+                    }
+
+                    object bData = GetBDataObject(ent);
+                    if (bData != null)
+                    {
+                        if (_fieldBDataTargetRef != null)
+                        {
+                            object refObj = _fieldBDataTargetRef.GetValue(bData);
+                            if (SanitizeBoxedEntityRef(game, ref refObj))
+                            {
+                                _fieldBDataTargetRef.SetValue(bData, refObj);
+                                bdataRefsCleared++;
+                            }
+                        }
+                        if (_fieldBDataActionTarget != null && _fieldCmdTargetEntityRef != null)
+                        {
+                            object cmdTarget = _fieldBDataActionTarget.GetValue(bData);
+                            if (cmdTarget != null)
+                            {
+                                object innerRef = _fieldCmdTargetEntityRef.GetValue(cmdTarget);
+                                if (SanitizeBoxedEntityRef(game, ref innerRef))
+                                {
+                                    _fieldCmdTargetEntityRef.SetValue(cmdTarget, innerRef);
+                                    _fieldBDataActionTarget.SetValue(bData, cmdTarget);
+                                    actionRefsCleared++;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (watchersCleared > 0 || bdataRefsCleared > 0 || actionRefsCleared > 0)
+                    ModLogger.Info($"[GameBridge] Normalized stale targets (#68): watchers={watchersCleared}, bdataRefs={bdataRefsCleared}, actionRefs={actionRefsCleared}.");
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[GameBridge] NormalizeBehaviourAndWatcherTargets failed: {ex.Message}");
+            }
+        }
+
         /// <summary>
         /// Makes every entity visible immediately. Beyond flipping ShowFullMap/FogEnabled, this clears
         /// the three ZXSystemMapLayers watch arrays and forces SceneObject.Opacity=1/Visible=true:
@@ -1682,7 +2325,35 @@ namespace TABCoopMod.Core
             if (f?.GetValue(instance) is int[] arr) Array.Clear(arr, 0, arr.Length);
         }
 
-        private static void SetInstanceBool(object instance, string propName, bool value)
+        internal static int[] CloneMapLayerIntArray(object instance, string fieldName)
+        {
+            if (instance == null) return null;
+            GetMapLayersInstance();
+            var f = _mapLayersType?.GetField(fieldName, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            return f?.GetValue(instance) is int[] arr ? (int[])arr.Clone() : null;
+        }
+
+        internal static void RestoreMapLayerIntArray(object instance, string fieldName, int[] backup)
+        {
+            if (instance == null || backup == null) return;
+            GetMapLayersInstance();
+            var f = _mapLayersType?.GetField(fieldName, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            if (f?.GetValue(instance) is int[] arr && arr.Length == backup.Length)
+                Buffer.BlockCopy(backup, 0, arr, 0, backup.Length * sizeof(int));
+        }
+
+        internal static bool GetInstanceBool(object instance, string propName, bool fallback = false)
+        {
+            if (instance == null) return fallback;
+            var p = instance.GetType().GetProperty(propName, BindingFlags.Public | BindingFlags.Instance);
+            if (p != null && p.CanRead && p.PropertyType == typeof(bool))
+            {
+                try { return (bool)p.GetValue(instance); } catch { }
+            }
+            return fallback;
+        }
+
+        internal static void SetInstanceBool(object instance, string propName, bool value)
         {
             var p = _mapLayersType?.GetProperty(propName, BindingFlags.Public | BindingFlags.Instance);
             if (p != null && p.CanWrite) p.SetValue(instance, value);

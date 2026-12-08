@@ -295,10 +295,11 @@ namespace TABCoopMod.Determinism
                 if (entityType == typeof(DXEntity)
                     || string.Equals(typeName, "Raven", StringComparison.Ordinal)
                     || string.Equals(typeName, "Rat", StringComparison.Ordinal)
-                    || string.Equals(typeName, "Fire", StringComparison.Ordinal)
                     || GameBridge.IsColonistType(entityType))
                     flags = FlagIgnore;
-                else if (IsProjectileName(typeName) || string.Equals(typeName, "ZXExplosion", StringComparison.Ordinal))
+                else if (IsProjectileName(typeName)
+                    || string.Equals(typeName, "ZXExplosion", StringComparison.Ordinal)
+                    || string.Equals(typeName, "Fire", StringComparison.Ordinal))
                     flags = FlagProjectile;
                 else if (GameBridge.IsZombieType(entityType))
                     flags = FlagZombie;

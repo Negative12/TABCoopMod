@@ -2394,5 +2394,249 @@ namespace TABCoopMod.Core
                 ModLogger.Warn($"[CoopTechBaseline] Dump failed: {ex.Message}");
             }
         }
+
+        /// <summary>
+        /// Read-only layout probe for fixed-seed scenario planning: captures command center locations,
+        /// edge generators, periodic/final wave event metadata (without invoking lazy Random selectors),
+        /// mineral/oil/doom village coordinates, and 8-direction corridor walkability from CC1.
+        /// </summary>
+        public static Dictionary<string, object> CollectLayoutProbeData()
+        {
+            var res = new Dictionary<string, object>();
+            var game = DXGame.Current;
+            var level = DXLevel.Current;
+            int gN = level?.NCells ?? 0;
+            res["gridNCells"] = gN;
+            res["colonyHours"] = Math.Round(ColonyHours, 2);
+            res["playableArea"] = level != null
+                ? new Dictionary<string, object>
+                {
+                    ["left"] = Math.Round(level.PlayableArea.Left, 2),
+                    ["top"] = Math.Round(level.PlayableArea.Top, 2),
+                    ["width"] = Math.Round(level.PlayableArea.Width, 2),
+                    ["height"] = Math.Round(level.PlayableArea.Height, 2)
+                }
+                : null;
+
+            var ccs = new List<Dictionary<string, object>>();
+            var doomVillages = new List<Dictionary<string, object>>();
+            var oilSources = new List<Dictionary<string, object>>();
+            DXEntity primaryCc = null;
+
+            if (game?.Entities != null)
+            {
+                var sorted = new List<DXEntity>();
+                foreach (var e in game.Entities)
+                {
+                    if (e == null || e.Disposed) continue;
+                    if ((e.ID & 0x8000000000000000UL) != 0UL) continue;
+                    sorted.Add(e);
+                }
+                sorted.Sort((a, b) => a.ID.CompareTo(b.ID));
+
+                foreach (var e in sorted)
+                {
+                    if (IsCommandCenter(e))
+                    {
+                        if (primaryCc == null) primaryCc = e;
+                        ccs.Add(new Dictionary<string, object>
+                        {
+                            ["id"] = e.ID.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                            ["owner"] = Sync.FactionOwnershipTracker.GetOwner(e.ID),
+                            ["x"] = e.CellX,
+                            ["y"] = e.CellY,
+                            ["hp"] = GetLifeValue(e)
+                        });
+                    }
+                    else if (IsInfectionNestEntity(e))
+                    {
+                        doomVillages.Add(new Dictionary<string, object>
+                        {
+                            ["type"] = e.GetType().Name,
+                            ["x"] = e.CellX,
+                            ["y"] = e.CellY
+                        });
+                    }
+                    else if (string.Equals(e.GetType().Name, "OilSource", StringComparison.Ordinal))
+                    {
+                        oilSources.Add(new Dictionary<string, object>
+                        {
+                            ["x"] = e.CellX,
+                            ["y"] = e.CellY
+                        });
+                    }
+                }
+            }
+            res["commandCenters"] = ccs;
+            res["doomVillages"] = doomVillages;
+            res["oilSources"] = oilSources;
+
+            var edgeGens = new List<Dictionary<string, object>>();
+            var allEdgeGens = GetAllEdgeUnitGenerators();
+            if (allEdgeGens != null)
+            {
+                foreach (object g in allEdgeGens)
+                {
+                    if (g == null) continue;
+                    DXEntity genEnt = (g as DXComponent)?.Entity;
+                    if (genEnt == null || genEnt.Disposed) continue;
+                    RectangleF area = genEnt.Area;
+                    PointF center = area.GetCenter();
+                    Point worldCenter = DXWorldGrid.CellFromPoint(DXWorldGrid.WorldPointFromScenePoint(center));
+                    edgeGens.Add(new Dictionary<string, object>
+                    {
+                        ["name"] = GetUnitGeneratorName(g),
+                        ["sceneX"] = Math.Round(center.X, 1),
+                        ["sceneY"] = Math.Round(center.Y, 1),
+                        ["worldCellX"] = worldCenter.X,
+                        ["worldCellY"] = worldCenter.Y,
+                        ["w"] = Math.Round(area.Width, 1),
+                        ["h"] = Math.Round(area.Height, 1)
+                    });
+                }
+            }
+            res["edgeGenerators"] = edgeGens;
+
+            var eventsList = new List<Dictionary<string, object>>();
+            var levelEvents = GetCurrentLevelEvents();
+            if (levelEvents != null)
+            {
+                PropertyInfo pRepeatTimeH = null;
+                int idx = 0;
+                foreach (object ev in levelEvents)
+                {
+                    if (ev == null) continue;
+                    if (pRepeatTimeH == null)
+                        pRepeatTimeH = AccessTools.Property(ev.GetType(), "RepeatTimeH");
+
+                    GetLevelEventTiming(ev, out int startTimeH, out int gameTimeH, out bool isFinal);
+                    IsLevelEventPeriodicSwarm(ev, out _, out bool showCountdown, out bool attackCC, out int maxReps);
+                    int repeatTimeH = pRepeatTimeH != null ? Convert.ToInt32(pRepeatTimeH.GetValue(ev)) : 0;
+                    int nTriggered = GetLevelEventNTimesTriggered(ev);
+                    string gensRaw = _propLevelEventGenerators?.GetValue(ev) as string;
+                    var curIds = _propLevelEventCurrentIDGenerators?.GetValue(ev) as IList;
+                    var curIdList = new List<string>();
+                    if (curIds != null)
+                    {
+                        foreach (object item in curIds)
+                        {
+                            if (item != null) curIdList.Add(item.ToString());
+                        }
+                    }
+
+                    eventsList.Add(new Dictionary<string, object>
+                    {
+                        ["index"] = idx++,
+                        ["startTimeH"] = startTimeH,
+                        ["gameTimeH"] = gameTimeH,
+                        ["repeatTimeH"] = repeatTimeH,
+                        ["maxRepetitions"] = maxReps,
+                        ["nTriggered"] = nTriggered,
+                        ["isFinalSwarm"] = isFinal,
+                        ["attackCC"] = attackCC,
+                        ["showCountdown"] = showCountdown,
+                        ["generators"] = gensRaw ?? string.Empty,
+                        ["currentIdGenerators"] = curIdList,
+                        ["message"] = GetLevelEventMessage(ev) ?? string.Empty
+                    });
+                }
+            }
+            res["levelEvents"] = eventsList;
+
+            // Terrain mineral clusters & 8-direction walkability rays from CC1
+            if (level != null && TryGetGeneratedLevelContext(level, out _, out _, out var layerTerrain, out var layerObj, out int mapN, out _)
+                && layerTerrain != null && layerObj != null && mapN > 0)
+            {
+                var stonePts = new List<int[]>();
+                var ironPts = new List<int[]>();
+                var goldPts = new List<int[]>();
+                int ccX = primaryCc != null ? primaryCc.CellX : mapN / 2;
+                int ccY = primaryCc != null ? primaryCc.CellY : mapN / 2;
+
+                // Sample mineral deposits (clustered with >=5 cell spacing so JSON stays compact)
+                void AddClustered(List<int[]> bucket, int px, int py)
+                {
+                    for (int i = 0; i < bucket.Count; i++)
+                    {
+                        int dx = bucket[i][0] - px;
+                        int dy = bucket[i][1] - py;
+                        if (dx * dx + dy * dy <= 25) return;
+                    }
+                    if (bucket.Count < 48)
+                        bucket.Add(new[] { px, py });
+                }
+
+                for (int x = 2; x < mapN - 2; x++)
+                {
+                    for (int y = 2; y < mapN - 2; y++)
+                    {
+                        var ob = layerObj[x, y];
+                        if (ob == ZXMapLayerObjectType.MineralStone) AddClustered(stonePts, x, y);
+                        else if (ob == ZXMapLayerObjectType.MineralIron) AddClustered(ironPts, x, y);
+                        else if (ob == ZXMapLayerObjectType.MineralGold) AddClustered(goldPts, x, y);
+                    }
+                }
+                res["stoneClusters"] = stonePts;
+                res["ironClusters"] = ironPts;
+                res["goldClusters"] = goldPts;
+
+                string[] dirNames = { "N", "NE", "E", "SE", "S", "SW", "W", "NW" };
+                int[] dirDx = { 0, 1, 1, 1, 0, -1, -1, -1 };
+                int[] dirDy = { -1, -1, 0, 1, 1, 1, 0, -1 };
+                int[] probeDists = { 16, 28, 42, 58, 76, 94 };
+
+                var rays = new Dictionary<string, object>();
+                for (int d = 0; d < 8; d++)
+                {
+                    var samples = new List<Dictionary<string, object>>();
+                    for (int p = 0; p < probeDists.Length; p++)
+                    {
+                        int dist = probeDists[p];
+                        float scale = (dirDx[d] != 0 && dirDy[d] != 0) ? 0.7071f : 1f;
+                        int sx = ccX + (int)Math.Round(dirDx[d] * dist * scale);
+                        int sy = ccY + (int)Math.Round(dirDy[d] * dist * scale);
+                        if (sx < 4 || sy < 4 || sx >= mapN - 4 || sy >= mapN - 4) continue;
+                        bool inPlay = level.IsCellInPlayableArea(new Point(sx, sy));
+                        int walkCnt = 0;
+                        int grassCnt = 0;
+                        int treeCnt = 0;
+                        int mntCnt = 0;
+                        int waterCnt = 0;
+                        for (int ox = -4; ox <= 4; ox++)
+                        {
+                            for (int oy = -4; oy <= 4; oy++)
+                            {
+                                var tr = layerTerrain[sx + ox, sy + oy];
+                                var ob = layerObj[sx + ox, sy + oy];
+                                if (tr == ZXMapLayerTerrainType.Water) waterCnt++;
+                                else if (ob == ZXMapLayerObjectType.Mountain) mntCnt++;
+                                else if (ob == ZXMapLayerObjectType.Tree) treeCnt++;
+                                else if (tr == ZXMapLayerTerrainType.Earth || tr == ZXMapLayerTerrainType.Grass)
+                                {
+                                    if (ob == ZXMapLayerObjectType.None) walkCnt++;
+                                    if (tr == ZXMapLayerTerrainType.Grass) grassCnt++;
+                                }
+                            }
+                        }
+                        samples.Add(new Dictionary<string, object>
+                        {
+                            ["dist"] = dist,
+                            ["x"] = sx,
+                            ["y"] = sy,
+                            ["inPlayable"] = inPlay,
+                            ["walk81"] = walkCnt,
+                            ["grass81"] = grassCnt,
+                            ["trees81"] = treeCnt,
+                            ["mountains81"] = mntCnt,
+                            ["water81"] = waterCnt
+                        });
+                    }
+                    rays[dirNames[d]] = samples;
+                }
+                res["corridors"] = rays;
+            }
+
+            return res;
+        }
     }
 }

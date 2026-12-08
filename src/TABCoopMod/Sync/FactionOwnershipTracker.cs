@@ -1339,27 +1339,58 @@ namespace TABCoopMod.Sync
                 }
             }
 
-            int nearestIdx = 0;
-            long bestDistSq = long.MaxValue;
-            for (int i = 0; i < ccs.Count; i++)
+            int nearestIdx = SelectNearestCommandCenterIndex(zombie.CellX, zombie.CellY, ccs, GetOwner);
+
+            if (splitDistantById)
             {
-                long dx = zombie.CellX - ccs[i].CellX;
-                long dy = zombie.CellY - ccs[i].CellY;
-                long distSq = dx * dx + dy * dy;
-                if (distSq < bestDistSq)
+                long dx0 = zombie.CellX - ccs[nearestIdx].CellX;
+                long dy0 = zombie.CellY - ccs[nearestIdx].CellY;
+                if (dx0 * dx0 + dy0 * dy0 > 35L * 35L)
                 {
-                    bestDistSq = distSq;
-                    nearestIdx = i;
+                    int slot = (int)(zombie.ID % (ulong)ccs.Count);
+                    return ccs[slot];
                 }
             }
 
-            if (splitDistantById && bestDistSq > 35L * 35L)
-            {
-                int slot = (int)(zombie.ID % (ulong)ccs.Count);
-                return ccs[slot];
-            }
-
             return ccs[nearestIdx];
+        }
+
+        /// <summary>
+        /// Stage C (#51): Picks the nearest live CommandCenter, tie-breaking exact equidistant ties
+        /// by lowest owning PlayerId (1..3, unowned=255) and then ascending CC Entity.ID.
+        /// </summary>
+        internal static int SelectNearestCommandCenterIndex(
+            int zombieCellX,
+            int zombieCellY,
+            IList<DXEntity> ccs,
+            Func<ulong, byte> ownerLookup)
+        {
+            if (ccs == null || ccs.Count == 0) return 0;
+            int nearestIdx = 0;
+            long bestDistSq = long.MaxValue;
+            byte bestPid = byte.MaxValue;
+            ulong bestId = ulong.MaxValue;
+
+            for (int i = 0; i < ccs.Count; i++)
+            {
+                var cc = ccs[i];
+                if (cc == null) continue;
+                long dx = zombieCellX - cc.CellX;
+                long dy = zombieCellY - cc.CellY;
+                long distSq = dx * dx + dy * dy;
+                byte pid = ownerLookup != null ? ownerLookup(cc.ID) : (byte)0;
+                if (pid == 0) pid = byte.MaxValue;
+
+                if (distSq < bestDistSq
+                    || (distSq == bestDistSq && (pid < bestPid || (pid == bestPid && cc.ID < bestId))))
+                {
+                    bestDistSq = distSq;
+                    bestPid = pid;
+                    bestId = cc.ID;
+                    nearestIdx = i;
+                }
+            }
+            return nearestIdx;
         }
 
         private static Rectangle GetFallenCommandCenterFootprint(DXEntity cc)

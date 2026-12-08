@@ -27,7 +27,9 @@ namespace TABCoopMod.Patches
         private static DXObject _activeMayorModal;
         private static int _lastDispatchedMayorLevel;
         private static int _lastDispatchedMayorTick = -1;
+        private static double _lastDispatchedMayorWallMs = -10000.0;
         private static int _remoteMayorCommittedForCount = -1;
+        private static int _remoteMayorCommittedTick = -1;
 
         internal static void SetActiveMayorWindow(DXObject modal)
         {
@@ -38,6 +40,13 @@ namespace TABCoopMod.Patches
         internal static void NotifyRemoteMayorCommitted(int currentMayorCount)
         {
             _remoteMayorCommittedForCount = currentMayorCount;
+            _remoteMayorCommittedTick = DXGame.Current?.IAIterationInt ?? -1;
+        }
+
+        internal static void ClearRemoteMayorCommitted()
+        {
+            _remoteMayorCommittedForCount = -1;
+            _remoteMayorCommittedTick = -1;
         }
 
         public static void CloseActiveMayorWindow()
@@ -59,7 +68,32 @@ namespace TABCoopMod.Patches
             _activeMayorModal = null;
             _lastDispatchedMayorLevel = 0;
             _lastDispatchedMayorTick = -1;
+            _lastDispatchedMayorWallMs = -10000.0;
             _remoteMayorCommittedForCount = -1;
+            _remoteMayorCommittedTick = -1;
+        }
+
+        internal static bool TryBeginLocalMayorDispatch(int mayorLevel, int curTick, double cooldownWallMs = 1500.0)
+        {
+            int currentCount = GameBridge.GetLevelCollectionCount("MayorStates");
+            if (mayorLevel > 0 && currentCount >= mayorLevel)
+                return false;
+
+            double nowMs = DXHelper_Environment.Ticks;
+            if (mayorLevel > 0
+                && _lastDispatchedMayorLevel == mayorLevel
+                && curTick >= _lastDispatchedMayorTick
+                && (curTick - _lastDispatchedMayorTick) < 30
+                && nowMs >= _lastDispatchedMayorWallMs
+                && (nowMs - _lastDispatchedMayorWallMs) < cooldownWallMs)
+            {
+                return false;
+            }
+
+            _lastDispatchedMayorLevel = mayorLevel;
+            _lastDispatchedMayorTick = curTick;
+            _lastDispatchedMayorWallMs = nowMs;
+            return true;
         }
 
         internal static bool IsRemoteMayorCommittedForCurrentCount()
@@ -68,7 +102,13 @@ namespace TABCoopMod.Patches
             int cur = GameBridge.GetLevelCollectionCount("MayorStates");
             if (cur > _remoteMayorCommittedForCount)
             {
-                _remoteMayorCommittedForCount = -1;
+                ClearRemoteMayorCommitted();
+                return false;
+            }
+            int curTick = DXGame.Current?.IAIterationInt ?? -1;
+            if (_remoteMayorCommittedTick >= 0 && curTick >= 0 && (curTick < _remoteMayorCommittedTick || curTick - _remoteMayorCommittedTick > 60))
+            {
+                ClearRemoteMayorCommitted();
                 return false;
             }
             return true;
@@ -107,16 +147,13 @@ namespace TABCoopMod.Patches
             int currentCount = GameBridge.GetLevelCollectionCount("MayorStates");
             int curTick = DXGame.Current.IAIterationInt;
 
-            if ((mayorLevel > 0 && currentCount >= mayorLevel)
-                || (mayorLevel > 0 && _lastDispatchedMayorLevel == mayorLevel && curTick >= _lastDispatchedMayorTick && curTick - _lastDispatchedMayorTick < 30))
+            if (!TryBeginLocalMayorDispatch(mayorLevel, curTick))
             {
                 ModLogger.Info($"[MayorSync] Suppressed duplicate local mayor click '{id}' (level={mayorLevel}, currentCount={currentCount}).");
                 CloseActiveMayorWindow();
                 return false;
             }
 
-            _lastDispatchedMayorLevel = mayorLevel;
-            _lastDispatchedMayorTick = curTick;
             _activeMayorModal = null;
 
             CommandInterceptor.Dispatch(new NetCommand
@@ -138,27 +175,36 @@ namespace TABCoopMod.Patches
     [HarmonyPatch]
     public static class MayorModalTrackerPatch
     {
+        public struct MayorModalRandomState
+        {
+            public bool Active;
+            public uint[] Mt;
+            public int Mti;
+        }
+
         public static MethodBase TargetMethod() =>
             AccessTools.Method(GameBridge.TypeZXGame, ObfuscatedSymbols.Method_ZXGame_ShowMayorSelection, Type.EmptyTypes);
 
         [HarmonyPrefix]
-        public static bool Prefix(out bool __state)
+        public static bool Prefix(out MayorModalRandomState __state)
         {
-            __state = !DXModalScreen.IsInModal;
+            __state = new MayorModalRandomState { Active = !DXModalScreen.IsInModal };
             if (CommandInterceptor.IsInterceptionEnabled
                 && GameBridge.CurrentLevelState != null
                 && (!GameBridge.IsChoosingMayor() || MayorSyncPatch.IsRemoteMayorCommittedForCurrentCount()))
             {
+                __state.Active = false;
                 ModLogger.Info("[MayorSync] Suppressed stale ShowMayorSelection popup (already chosen or committed).");
                 return false;
             }
-            if (__state)
+            if (__state.Active)
             {
                 GameBridge.SetZeroFeeMayorActive(
                     TABCoopMod.Sync.CoopSessionManager.IsMultiFactionActive
                     && (!TABCoopMod.Sync.FactionContextManager.IsInitialized || !TABCoopMod.Sync.FactionContextManager.ZeroTransferFeeActive));
                 if (LockstepClock.IsDeterministicModeActive)
                 {
+                    DXRandomCtorPatch.CaptureState(DXLevel.Current?.Random, out __state.Mt, out __state.Mti);
                     int mayorLevel = Math.Min(4, Math.Max(1, GameBridge.GetLevelCollectionCount("MayorStates") + 1));
                     LockstepClock.ReseedLevelRandomForMayorSelection(mayorLevel);
                 }
@@ -166,14 +212,16 @@ namespace TABCoopMod.Patches
             return true;
         }
 
-        [HarmonyPostfix]
-        public static void Postfix(bool __state)
+        [HarmonyFinalizer]
+        public static void Finalizer(MayorModalRandomState __state, Exception __exception)
         {
-            if (__state && LockstepClock.IsDeterministicModeActive)
+            if (__state.Active && LockstepClock.IsDeterministicModeActive)
             {
-                LockstepClock.ReanchorLevelRandomToCurrentTick();
+                var rng = DXLevel.Current?.Random;
+                if (__state.Mt == null || !DXRandomCtorPatch.RestoreState(rng, __state.Mt, __state.Mti))
+                    LockstepClock.ReanchorLevelRandomToCurrentTick();
             }
-            if (__state && DXModalScreen.IsInModal && GameBridge.IsChoosingMayor())
+            if (__exception == null && __state.Active && DXModalScreen.IsInModal && GameBridge.IsChoosingMayor())
             {
                 var modal = DXModalScreen.CurrentModalObject;
                 if (GameBridge.IsZXWindow(modal))

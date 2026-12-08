@@ -42,8 +42,9 @@ namespace TABCoopMod.Determinism
             }
             if (!Sync.CoopSessionManager.IsSessionActive)
                 Sync.CoopTechManager.RefreshSceneStateAfterLoad();
-            LockstepClock.OnLevelLoadComplete();
             LockstepClock.InvalidateAllStage4Caches();
+            LockstepClock.OnLevelLoadComplete();
+            Testing.TickBisectionTracer.Reset();
             Testing.DeterministicReplayVerifier.OnLevelLoadComplete();
             Sync.CoopSessionManager.OnLevelLoadComplete();
         }
@@ -781,6 +782,17 @@ namespace TABCoopMod.Determinism
                 var mSpawnColonists = AccessTools.Method(buildingType, Core.ObfuscatedSymbols.Method_Building_SpawnColonists, Type.EmptyTypes);
                 if (mSpawnColonists != null) yield return mSpawnColonists;
             }
+
+            // CBird belongs to cosmetic 0x8000... Raven entities; isolate its flight/height random draws
+            // into the local visual RNG stream even when loading or when Stage 5 LOD is disabled.
+            var birdType = GameBridge.GameAssembly?.GetType("ZX.Components.CBird");
+            if (birdType != null)
+            {
+                var mStartFlight = AccessTools.Method(birdType, Core.ObfuscatedSymbols.Method_CBird_StartFlight, Type.EmptyTypes);
+                if (mStartFlight != null) yield return mStartFlight;
+                var mRandomHeight = AccessTools.Method(birdType, Core.ObfuscatedSymbols.Method_CBird_GetRandomHeight, Type.EmptyTypes);
+                if (mRandomHeight != null) yield return mRandomHeight;
+            }
         }
 
         [HarmonyPrefix]
@@ -902,7 +914,8 @@ namespace TABCoopMod.Determinism
             // until WaitForGameLogic finishes so render timing can never change which tick executes a
             // simulation callback AND pre-tick FlushDueTurnCommands callbacks preserve strict FIFO order.
             var game = DXGame.Current;
-            if (DeterministicSandboxPatches.IsAsyncTickInFlight && !onMain && game != null)
+            if (((DeterministicSandboxPatches.IsAsyncTickInFlight && !onMain) || DeterministicSandboxPatches.DeferPreTickPostMethods)
+                && game != null)
             {
                 if (object.ReferenceEquals(__instance, game.PostMethods_OnStartFrame))
                 {
@@ -1617,7 +1630,7 @@ namespace TABCoopMod.Determinism
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<Type, byte> _entityGuidKindCache =
             new System.Collections.Concurrent.ConcurrentDictionary<Type, byte>();
 
-        // 0 = normal synced entity, 1 = projectile/explosion transient (0x4000...), 2 = transient visual/ambient (0x8000... in synced level)
+        // 0 = normal synced entity, 1 = projectile/explosion/fire synced transient (0x4000...), 2 = transient visual/ambient (0x8000... in synced level)
         internal static byte ClassifyEntityGuidKind(DXEntity ent)
         {
             if (ent == null) return 0;
@@ -1630,12 +1643,12 @@ namespace TABCoopMod.Determinism
             if (t == typeof(DXEntity)
                 || string.Equals(name, "Raven", StringComparison.Ordinal)
                 || string.Equals(name, "Rat", StringComparison.Ordinal)
-                || string.Equals(name, "Fire", StringComparison.Ordinal)
                 || Core.GameBridge.IsColonistType(t))
             {
                 kind = 2;
             }
             else if (string.Equals(name, "ZXExplosion", StringComparison.Ordinal)
+                || string.Equals(name, "Fire", StringComparison.Ordinal)
                 || name.IndexOf("Proyectile", StringComparison.OrdinalIgnoreCase) >= 0
                 || name.IndexOf("Projectile", StringComparison.OrdinalIgnoreCase) >= 0)
             {
@@ -1921,45 +1934,41 @@ namespace TABCoopMod.Determinism
         }
 
         [HarmonyPrefix]
-        public static bool Prefix(object __instance, out bool __state)
+        public static bool Prefix(object __instance, out byte __state)
         {
+            __state = 0;
             if (!LockstepClock.IsDeterministicModeActive)
-            {
-                __state = false;
                 return true;
-            }
+
+            LockstepClock.InBehaviourRunDepth++;
+            __state |= 2;
+
             DXEntity owner = ResolveOwnerEntity(__instance);
             if (owner == null)
-            {
-                __state = false;
                 return true;
-            }
 
             if (ZombieSimulationLodManager.ShouldSkipZombieBehaviourThisTick(owner))
-            {
-                __state = false;
                 return false;
-            }
 
             ulong id = owner.ID;
             if (id == 0UL || (id & 0x8000000000000000UL) != 0UL)
-            {
-                __state = false;
                 return true;
-            }
+
             var domain = ZombieSimulationLodManager.IsZombieEntityFast(owner)
                 ? LockstepClock.RngDomainTag.ZombieBehaviourRun
                 : LockstepClock.RngDomainTag.BehaviourRun;
             LockstepClock.PushRngScope(id, domain);
-            __state = true;
+            __state |= 1;
             return true;
         }
 
         [HarmonyFinalizer]
-        public static void Finalizer(bool __state)
+        public static void Finalizer(byte __state)
         {
-            if (__state)
+            if ((__state & 1) != 0)
                 LockstepClock.PopRngScope();
+            if ((__state & 2) != 0 && LockstepClock.InBehaviourRunDepth > 0)
+                LockstepClock.InBehaviourRunDepth--;
         }
     }
 
@@ -1991,8 +2000,6 @@ namespace TABCoopMod.Determinism
             TryAdd("ZX.Components.CInfectionNest", Core.ObfuscatedSymbols.Method_CInfectionNest_OnUpdate, Type.EmptyTypes, list);
             TryAdd("ZX.Components.CInfectionNest", Core.ObfuscatedSymbols.Method_CInfectionNest_GenerateUnits, new[] { typeof(float) }, list);
             TryAdd("ZX.Components.CRotatingEngine", Core.ObfuscatedSymbols.Method_CRotatingEngine_OnUpdate, Type.EmptyTypes, list);
-            TryAdd("ZX.Components.CBird", Core.ObfuscatedSymbols.Method_CBird_StartFlight, Type.EmptyTypes, list);
-            TryAdd("ZX.Components.CBird", Core.ObfuscatedSymbols.Method_CBird_GetRandomHeight, Type.EmptyTypes, list);
             TryAdd("ZX.Entities.TheInn", "OnUpdate", Type.EmptyTypes, list);
             TryAdd("ZX.Entities.Proyectile", Core.ObfuscatedSymbols.Method_Proyectile_Impact, Type.EmptyTypes, list);
             TryAdd("ZX.Entities.InfectedHole", Core.ObfuscatedSymbols.Method_InfectedHole_GenerateInfected, Type.EmptyTypes, list);
@@ -2437,5 +2444,428 @@ namespace TABCoopMod.Determinism
             }
             return true;
         }
+    }
+
+    /// <summary>
+    /// Ensures SysColonists.UpdateWorkingBuildings (which runs every 60 ticks from System_OnStartUpdate
+    /// and clears/refills _WorkingBuildings from DXGame.EntitiesOfType&lt;Building&gt;()) keeps the list
+    /// deterministically sorted by Entity.ID ascending.
+    /// </summary>
+    [HarmonyPatch]
+    public static class SysColonistsRebuildOrderPatch
+    {
+        public static MethodBase TargetMethod()
+        {
+            Type tSys = GameBridge.GameAssembly?.GetType(Core.ObfuscatedSymbols.Type_SysColonists);
+            return tSys != null
+                ? AccessTools.Method(tSys, Core.ObfuscatedSymbols.Method_SysColonists_RebuildList, Type.EmptyTypes)
+                : null;
+        }
+
+        [HarmonyPostfix]
+        public static void Postfix(object __instance)
+        {
+            if (!LockstepClock.IsDeterministicModeActive || __instance == null)
+                return;
+            GameBridge.SortColonistsWorkingBuildings(__instance);
+        }
+    }
+
+    internal static class DeterministicSpatialSortTranspilerHelper
+    {
+        public static IEnumerable<CodeInstruction> InsertSortAfterGetEntitiesInCircle(
+            IEnumerable<CodeInstruction> instructions,
+            bool descending,
+            string label,
+            int expectedMatches = 1)
+        {
+            MethodInfo mSort = AccessTools.Method(
+                typeof(GameBridge),
+                descending ? nameof(GameBridge.SortEntityListDescendingById) : nameof(GameBridge.SortEntityListAscendingById),
+                null,
+                new[] { typeof(DXEntity) });
+            return InsertPostCallHookAfterGetEntitiesInCircle(instructions, mSort, passThisArg: false, $"{label}, desc={descending}", expectedMatches);
+        }
+
+        public static IEnumerable<CodeInstruction> InsertSortPickableAfterGetEntitiesInCircle(
+            IEnumerable<CodeInstruction> instructions,
+            string label,
+            int expectedMatches = 1)
+        {
+            MethodInfo mSort = AccessTools.Method(
+                typeof(GameBridge),
+                nameof(GameBridge.SortPickableCandidatesByDistSqAndId),
+                new[] { typeof(List<DXEntity>), typeof(DXEntity) });
+            return InsertPostCallHookAfterGetEntitiesInCircle(instructions, mSort, passThisArg: true, label, expectedMatches);
+        }
+
+        private static IEnumerable<CodeInstruction> InsertPostCallHookAfterGetEntitiesInCircle(
+            IEnumerable<CodeInstruction> instructions,
+            MethodInfo sortHook,
+            bool passThisArg,
+            string label,
+            int expectedMatches)
+        {
+            if (sortHook == null)
+                return instructions;
+
+            var src = new List<CodeInstruction>(instructions);
+            var dst = new List<CodeInstruction>(src.Count + 6);
+            int replaced = 0;
+
+            for (int i = 0; i < src.Count; i++)
+            {
+                CodeInstruction ins = src[i];
+                dst.Add(ins);
+
+                if ((ins.opcode == OpCodes.Call || ins.opcode == OpCodes.Callvirt)
+                    && ins.operand is MethodInfo mi
+                    && mi.DeclaringType == typeof(DXWorldGrid)
+                    && string.Equals(mi.Name, nameof(DXWorldGrid.GetEntitiesInCircle), StringComparison.Ordinal)
+                    && mi.ReturnType == typeof(List<DXEntity>))
+                {
+                    dst.Add(new CodeInstruction(OpCodes.Dup));
+                    if (passThisArg)
+                        dst.Add(new CodeInstruction(OpCodes.Ldarg_0));
+                    dst.Add(new CodeInstruction(OpCodes.Call, sortHook));
+                    replaced++;
+                }
+            }
+
+            if (replaced < expectedMatches)
+                ModLogger.Warn($"[LockstepClock] {label} expected >= {expectedMatches} GetEntitiesInCircle sort hook(s), applied {replaced}.");
+            else
+                ModLogger.Info($"[LockstepClock] Transpiled {label} for deterministic spatial order (hooks={replaced}).");
+
+            return dst;
+        }
+    }
+
+    /// <summary>
+    /// Stage B (#55): Prevents ZXBehaviour whole-map Chase from reading local 1..8 selection
+    /// groups (ZXLevelState.GetSelectionGroups()) to pick a peer-divergent search origin cell.
+    /// HUD and hotkey control groups remain 100% local outside ZXBehaviour.Run().
+    /// </summary>
+    [HarmonyPatch]
+    public static class LevelStateSelectionGroupsDeterministicPatch
+    {
+        private static Array _emptyGroupsArray;
+
+        private static Array GetEmptyGroupsArray(Type returnType)
+        {
+            Array arr = _emptyGroupsArray;
+            if (arr == null || (returnType != null && !returnType.IsInstanceOfType(arr)))
+            {
+                Type elemType = returnType != null && returnType.IsArray ? returnType.GetElementType() : typeof(List<DXEntity>);
+                arr = Array.CreateInstance(elemType, 0);
+                _emptyGroupsArray = arr;
+            }
+            return arr;
+        }
+
+        public static MethodBase TargetMethod() =>
+            AccessTools.Method(typeof(ZX.ZXLevelState), Core.ObfuscatedSymbols.Method_ZXLevelState_GetSelectionGroups, Type.EmptyTypes);
+
+        [HarmonyPrefix]
+        public static bool Prefix(ref object __result, MethodBase __originalMethod)
+        {
+            if (!LockstepClock.IsDeterministicModeActive || !LockstepClock.IsInBehaviourRun)
+                return true;
+
+            Type retType = (__originalMethod as MethodInfo)?.ReturnType;
+            __result = GetEmptyGroupsArray(retType);
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Stage B (#19/#34): Resets deterministic fade countdown state whenever Fire returns to pool.
+    /// </summary>
+    [HarmonyPatch]
+    public static class FireOnDisposedFromPoolDeterministicPatch
+    {
+        public static MethodBase TargetMethod()
+        {
+            Type tFire = GameBridge.GameAssembly?.GetType("ZX.Entities.Fire");
+            return tFire != null ? AccessTools.DeclaredMethod(tFire, "OnDisposedFromPool", Type.EmptyTypes) : null;
+        }
+
+        [HarmonyPostfix]
+        public static void Postfix(DXEntity __instance)
+        {
+            FireOnUpdateDeterministicPatch.ClearFadeState(__instance);
+        }
+    }
+
+    /// <summary>
+    /// Stage B (#19/#34 + #57):
+    /// 1) Replaces Fire's Finished fade-out SceneObject.Opacity &lt;= 0f check with a deterministic
+    ///    34-tick logic counter so Fire pool freeing and TrapPetrol.Dispose() occur on the exact same tick.
+    /// 2) Sorts Fire.OnUpdate's DXWorldGrid.GetEntitiesInCircle target list descending by Entity.ID so
+    ///    its reverse for-loop applies FireDamage and CInflamable spread in ascending ID order.
+    /// </summary>
+    [HarmonyPatch]
+    public static class FireOnUpdateDeterministicPatch
+    {
+        private sealed class FadeState
+        {
+            public int RemainingTicks;
+        }
+
+        private static readonly object _fadeSync = new object();
+        private static ConditionalWeakTable<DXEntity, FadeState> _fadeStates = new ConditionalWeakTable<DXEntity, FadeState>();
+        private static bool _metaInit;
+        private static Func<DXEntity, bool> _getFinished;
+        private static Func<DXEntity, bool> _getDisposeAttached;
+        private static Func<DXEntity, DXEntityRef> _getEntityRefAttached;
+
+        public static void ResetFadeStates()
+        {
+            lock (_fadeSync)
+            {
+                _fadeStates = new ConditionalWeakTable<DXEntity, FadeState>();
+            }
+        }
+
+        public static void ClearFadeState(DXEntity fire)
+        {
+            if (fire == null) return;
+            lock (_fadeSync)
+            {
+                _fadeStates.Remove(fire);
+            }
+        }
+
+        private static void EnsureMeta(Type tFire)
+        {
+            if (_metaInit || tFire == null) return;
+            _metaInit = true;
+            try
+            {
+                const BindingFlags F = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+                MethodInfo mFinished = tFire.GetProperty("Finished", F)?.GetGetMethod(true);
+                MethodInfo mDisposeAtt = tFire.GetProperty("DisposeEntityOnFinish", F)?.GetGetMethod(true);
+                MethodInfo mAttached = tFire.GetProperty("EntityRefAttached", F)?.GetGetMethod(true);
+
+                if (mFinished != null)
+                {
+                    var dm = new DynamicMethod("TABCoop_Fire_GetFinished", typeof(bool), new[] { typeof(DXEntity) },
+                        typeof(FireOnUpdateDeterministicPatch).Module, skipVisibility: true);
+                    var il = dm.GetILGenerator();
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Castclass, tFire);
+                    il.Emit(OpCodes.Callvirt, mFinished);
+                    il.Emit(OpCodes.Ret);
+                    _getFinished = (Func<DXEntity, bool>)dm.CreateDelegate(typeof(Func<DXEntity, bool>));
+                }
+                if (mDisposeAtt != null)
+                {
+                    var dm = new DynamicMethod("TABCoop_Fire_GetDisposeAttached", typeof(bool), new[] { typeof(DXEntity) },
+                        typeof(FireOnUpdateDeterministicPatch).Module, skipVisibility: true);
+                    var il = dm.GetILGenerator();
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Castclass, tFire);
+                    il.Emit(OpCodes.Callvirt, mDisposeAtt);
+                    il.Emit(OpCodes.Ret);
+                    _getDisposeAttached = (Func<DXEntity, bool>)dm.CreateDelegate(typeof(Func<DXEntity, bool>));
+                }
+                if (mAttached != null)
+                {
+                    var dm = new DynamicMethod("TABCoop_Fire_GetAttachedRef", typeof(DXEntityRef), new[] { typeof(DXEntity) },
+                        typeof(FireOnUpdateDeterministicPatch).Module, skipVisibility: true);
+                    var il = dm.GetILGenerator();
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Castclass, tFire);
+                    il.Emit(OpCodes.Callvirt, mAttached);
+                    il.Emit(OpCodes.Ret);
+                    _getEntityRefAttached = (Func<DXEntity, DXEntityRef>)dm.CreateDelegate(typeof(Func<DXEntity, DXEntityRef>));
+                }
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[LockstepClock] FireOnUpdateDeterministicPatch meta init failed: {ex.Message}");
+            }
+        }
+
+        public static MethodBase TargetMethod()
+        {
+            Type tFire = GameBridge.GameAssembly?.GetType("ZX.Entities.Fire");
+            if (tFire == null) return null;
+            EnsureMeta(tFire);
+            return AccessTools.DeclaredMethod(tFire, "OnUpdate", Type.EmptyTypes);
+        }
+
+        [HarmonyPrefix]
+        public static bool Prefix(DXEntity __instance)
+        {
+            if (!LockstepClock.IsDeterministicModeActive || __instance == null)
+                return true;
+            if (!_metaInit) EnsureMeta(__instance.GetType());
+            if (_getFinished == null || _getDisposeAttached == null || _getEntityRefAttached == null)
+                return true;
+
+            if (!_getFinished(__instance))
+                return true;
+
+            DXObject so = __instance.SceneObject;
+            DXEntity attached = _getEntityRefAttached(__instance).Entity;
+            bool disposeAttached = _getDisposeAttached(__instance);
+            DXObject attSo = disposeAttached ? attached?.SceneObject : null;
+
+            int countdown;
+            FadeState state;
+            lock (_fadeSync)
+            {
+                if (!_fadeStates.TryGetValue(__instance, out state))
+                {
+                    state = new FadeState();
+                    _fadeStates.Add(__instance, state);
+                }
+                countdown = state.RemainingTicks;
+            }
+
+            float nextVisualOpacity = LockstepClock.StepDeterministicFireFadeCountdown(
+                ref countdown,
+                so != null ? so.Opacity : 1f,
+                out bool shouldFreeAndDispose);
+
+            lock (_fadeSync)
+            {
+                state.RemainingTicks = countdown;
+            }
+
+            if (so != null)
+            {
+                so.Opacity = nextVisualOpacity;
+                if (so.Saturation > 0f)
+                    so.Saturation = Math.Max(0f, so.Saturation - 0.1f);
+                if (so.Brightness > 0f)
+                    so.Brightness = Math.Max(0f, so.Brightness - 0.09f);
+            }
+            if (attSo != null)
+            {
+                attSo.Opacity = nextVisualOpacity;
+                if (attSo.Saturation > 0f)
+                    attSo.Saturation = Math.Max(0f, attSo.Saturation - 0.1f);
+                if (attSo.Brightness > 0f)
+                    attSo.Brightness = Math.Max(0f, attSo.Brightness - 0.1f);
+            }
+
+            if (shouldFreeAndDispose)
+            {
+                ClearFadeState(__instance);
+                DXEntityPool.Free(__instance);
+                if (disposeAttached && attached != null && !attached.Disposed)
+                    attached.Dispose();
+            }
+            return false;
+        }
+
+        [HarmonyTranspiler]
+        public static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions) =>
+            DeterministicSpatialSortTranspilerHelper.InsertSortAfterGetEntitiesInCircle(
+                instructions, descending: true, label: "Fire.OnUpdate");
+    }
+
+    /// <summary>
+    /// Stage B (#57): Sorts ZXCommand target lists returned by GetTargetsInAttackArea
+    /// ascending by Entity.ID so AOE damage (Titan, Thanatos, Soldier, Venom, Spitter)
+    /// applies damage, ignition, and death alerts deterministically.
+    /// </summary>
+    [HarmonyPatch]
+    public static class ZXCommandGetTargetsDeterministicPatch
+    {
+        public static MethodBase TargetMethod() => GameBridge.ResolveZXCommandGetTargetsMethod();
+
+        [HarmonyPostfix]
+        public static void Postfix(object __result)
+        {
+            GameBridge.SortZxEntityIListAscending(__result);
+        }
+    }
+
+    /// <summary>
+    /// Stage B (#57): Sorts ZXExplosion's DXWorldGrid.GetEntitiesInCircle query ascending by Entity.ID.
+    /// </summary>
+    [HarmonyPatch]
+    public static class ZXExplosionDeterministicSortPatch
+    {
+        public static MethodBase TargetMethod()
+        {
+            Type tExp = GameBridge.GameAssembly?.GetType("ZX.ZXExplosion");
+            return tExp != null ? AccessTools.DeclaredMethod(tExp, "OnUpdate", Type.EmptyTypes) : null;
+        }
+
+        [HarmonyTranspiler]
+        public static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions) =>
+            DeterministicSpatialSortTranspilerHelper.InsertSortAfterGetEntitiesInCircle(
+                instructions, descending: false, label: "ZXExplosion.OnUpdate");
+    }
+
+    /// <summary>
+    /// Stage B (#57): Sorts ShockingTower.OnUpdate's DXWorldGrid.GetEntitiesInCircle query ascending by Entity.ID.
+    /// </summary>
+    [HarmonyPatch]
+    public static class ShockingTowerDeterministicSortPatch
+    {
+        public static MethodBase TargetMethod()
+        {
+            Type tTower = GameBridge.GameAssembly?.GetType("ZX.Entities.ShockingTower");
+            return tTower != null ? AccessTools.DeclaredMethod(tTower, "OnUpdate", Type.EmptyTypes) : null;
+        }
+
+        [HarmonyTranspiler]
+        public static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions) =>
+            DeterministicSpatialSortTranspilerHelper.InsertSortAfterGetEntitiesInCircle(
+                instructions, descending: false, label: "ShockingTower.OnUpdate");
+    }
+
+    /// <summary>
+    /// Stage B (#56): Sorts Zombie.OnAttacked's neighbor-alert DXWorldGrid.GetEntitiesInCircle query
+    /// ascending by Entity.ID so simultaneous attack alerts propagate in identical order.
+    /// </summary>
+    [HarmonyPatch]
+    public static class ZombieOnAttackedDeterministicSortPatch
+    {
+        public static MethodBase TargetMethod() => GameBridge.ResolveZombieOnAttackedMethod();
+
+        [HarmonyTranspiler]
+        public static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions) =>
+            DeterministicSpatialSortTranspilerHelper.InsertSortAfterGetEntitiesInCircle(
+                instructions, descending: false, label: "Zombie.OnAttacked");
+    }
+
+    /// <summary>
+    /// Stage B (#54): Keeps DXWorldGrid._EntitiesAtCell lists sorted by Entity.ID whenever
+    /// an entity registers via SetNewCellFor(DXEntity).
+    /// </summary>
+    [HarmonyPatch(typeof(DXWorldGrid), nameof(DXWorldGrid.SetNewCellFor), new[] { typeof(DXEntity) })]
+    public static class DXWorldGridSetNewCellForDeterministicPatch
+    {
+        [HarmonyPostfix]
+        public static void Postfix(DXEntity entity)
+        {
+            if (LockstepClock.IsDeterministicModeActive && !LockstepClock.LoadingLevel)
+                GameBridge.SortWorldGridCellsForEntity(entity);
+        }
+    }
+
+    /// <summary>
+    /// Stage C (#53): Orders PickableItem.OnUpdate()'s DXWorldGrid.GetEntitiesInCircle(Position, 0.6f, 32u)
+    /// candidates by (distSq asc, Entity.ID asc) so equidistant pickups pick a unique deterministic initiator.
+    /// </summary>
+    [HarmonyPatch]
+    public static class PickableItemOnUpdateDeterministicSortPatch
+    {
+        public static MethodBase TargetMethod()
+        {
+            Type tPick = GameBridge.TypePickableItem ?? GameBridge.GameAssembly?.GetType(ObfuscatedSymbols.Type_PickableItem);
+            return tPick != null ? AccessTools.DeclaredMethod(tPick, "OnUpdate", Type.EmptyTypes) : null;
+        }
+
+        [HarmonyTranspiler]
+        public static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions) =>
+            DeterministicSpatialSortTranspilerHelper.InsertSortPickableAfterGetEntitiesInCircle(
+                instructions, label: "PickableItem.OnUpdate");
     }
 }

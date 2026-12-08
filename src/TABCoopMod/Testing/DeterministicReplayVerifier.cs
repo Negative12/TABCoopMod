@@ -44,11 +44,14 @@ namespace TABCoopMod.Testing
         private static int _armTick = -1;
         private static int _lastEntityCount = -1;
         private static int _lastRecordedTick = -1;
+        private static bool _checkpointSaved;
         private static int _settleStreak;
         private const int SettleStreakTicks = 10;
         private const int SettleGiveUpTicks = 600;
 
         public static bool IsRunning => _phase == Phase.Running;
+        internal static bool ShouldDrainPostMethodsAtTickEnd =>
+            IsRunning && (TestHarnessConfig.ReplayCheckpointTicks > 0 || TestHarnessConfig.ReplayPreserveSavedState);
 
         public static void Begin()
         {
@@ -122,6 +125,7 @@ namespace TABCoopMod.Testing
                 _armTick = -1;
                 _lastEntityCount = -1;
                 _lastRecordedTick = -1;
+                _checkpointSaved = false;
                 _settleStreak = 0;
                 _reloadPending = false;
                 _shotDueCount = -1;
@@ -182,24 +186,40 @@ namespace TABCoopMod.Testing
         private static void EstablishBaseline(int tick, bool aligned)
         {
             _baselineTick = tick;
-            // Everything (entities, GameTime, IAIterationInt) is restored by now: recalibrate the
-            // synced ID counter above the save's max ID, fix update order and zero-phase both
-            // clocks so both runs start from an identical state.
-            LockstepClock.CalibrateEntityIdCounterFromLoadedLevel(ReplaySeed);
-            GameBridge.SortEntitiesById();
-            GameBridge.SeedLevelRandom(ReplaySeed);
-            LockstepClock.ResetBehaviourRandom(ReplaySeed);
-            DXWorldGrid.ResetPathsCached();
-            GameBridge.AlignSimulationClocks();
-            _driver = string.IsNullOrEmpty(_scenarioPath)
-                ? ScriptedCommandDriver.CreateDefault(_baselineTick)
-                : ScriptedCommandDriver.FromFile(_scenarioPath);
+            bool preserveStageCState = TestHarnessConfig.ReplayPreserveSavedState
+                && LockstepClock.HasSavedDeterministicStateInLevel();
+
+            if (!preserveStageCState)
+            {
+                // Everything (entities, GameTime, IAIterationInt) is restored by now: recalibrate the
+                // synced ID counter above the save's max ID, fix update order and zero-phase both
+                // clocks so both runs start from an identical state.
+                LockstepClock.CalibrateEntityIdCounterFromLoadedLevel(ReplaySeed);
+                GameBridge.SortEntitiesById();
+                GameBridge.SeedLevelRandom(ReplaySeed);
+                LockstepClock.ResetBehaviourRandom(ReplaySeed);
+                DXWorldGrid.ResetPathsCached();
+                GameBridge.AlignSimulationClocks();
+                LockstepClock.AnchorLogicTimeOrigin(DXGame.Current?.IAIteration ?? tick, DXGame.Current?.GameTime ?? 0.0);
+            }
+            else
+            {
+                _checkpointSaved = true;
+                ModLogger.Info($"[ReplayVerifier] RUN {_currentRun} preserving Stage-C restored clock/RNG at tick={tick}, physIter={DXPhysicWorld.Iteration}, physUpd={DXPhysicWorld.NUpdates}, gt={DXGame.Current?.GameTime:F3}ms.");
+            }
+
+            if (string.Equals(_scenarioPath, "none", StringComparison.OrdinalIgnoreCase))
+                _driver = new ScriptedCommandDriver();
+            else
+                _driver = string.IsNullOrEmpty(_scenarioPath)
+                    ? ScriptedCommandDriver.CreateDefault(_baselineTick)
+                    : ScriptedCommandDriver.FromFile(_scenarioPath);
 
             int players = GameBridge.GetPlayerEntities().Count;
             var cc = GameBridge.GetCommandCenterEntity();
             ulong baseHash = ComputePositionHash();
             try { File.WriteAllText(Path.Combine(TestHarnessConfig.OutputDirectory, $"coop_baselinepos_run{_currentRun}.txt"), $"0x{baseHash:X16}"); } catch { }
-            ModLogger.Info($"[ReplayVerifier] RUN {_currentRun} baseline tick {_baselineTick}: entities={CountEntities()}, players={players}, cc={(cc != null ? cc.ID.ToString() : "none")}, ops={_driver.Count}, aligned={aligned}, basePosHash=0x{baseHash:X16}");
+            ModLogger.Info($"[ReplayVerifier] RUN {_currentRun} baseline tick {_baselineTick}: entities={CountEntities()}, players={players}, cc={(cc != null ? cc.ID.ToString() : "none")}, ops={_driver.Count}, aligned={aligned}, preserveDet={preserveStageCState}, basePosHash=0x{baseHash:X16}");
         }
 
         private static int CountEntities()
@@ -222,7 +242,13 @@ namespace TABCoopMod.Testing
                     {
                         if (e == null || e.Disposed) continue;
                         if ((e.ID & 0x8000000000000000UL) != 0) continue;
-                        if (e.GetType() == typeof(DXEntity) || GameBridge.IsColonistType(e.GetType())) continue;
+                        Type t = e.GetType();
+                        if (t == typeof(DXEntity) || GameBridge.IsColonistType(t)
+                            || string.Equals(t.Name, "Raven", StringComparison.Ordinal)
+                            || string.Equals(t.Name, "Rat", StringComparison.Ordinal))
+                            continue;
+                        if (GameBridge.IsZombieType(t) && GameBridge.GetLifeValue(e) <= 0)
+                            continue;
                         sb.Append(e.ID).Append('|')
                           .Append(e.Position.X.ToString("F4", CultureInfo.InvariantCulture)).Append('|')
                           .Append(e.Position.Y.ToString("F4", CultureInfo.InvariantCulture)).Append('|')
@@ -351,6 +377,18 @@ namespace TABCoopMod.Testing
 
             try
             {
+                if (TestHarnessConfig.ReplayCheckpointTicks > 0
+                    && !string.IsNullOrEmpty(TestHarnessConfig.ReplayCheckpointSave)
+                    && !_checkpointSaved)
+                {
+                    if (curTick >= _baselineTick + TestHarnessConfig.ReplayCheckpointTicks)
+                    {
+                        _checkpointSaved = true;
+                        SaveCheckpointAndResetWindow(curTick);
+                    }
+                    return;
+                }
+
                 var d = StateHasher.ComputeDigest();
                 var rec = new ReplayTickRecord
                 {
@@ -379,6 +417,47 @@ namespace TABCoopMod.Testing
             {
                 ModLogger.Error("[ReplayVerifier] hash/record failed", ex);
             }
+        }
+
+        private static void SaveCheckpointAndResetWindow(int checkpointTick)
+        {
+            var game = DXGame.Current;
+            if (game != null)
+            {
+                bool prevRendering = game.RenderingFrame;
+                bool prevDet = LockstepClock.InDeterministicContext;
+                game.RenderingFrame = false;
+                LockstepClock.InDeterministicContext = false;
+                try
+                {
+                    game.PostMethods_OnFinishFrame?.ExecuteAll();
+                    game.PostMethods_OnSafeLogicAndDrawing?.ExecuteAll();
+                    game.PostMethods_OnStartFrame?.ExecuteAll();
+                }
+                finally
+                {
+                    LockstepClock.InDeterministicContext = prevDet;
+                    game.RenderingFrame = prevRendering;
+                }
+            }
+
+            string ckptPath = TestHarnessConfig.ReplayCheckpointSave;
+            string dir = Path.GetDirectoryName(ckptPath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            GameBridge.WriteSaveFile(ckptPath);
+
+            try
+            {
+                File.WriteAllText(
+                    Path.Combine(TestHarnessConfig.OutputDirectory, "stage_c_ckpt_meta.txt"),
+                    $"tick={checkpointTick}|physIter={DXPhysicWorld.Iteration}|physUpd={DXPhysicWorld.NUpdates}|gt={game?.GameTime ?? 0.0:F6}|lastIA={DXGame.LastGameTimeIAUpdate:F6}");
+            }
+            catch { }
+
+            _records.Clear();
+            _baselineTick = checkpointTick;
+            ulong ckptHash = ComputePositionHash();
+            ModLogger.InfoImmediate($"[ReplayVerifier] Stage-C checkpoint saved at tick={checkpointTick} -> {ckptPath} (physIter={DXPhysicWorld.Iteration}, physUpd={DXPhysicWorld.NUpdates}, gt={game?.GameTime ?? 0.0:F3}ms, lastPhys={DXPhysicWorld.LastGameTimeUpdatePhysics:F3}ms, posHash=0x{ckptHash:X16}); continuing tail {_ticks} ticks...");
         }
 
         private static void FinishRun()

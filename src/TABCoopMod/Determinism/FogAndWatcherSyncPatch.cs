@@ -1053,6 +1053,137 @@ namespace TABCoopMod.Determinism
             comp.FallbackFunc = null;
         }
 
+        public static DXEntity SelectLowestIdDefensiveInList(List<DXEntity> list, Type tDeff)
+        {
+            if (list == null || list.Count == 0 || tDeff == null)
+                return null;
+
+            DXEntity best = null;
+            for (int i = 0; i < list.Count; i++)
+            {
+                DXEntity cand = list[i];
+                if (cand == null || cand.Disposed || !tDeff.IsInstanceOfType(cand))
+                    continue;
+                if (best == null || GameBridge.CompareEntitiesDeterministically(cand, best) < 0)
+                    best = cand;
+            }
+            return best;
+        }
+
+        public static DXEntity SelectBestDefensiveCandidate(
+            IReadOnlyList<DXEntity> candidates,
+            PointF ownerPos,
+            PointF targetPos,
+            Type tDeff)
+        {
+            if (candidates == null || candidates.Count == 0 || tDeff == null)
+                return null;
+
+            DXEntity best = null;
+            float bestDistSq = float.MaxValue;
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                DXEntity cand = candidates[i];
+                if (cand == null || cand.Disposed || !tDeff.IsInstanceOfType(cand))
+                    continue;
+                float d2 = cand.Position.Distance2To(ownerPos);
+                if (best != null && d2 > bestDistSq)
+                    continue;
+                if (best != null && d2 == bestDistSq && GameBridge.CompareEntitiesDeterministically(cand, best) >= 0)
+                    continue;
+                if (!DXHelper_Rectangle.IntersectWithSegment(cand.CellArea, ownerPos, targetPos))
+                    continue;
+                best = cand;
+                bestDistSq = d2;
+            }
+            return best;
+        }
+
+        /// <summary>
+        /// Stage B (#54): Deterministic replacement for CEntityWatcher.GetWallInRoute (#=zqyVWs5Nb64VULfbWHg==).
+        /// Avoids unpatchable Eazfuscator catch-when blocks by rewriting direct callers and breaks any
+        /// distance or cell-list ties deterministically by Entity.ID ascending.
+        /// </summary>
+        public static DXEntity FindDefensiveStructureDeterministic(DXComponent watcher, PointF targetPos, int searchRadius)
+        {
+            DXEntity owner = watcher?.Entity;
+            Type tDeff = GameBridge.TypeDeffensiveStructure;
+            if (owner == null || owner.Disposed || tDeff == null)
+                return null;
+
+            try
+            {
+                Point cell = owner.Cell;
+                Rectangle selfRect = owner.Width > 1f
+                    ? owner.CellArea.Enlarge(1, 1)
+                    : new Rectangle(cell.X, cell.Y, 1, 1);
+                DXEntity immediate = SelectLowestIdDefensiveInList(DXWorldGrid.EntitiesAtCellArea(selfRect, 8192u), tDeff);
+                if (immediate != null)
+                    return immediate;
+
+                Point point = Point.Truncate(targetPos);
+                bool[,] wallGrid = GameBridge.GetCWallPlacementGrid();
+                if (wallGrid != null && cell.IsInDiagonalWith(point)
+                    && DXWorldGrid.ExistCell(cell.X, point.Y)
+                    && DXWorldGrid.ExistCell(point.X, cell.Y)
+                    && wallGrid[cell.X, point.Y] && wallGrid[point.X, cell.Y])
+                {
+                    int qx = (owner.HashCode % 2 != 0) ? point.X : cell.X;
+                    int qy = (owner.HashCode % 2 != 0) ? cell.Y : point.Y;
+                    DXEntity corner = SelectLowestIdDefensiveInList(
+                        DXWorldGrid.EntitiesAtCellArea(new Rectangle(qx, qy, 1, 1), 8192u), tDeff);
+                    if (corner != null)
+                        return corner;
+                }
+
+                Rectangle cellArea = searchRadius != 0
+                    ? new Rectangle(cell.X - searchRadius, cell.Y - searchRadius, 2 * searchRadius + 1, 2 * searchRadius + 1)
+                    : DXHelper_Rectangle.RectContaining(cell, point);
+                List<DXEntity> areaCandidates = DXWorldGrid.EntitiesAtCellArea(cellArea, 8192u);
+                return SelectBestDefensiveCandidate(areaCandidates, owner.Position, targetPos, tDeff);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        internal static List<CodeInstruction> TranspileGetWallInRouteCalls(
+            IEnumerable<CodeInstruction> instructions,
+            string callerLabel,
+            int expectedReplacements)
+        {
+            MethodInfo mWallOrig = GameBridge.ResolveCEntityWatcherGetWallInRouteMethod();
+            MethodInfo mWallDet = AccessTools.Method(typeof(CEntityWatcherDeterministicSortPatch), nameof(FindDefensiveStructureDeterministic));
+            Type tDeff = GameBridge.TypeDeffensiveStructure;
+            var list = new List<CodeInstruction>(instructions);
+            if (mWallOrig == null || mWallDet == null || tDeff == null)
+                return list;
+
+            int wallReplaced = 0;
+            for (int i = 0; i < list.Count; i++)
+            {
+                CodeInstruction ins = list[i];
+                if ((ins.opcode != OpCodes.Call && ins.opcode != OpCodes.Callvirt) || !Equals(ins.operand, mWallOrig))
+                    continue;
+
+                var callDet = new CodeInstruction(OpCodes.Call, mWallDet);
+                ins.MoveLabelsTo(callDet);
+                ins.MoveBlocksTo(callDet);
+                list[i] = callDet;
+                list.Insert(i + 1, new CodeInstruction(OpCodes.Castclass, tDeff));
+                i++;
+                wallReplaced++;
+            }
+
+            if (wallReplaced != expectedReplacements)
+                ModLogger.Warn($"[LockstepClock] {callerLabel} expected {expectedReplacements} GetWallInRoute replacement(s), got {wallReplaced}.");
+            else
+                ModLogger.Info($"[LockstepClock] Transpiled {callerLabel} GetWallInRoute calls for deterministic ID tie-breaking (replaced={wallReplaced}).");
+
+            return list;
+        }
+
         private static bool IsLdloc(OpCode op)
         {
             return op == OpCodes.Ldloc || op == OpCodes.Ldloc_S ||
@@ -1117,7 +1248,22 @@ namespace TABCoopMod.Determinism
             else
                 ModLogger.Info("[LockstepClock] Transpiled CEntityWatcher target Sort calls for deterministic ID tie-breaking (replaced=2).");
 
-            return list;
+            return TranspileGetWallInRouteCalls(list, "CEntityWatcher.UpdateWatch", expectedReplacements: 2);
         }
+    }
+
+    /// <summary>
+    /// Stage B (#54): Rewrites CEntityWatcher.AlertOnAttack (#=zXrMC4kibLpjfUD8$VHAoA1I=) call to
+    /// GetWallInRoute so retaliation wall-in-route checks also break ties by Entity.ID ascending.
+    /// </summary>
+    [HarmonyPatch]
+    public static class CEntityWatcherAlertOnAttackDeterministicPatch
+    {
+        public static MethodBase TargetMethod() => GameBridge.ResolveCEntityWatcherAlertOnAttackMethod();
+
+        [HarmonyTranspiler]
+        public static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions) =>
+            CEntityWatcherDeterministicSortPatch.TranspileGetWallInRouteCalls(
+                instructions, "CEntityWatcher.AlertOnAttack", expectedReplacements: 1);
     }
 }

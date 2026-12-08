@@ -2,7 +2,9 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Linq;
 using System.Reflection;
+using System.Reflection.Emit;
 using DXVision;
 using HarmonyLib;
 using TABCoopMod.Commands;
@@ -177,8 +179,36 @@ namespace TABCoopMod.Patches
     }
 
     /// <summary>
+    /// Replaces Building.UnderEnhancerBuilding's local Render_Iteration>>4 cache with deterministic
+    /// simulation-state tracking (#43), keeping Archon and Multi-Faction resource enhancers synchronized
+    /// regardless of render FPS, window minimization, or multi-tick fast-forward.
+    /// </summary>
+    [HarmonyPatch]
+    public static class Patch_Building_GetUnderEnhancerBuilding
+    {
+        public static MethodBase TargetMethod()
+        {
+            return GameBridge.TypeBuilding != null
+                ? AccessTools.PropertyGetter(GameBridge.TypeBuilding, "UnderEnhancerBuilding")
+                : null;
+        }
+
+        [HarmonyPrefix]
+        public static bool Prefix(DXEntity __instance, ref object __result)
+        {
+            if (GameBridge.TryGetUnderEnhancerBuildingsDeterministic(__instance, out object detResult))
+            {
+                __result = detResult;
+                return false;
+            }
+            return true;
+        }
+    }
+
+    /// <summary>
     /// Ensures Building.UnderEnhancerBuilding cache stamps are invalidated deterministically before
-    /// single-faction ZXLevelState recalculation or 8-hour tax steps, and routes Multi-Faction 8-hour
+    /// single-faction ZXLevelState recalculation or 8-hour tax steps, orders Archon negative-gold
+    /// unit desertion deterministically by (Level asc, ID asc), and routes Multi-Faction 8-hour
     /// upkeep / oil unit stock drain / negative-gold unit desertion strictly through Execute8HourStepForPlayer.
     /// </summary>
     [HarmonyPatch]
@@ -188,6 +218,56 @@ namespace TABCoopMod.Patches
         {
             Type lsType = GameBridge.LevelStateType ?? GameBridge.GameAssembly?.GetType("ZX.ZXLevelState");
             return lsType != null ? AccessTools.Method(lsType, ObfuscatedSymbols.Method_LevelState_8hStep, new[] { typeof(int) }) : null;
+        }
+
+        public static IOrderedEnumerable<T> DeterministicOrderUnitsByLevelThenId<T>(
+            IEnumerable<T> source,
+            Func<T, int> levelSelector) where T : DXEntity
+        {
+            IOrderedEnumerable<T> ordered = Enumerable.OrderBy(source, levelSelector);
+            if (!LockstepClock.IsDeterministicModeActive)
+                return ordered;
+            return Enumerable.ThenBy(ordered, e => e != null ? e.ID : 0UL);
+        }
+
+        [HarmonyTranspiler]
+        public static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
+        {
+            Type tUnit = GameBridge.TypeUnit ?? GameBridge.GameAssembly?.GetType("ZX.Entities.Unit");
+            MethodInfo genericReplacement = tUnit != null
+                ? typeof(Patch_ZXLevelState_Determinism_EnhancerCacheReset)
+                    .GetMethod(nameof(DeterministicOrderUnitsByLevelThenId), BindingFlags.Public | BindingFlags.Static)
+                    ?.MakeGenericMethod(tUnit)
+                : null;
+
+            int replaced = 0;
+            foreach (var ins in instructions)
+            {
+                if (genericReplacement != null
+                    && (ins.opcode == OpCodes.Call || ins.opcode == OpCodes.Callvirt)
+                    && ins.operand is MethodInfo mi
+                    && mi.IsGenericMethod
+                    && mi.DeclaringType == typeof(Enumerable)
+                    && mi.Name == nameof(Enumerable.OrderBy))
+                {
+                    var ga = mi.GetGenericArguments();
+                    if (ga.Length == 2 && ga[0] == tUnit && ga[1] == typeof(int))
+                    {
+                        var call = new CodeInstruction(OpCodes.Call, genericReplacement);
+                        call.labels.AddRange(ins.labels);
+                        call.blocks.AddRange(ins.blocks);
+                        replaced++;
+                        yield return call;
+                        continue;
+                    }
+                }
+                yield return ins;
+            }
+
+            if (replaced != 1)
+            {
+                ModLogger.Warn($"[Determinism] Expected 1 OrderBy<Unit,int> in OnCommandCenterGoldGenerated, replaced {replaced}.");
+            }
         }
 
         [HarmonyPrefix]
@@ -1689,6 +1769,8 @@ namespace TABCoopMod.Patches
             if (LockstepClock.LoadingLevel || !(__instance is DXEntity ent))
                 return;
 
+            GameBridge.MarkEnhancersDirty(ent);
+
             Type entType = ent.GetType();
             if (!CoopSessionManager.IsMultiFactionActive)
             {
@@ -2216,6 +2298,10 @@ namespace TABCoopMod.Patches
             else if (FactionOwnershipTracker.IsModCreatedLevel)
             {
                 FactionOwnershipTracker.SaveOriginMetaToLevelScriptVariables();
+            }
+            if (LockstepClock.IsDeterministicModeActive)
+            {
+                LockstepClock.SaveDeterministicStateToLevelScriptVariables();
             }
         }
     }

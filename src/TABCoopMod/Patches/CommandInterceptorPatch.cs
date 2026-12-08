@@ -984,6 +984,8 @@ namespace TABCoopMod.Patches
                 return true;
             if (!TABCoopMod.Sync.FactionOwnershipTracker.CanPlayerControl(CommandInterceptor.LocalPlayerId, ent))
                 return false;
+            if (__0 < 0 || __0 > 255)
+                return false;
 
             var netCmd = new NetCommand
             {

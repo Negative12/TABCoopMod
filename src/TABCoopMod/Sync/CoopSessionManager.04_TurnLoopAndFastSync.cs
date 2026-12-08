@@ -183,9 +183,13 @@ namespace TABCoopMod.Sync
                 // A sealed SetPaused(true) that never took effect (cur already past its tick) must not
                 // leave the gate starving: the tick-start emission is skipped while the gate is blocked.
                 bool sealStale = _hostSealedPauseAtTick >= 0 && (gx?.IAIterationInt ?? 0) > _hostSealedPauseAtTick;
-                if (!_levelEndedSynced && (hostEnginePaused || LockstepClock.PausedBySession || _hostLastBroadcastSimTick < 0 || sealStale))
+                int cur = gx?.IAIterationInt ?? 0;
+                bool hostStallFlush = !hostEnginePaused
+                    && !LockstepClock.PausedBySession
+                    && !sealStale
+                    && ShouldEmitHostTurnsDuringStall(cur);
+                if (!_levelEndedSynced && (hostEnginePaused || LockstepClock.PausedBySession || _hostLastBroadcastSimTick < 0 || sealStale || hostStallFlush))
                 {
-                    int cur = gx?.IAIterationInt ?? 0;
                     EmitHostTurns(cur);
                     if (hostEnginePaused || LockstepClock.PausedBySession)
                     {
@@ -412,6 +416,7 @@ namespace TABCoopMod.Sync
         public static void OnSimulationTickCompleted(int completedTick)
         {
             if (!IsSessionActive || !IsInSyncedLevel || Transport == null) return;
+            Testing.TickBisectionTracer.TracePhase(completedTick, "TickEnd", allowFlush: true);
 
             if (Transport.IsHost && (LockstepClock.PausedBySession || Testing.DeterministicReplayVerifier.IsRunning))
                 EmitHostTurns(completedTick);
@@ -439,6 +444,7 @@ namespace TABCoopMod.Sync
                 if (IsSessionActive && IsInSyncedLevel && EnableAsyncPosAlign && !IsStrictMode
                     && !LockstepClock.LoadingLevel && !IsSnapshotReloadOrBarrierInProgress && !GameBridge.IsLevelEnded())
                 {
+                    Patches.WorldSpawnScheduler.RecordBossTickSnapshot(completedTick);
                     if (Transport.IsHost)
                         Patches.WorldSpawnScheduler.PollAndScheduleHostBossIntents(completedTick);
                     if (EnableClientDirectZombieKill)
@@ -506,7 +512,7 @@ namespace TABCoopMod.Sync
             }
         }
 
-        private static int CompareSymmetricTurnCommand(NetCommand a, NetCommand b)
+        internal static int CompareSymmetricTurnCommand(NetCommand a, NetCommand b)
         {
             if (ReferenceEquals(a, b)) return 0;
             if (a == null) return -1;
@@ -515,7 +521,11 @@ namespace TABCoopMod.Sync
             if (t != 0) return t;
             int p = a.PlayerId.CompareTo(b.PlayerId);
             if (p != 0) return p;
-            return a.TraceId.CompareTo(b.TraceId);
+            int tr = a.TraceId.CompareTo(b.TraceId);
+            if (tr != 0) return tr;
+            int ty = ((int)a.Type).CompareTo((int)b.Type);
+            if (ty != 0) return ty;
+            return a.CommandId.CompareTo(b.CommandId);
         }
 
         private static bool CanDrainAllSymmetricAtPausedTick(int curSim, int pauseBoundaryTick)
@@ -532,6 +542,73 @@ namespace TABCoopMod.Sync
                     return false;
             }
             return true;
+        }
+
+        private static bool IsUrgentControlOrModalCommand(NetCommand cmd)
+        {
+            if (cmd == null) return false;
+            return cmd.Type == NetCommandType.MayorVoteOrSelect
+                || cmd.Type == NetCommandType.SetPaused
+                || cmd.Type == NetCommandType.SetGameSpeed;
+        }
+
+        private static bool ShouldEmitHostTurnsDuringStall(int cur)
+        {
+            bool hasAny = false;
+            bool hasUrgent = false;
+
+            lock (_hostTurnBuffer)
+            {
+                if (_hostTurnBuffer.Count > 0)
+                {
+                    hasAny = true;
+                    for (int i = 0; i < _hostTurnBuffer.Count; i++)
+                    {
+                        if (IsUrgentControlOrModalCommand(_hostTurnBuffer[i]))
+                        {
+                            hasUrgent = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (!hasUrgent && IsMultiFactionActive)
+            {
+                lock (_hostSymmetricQueue)
+                {
+                    if (_hostSymmetricQueue.Count > 0)
+                    {
+                        hasAny = true;
+                        foreach (var kv in _hostSymmetricQueue)
+                        {
+                            var list = kv.Value;
+                            if (list == null) continue;
+                            for (int i = 0; i < list.Count; i++)
+                            {
+                                if (IsUrgentControlOrModalCommand(list[i]))
+                                {
+                                    hasUrgent = true;
+                                    break;
+                                }
+                            }
+                            if (hasUrgent) break;
+                        }
+                    }
+                }
+            }
+
+            if (!hasAny)
+                return false;
+
+            GetHostPaceAdjustment(out _, out int hostMaxTicks);
+            if (hostMaxTicks > 0)
+                return false;
+
+            // Host is currently halted in [HostWait]. Always emit urgent modal/pause/speed turns immediately
+            // so a Client waiting on Host TurnInputBroadcast (e.g., Multi-Faction Mayor selection) can never deadlock;
+            // allow normal turns within a bounded lookahead window.
+            return hasUrgent || _hostLastBroadcastTargetTick < cur + 16;
         }
 
         /// <summary>
@@ -585,7 +662,7 @@ namespace TABCoopMod.Sync
                 return;
 
             foreach (var c in mayorCmds) c.TargetSimTick = cur;
-            if (IsMultiFactionActive && mayorCmds.Count > 1)
+            if (mayorCmds.Count > 1)
                 mayorCmds.Sort(CompareSymmetricTurnCommand);
 
             lock (_pendingTurnCommands)
@@ -626,9 +703,9 @@ namespace TABCoopMod.Sync
                 // tutorial popup, or Mayor selection): Client already received ReadyThrough up to
                 // _hostLastBroadcastTargetTick and may advance to ReadyThrough+1 if its local modal
                 // closes earlier. Never stamp regular gameplay commands at cur < _hostLastBroadcastTargetTick;
-                // hold them until Host exits the modal, except MayorVoteOrSelect when choosing a Mayor.
-                if (GameBridge.IsChoosingMayor())
-                    BroadcastMayorModalTurnIfAny(cur);
+                // hold them until Host exits the modal, except MayorVoteOrSelect (including remote
+                // Multi-Faction Client picks arriving while Host happens to have another local modal open).
+                BroadcastMayorModalTurnIfAny(cur);
                 return;
             }
 
@@ -759,7 +836,7 @@ namespace TABCoopMod.Sync
             if (turnCmds != null)
             {
                 foreach (var c in turnCmds) c.TargetSimTick = targetTick;
-                if (IsMultiFactionActive && turnCmds.Count > 1)
+                if (turnCmds.Count > 1)
                     turnCmds.Sort(CompareSymmetricTurnCommand);
 
                 if (!LockstepClock.PausedBySession)
@@ -1620,10 +1697,11 @@ namespace TABCoopMod.Sync
             }
         }
 
-        private static void WriteClientZombieKillPayload(BinaryWriter w, int gen, byte senderSlot, List<ulong> ids)
+        private static void WriteClientZombieKillPayload(BinaryWriter w, int gen, byte senderSlot, int killTick, List<ulong> ids)
         {
             w.Write(gen);
             w.Write(senderSlot);
+            w.Write(killTick);
             ushort cnt = (ushort)(ids != null ? ids.Count : 0);
             w.Write(cnt);
             for (int i = 0; i < cnt; i++)
@@ -1648,13 +1726,18 @@ namespace TABCoopMod.Sync
                 return;
 
             double nowMs = DXHelper_Environment.Ticks;
+            int killTick = DXGame.Current?.IAIterationInt ?? 0;
             lock (_zombieKillSync)
             {
                 if (_remotelyKilledZombieIdSet.Contains(id))
                     return;
                 RecordLocalZombieKillTombstoneLocked(id, nowMs);
                 if (_pendingSentZombieKillSet.Add(id))
+                {
                     _pendingOutboundZombieKills.Add(id);
+                    if (killTick > _pendingOutboundZombieKillTick)
+                        _pendingOutboundZombieKillTick = killTick;
+                }
             }
         }
 
@@ -1698,7 +1781,12 @@ namespace TABCoopMod.Sync
                     return false;
                 }
                 if (EnableClientDirectZombieKill && Transport != null && !Transport.IsHost && !_pendingOutboundZombieKills.Contains(id))
+                {
                     _pendingOutboundZombieKills.Add(id);
+                    int requeueTick = DXGame.Current?.IAIterationInt ?? 0;
+                    if (requeueTick > _pendingOutboundZombieKillTick)
+                        _pendingOutboundZombieKillTick = requeueTick;
+                }
                 return true;
             }
         }
@@ -1709,6 +1797,7 @@ namespace TABCoopMod.Sync
             if (!IsDirectZombieKillSyncActive) return;
 
             List<ulong> batch = null;
+            int killTick = 0;
             lock (_zombieKillSync)
             {
                 if (_pendingOutboundZombieKills.Count == 0) return;
@@ -1717,8 +1806,15 @@ namespace TABCoopMod.Sync
                 for (int i = 0; i < take; i++)
                     batch.Add(_pendingOutboundZombieKills[i]);
                 _pendingOutboundZombieKills.RemoveRange(0, take);
-                if (_pendingOutboundZombieKills.Count == 0 && _pendingSentZombieKillSet.Count > 1024)
-                    _pendingSentZombieKillSet.Clear();
+                killTick = _pendingOutboundZombieKillTick > 0
+                    ? _pendingOutboundZombieKillTick
+                    : (DXGame.Current?.IAIterationInt ?? 0);
+                if (_pendingOutboundZombieKills.Count == 0)
+                {
+                    _pendingOutboundZombieKillTick = 0;
+                    if (_pendingSentZombieKillSet.Count > 1024)
+                        _pendingSentZombieKillSet.Clear();
+                }
             }
 
             if (batch == null || batch.Count == 0) return;
@@ -1729,7 +1825,7 @@ namespace TABCoopMod.Sync
                 senderSlot = GetFactionSlotForTransportId(Transport.LocalPlayerId);
             Transport.SendToPeer(1, SendChannel.ReliableOrdered, PacketType.ClientZombieKill, w =>
             {
-                WriteClientZombieKillPayload(w, wireEpoch, senderSlot, batch);
+                WriteClientZombieKillPayload(w, wireEpoch, senderSlot, killTick, batch);
             });
         }
 
@@ -1852,7 +1948,7 @@ namespace TABCoopMod.Sync
             }
         }
 
-        private static void CollectBossEntitiesOfType(DXGame game, Type bossType, Dictionary<ulong, PointF> histSnap, List<BossFastSyncEntry> hostOut)
+        private static void CollectBossEntitiesOfType(DXGame game, Type bossType, Dictionary<ulong, BossHistEntry> histSnap, List<BossFastSyncEntry> hostOut)
         {
             if (bossType == null) return;
             IEnumerable<DXEntity> set;
@@ -1866,13 +1962,19 @@ namespace TABCoopMod.Sync
                     continue;
                 float qx = LockstepClock.QuantizeCoord(e.Position.X);
                 float qy = LockstepClock.QuantizeCoord(e.Position.Y);
-                histSnap[e.ID] = new PointF(qx, qy);
+                int life = GameBridge.GetLifeValue(e);
+                GameBridge.GetZombieAggroSignature(e, out bool alerted);
+                GameBridge.GetEntityCombatAndMoveTargets(e, out ulong tgtId, out float mx, out float my);
+                histSnap[e.ID] = new BossHistEntry
+                {
+                    Pos = new PointF(qx, qy),
+                    Life = life,
+                    IsAlerted = alerted,
+                    TargetEntityId = tgtId
+                };
 
                 if (hostOut != null && hostOut.Count < MaxBossFastSyncEntries)
                 {
-                    int life = GameBridge.GetLifeValue(e);
-                    GameBridge.GetZombieAggroSignature(e, out bool alerted);
-                    GameBridge.GetEntityCombatAndMoveTargets(e, out ulong tgtId, out float mx, out float my);
                     hostOut.Add(new BossFastSyncEntry
                     {
                         Id = e.ID,
@@ -1897,7 +1999,7 @@ namespace TABCoopMod.Sync
 
             bool isHost = Transport.IsHost;
             bool hasClients = isHost && Transport.ConnectedPeers != null && Transport.ConnectedPeers.Count > 1;
-            var histSnap = new Dictionary<ulong, PointF>(8);
+            var histSnap = new Dictionary<ulong, BossHistEntry>(8);
             List<BossFastSyncEntry> outbound = hasClients ? new List<BossFastSyncEntry>(8) : null;
 
             CollectBossEntitiesOfType(game, GameBridge.TypeZombieGiant, histSnap, outbound);

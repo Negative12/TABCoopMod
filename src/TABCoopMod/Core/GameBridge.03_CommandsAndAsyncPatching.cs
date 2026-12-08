@@ -1869,5 +1869,150 @@ namespace TABCoopMod.Core
             }
             return box;
         }
+
+        /// <summary>
+        /// Deterministically spawns <paramref name="count"/> units of <paramref name="unitTypeName"/>
+        /// around (<paramref name="centerX"/>, <paramref name="centerY"/>) on verified walkable cells.
+        /// Must be called inside LockstepClock deterministic context on all peers identically.
+        /// </summary>
+        public static int SpawnUnitsDeterministic(
+            string unitTypeName,
+            int count,
+            float centerX,
+            float centerY,
+            int minRadius,
+            int maxRadius,
+            byte ownerPlayerId)
+        {
+            if (string.IsNullOrEmpty(unitTypeName) || count <= 0) return 0;
+            DXGame game = DXGame.Current;
+            if (game == null || CurrentLevelState == null) return 0;
+
+            Type unitType = GameAssembly?.GetType(unitTypeName);
+            if (unitType == null)
+            {
+                ModLogger.Warn($"[GameBridge] SpawnUnitsDeterministic: unknown type '{unitTypeName}'.");
+                return 0;
+            }
+
+            DXEntityTemplate tpl = GetEntityTemplateByType(unitType);
+            if (tpl == null)
+            {
+                ModLogger.Warn($"[GameBridge] SpawnUnitsDeterministic: missing template for '{unitTypeName}'.");
+                return 0;
+            }
+
+            uint pathMask = tpl.Entity != null ? GetEntityPathfindingMask(tpl.Entity) : 1u;
+            if (pathMask == uint.MaxValue || pathMask == 0u)
+                pathMask = 1u;
+
+            int minR = Math.Max(2, minRadius);
+            int maxR = Math.Max(minR + 4, Math.Min(96, maxRadius));
+            int cx = (int)Math.Floor(centerX);
+            int cy = (int)Math.Floor(centerY);
+
+            var cells = new List<Point>(count);
+            var usedCells = new HashSet<long>();
+            var physScratch = new List<DXEntity>(8);
+            bool hasPhys = DXPhysicWorld.Handle != IntPtr.Zero;
+
+            for (int r = minR; r <= maxR && cells.Count < count; r++)
+            {
+                for (int dx = -r; dx <= r && cells.Count < count; dx++)
+                {
+                    for (int dy = -r; dy <= r && cells.Count < count; dy++)
+                    {
+                        if (Math.Max(Math.Abs(dx), Math.Abs(dy)) != r) continue;
+                        int ix = cx + dx;
+                        int iy = cy + dy;
+                        if (!DXWorldGrid.ExistCell(ix, iy) || !DXWorldGrid.IsCellAvailable(ix, iy, pathMask))
+                            continue;
+                        var cellPt = new Point(ix, iy);
+                        if (DXLevel.Current != null && !DXLevel.Current.IsCellInPlayableArea(cellPt))
+                            continue;
+
+                        long key = ((long)ix << 32) | (uint)iy;
+                        if (usedCells.Contains(key)) continue;
+
+                        if (hasPhys)
+                        {
+                            PointF centerPt = DXWorldGrid.PointFromCell_Center(cellPt);
+                            bool blocked = false;
+                            lock (DXPhysicWorld.Sync)
+                            {
+                                var hits = DXPhysicWorld.EntitiesAt(centerPt, 0.38f, 14337u, physScratch);
+                                if (hits != null && hits.Count > 0)
+                                    blocked = true;
+                            }
+                            if (blocked) continue;
+                        }
+
+                        usedCells.Add(key);
+                        cells.Add(cellPt);
+                    }
+                }
+            }
+
+            if (cells.Count == 0)
+            {
+                ModLogger.Warn($"[GameBridge] SpawnUnitsDeterministic: no walkable cells found near ({cx},{cy}) for '{unitTypeName}'.");
+                return 0;
+            }
+
+            // Fallback pass if requested count exceeds unique open cells in radius range.
+            int uniqueCount = cells.Count;
+            while (cells.Count < count)
+                cells.Add(cells[cells.Count % uniqueCount]);
+
+            object ls = CurrentLevelState;
+            bool isMulti = Sync.CoopSessionManager.IsMultiFactionActive && ownerPlayerId >= 1 && ownerPlayerId <= 3;
+            byte prevSpawnOwner = Patches.FactionSpawnContext.ActiveSpawningOwner;
+            if (isMulti)
+                Patches.FactionSpawnContext.ActiveSpawningOwner = ownerPlayerId;
+
+            int spawned = 0;
+            try
+            {
+                for (int i = 0; i < cells.Count; i++)
+                {
+                    DXEntity unit = tpl.CreateInstance() as DXEntity;
+                    if (unit == null) break;
+
+                    SetEntityTeamAndRelation(unit, ZXTeamType.Player, ZXRelationshipType.Friend);
+                    PointF center = DXWorldGrid.PointFromCell_Center(cells[i]);
+                    float jitterX = i >= uniqueCount ? (((i / uniqueCount) % 3) - 1) * 0.18f : 0f;
+                    float jitterY = i >= uniqueCount ? ((((i / uniqueCount) / 3) % 3) - 1) * 0.18f : 0f;
+                    float qx = Determinism.LockstepClock.QuantizeCoord(center.X + jitterX);
+                    float qy = Determinism.LockstepClock.QuantizeCoord(center.Y + jitterY);
+                    var pos = new PointF(qx, qy);
+                    unit.LastPosition = pos;
+                    unit.Position = pos;
+                    unit.InvokeAddToScene();
+                    if (ls != null)
+                        _methodLevelStateRecordEntityCreated?.Invoke(ls, new object[] { unit });
+
+                    if (isMulti)
+                    {
+                        Sync.FactionOwnershipTracker.SetOwner(unit.ID, ownerPlayerId);
+                        RefreshEntityFactionColor(unit, Sync.FactionOwnershipTracker.GetPlayerColor(ownerPlayerId));
+                    }
+
+                    spawned++;
+                }
+
+                FlushStartFramePostMethods();
+                if (isMulti && Sync.FactionContextManager.IsInitialized)
+                    Sync.FactionContextManager.RecalculateAllFactions();
+                else
+                    RecalcLevelStateResources();
+            }
+            finally
+            {
+                Patches.FactionSpawnContext.ActiveSpawningOwner = prevSpawnOwner;
+            }
+
+            ModLogger.Info($"[GameBridge] SpawnUnitsDeterministic: spawned {spawned}/{count} {unitTypeName} near ({cx},{cy}) for P{ownerPlayerId} (uniqueCells={uniqueCount}).");
+            return spawned;
+        }
     }
 }

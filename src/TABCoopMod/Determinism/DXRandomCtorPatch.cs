@@ -20,6 +20,8 @@ namespace TABCoopMod.Determinism
     {
         private static MethodInfo _initGenrand;
         private static Action<DXRandom, uint> _fastInitGenrand;
+        private static FieldInfo _fMt;
+        private static FieldInfo _fMti;
         private static long _seedCounter;
         private static long _nonSimSeedCounter;
 
@@ -29,6 +31,60 @@ namespace TABCoopMod.Determinism
             _initGenrand = AccessTools.Method(typeof(DXRandom), "init_genrand", new[] { typeof(uint) });
             if (_initGenrand != null)
                 _fastInitGenrand = Delegate.CreateDelegate(typeof(Action<DXRandom, uint>), _initGenrand, false) as Action<DXRandom, uint>;
+            _fMt = AccessTools.Field(typeof(DXRandom), "mt");
+            _fMti = AccessTools.Field(typeof(DXRandom), "mti");
+        }
+
+        public static void GetSeedCounters(out long simCounter, out long nonSimCounter)
+        {
+            simCounter = Interlocked.Read(ref _seedCounter);
+            nonSimCounter = Interlocked.Read(ref _nonSimSeedCounter);
+        }
+
+        public static void RestoreSeedCounters(long simCounter, long nonSimCounter)
+        {
+            Interlocked.Exchange(ref _seedCounter, simCounter);
+            Interlocked.Exchange(ref _nonSimSeedCounter, nonSimCounter);
+        }
+
+        /// <summary>Captures exact MT19937 state (624-word array + index mti) from a DXRandom instance.</summary>
+        public static bool CaptureState(DXRandom rng, out uint[] mt, out int mti)
+        {
+            mt = null;
+            mti = 625;
+            if (rng == null) return false;
+            EnsureInitGenrand();
+            try
+            {
+                uint[] raw = rng.Mt ?? (_fMt?.GetValue(rng) as uint[]);
+                if (raw == null || raw.Length != 624 || _fMti == null) return false;
+                var copy = new uint[624];
+                Array.Copy(raw, copy, 624);
+                mt = copy;
+                mti = (int)_fMti.GetValue(rng);
+                return true;
+            }
+            catch { return false; }
+        }
+
+        /// <summary>Restores exact MT19937 state (624-word array + index mti) into an existing DXRandom instance.</summary>
+        public static bool RestoreState(DXRandom rng, uint[] mt, int mti)
+        {
+            if (rng == null || mt == null || mt.Length != 624 || mti < 0 || mti > 625) return false;
+            EnsureInitGenrand();
+            try
+            {
+                uint[] raw = rng.Mt;
+                if (raw == null || raw.Length != 624)
+                {
+                    raw = new uint[624];
+                    rng.Mt = raw;
+                }
+                Array.Copy(mt, raw, 624);
+                _fMti?.SetValue(rng, mti);
+                return true;
+            }
+            catch { return false; }
         }
 
         /// <summary>Restart the deterministic seed sequence (per run / per level).</summary>

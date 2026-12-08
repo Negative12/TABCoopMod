@@ -413,7 +413,8 @@ namespace TABCoopMod.Sync
                                 && IsFactionSlotOnline(ctrlOwner)
                                 && _lastPeerFactionUnitPosRecvTick[ctrlOwner] >= 0
                                 && (liveSimTick - _lastPeerFactionUnitPosRecvTick[ctrlOwner]) <= 180;
-                            if (ctrlOwner == localPid || allyStreamFresh)
+                            if ((ctrlOwner == localPid || allyStreamFresh)
+                                && dist < SelfOwnedHostOverrideThreshold)
                             {
                                 protectedSelfOwned++;
                                 continue;
@@ -1107,20 +1108,28 @@ namespace TABCoopMod.Sync
 
                 if (b.Life <= 0)
                 {
-                    MarkZombieKilledRemotely(e.ID);
-                    GameBridge.TryCorrectLife(e, 0, forceKill: true);
+                    if (GameBridge.IsEntityAlive(e))
+                    {
+                        MarkZombieKilledRemotely(e.ID);
+                        GameBridge.TryCorrectLife(e, 0, forceKill: true);
+                    }
                     continue;
                 }
 
+                BossHistEntry histEntry = default(BossHistEntry);
+                bool hasEntityHist = hasSameTickHist && localAtTick.TryGetValue(b.Id, out histEntry);
+
                 int curLife = GameBridge.GetLifeValue(e);
-                if (curLife > 0 && curLife != b.Life)
-                    GameBridge.TryCorrectLife(e, b.Life - curLife, forceKill: false);
+                if (hasEntityHist && curLife > 0 && histEntry.Life > 0 && histEntry.Life != b.Life)
+                {
+                    GameBridge.TryCorrectLife(e, b.Life - histEntry.Life, forceKill: false);
+                }
 
                 float refX, refY;
-                if (hasSameTickHist && localAtTick.TryGetValue(b.Id, out PointF histPt))
+                if (hasEntityHist)
                 {
-                    refX = histPt.X;
-                    refY = histPt.Y;
+                    refX = histEntry.Pos.X;
+                    refY = histEntry.Pos.Y;
                 }
                 else
                 {
@@ -1134,7 +1143,10 @@ namespace TABCoopMod.Sync
 
                 GameBridge.GetZombieAggroSignature(e, out bool localAlerted);
                 GameBridge.GetEntityCombatAndMoveTargets(e, out ulong localTgtId, out _, out _);
-                if (b.IsAlerted != localAlerted || b.TargetEntityId != localTgtId || dist >= BossFastAlignDeadzoneCells)
+                bool tgtDrift = hasEntityHist
+                    ? (b.IsAlerted != histEntry.IsAlerted || b.TargetEntityId != histEntry.TargetEntityId)
+                    : (b.IsAlerted && !localAlerted);
+                if (tgtDrift || dist >= BossFastAlignDeadzoneCells)
                 {
                     GameBridge.TryAlignEntityCombatAndMoveTarget(
                         e,
@@ -1218,20 +1230,45 @@ namespace TABCoopMod.Sync
             if (!IsDirectZombieKillSyncActive)
             {
                 while (_incomingClientZombieKillQueue.TryDequeue(out _)) { }
+                _deferredClientZombieKills.Clear();
                 return;
             }
 
             var game = DXGame.Current;
             if (game == null) return;
 
+            while (_incomingClientZombieKillQueue.TryDequeue(out var incoming))
+            {
+                if (incoming.Generation != curGen || incoming.ZombieIds == null || incoming.ZombieIds.Count == 0)
+                    continue;
+                _deferredClientZombieKills.Add(incoming);
+            }
+
+            if (_deferredClientZombieKills.Count == 0)
+                return;
+
+            const int KillMaturityLeadTicks = 2;
+            int curTick = game.IAIterationInt;
             int totalReceived = 0;
             int executedKills = 0;
             byte lastSender = 0;
+            int keepCount = 0;
 
-            while (_incomingClientZombieKillQueue.TryDequeue(out var batch))
+            for (int b = 0; b < _deferredClientZombieKills.Count; b++)
             {
+                var batch = _deferredClientZombieKills[b];
                 if (batch.Generation != curGen || batch.ZombieIds == null || batch.ZombieIds.Count == 0)
                     continue;
+
+                // Wait until the local simulation has cleanly completed the client's kill tick (+1 tick margin)
+                // so normal 1-tick client lead or modal pauses never cause premature early kills in lockstep.
+                if (batch.KillTick > 0 && curTick < batch.KillTick + KillMaturityLeadTicks)
+                {
+                    if (batch.KillTick - curTick <= 1200)
+                        _deferredClientZombieKills[keepCount++] = batch;
+                    continue;
+                }
+
                 lastSender = batch.SenderSlot;
                 for (int i = 0; i < batch.ZombieIds.Count; i++)
                 {
@@ -1245,6 +1282,9 @@ namespace TABCoopMod.Sync
                         executedKills++;
                 }
             }
+
+            if (keepCount < _deferredClientZombieKills.Count)
+                _deferredClientZombieKills.RemoveRange(keepCount, _deferredClientZombieKills.Count - keepCount);
 
             if (executedKills > 0)
             {
@@ -1313,7 +1353,7 @@ namespace TABCoopMod.Sync
                     continue;
 
                 bool hasSameTickHist = _factionPosHistory.TryGetValue(pkt.Tick, out var localAtTick);
-                if (!hasSameTickHist && curTick - pkt.Tick > 3)
+                if (!hasSameTickHist)
                     continue;
 
                 int applied = 0;
@@ -1338,21 +1378,10 @@ namespace TABCoopMod.Sync
                     if (curOwner != pkt.AuthoritativeOwner && !hostCustodian)
                         continue;
 
-                    float refX, refY;
-                    if (hasSameTickHist && localAtTick.TryGetValue(u.Id, out PointF histPt))
-                    {
-                        refX = histPt.X;
-                        refY = histPt.Y;
-                    }
-                    else if (curTick - pkt.Tick <= 3)
-                    {
-                        refX = e.Position.X;
-                        refY = e.Position.Y;
-                    }
-                    else
-                    {
+                    if (!localAtTick.TryGetValue(u.Id, out PointF histPt))
                         continue;
-                    }
+                    float refX = histPt.X;
+                    float refY = histPt.Y;
 
                     float dx = u.X - refX;
                     float dy = u.Y - refY;
@@ -1360,9 +1389,11 @@ namespace TABCoopMod.Sync
                     if (dist < FactionUnitAlignDeadzoneCells || dist > MaxUnshiftedPlayerUnitSnapCells)
                         continue;
 
-                    float damping = dist < FactionUnitHardPathResetCells ? 0.65f : 1.0f;
-                    bool needResetPath = dist >= FactionUnitHardPathResetCells;
-                    if (!TryApplySafePlayerUnitSnap(e, dx, dy, dist, damping, nCells, maxCoord, resetPath: needResetPath, zeroVelocity: needResetPath))
+                    float moveDx = e.Position.X - refX;
+                    float moveDy = e.Position.Y - refY;
+                    float moveSinceTickSq = moveDx * moveDx + moveDy * moveDy;
+                    ComputeFactionUnitSnapParams(dist, moveSinceTickSq, out float damping, out bool needResetPath, out bool zeroVelocity);
+                    if (!TryApplySafePlayerUnitSnap(e, dx, dy, dist, damping, nCells, maxCoord, resetPath: needResetPath, zeroVelocity: zeroVelocity))
                         continue;
 
                     _lastFactionPosSyncedTick[e.ID] = pkt.Tick;

@@ -771,6 +771,55 @@ namespace TABCoopMod.Sync
             SyncedPhysicsVelQuantScale = Math.Max(0, Math.Min(32768, TestHarnessConfig.PhysicsVelQuantScale));
         }
 
+        internal static ulong ComputeSessionStartConfigDigest(
+            int startTick,
+            int seed,
+            long idCounter,
+            byte protoFlags,
+            ushort posQuant,
+            ushort velQuant,
+            CoopBalancePreset balancePreset,
+            CoopGameMode gameMode,
+            MultiFactionSpawnMode spawnMode,
+            MultiFactionDefeatRule defeatRule,
+            bool isModCreatedLevel,
+            byte swarmOptFlags,
+            ushort waveCapDiv10,
+            ushort farKinMinDiv10,
+            byte occupiedSlotMask)
+        {
+            unchecked
+            {
+                const ulong fnvOffset = 14695981039346656037UL;
+                const ulong fnvPrime = 1099511628211UL;
+                ulong h = fnvOffset;
+                void MixU64(ulong v)
+                {
+                    for (int i = 0; i < 8; i++)
+                    {
+                        h ^= (byte)(v >> (i * 8));
+                        h *= fnvPrime;
+                    }
+                }
+                MixU64((ulong)(uint)startTick);
+                MixU64((ulong)(uint)seed);
+                MixU64((ulong)idCounter);
+                MixU64(protoFlags);
+                MixU64(posQuant);
+                MixU64(velQuant);
+                MixU64((byte)balancePreset);
+                MixU64((byte)gameMode);
+                MixU64((byte)spawnMode);
+                MixU64((byte)defeatRule);
+                MixU64(isModCreatedLevel ? 1UL : 0UL);
+                MixU64(swarmOptFlags);
+                MixU64(waveCapDiv10);
+                MixU64(farKinMinDiv10);
+                MixU64(occupiedSlotMask);
+                return h;
+            }
+        }
+
         private static void BroadcastSessionStartPacket(bool startPaused, byte onlyPeerId = 0)
         {
             if (Transport == null || !Transport.IsHost) return;
@@ -794,6 +843,13 @@ namespace TABCoopMod.Sync
                 | (SyncedOptRoamerStagger ? 4 : 0));
             ushort waveCapDiv10 = (ushort)Math.Max(400, Math.Min(65535, SyncedWaveActiveCap / 10));
             ushort farKinMinDiv10 = (ushort)Math.Max(0, Math.Min(65535, SyncedFarKinematicMinActive / 10));
+            byte slotMask = GetOccupiedFactionSlotsMask();
+            bool isModCreated = FactionOwnershipTracker.IsModCreatedLevel;
+            ulong configDigest = ComputeSessionStartConfigDigest(
+                startTick, CurrentSessionSeed, idCounter, protoFlags,
+                (ushort)SyncedPhysicsPosQuantScale, (ushort)SyncedPhysicsVelQuantScale,
+                BalancePreset, GameMode, SpawnMode, DefeatRule, isModCreated,
+                swarmOptFlags, waveCapDiv10, farKinMinDiv10, slotMask);
 
             if (onlyPeerId == 0)
             {
@@ -810,6 +866,12 @@ namespace TABCoopMod.Sync
                 _lastSentSessionStartSwarmOptFlags = swarmOptFlags;
                 _lastSentSessionStartWaveCapDiv10 = waveCapDiv10;
                 _lastSentSessionStartFarKinMinDiv10 = farKinMinDiv10;
+                _lastSentSessionStartGameMode = GameMode;
+                _lastSentSessionStartSpawnMode = SpawnMode;
+                _lastSentSessionStartDefeatRule = DefeatRule;
+                _lastSentSessionStartIsModCreated = isModCreated;
+                _lastSentSessionStartSlotMask = slotMask;
+                _lastSentSessionStartConfigDigest = configDigest;
                 Transport.Broadcast(SendChannel.ReliableCommand, PacketType.SessionStart, w =>
                 {
                     w.Write(startTick);
@@ -823,6 +885,12 @@ namespace TABCoopMod.Sync
                     w.Write(swarmOptFlags);
                     w.Write(waveCapDiv10);
                     w.Write(farKinMinDiv10);
+                    w.Write((byte)GameMode);
+                    w.Write((byte)SpawnMode);
+                    w.Write((byte)DefeatRule);
+                    w.Write(isModCreated);
+                    w.Write(slotMask);
+                    w.Write(configDigest);
                 });
             }
             else
@@ -841,6 +909,12 @@ namespace TABCoopMod.Sync
                     w.Write(_lastSentSessionStartSwarmOptFlags);
                     w.Write(_lastSentSessionStartWaveCapDiv10);
                     w.Write(_lastSentSessionStartFarKinMinDiv10);
+                    w.Write((byte)_lastSentSessionStartGameMode);
+                    w.Write((byte)_lastSentSessionStartSpawnMode);
+                    w.Write((byte)_lastSentSessionStartDefeatRule);
+                    w.Write(_lastSentSessionStartIsModCreated);
+                    w.Write(_lastSentSessionStartSlotMask);
+                    w.Write(_lastSentSessionStartConfigDigest);
                 });
             }
         }
@@ -906,11 +980,55 @@ namespace TABCoopMod.Sync
             CoopBalancePreset balancePreset = CoopBalancePreset.Balanced,
             byte swarmOptFlags = 7,
             ushort waveCapDiv10 = 2500,
-            ushort farKinMinDiv10 = 1000)
+            ushort farKinMinDiv10 = 1000,
+            CoopGameMode? hostGameMode = null,
+            MultiFactionSpawnMode? hostSpawnMode = null,
+            MultiFactionDefeatRule? hostDefeatRule = null,
+            bool? hostIsModCreated = null,
+            byte? hostSlotMask = null,
+            ulong hostConfigDigest = 0UL)
         {
             ResetSyncTrackingState();
             _syncedBarrierEpochTick = startTick;
+
+            int localTick = DXGame.Current?.IAIterationInt ?? 0;
+            byte localSlotMask = GetOccupiedFactionSlotsMask();
+            bool localIsModCreated = FactionOwnershipTracker.IsModCreatedLevel;
+            if (hostConfigDigest != 0UL)
+            {
+                ulong localPreSyncDigest = ComputeSessionStartConfigDigest(
+                    localTick, _lastAssembledSeed != 0 ? _lastAssembledSeed : seed,
+                    idCounter, protoFlags, posQuant, velQuant,
+                    BalancePreset, GameMode, SpawnMode, DefeatRule, localIsModCreated,
+                    swarmOptFlags,
+                    (ushort)Math.Max(400, Math.Min(65535, Math.Max(4000, Math.Min(100000, (int)waveCapDiv10 * 10)) / 10)),
+                    (ushort)Math.Max(0, Math.Min(65535, Math.Max(0, Math.Min(100000, (int)farKinMinDiv10 * 10)) / 10)),
+                    localSlotMask);
+                if (localPreSyncDigest != hostConfigDigest)
+                {
+                    bool structuralMismatch =
+                        (hostGameMode.HasValue && hostGameMode.Value != GameMode)
+                        || (hostIsModCreated.HasValue && hostIsModCreated.Value != localIsModCreated)
+                        || (hostSlotMask.HasValue && hostSlotMask.Value != localSlotMask)
+                        || localTick != startTick;
+                    string msg =
+                        $"[CoopSessionManager] SessionStart config verification mismatch " +
+                        $"(hostDigest=0x{hostConfigDigest:X16}, localDigest=0x{localPreSyncDigest:X16}; " +
+                        $"tick={localTick}/{startTick}, mode={GameMode}/{hostGameMode}, preset={BalancePreset}/{balancePreset}, " +
+                        $"spawn={SpawnMode}/{hostSpawnMode}, defeat={DefeatRule}/{hostDefeatRule}, " +
+                        $"modCreated={localIsModCreated}/{hostIsModCreated}, slots={localSlotMask}/{hostSlotMask}).";
+                    if (structuralMismatch)
+                        ModLogger.Error(msg);
+                    else
+                        ModLogger.Warn(msg);
+                }
+            }
+
+            CurrentSessionSeed = seed;
             BalancePreset = balancePreset;
+            if (hostGameMode.HasValue) GameMode = hostGameMode.Value;
+            if (hostSpawnMode.HasValue) SpawnMode = hostSpawnMode.Value;
+            if (hostDefeatRule.HasValue) DefeatRule = hostDefeatRule.Value;
             _useCompactWireProtocol = (protoFlags & SessionStartProtoFlag_CompactBinary) != 0;
             SyncedAdaptivePhysicsIterations = (protoFlags & SessionStartProtoFlag_AdaptivePhysIter) != 0;
             SyncedZombieDormancy = (protoFlags & SessionStartProtoFlag_ZombieDormancy) != 0;
@@ -930,7 +1048,7 @@ namespace TABCoopMod.Sync
             bool startPaused = (protoFlags & SessionStartProtoFlag_StartPaused) != 0;
             InputDelayTicks = Math.Max(MinInputDelayTicks, Math.Min(MaxInputDelayTicks, (int)hostDelay));
             EnterSyncedLevel(startPaused);
-            ModLogger.InfoImmediate($"[CoopSessionManager] Received SessionStart from Host (tick={startTick}, localTick={DXGame.Current?.IAIterationInt ?? 0}, seed={seed}, idCounter={idCounter}, inputDelay={InputDelayTicks}, compact={_useCompactWireProtocol}, physQuant={SyncedPhysicsPosQuantScale}/{SyncedPhysicsVelQuantScale}, swarmOpt=(M5A={SyncedOptWaveMetering}@{SyncedWaveActiveCap},M5B={SyncedOptRoamerStagger},M6={SyncedOptFarKinematic}>={SyncedFarKinematicMinActive}), mode={EffectiveResyncMode}). Unpausing in lockstep!");
+            ModLogger.InfoImmediate($"[CoopSessionManager] Received SessionStart from Host (tick={startTick}, localTick={localTick}, seed={seed}, idCounter={idCounter}, inputDelay={InputDelayTicks}, compact={_useCompactWireProtocol}, physQuant={SyncedPhysicsPosQuantScale}/{SyncedPhysicsVelQuantScale}, swarmOpt=(M5A={SyncedOptWaveMetering}@{SyncedWaveActiveCap},M5B={SyncedOptRoamerStagger},M6={SyncedOptFarKinematic}>={SyncedFarKinematicMinActive}), mode={EffectiveResyncMode}, cfg=0x{hostConfigDigest:X16}). Unpausing in lockstep!");
         }
 
         private static void OnLocalCommandCaptured(NetCommand cmd)
@@ -1188,21 +1306,41 @@ namespace TABCoopMod.Sync
         /// </summary>
         public static void FlushDueTurnCommands(int nextSimTick)
         {
+            bool trace = Testing.TestHarnessConfig.TraceTickEnabled
+                && nextSimTick >= Testing.TestHarnessConfig.TraceTickStart
+                && nextSimTick <= Testing.TestHarnessConfig.TraceTickEnd;
+            if (trace)
+                Testing.TickBisectionTracer.TracePhase(nextSimTick, "PreCmd");
+
+            bool executedAny = false;
             while (true)
             {
                 List<NetCommand> due = null;
                 lock (_pendingTurnCommands)
                 {
-                    if (_pendingTurnCommands.Count == 0) return;
+                    if (_pendingTurnCommands.Count == 0) break;
                     var first = _pendingTurnCommands.GetEnumerator();
-                    if (!first.MoveNext() || first.Current.Key > nextSimTick) return;
+                    if (!first.MoveNext() || first.Current.Key > nextSimTick) break;
                     due = first.Current.Value;
                     _pendingTurnCommands.Remove(first.Current.Key);
                 }
 
                 for (int i = 0; i < due.Count; i++)
+                {
+                    executedAny = true;
+                    if (trace)
+                    {
+                        var c = due[i];
+                        Testing.TickBisectionTracer.TraceCommandExecuted(
+                            nextSimTick,
+                            $"t={c.Type} p={c.PlayerId} cid={c.CommandId} ex={c.ExecutorEntityIds?.Length ?? 0} pos=({c.TargetPosition.X:F2},{c.TargetPosition.Y:F2}) bld={c.BuildingTypeName}");
+                    }
                     RecordAndExecuteSingleTurnCommand(due[i], nextSimTick);
+                }
             }
+
+            if (trace && executedAny)
+                Testing.TickBisectionTracer.TracePhase(nextSimTick, "PostCmd");
         }
 
         /// <summary>
@@ -1278,9 +1416,10 @@ namespace TABCoopMod.Sync
                     }
                 }
             }
-            if (_lastExecutedTurnCmdTick != simTick)
+            int cmdTick = cmd != null ? cmd.TargetSimTick : simTick;
+            if (_lastExecutedTurnCmdTick != cmdTick)
             {
-                _lastExecutedTurnCmdTick = simTick;
+                _lastExecutedTurnCmdTick = cmdTick;
                 _executedTurnCmdOrdinal = 0;
             }
             else
@@ -1288,7 +1427,7 @@ namespace TABCoopMod.Sync
                 _executedTurnCmdOrdinal++;
             }
 
-            RecordDeterministicCommandOwnership(cmd, simTick);
+            RecordDeterministicCommandOwnership(cmd, cmdTick);
             int prevOrdinal = LockstepClock.CurrentTickCommandOrdinal;
             LockstepClock.CurrentTickCommandOrdinal = _executedTurnCmdOrdinal;
             try
@@ -1665,11 +1804,6 @@ namespace TABCoopMod.Sync
                 return;
             }
 
-            if (Transport != null && Transport.IsHost)
-                PrepareHostSessionStartConfig();
-            if (SyncedPhysicsPosQuantScale > 0)
-                LockstepClock.QuantizeAllDynamicBodiesBaseline(SyncedPhysicsPosQuantScale);
-
             int cur = DXGame.Current?.IAIterationInt ?? 0;
             double now = DXHelper_Environment.Ticks;
 
@@ -1737,11 +1871,6 @@ namespace TABCoopMod.Sync
                 ClearHostWaitStatus();
                 return;
             }
-
-            if (Transport != null && Transport.IsHost)
-                PrepareHostSessionStartConfig();
-            if (SyncedPhysicsPosQuantScale > 0)
-                LockstepClock.QuantizeAllDynamicBodiesBaseline(SyncedPhysicsPosQuantScale);
 
             int cur = DXGame.Current?.IAIterationInt ?? 0;
             double now = DXHelper_Environment.Ticks;
@@ -1950,7 +2079,13 @@ namespace TABCoopMod.Sync
                     _deferredSessionStartBalancePreset,
                     _deferredSessionStartSwarmOptFlags,
                     _deferredSessionStartWaveCapDiv10,
-                    _deferredSessionStartFarKinMinDiv10);
+                    _deferredSessionStartFarKinMinDiv10,
+                    _deferredSessionStartGameMode,
+                    _deferredSessionStartSpawnMode,
+                    _deferredSessionStartDefeatRule,
+                    _deferredSessionStartIsModCreated,
+                    _deferredSessionStartSlotMask,
+                    _deferredSessionStartConfigDigest);
             }
         }
 

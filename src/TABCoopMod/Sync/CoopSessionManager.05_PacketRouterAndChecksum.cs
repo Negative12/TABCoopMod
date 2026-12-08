@@ -140,6 +140,8 @@ namespace TABCoopMod.Sync
                 {
                     if (!Transport.IsHost) break;
                     bool ready = r.ReadBoolean();
+                    if (!ready && (IsInSyncedLevel || RoomPhase == LobbyRoomPhase.HostLoadingLevel))
+                        break;
                     RefreshLocalExternalModsConflict();
                     if (ready && (HasVersionMismatch || HasLocalExternalModsConflict))
                         ready = false;
@@ -401,6 +403,36 @@ namespace TABCoopMod.Sync
                     byte swarmOptFlags = r.BaseStream.Position < r.BaseStream.Length ? r.ReadByte() : (byte)7;
                     ushort waveCapDiv10 = r.BaseStream.Position + 2 <= r.BaseStream.Length ? r.ReadUInt16() : (ushort)2500;
                     ushort farKinMinDiv10 = r.BaseStream.Position + 2 <= r.BaseStream.Length ? r.ReadUInt16() : (ushort)1000;
+                    CoopGameMode syncedGameMode = GameMode;
+                    if (r.BaseStream.Position < r.BaseStream.Length)
+                    {
+                        byte rawGm = r.ReadByte();
+                        if (rawGm <= (byte)CoopGameMode.MultiFaction)
+                            syncedGameMode = (CoopGameMode)rawGm;
+                    }
+                    MultiFactionSpawnMode syncedSpawnMode = SpawnMode;
+                    if (r.BaseStream.Position < r.BaseStream.Length)
+                    {
+                        byte rawSm = r.ReadByte();
+                        if (rawSm <= (byte)MultiFactionSpawnMode.Clustered)
+                            syncedSpawnMode = (MultiFactionSpawnMode)rawSm;
+                    }
+                    MultiFactionDefeatRule syncedDefeatRule = DefeatRule;
+                    if (r.BaseStream.Position < r.BaseStream.Length)
+                    {
+                        byte rawDr = r.ReadByte();
+                        if (rawDr <= (byte)MultiFactionDefeatRule.AnyBaseLost)
+                            syncedDefeatRule = (MultiFactionDefeatRule)rawDr;
+                    }
+                    bool syncedIsModCreated = r.BaseStream.Position < r.BaseStream.Length
+                        ? r.ReadBoolean()
+                        : FactionOwnershipTracker.IsModCreatedLevel;
+                    byte syncedSlotMask = r.BaseStream.Position < r.BaseStream.Length
+                        ? r.ReadByte()
+                        : GetOccupiedFactionSlotsMask();
+                    ulong hostConfigDigest = r.BaseStream.Position + 8 <= r.BaseStream.Length
+                        ? r.ReadUInt64()
+                        : 0UL;
                     if (_awaitingSnapshotLoad || LockstepClock.LoadingLevel || !string.IsNullOrEmpty(_pendingClientSnapshotLoadPath))
                     {
                         _deferredSessionStartPending = true;
@@ -415,10 +447,19 @@ namespace TABCoopMod.Sync
                         _deferredSessionStartSwarmOptFlags = swarmOptFlags;
                         _deferredSessionStartWaveCapDiv10 = waveCapDiv10;
                         _deferredSessionStartFarKinMinDiv10 = farKinMinDiv10;
+                        _deferredSessionStartGameMode = syncedGameMode;
+                        _deferredSessionStartSpawnMode = syncedSpawnMode;
+                        _deferredSessionStartDefeatRule = syncedDefeatRule;
+                        _deferredSessionStartIsModCreated = syncedIsModCreated;
+                        _deferredSessionStartSlotMask = syncedSlotMask;
+                        _deferredSessionStartConfigDigest = hostConfigDigest;
                         ModLogger.InfoImmediate($"[CoopSessionManager] Deferred SessionStart from Host (tick={startTick}, localTick={DXGame.Current?.IAIterationInt ?? 0}) while local snapshot load completes.");
                         break;
                     }
-                    ApplySessionStart(startTick, seed, idCounter, hostDelay, protoFlags, posQuant, velQuant, syncedPreset, swarmOptFlags, waveCapDiv10, farKinMinDiv10);
+                    ApplySessionStart(
+                        startTick, seed, idCounter, hostDelay, protoFlags, posQuant, velQuant,
+                        syncedPreset, swarmOptFlags, waveCapDiv10, farKinMinDiv10,
+                        syncedGameMode, syncedSpawnMode, syncedDefeatRule, syncedIsModCreated, syncedSlotMask, hostConfigDigest);
                     break;
                 }
 
@@ -1191,6 +1232,7 @@ namespace TABCoopMod.Sync
                     if (!IsDirectZombieKillSyncActive || LockstepClock.LoadingLevel || IsSnapshotReloadOrBarrierInProgress) break;
                     int wireEpoch = r.ReadInt32();
                     byte wireSlot = r.ReadByte();
+                    int killTick = r.ReadInt32();
                     ushort count = r.ReadUInt16();
                     int expectedEpoch = _syncedBarrierEpochTick;
                     if (expectedEpoch < 0 || wireEpoch != expectedEpoch || count == 0 || count > MaxDirectZombieKillBatch * 4) break;
@@ -1208,6 +1250,7 @@ namespace TABCoopMod.Sync
                         {
                             Generation = localGen,
                             SenderSlot = senderSlot,
+                            KillTick = killTick,
                             ZombieIds = ids
                         });
 
@@ -1220,7 +1263,7 @@ namespace TABCoopMod.Sync
                                 if (p == null || p.PlayerId <= 1 || p.PlayerId == senderId) continue;
                                 Transport.SendToPeer(p.PlayerId, SendChannel.ReliableOrdered, PacketType.ClientZombieKill, w =>
                                 {
-                                    WriteClientZombieKillPayload(w, wireEpoch, senderSlot, ids);
+                                    WriteClientZombieKillPayload(w, wireEpoch, senderSlot, killTick, ids);
                                 });
                             }
                         }
@@ -1234,6 +1277,7 @@ namespace TABCoopMod.Sync
                             {
                                 Generation = localGen,
                                 SenderSlot = wireSlot,
+                                KillTick = killTick,
                                 ZombieIds = ids
                             });
                         }
@@ -2403,9 +2447,13 @@ namespace TABCoopMod.Sync
                     _lastChecksumLogKind = "SOFT";
                     _lastChecksumSoftLogMs = now;
                     if (softAggroDrift)
+                    {
                         ModLogger.Warn($"[StateChecksum] SOFT AGGRO/POS DRIFT Client({senderId}) at Tick {tick} (AggroCount={host.AggroZombieCount}/{client.AggroZombieCount}; Life/Entity/Proj/Econ/Coarse MATCH, mode={EffectiveResyncMode}).{softSuffix}");
+                    }
                     else
+                    {
                         ModLogger.Warn($"[StateChecksum] SOFT POS DRIFT Client({senderId}) at Tick {tick} (Life/Aggro/Entity/Proj/Econ MATCH! CoarseDiff={coarsePosDiff}, mode={EffectiveResyncMode}).{softSuffix}");
+                    }
                     if (ModLogger.IsVerbose)
                     {
                         ModLogger.Info($"[StateChecksum]   Host   : {hostSummary ?? "(none)"}");

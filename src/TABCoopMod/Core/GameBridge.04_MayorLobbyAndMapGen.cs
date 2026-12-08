@@ -1361,6 +1361,16 @@ namespace TABCoopMod.Core
             FieldInfo progressWinField = null;
             object prevProgressWin = null;
             object tempProgressWin = null;
+            bool capturedPrevFogState = false;
+            bool prevShowFullMap = false;
+            bool prevFogEnabled = true;
+            bool prevShadowEnabled = true;
+            int[] prevVisibleCells = null;
+            int[] prevVisibleBackBuf = null;
+            int[] prevExploredCells = null;
+            var dxScene = DXScene.Current;
+            var prevGlobalLight = dxScene != null ? dxScene.GlobalLightColor : default;
+            List<(DXObject So, bool Visible, float Opacity)> savedEntityVis = null;
             try
             {
                 string dir = System.IO.Path.GetDirectoryName(outputPath);
@@ -1381,6 +1391,26 @@ namespace TABCoopMod.Core
 
                 if (revealFog)
                 {
+                    object mlPrev = GetMapLayersInstance();
+                    prevShowFullMap = GetLevelStateShowFullMap();
+                    prevFogEnabled = GetInstanceBool(mlPrev, "FogEnabled", fallback: true);
+                    prevShadowEnabled = GetInstanceBool(mlPrev, "ShadowEnabled", fallback: true);
+                    prevVisibleCells = CloneMapLayerIntArray(mlPrev, ObfuscatedSymbols.Field_MapLayers_VisibleCells);
+                    prevVisibleBackBuf = CloneMapLayerIntArray(mlPrev, ObfuscatedSymbols.Field_MapLayers_VisibleBackBuf);
+                    prevExploredCells = CloneMapLayerIntArray(mlPrev, ObfuscatedSymbols.Field_MapLayers_ExploredCells);
+                    var game = DXGame.Current;
+                    if (game?.Entities != null)
+                    {
+                        savedEntityVis = new List<(DXObject, bool, float)>(1024);
+                        foreach (var e in game.Entities)
+                        {
+                            var so = e?.SceneObject;
+                            if (so == null) continue;
+                            savedEntityVis.Add((so, so.Visible, so.Opacity));
+                        }
+                    }
+                    capturedPrevFogState = true;
+
                     RevealAll(true);
                     object ml = GetMapLayersInstance();
                     if (ml != null)
@@ -1435,6 +1465,38 @@ namespace TABCoopMod.Core
             }
             finally
             {
+                if (capturedPrevFogState)
+                {
+                    try
+                    {
+                        if (savedEntityVis != null)
+                        {
+                            for (int i = 0; i < savedEntityVis.Count; i++)
+                            {
+                                var item = savedEntityVis[i];
+                                if (item.So == null) continue;
+                                item.So.Visible = item.Visible;
+                                item.So.Opacity = item.Opacity;
+                            }
+                        }
+                        SetShowFullMap(prevShowFullMap);
+                        SetFogEnabled(prevFogEnabled);
+                        SetShadowEnabled(prevShadowEnabled);
+                        object mlRestore = GetMapLayersInstance();
+                        if (mlRestore != null)
+                        {
+                            RestoreMapLayerIntArray(mlRestore, ObfuscatedSymbols.Field_MapLayers_VisibleCells, prevVisibleCells);
+                            RestoreMapLayerIntArray(mlRestore, ObfuscatedSymbols.Field_MapLayers_VisibleBackBuf, prevVisibleBackBuf);
+                            RestoreMapLayerIntArray(mlRestore, ObfuscatedSymbols.Field_MapLayers_ExploredCells, prevExploredCells);
+                            SetInstanceBool(mlRestore, "LayerFogUpdated", true);
+                            SetInstanceBool(mlRestore, "LayerShadowUpdated", true);
+                            AccessTools.Method(mlRestore.GetType(), "OnFinishUpdate")?.Invoke(mlRestore, null);
+                        }
+                        if (dxScene != null)
+                            dxScene.GlobalLightColor = prevGlobalLight;
+                    }
+                    catch { }
+                }
                 if (progressWinField != null && tempProgressWin != null)
                 {
                     try { progressWinField.SetValue(null, prevProgressWin); } catch { }

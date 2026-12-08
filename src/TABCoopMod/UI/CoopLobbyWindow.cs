@@ -1072,9 +1072,9 @@ namespace TABCoopMod.UI
             SetDynamicText(_rosterHeaderText, $"房间成员 ({peers.Count} / 3) — {modeTitle}");
 
             byte localSlot = CoopSessionManager.GetFactionSlotForTransportId(localId);
+            bool settingsLocked = CoopSessionManager.AreLobbySettingsLocked;
             bool canSwapSeat = CoopSessionManager.IsSessionActive
-                && !CoopSessionManager.IsInSyncedLevel
-                && CoopSessionManager.RoomPhase == LobbyRoomPhase.InLobby
+                && !settingsLocked
                 && localId != 0;
 
             for (int i = 0; i < 3; i++)
@@ -1180,12 +1180,12 @@ namespace TABCoopMod.UI
             if (_cmbSpawnMode != null) _cmbSpawnMode.Visible = isHost && isMultiFaction;
             if (_lblDefeatRule != null) _lblDefeatRule.Visible = isHost && isMultiFaction;
             if (_cmbDefeatRule != null) _cmbDefeatRule.Visible = isHost && isMultiFaction;
-            if (!isHost || !isMultiFaction)
+            if (!isHost || !isMultiFaction || settingsLocked)
             {
                 try { _cmbSpawnMode?.ListView?.RemoveFromScene(); } catch { }
                 try { _cmbDefeatRule?.ListView?.RemoveFromScene(); } catch { }
             }
-            if (!isHost) DismissOpenComboDropdowns();
+            if (!isHost || settingsLocked) DismissOpenComboDropdowns();
             _btnDisbandRoom.Visible = isHost;
 
             _btnClientReady.Visible = !isHost;
@@ -1212,12 +1212,17 @@ namespace TABCoopMod.UI
                         : ((isSteam && !lobbyValid) ? "正在创建大厅..." : "邀请 Steam 好友"));
                 GameBridge.SetZXButtonSteamHue(_btnInviteSteam, hasLobbyErr ? 140 : 0);
 
-                bool canStart = CoopSessionManager.CanHostStartGame;
+                bool canStart = CoopSessionManager.CanHostStartGame && !settingsLocked;
                 bool hasSaves = GameBridge.HasAnySaveGames();
 
                 _btnHostLoadSave.Enabled = canStart && hasSaves;
                 _btnHostNewSurvival.Enabled = canStart;
                 _btnHostCustomMap.Enabled = canStart;
+
+                if (_cmbGameMode != null) _cmbGameMode.Enabled = !settingsLocked;
+                if (_cmbBalancePreset != null) _cmbBalancePreset.Enabled = !settingsLocked;
+                if (_cmbSpawnMode != null) _cmbSpawnMode.Enabled = !settingsLocked;
+                if (_cmbDefeatRule != null) _cmbDefeatRule.Enabled = !settingsLocked;
 
                 GameBridge.SetZXButtonSteamHue(_btnHostLoadSave, (canStart && hasSaves) ? -30 : 0);
                 GameBridge.SetZXButtonSteamHue(_btnHostNewSurvival, canStart ? -30 : 0);
@@ -1275,7 +1280,8 @@ namespace TABCoopMod.UI
                 bool ready = localPeer != null && localPeer.IsReady;
                 bool joined = CoopSessionManager.Transport.LocalPlayerId != 0;
                 bool blockedByMismatch = CoopSessionManager.HasVersionMismatch || CoopSessionManager.HasLocalExternalModsConflict;
-                _btnClientReady.Enabled = joined && (!blockedByMismatch || ready);
+                bool lockReadyDuringLoad = ready && (CoopSessionManager.IsInSyncedLevel || CoopSessionManager.RoomPhase == LobbyRoomPhase.HostLoadingLevel);
+                _btnClientReady.Enabled = joined && !lockReadyDuringLoad && (!blockedByMismatch || ready);
                 string readyBtnLabel = !joined
                     ? "正在连接房主..."
                     : (ready

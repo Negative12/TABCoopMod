@@ -817,6 +817,11 @@ namespace TABCoopMod.Core
         private static Func<bool> _fastIsLoadingSaveLevel;
         private static Func<object, Point, bool> _fastMapLayersHasPathToAnyCC;
         private static Func<object, Point, Point, bool> _fastMapLayersHasPathBetween;
+        private static Func<object, Rectangle> _fastGetBldgEnhancerCellArea;
+        private static Action<object, int> _fastSetBldgEnhancerCacheIter;
+        private static Func<object, IList> _fastGetLsEnhancerBuildings;
+        private static Func<int, IList> _fastCreateBuildingList;
+        private static object _emptyBuildingArray;
         private static bool _fastEconPerfCompiled;
 
         private static void EnsureFastEconomyPerfDelegates()
@@ -1086,6 +1091,69 @@ namespace TABCoopMod.Core
                         ilB.Emit(OpCodes.Ret);
                         _fastReadBldgTotals = (FastReadBuildingTotalsDelegate)dmB.CreateDelegate(typeof(FastReadBuildingTotalsDelegate));
                     }
+
+                    if (_pBldgEnhancerCellArea?.GetGetMethod(true) != null && _pBldgEnhancerCellArea.PropertyType == typeof(Rectangle))
+                    {
+                        var dmEca = new DynamicMethod("TABCoop_FastBldgEnhancerCellArea", typeof(Rectangle),
+                            new[] { typeof(object) }, typeof(GameBridge).Module, skipVisibility: true);
+                        var ilEca = dmEca.GetILGenerator();
+                        ilEca.Emit(OpCodes.Ldarg_0);
+                        ilEca.Emit(OpCodes.Castclass, TypeBuilding);
+                        ilEca.Emit(OpCodes.Callvirt, _pBldgEnhancerCellArea.GetGetMethod(true));
+                        ilEca.Emit(OpCodes.Ret);
+                        _fastGetBldgEnhancerCellArea = (Func<object, Rectangle>)dmEca.CreateDelegate(typeof(Func<object, Rectangle>));
+                    }
+
+                    if (_fBldgEnhancerCacheIter != null && _fBldgEnhancerCacheIter.FieldType == typeof(int))
+                    {
+                        var dmSetCache = new DynamicMethod("TABCoop_FastSetBldgEnhancerCacheIter", typeof(void),
+                            new[] { typeof(object), typeof(int) }, typeof(GameBridge).Module, skipVisibility: true);
+                        var ilSc = dmSetCache.GetILGenerator();
+                        var lblSkip = ilSc.DefineLabel();
+                        ilSc.Emit(OpCodes.Ldarg_0);
+                        ilSc.Emit(OpCodes.Isinst, TypeBuilding);
+                        ilSc.Emit(OpCodes.Dup);
+                        ilSc.Emit(OpCodes.Brfalse_S, lblSkip);
+                        ilSc.Emit(OpCodes.Ldarg_1);
+                        ilSc.Emit(OpCodes.Stfld, _fBldgEnhancerCacheIter);
+                        ilSc.Emit(OpCodes.Ret);
+                        ilSc.MarkLabel(lblSkip);
+                        ilSc.Emit(OpCodes.Pop);
+                        ilSc.Emit(OpCodes.Ret);
+                        _fastSetBldgEnhancerCacheIter = (Action<object, int>)dmSetCache.CreateDelegate(typeof(Action<object, int>));
+                    }
+
+                    if (LevelStateType != null && _mLsGetEnhancerBuildings != null)
+                    {
+                        var dmGetLsEnh = new DynamicMethod("TABCoop_FastGetLsEnhancerBuildings", typeof(IList),
+                            new[] { typeof(object) }, typeof(GameBridge).Module, skipVisibility: true);
+                        var ilLsEnh = dmGetLsEnh.GetILGenerator();
+                        var lblNull = ilLsEnh.DefineLabel();
+                        ilLsEnh.Emit(OpCodes.Ldarg_0);
+                        ilLsEnh.Emit(OpCodes.Isinst, LevelStateType);
+                        ilLsEnh.Emit(OpCodes.Dup);
+                        ilLsEnh.Emit(OpCodes.Brfalse_S, lblNull);
+                        ilLsEnh.Emit(OpCodes.Callvirt, _mLsGetEnhancerBuildings);
+                        ilLsEnh.Emit(OpCodes.Ret);
+                        ilLsEnh.MarkLabel(lblNull);
+                        ilLsEnh.Emit(OpCodes.Ret);
+                        _fastGetLsEnhancerBuildings = (Func<object, IList>)dmGetLsEnh.CreateDelegate(typeof(Func<object, IList>));
+                    }
+
+                    var listType = typeof(List<>).MakeGenericType(TypeBuilding);
+                    var listCtor = listType.GetConstructor(new[] { typeof(int) });
+                    if (listCtor != null)
+                    {
+                        var dmNewList = new DynamicMethod("TABCoop_FastNewBuildingList", typeof(IList),
+                            new[] { typeof(int) }, typeof(GameBridge).Module, skipVisibility: true);
+                        var ilNl = dmNewList.GetILGenerator();
+                        ilNl.Emit(OpCodes.Ldarg_0);
+                        ilNl.Emit(OpCodes.Newobj, listCtor);
+                        ilNl.Emit(OpCodes.Ret);
+                        _fastCreateBuildingList = (Func<int, IList>)dmNewList.CreateDelegate(typeof(Func<int, IList>));
+                    }
+
+                    _emptyBuildingArray = Array.CreateInstance(TypeBuilding, 0);
                 }
 
                 var dpType = _methodEntityGetDefaultParams?.ReturnType;
@@ -1401,6 +1469,225 @@ namespace TABCoopMod.Core
         private static FieldInfo _fieldBuildingEnhancerCacheIter;
         private static bool _enhancerCacheFieldChecked;
 
+        private sealed class CachedBuildingEnhancers
+        {
+            public Rectangle CellArea;
+            public object ListObj;
+        }
+
+        private static readonly object _enhancerStateLock = new object();
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<Type, bool> _canEnhanceByType =
+            new System.Collections.Concurrent.ConcurrentDictionary<Type, bool>();
+        private static readonly Dictionary<ulong, CachedBuildingEnhancers> _simEnhancerPerBuildingCache =
+            new Dictionary<ulong, CachedBuildingEnhancers>(256);
+        private static readonly List<DXEntity> _simEnhancerWorkList = new List<DXEntity>(16);
+        private static DXEntity[] _enhancerSnapshot = Array.Empty<DXEntity>();
+        private static volatile bool _enhancersDirty = true;
+
+        [ThreadStatic]
+        private static IList _tlsEnhancerScratchList;
+        [ThreadStatic]
+        private static List<Type> _tlsSeenEnhancerTypes;
+
+        private static bool IsEnhancerBuildingType(Type t)
+        {
+            if (t == null) return false;
+            if (_canEnhanceByType.TryGetValue(t, out bool cached))
+                return cached;
+            bool val = false;
+            try
+            {
+                DXEntity template = GetCanonicalTemplateEntity(t);
+                object dp = template != null ? GetEntityDefaultParamsBoxed(template) : null;
+                if (dp != null && _pDefCanEnhance != null)
+                    val = (bool)_pDefCanEnhance.GetValue(dp);
+            }
+            catch { val = false; }
+            _canEnhanceByType[t] = val;
+            return val;
+        }
+
+        public static void MarkEnhancersDirty(DXEntity maybeBuilding = null)
+        {
+            if (maybeBuilding == null || IsEnhancerBuildingType(maybeBuilding.GetType()))
+                _enhancersDirty = true;
+        }
+
+        public static void ResetDeterministicEnhancerCache()
+        {
+            lock (_enhancerStateLock)
+            {
+                _simEnhancerPerBuildingCache.Clear();
+                _simEnhancerWorkList.Clear();
+                _enhancerSnapshot = Array.Empty<DXEntity>();
+                _enhancersDirty = true;
+            }
+        }
+
+        private static IList CreateTypedBuildingList(int capacity)
+        {
+            EnsureFastEconomyPerfDelegates();
+            if (_fastCreateBuildingList != null)
+                return _fastCreateBuildingList(capacity);
+            return TypeBuilding != null
+                ? (IList)Activator.CreateInstance(typeof(List<>).MakeGenericType(TypeBuilding), capacity)
+                : null;
+        }
+
+        private static Rectangle GetBuildingEnhancerCellArea(DXEntity bldg)
+        {
+            EnsureFastEconomyPerfDelegates();
+            if (_fastGetBldgEnhancerCellArea != null)
+                return _fastGetBldgEnhancerCellArea(bldg);
+            return _pBldgEnhancerCellArea != null ? (Rectangle)_pBldgEnhancerCellArea.GetValue(bldg) : bldg.CellArea;
+        }
+
+        private static void EnsureDeterministicEnhancersFresh()
+        {
+            if (!_enhancersDirty) return;
+
+            var game = DXGame.Current;
+            if (game == null || TypeBuilding == null) return;
+
+            lock (_enhancerStateLock)
+            {
+                if (!_enhancersDirty) return;
+
+                _simEnhancerWorkList.Clear();
+                foreach (var ent in game.EntitiesOfType(TypeBuilding))
+                {
+                    if (ent == null || ent.Disposed || !IsPlayerEntity(ent)) continue;
+                    if (!IsEnhancerBuildingType(ent.GetType())) continue;
+                    if (!IsEntityEnabled(ent) || IsBuildingInfected(ent)) continue;
+                    _simEnhancerWorkList.Add(ent);
+                }
+                if (_simEnhancerWorkList.Count > 1)
+                    _simEnhancerWorkList.Sort(CompareEntitiesDeterministically);
+
+                _enhancerSnapshot = _simEnhancerWorkList.Count == 0
+                    ? Array.Empty<DXEntity>()
+                    : _simEnhancerWorkList.ToArray();
+                _simEnhancerPerBuildingCache.Clear();
+                _enhancersDirty = false;
+
+                if (!Sync.CoopSessionManager.IsMultiFactionActive)
+                    CallLevelStateSetEnhancerBuildings(_simEnhancerWorkList);
+            }
+        }
+
+        /// <summary>
+        /// Deterministic replacement for Building.UnderEnhancerBuilding during lockstep simulation
+        /// and multiplayer sessions. Eliminates render-frame (Render_Iteration >> 4) cache lag,
+        /// sorts enhancers deterministically by Entity.ID, keeps Archon enhancers fresh even while
+        /// minimized/fast-forwarding, and scopes Multi-Faction 8h generator lookups to the building owner.
+        /// </summary>
+        public static bool TryGetUnderEnhancerBuildingsDeterministic(DXEntity building, out object result)
+        {
+            result = null;
+            if (building == null || CurrentLevelState == null || TypeBuilding == null)
+                return false;
+            if (!Determinism.LockstepClock.IsDeterministicModeActive || Determinism.LockstepClock.LoadingLevel)
+                return false;
+            if (Sync.CoopSessionManager.IsMultiFactionActive
+                && Sync.FactionContextManager.IsInitialized
+                && Sync.FactionContextManager.InRecalculateAll)
+            {
+                return false;
+            }
+
+            EnsureFastEconomyPerfDelegates();
+            if (_emptyBuildingArray == null)
+                _emptyBuildingArray = Array.CreateInstance(TypeBuilding, 0);
+
+            bool onSimThread = Determinism.LockstepClock.IsSimulationThreadActive
+                || Determinism.LockstepClock.LogicThreadId == 0;
+
+            if (onSimThread)
+                EnsureDeterministicEnhancersFresh();
+
+            DXEntity[] snap = _enhancerSnapshot;
+            if (snap == null || snap.Length == 0)
+            {
+                result = _emptyBuildingArray;
+                return true;
+            }
+
+            bool multiFaction = Sync.CoopSessionManager.IsMultiFactionActive && Sync.FactionContextManager.IsInitialized;
+            byte targetOwner = 0;
+            if (multiFaction && onSimThread)
+                targetOwner = Sync.FactionOwnershipTracker.ResolveOrAssignOwner(building);
+
+            Rectangle cellArea = building.CellArea;
+
+            if (!multiFaction && onSimThread && building.InScene && building.ID != 0UL)
+            {
+                if (_simEnhancerPerBuildingCache.TryGetValue(building.ID, out var cached)
+                    && cached.CellArea == cellArea)
+                {
+                    result = cached.ListObj;
+                    return true;
+                }
+
+                IList matched = CreateTypedBuildingList(4);
+                var seenTypes = _tlsSeenEnhancerTypes ?? (_tlsSeenEnhancerTypes = new List<Type>(4));
+                seenTypes.Clear();
+                for (int i = 0; i < snap.Length; i++)
+                {
+                    var enh = snap[i];
+                    if (enh == null || enh.Disposed) continue;
+                    if (!GetBuildingEnhancerCellArea(enh).Contains(cellArea)) continue;
+                    Type et = enh.GetType();
+                    if (!seenTypes.Contains(et))
+                    {
+                        seenTypes.Add(et);
+                        matched.Add(enh);
+                    }
+                }
+                object cachedObj = matched.Count == 0 ? _emptyBuildingArray : (object)matched;
+                _simEnhancerPerBuildingCache[building.ID] = new CachedBuildingEnhancers
+                {
+                    CellArea = cellArea,
+                    ListObj = cachedObj
+                };
+                result = cachedObj;
+                return true;
+            }
+
+            IList scratch = _tlsEnhancerScratchList;
+            if (scratch == null)
+            {
+                scratch = CreateTypedBuildingList(4);
+                _tlsEnhancerScratchList = scratch;
+            }
+            else
+            {
+                scratch.Clear();
+            }
+
+            var tlsTypes = _tlsSeenEnhancerTypes ?? (_tlsSeenEnhancerTypes = new List<Type>(4));
+            tlsTypes.Clear();
+
+            for (int i = 0; i < snap.Length; i++)
+            {
+                var enh = snap[i];
+                if (enh == null || enh.Disposed) continue;
+                if (targetOwner != 0)
+                {
+                    byte enhOwner = Sync.FactionOwnershipTracker.ResolveOrAssignOwner(enh);
+                    if (enhOwner != targetOwner) continue;
+                }
+                if (!GetBuildingEnhancerCellArea(enh).Contains(cellArea)) continue;
+                Type et = enh.GetType();
+                if (!tlsTypes.Contains(et))
+                {
+                    tlsTypes.Add(et);
+                    scratch.Add(enh);
+                }
+            }
+            result = scratch.Count == 0 ? _emptyBuildingArray : (object)scratch;
+            return true;
+        }
+
         /// <summary>
         /// Invalidates Building's cached Render_Iteration>>4 enhancer-building stamp (#=zlFi$Ybidu8UdzEFiptU0xNuJEJ7o)
         /// so Building.UnderEnhancerBuilding recomputes deterministically on simulation ticks rather than lagging by local render FPS.
@@ -1408,6 +1695,12 @@ namespace TABCoopMod.Core
         public static void InvalidateBuildingEnhancerCache(DXEntity building)
         {
             if (building == null || TypeBuilding == null) return;
+            EnsureFastEconomyPerfDelegates();
+            if (_fastSetBldgEnhancerCacheIter != null)
+            {
+                _fastSetBldgEnhancerCacheIter(building, -1);
+                return;
+            }
             if (!_enhancerCacheFieldChecked)
             {
                 _enhancerCacheFieldChecked = true;
@@ -1420,8 +1713,20 @@ namespace TABCoopMod.Core
 
         public static void InvalidateAllBuildingsEnhancerCache()
         {
+            MarkEnhancersDirty();
             var game = DXGame.Current;
             if (game == null || TypeBuilding == null) return;
+            EnsureFastEconomyPerfDelegates();
+            var fastSet = _fastSetBldgEnhancerCacheIter;
+            if (fastSet != null)
+            {
+                foreach (var ent in game.EntitiesOfType(TypeBuilding))
+                {
+                    if (ent != null && !ent.Disposed)
+                        fastSet(ent, -1);
+                }
+                return;
+            }
             if (!_enhancerCacheFieldChecked)
             {
                 _enhancerCacheFieldChecked = true;

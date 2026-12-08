@@ -2,6 +2,8 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Drawing;
+using System.IO;
+using System.IO.Compression;
 using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
@@ -185,6 +187,73 @@ namespace TABCoopMod.Determinism
             _allowRawGameTimeSet = true;
             try { game.GameTime = value; }
             finally { _allowRawGameTimeSet = false; }
+        }
+
+        private static long _logicOriginIteration;
+        private static double _logicOriginTimeMs;
+        private static bool _hasLogicOrigin;
+
+        internal static void ResetLogicTimeOrigin()
+        {
+            _logicOriginIteration = 0L;
+            _logicOriginTimeMs = 0.0;
+            _hasLogicOrigin = false;
+        }
+
+        internal static void AnchorLogicTimeOrigin(long iteration, double timeMs)
+        {
+            _logicOriginIteration = iteration;
+            _logicOriginTimeMs = timeMs;
+            _hasLogicOrigin = true;
+        }
+
+        internal static double ComputeLogicTimeMsForIteration(long iteration)
+        {
+            if (!_hasLogicOrigin)
+                return DXGame.LastGameTimeIAUpdate;
+            return _logicOriginTimeMs + (iteration - _logicOriginIteration) * MsPerLogicTick;
+        }
+
+        /// <summary>
+        /// Stage C (#70): Advances GameTime for the upcoming tick using multiplication against the
+        /// anchored origin rather than cumulative float additions alone, while guaranteeing DXGame's
+        /// internal (GameTime >= LastGameTimeIAUpdate + MsPerLogicTick) check fires exactly once.
+        /// </summary>
+        internal static void AdvanceStepDeterministicGameTime(DXGame game)
+        {
+            if (game == null) return;
+            if (!Testing.TestHarnessConfig.DisableExactMulTime)
+            {
+                if (!_hasLogicOrigin)
+                    AnchorLogicTimeOrigin(game.IAIteration, DXGame.LastGameTimeIAUpdate);
+
+                double targetNextMs = ComputeLogicTimeMsForIteration(game.IAIteration + 1L);
+                double minRequiredMs = DXGame.LastGameTimeIAUpdate + MsPerLogicTick;
+                double stepMs = targetNextMs >= minRequiredMs ? targetNextMs : minRequiredMs;
+                // Keep strictly below +2 ticks so the engine loop never fires twice on 1 ULP drift.
+                double maxAllowedMs = DXGame.LastGameTimeIAUpdate + MsPerLogicTick * 1.99;
+                if (stepMs > maxAllowedMs)
+                    stepMs = minRequiredMs;
+                SetDeterministicGameTime(game, stepMs);
+                return;
+            }
+            SetDeterministicGameTime(game, DXGame.LastGameTimeIAUpdate + MsPerLogicTick);
+        }
+
+        /// <summary>
+        /// Stage C (#70): Snaps GameTime and LastGameTimeIAUpdate cleanly to originTime + (iter - originIter) * MsPerLogicTick
+        /// immediately after a completed tick before UpdatePhysics / StateChecksum.
+        /// </summary>
+        internal static void FinalizeStepDeterministicGameTime(DXGame game)
+        {
+            if (game == null || !_hasLogicOrigin || Testing.TestHarnessConfig.DisableExactMulTime)
+                return;
+            double exactMs = ComputeLogicTimeMsForIteration(game.IAIteration);
+            if (Math.Abs(exactMs - DXGame.LastGameTimeIAUpdate) < 0.5)
+            {
+                DXGame.LastGameTimeIAUpdate = exactMs;
+                SetDeterministicGameTime(game, exactMs);
+            }
         }
 
         /// <summary>
@@ -386,6 +455,7 @@ namespace TABCoopMod.Determinism
             // overwrites DXGame.IsIADeterministic = (mode == Multiplayer)!
             DXGame.IsIADeterministic = true;
             AllowPhysicsThisFrame = false;
+            ResetLogicTimeOrigin();
             InvalidateAllStage4Caches();
             IsDeterministicModeActive = true;
 
@@ -409,6 +479,7 @@ namespace TABCoopMod.Determinism
             InPhysicsReadback = false;
             AllowPhysicsThisFrame = false;
             _lastReanchoredSimTick = -1;
+            ResetLogicTimeOrigin();
             InvalidateAllStage4Caches();
             DeterministicSandboxPatches.ResetAsyncTickState();
             LoadingLevel = false;
@@ -417,6 +488,8 @@ namespace TABCoopMod.Determinism
             PausedBySession = false;
             Testing.CommandCenterInvulnerability.ResetLevelFlag();
             TickGate = new AlwaysReadyTickGate();
+            InBehaviourRunDepth = 0;
+            _guidAuditLogCount = 0;
             DXGame.IsIADeterministic = false;
             SetEngineMultiplayerMode(false);
             ModLogger.Info("[LockstepClock] Deterministic sandbox DISABLED.");
@@ -433,6 +506,8 @@ namespace TABCoopMod.Determinism
             AdaptivePhysicsStepPatch.Reset();
             ZombieMidpointCanceller.Reset();
             SwarmAlgorithmicOptManager.Invalidate();
+            FireOnUpdateDeterministicPatch.ResetFadeStates();
+            Core.GameBridge.ResetDeterministicEnhancerCache();
             SyncedDynamicBodyCount = 0;
         }
 
@@ -470,16 +545,67 @@ namespace TABCoopMod.Determinism
             }
         }
 
+        [ThreadStatic] internal static int InBehaviourRunDepth;
+        internal static bool IsInBehaviourRun => InBehaviourRunDepth > 0;
+
+        private static int _guidAuditLogCount;
+
+        public const int DeterministicFireFadeTotalTicks = 34;
+
+        /// <summary>
+        /// Pure deterministic step for Fire finish-fade countdown (replacing frame-dependent
+        /// SceneObject.Opacity &lt;= 0f polling for TrapPetrol / Fire pool free).
+        /// </summary>
+        public static float StepDeterministicFireFadeCountdown(ref int remainingTicks, float initialOpacity, out bool shouldFreeAndDispose)
+        {
+            if (remainingTicks <= 0)
+            {
+                float op = (initialOpacity > 0f && initialOpacity < 0.999f) ? initialOpacity : 1f;
+                remainingTicks = Math.Max(1, Math.Min(DeterministicFireFadeTotalTicks, (int)Math.Ceiling(op / 0.03f)));
+            }
+            remainingTicks--;
+            if (remainingTicks <= 0)
+            {
+                remainingTicks = 0;
+                shouldFreeAndDispose = true;
+                return 0f;
+            }
+            shouldFreeAndDispose = false;
+            return remainingTicks * (1f / DeterministicFireFadeTotalTicks);
+        }
+
+        private static void AuditUnexpectedNextSyncedGuid(ulong id)
+        {
+            if (!Sync.CoopSessionManager.IsInSyncedLevel) return;
+            if (!Testing.TestHarnessConfig.Enabled && !Testing.TestHarnessConfig.ForcePerfDiag) return;
+            if (Commands.CommandExecutor.IsReplayingCommand) return;
+            if (Interlocked.Increment(ref _guidAuditLogCount) <= 64)
+            {
+                ModLogger.Warn(
+                    $"[GuidAudit] Non-command NextSyncedGuid id=0x{id:X} tick={CurrentSimTick} thr={Thread.CurrentThread.ManagedThreadId} " +
+                    $"bucket=0x{CurrentSpawnerGuidBucket:X} proj={IsInProjectileGuidContext} cmdOrd={CurrentTickCommandOrdinal} " +
+                    $"stack={Environment.StackTrace}");
+            }
+        }
+
         public static ulong NextSyncedGuid()
         {
             while (true)
             {
                 long next = Interlocked.Increment(ref _syncedEntityIdCounter);
                 if ((next & 0x80000000L) == 0L)
-                    return (ulong)next;
+                {
+                    ulong id = (ulong)next;
+                    AuditUnexpectedNextSyncedGuid(id);
+                    return id;
+                }
                 long jumped = SkipNegativeLow32Id(next);
                 if (Interlocked.CompareExchange(ref _syncedEntityIdCounter, jumped, next) == next)
-                    return (ulong)jumped;
+                {
+                    ulong id = (ulong)jumped;
+                    AuditUnexpectedNextSyncedGuid(id);
+                    return id;
+                }
             }
         }
 
@@ -1226,6 +1352,9 @@ namespace TABCoopMod.Determinism
         /// </summary>
         public static void ApplyDeterministicLevelBaseline(int seed, long snapshotCounter = 0)
         {
+            // Restore exact Stage-C simulation tick BEFORE CalibrateEntityIdCounterFromLoadedLevel
+            // so birth tick bookkeeping matches the true saved IAIterationInt (no +11.1% SetGameTime jump).
+            TryRestoreClocksOnlyFromScriptVariables();
             CalibrateEntityIdCounterFromLoadedLevel(seed);
 
             // A Client adopts the Host's snapshot-time counter so entities spawned on either side
@@ -1237,6 +1366,7 @@ namespace TABCoopMod.Determinism
             LoadingLevel = false;
 
             NormalizeGarrisonedUnits();
+            GameBridge.NormalizeBehaviourAndWatcherTargets(DXGame.Current);
             GameBridge.NormalizeAllStructuresRepairState(DXGame.Current);
             GameBridge.SortEntitiesById(rebuildDynamicBodies: true);
             ResetColonistSystem();
@@ -1246,6 +1376,16 @@ namespace TABCoopMod.Determinism
             _lastReanchoredSimTick = -1;
             DXWorldGrid.ResetPathsCached();
             GameBridge.AlignSimulationClocks();
+            if (DXGame.Current != null)
+                AnchorLogicTimeOrigin(DXGame.Current.IAIteration, DXGame.Current.GameTime);
+
+            bool inLiveSession = Sync.CoopSessionManager.IsSessionActive;
+            TryRestoreDeterministicStateFromLevelScriptVariables(
+                restoreSeed: !inLiveSession,
+                restoreCountersFromMax: !inLiveSession,
+                restoreClocksAndPhysics: true,
+                restoreMtStates: true);
+
             // The 6s opening camera pan is wall-clock driven; on two processes it lands on
             // different frames, changing which cells are "watched" (and thus visibility-driven
             // RNG/sprite work). Freeze it to the save's camera for a reproducible world.
@@ -1374,9 +1514,203 @@ namespace TABCoopMod.Determinism
         private static FieldInfo _fMovableStopMassB;
         private static FieldInfo _fMovableAppliedMass;
         private static FieldInfo _fMovableFastRunStep;
+        private static FieldInfo _fMovableBellFactor;
+        private static FieldInfo _fMovablePopNext;
+        private static FieldInfo _fMovableMode;
+        private static FieldInfo _fMovableDirectPath;
+        private static FieldInfo _fMovableTargetPos;
+        private static FieldInfo _fMovableLastDestiny;
+        private static FieldInfo _fMovablePathList;
+        private static FieldInfo _fMovablePendingPathResult;
+        private static FieldInfo _fMovableStuckT5;
+        private static FieldInfo _fMovableStuckT2;
+        private static FieldInfo _fMovableStuckT1;
+        private static FieldInfo _fMovableStuckP5;
+        private static FieldInfo _fMovableStuckP2;
+        private static FieldInfo _fMovableStuckP1;
+        private static PropertyInfo _pMovableTimeTargetChanged;
+        private static PropertyInfo _pMovableTargetAngle;
+        private static PropertyInfo _pMovableWasPathMode;
+        private static PropertyInfo _pMovableMinDist;
+        private static PropertyInfo _pMovableNTries;
         private static PropertyInfo _pMovableParams;
         private static PropertyInfo _pParamsMass;
         private static PropertyInfo _pParamsRunSpeed;
+
+        private static bool _spriteMetaInit;
+        private static MethodInfo _mGetSprite;
+        private static FieldInfo _fSpriteCurAnim;
+        private static FieldInfo _fSpriteAnimProg;
+        private static PropertyInfo _pSpriteTimeAnimStart;
+        private static PropertyInfo _pSpriteIsPulled;
+        private static Type _typeSpriteAnim;
+        private static Type _typeZxAnimEnum;
+        private static PropertyInfo _pAnimAction;
+        private static PropertyInfo _pAnimSpriteAction;
+        private static PropertyInfo _pAnimDuration;
+        private static PropertyInfo _pAnimLoop;
+        private static PropertyInfo _pAnimReverse;
+        private static PropertyInfo _pAnimBackToBeg;
+
+        private static PropertyInfo _pEntityUseFastSer;
+        private static MethodInfo _mGetBehaviour;
+        private static PropertyInfo _pCBehBehaviour;
+        private static PropertyInfo _pBehData;
+        private static PropertyInfo _pBDataTargetPos;
+        private static PropertyInfo _pBDataStandPos;
+        private static PropertyInfo _pBDataLastEnemyPos;
+        private static PropertyInfo _pBDataCellActivity;
+        private static PropertyInfo _pBDataNPathPoint;
+        private static PropertyInfo _pBDataLastSpecAnim;
+        private static PropertyInfo _pBDataTargetAngle;
+        private static PropertyInfo _pBDataIDAction;
+        private static PropertyInfo _pBDataActionPrepared;
+        private static FieldInfo _fBDataActionTarget;
+        private static FieldInfo _fCmdableTarget;
+        private static PropertyInfo _pCmdTargetSerPos;
+        private static PropertyInfo _pCmdTargetSerOrigin;
+        private static PropertyInfo _pCmdTargetSerSize;
+        private static Type _typeProyectile;
+        private static PropertyInfo _pProjOrigin;
+        private static PropertyInfo _pProjDestiny;
+        private static PropertyInfo _pProjLastPostionAngled;
+        private static PropertyInfo _pProjDX;
+        private static PropertyInfo _pProjDY;
+        private static PropertyInfo _pProjDH;
+        private static PropertyInfo _pProjDTime;
+        private static PropertyInfo _pProjFactorTime;
+        private static PropertyInfo _pProjHDestiny;
+        private static PropertyInfo _pProjHFactor;
+        private static PropertyInfo _pProjFactorBurn;
+        private static PropertyInfo _pProjLastH;
+        private static PropertyInfo _pProjOriginH;
+        private static PropertyInfo _pProjDistanceH;
+        private static Type _typeCRallyPoint;
+        private static PropertyInfo _pRallyPath;
+
+        private static void EnsureMovableReflectionMeta()
+        {
+            if (_movableMetaInit) return;
+            _movableMetaInit = true;
+            _typeCMovable = GameBridge.GameAssembly?.GetType("ZX.Components.CMovable");
+            if (_typeCMovable != null)
+            {
+                const BindingFlags F = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+                _fMovableCachedSpeed = _typeCMovable.GetField(ObfuscatedSymbols.Field_CMovable_CurrentSpeed, F);
+                _mMovableComputeSpeed = AccessTools.Method(_typeCMovable, ObfuscatedSymbols.Method_CMovable_ComputeSpeed, Type.EmptyTypes);
+                _fMovableMass = _typeCMovable.GetField(ObfuscatedSymbols.Field_CMovable_BaseMass, F);
+                _fMovableStopMassA = _typeCMovable.GetField(ObfuscatedSymbols.Field_CMovable_StopMassA, F);
+                _fMovableStopMassB = _typeCMovable.GetField(ObfuscatedSymbols.Field_CMovable_StopMassB, F);
+                _fMovableAppliedMass = _typeCMovable.GetField(ObfuscatedSymbols.Field_CMovable_AppliedMass, F);
+                _fMovableFastRunStep = _typeCMovable.GetField(ObfuscatedSymbols.Field_CMovable_FastCornerGuard, F);
+                _fMovableBellFactor = _typeCMovable.GetField(ObfuscatedSymbols.Field_CMovable_BellFactor, F);
+                _fMovablePopNext = _typeCMovable.GetField(ObfuscatedSymbols.Field_CMovable_PopWaypointNextTick, F);
+                _fMovableMode = _typeCMovable.GetField(ObfuscatedSymbols.Field_CMovable_MovementMode, F);
+                _fMovableDirectPath = _typeCMovable.GetField(ObfuscatedSymbols.Field_CMovable_DirectPathFlag, F);
+                _fMovableTargetPos = _typeCMovable.GetField(ObfuscatedSymbols.Field_CMovable_TargetPosition, F);
+                _fMovableLastDestiny = _typeCMovable.GetField(ObfuscatedSymbols.Field_CMovable_LastEvaluatedTarget, F);
+                _fMovablePathList = _typeCMovable.GetField(ObfuscatedSymbols.Field_CMovable_PathList, F);
+                _fMovablePendingPathResult = _typeCMovable.GetField(ObfuscatedSymbols.Field_CMovable_PendingPathResult, F);
+                _fMovableStuckT5 = _typeCMovable.GetField(ObfuscatedSymbols.Field_CMovable_StuckTimestamp5s, F);
+                _fMovableStuckT2 = _typeCMovable.GetField(ObfuscatedSymbols.Field_CMovable_StuckTimestamp2s, F);
+                _fMovableStuckT1 = _typeCMovable.GetField(ObfuscatedSymbols.Field_CMovable_StuckTimestamp1s, F);
+                _fMovableStuckP5 = _typeCMovable.GetField(ObfuscatedSymbols.Field_CMovable_StuckPos5s, F);
+                _fMovableStuckP2 = _typeCMovable.GetField(ObfuscatedSymbols.Field_CMovable_StuckPos2s, F);
+                _fMovableStuckP1 = _typeCMovable.GetField(ObfuscatedSymbols.Field_CMovable_StuckPos1s, F);
+                _pMovableTimeTargetChanged = _typeCMovable.GetProperty("TimeTargetPositionChanged", F);
+                _pMovableTargetAngle = _typeCMovable.GetProperty("TargetAngle", F);
+                _pMovableWasPathMode = _typeCMovable.GetProperty("WasInPathModeLastUpdate", F);
+                _pMovableMinDist = _typeCMovable.GetProperty("MinDistanceWithTarget", F);
+                _pMovableNTries = _typeCMovable.GetProperty("NTriesToImproveMinDistanceWithTarget", F);
+                _pMovableParams = AccessTools.Property(_typeCMovable, "Params");
+                if (_pMovableParams != null)
+                {
+                    _pParamsMass = AccessTools.Property(_pMovableParams.PropertyType, "Mass");
+                    _pParamsRunSpeed = AccessTools.Property(_pMovableParams.PropertyType, "RunSpeed");
+                }
+            }
+
+            if (!_spriteMetaInit)
+            {
+                _spriteMetaInit = true;
+                var asm = GameBridge.GameAssembly;
+                if (asm != null)
+                {
+                    const BindingFlags F = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+                    Type tEnt = GameBridge.TypeZXEntity;
+                    Type tSpr = asm.GetType("ZX.Components.CSprite");
+                    _typeSpriteAnim = asm.GetType("ZX.Components.SpriteAnimation");
+                    _mGetSprite = tEnt != null ? AccessTools.Method(tEnt, ObfuscatedSymbols.Method_ZXEntity_GetSprite, Type.EmptyTypes) : null;
+                    _pEntityUseFastSer = tEnt?.GetProperty("UseFastSerializing", F);
+                    _mGetBehaviour = tEnt != null ? AccessTools.Method(tEnt, ObfuscatedSymbols.Method_ZXEntity_GetBehaviour, Type.EmptyTypes) : null;
+                    Type tCBeh = asm.GetType(ObfuscatedSymbols.Type_CBehaviour);
+                    _pCBehBehaviour = tCBeh?.GetProperty("Behaviour", F);
+                    Type tZxBeh = asm.GetType(ObfuscatedSymbols.Type_ZXBehaviour);
+                    _pBehData = tZxBeh?.GetProperty("Data", F);
+                    Type tBData = asm.GetType("ZX.Behaviours.BData");
+                    if (tBData != null)
+                    {
+                        _pBDataTargetPos = tBData.GetProperty("TargetPosition", F);
+                        _pBDataStandPos = tBData.GetProperty("StandPosition", F);
+                        _pBDataLastEnemyPos = tBData.GetProperty("LastEnemyPosition", F);
+                        _pBDataCellActivity = tBData.GetProperty("CellActivity", F);
+                        _pBDataNPathPoint = tBData.GetProperty("NPathPoint", F);
+                        _pBDataLastSpecAnim = tBData.GetProperty("LastSpecialAnimationTime", F);
+                        _pBDataTargetAngle = tBData.GetProperty("TargetAngle", F);
+                        _pBDataIDAction = tBData.GetProperty("IDAction", F);
+                        _pBDataActionPrepared = tBData.GetProperty("ActionPrepared", F);
+                        _fBDataActionTarget = tBData.GetField(ObfuscatedSymbols.Field_BData_ActionTarget, F);
+                    }
+                    Type tCmdable = asm.GetType("ZX.Components.CCommandable");
+                    if (tCmdable != null)
+                        _fCmdableTarget = tCmdable.GetField(ObfuscatedSymbols.Field_CCommandable_Target, F);
+                    Type tCmdTarget = asm.GetType("ZX.Commands.ZXCommandTarget");
+                    if (tCmdTarget != null)
+                    {
+                        _pCmdTargetSerPos = tCmdTarget.GetProperty("SerPosition", F);
+                        _pCmdTargetSerOrigin = tCmdTarget.GetProperty("SerOrigin", F);
+                        _pCmdTargetSerSize = tCmdTarget.GetProperty("SerSize", F);
+                    }
+                    _typeProyectile = asm.GetType("ZX.Entities.Proyectile");
+                    if (_typeProyectile != null)
+                    {
+                        _pProjOrigin = _typeProyectile.GetProperty("Origin", F);
+                        _pProjDestiny = _typeProyectile.GetProperty("Destiny", F);
+                        _pProjLastPostionAngled = _typeProyectile.GetProperty("LastPostionAngled", F);
+                        _pProjDX = _typeProyectile.GetProperty("DX", F);
+                        _pProjDY = _typeProyectile.GetProperty("DY", F);
+                        _pProjDH = _typeProyectile.GetProperty("DH", F);
+                        _pProjDTime = _typeProyectile.GetProperty("DTime", F);
+                        _pProjFactorTime = _typeProyectile.GetProperty("FactorTime", F);
+                        _pProjHDestiny = _typeProyectile.GetProperty("HDestiny", F);
+                        _pProjHFactor = _typeProyectile.GetProperty("HFactor", F);
+                        _pProjFactorBurn = _typeProyectile.GetProperty("FactorBurn", F);
+                        _pProjLastH = _typeProyectile.GetProperty("LastH", F);
+                        _pProjOriginH = _typeProyectile.GetProperty("OriginH", F);
+                        _pProjDistanceH = _typeProyectile.GetProperty("DistanceH", F);
+                    }
+                    _typeCRallyPoint = asm.GetType("ZX.Components.CRallyPoint");
+                    _pRallyPath = _typeCRallyPoint?.GetProperty("Path", F);
+                    if (tSpr != null)
+                    {
+                        _fSpriteCurAnim = tSpr.GetField(ObfuscatedSymbols.Field_CSprite_CurrentAnim, F);
+                        _fSpriteAnimProg = tSpr.GetField(ObfuscatedSymbols.Field_CSprite_AnimProgress, F);
+                        _pSpriteTimeAnimStart = tSpr.GetProperty("TimeAnimationStart", F);
+                        _pSpriteIsPulled = tSpr.GetProperty("IsPulled", F);
+                    }
+                    if (_typeSpriteAnim != null)
+                    {
+                        _pAnimAction = _typeSpriteAnim.GetProperty("Action", F);
+                        _pAnimSpriteAction = _typeSpriteAnim.GetProperty("SpriteAction", F);
+                        _pAnimDuration = _typeSpriteAnim.GetProperty("Duration", F);
+                        _pAnimLoop = _typeSpriteAnim.GetProperty("Loop", F);
+                        _pAnimReverse = _typeSpriteAnim.GetProperty("Reverse", F);
+                        _pAnimBackToBeg = _typeSpriteAnim.GetProperty("BackToBeginning", F);
+                        _typeZxAnimEnum = _pAnimAction?.PropertyType;
+                    }
+                }
+            }
+        }
 
         internal static void NormalizeMovablesAndPhysicsState()
         {
@@ -1385,28 +1719,7 @@ namespace TABCoopMod.Determinism
                 var game = DXGame.Current;
                 if (game?.Entities == null) return;
 
-                if (!_movableMetaInit)
-                {
-                    _movableMetaInit = true;
-                    _typeCMovable = GameBridge.GameAssembly?.GetType("ZX.Components.CMovable");
-                    if (_typeCMovable != null)
-                    {
-                        _fMovableCachedSpeed = _typeCMovable.GetField(ObfuscatedSymbols.Field_CMovable_CurrentSpeed,
-                            BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-                        _mMovableComputeSpeed = AccessTools.Method(_typeCMovable, ObfuscatedSymbols.Method_CMovable_ComputeSpeed, Type.EmptyTypes);
-                        _fMovableMass = _typeCMovable.GetField(ObfuscatedSymbols.Field_CMovable_BaseMass, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-                        _fMovableStopMassA = _typeCMovable.GetField(ObfuscatedSymbols.Field_CMovable_StopMassA, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-                        _fMovableStopMassB = _typeCMovable.GetField(ObfuscatedSymbols.Field_CMovable_StopMassB, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-                        _fMovableAppliedMass = _typeCMovable.GetField(ObfuscatedSymbols.Field_CMovable_AppliedMass, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-                        _fMovableFastRunStep = _typeCMovable.GetField(ObfuscatedSymbols.Field_CMovable_FastCornerGuard, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-                        _pMovableParams = AccessTools.Property(_typeCMovable, "Params");
-                        if (_pMovableParams != null)
-                        {
-                            _pParamsMass = AccessTools.Property(_pMovableParams.PropertyType, "Mass");
-                            _pParamsRunSpeed = AccessTools.Property(_pMovableParams.PropertyType, "RunSpeed");
-                        }
-                    }
-                }
+                EnsureMovableReflectionMeta();
 
                 bool multiFactionCtx = Sync.CoopSessionManager.IsMultiFactionActive && Sync.FactionContextManager.IsInitialized;
 
@@ -1556,6 +1869,732 @@ namespace TABCoopMod.Determinism
             }
         }
 
+        internal static DeterministicSavePayload CaptureCurrentSavePayload(DXGame game = null)
+        {
+            game = game ?? DXGame.Current;
+            var payload = new DeterministicSavePayload();
+            if (game != null)
+            {
+                payload.IAIteration = game.IAIteration;
+                payload.IAIterationInt = game.IAIterationInt;
+                payload.GameTimeBits = BitConverter.DoubleToInt64Bits(game.GameTime);
+            }
+            payload.LastGameTimeIAUpdateBits = BitConverter.DoubleToInt64Bits(DXGame.LastGameTimeIAUpdate);
+            payload.PhysicsIteration = DXPhysicWorld.Iteration;
+            payload.PhysicsNUpdates = DXPhysicWorld.NUpdates;
+            payload.PhysicsLastGameTimeUpdateBits = BitConverter.DoubleToInt64Bits(DXPhysicWorld.LastGameTimeUpdatePhysics);
+            payload.PhysicsTimeBodyPositionBits = BitConverter.DoubleToInt64Bits(DXPhysicWorld.TimeBodyPosition);
+            payload.PhysicsTimeLastBodyPositionBits = BitConverter.DoubleToInt64Bits(DXPhysicWorld.TimeLastBodyPosition);
+            payload.PhysicsFactorInterpolationBits = BitConverter.DoubleToInt64Bits(DXPhysicWorld.FactorTimeForInterpolation);
+            payload.HasLogicOrigin = _hasLogicOrigin;
+            payload.LogicOriginIteration = _logicOriginIteration;
+            payload.LogicOriginTimeMsBits = BitConverter.DoubleToInt64Bits(_logicOriginTimeMs);
+
+            payload.SyncedRandomSeed = _syncedRandomSeed;
+            payload.SyncedEntityIdCounter = _syncedEntityIdCounter;
+            payload.SyncedProjectileIdCounter = _syncedProjectileIdCounter;
+            payload.LastReanchoredSimTick = _lastReanchoredSimTick;
+            DXRandomCtorPatch.GetSeedCounters(out long simC, out long nonSimC);
+            payload.SeedCounter = simC;
+            payload.NonSimSeedCounter = nonSimC;
+
+            if (DeterministicSavePayload.RandomStateBlob.TryCapture(_syncedGlobalRandom, out var bSg))
+                payload.SyncedGlobal = bSg;
+            if (DeterministicSavePayload.RandomStateBlob.TryCapture(_auxGlobalRandom, out var bAux))
+                payload.AuxGlobal = bAux;
+            if (DeterministicSavePayload.RandomStateBlob.TryCapture(_syncedSceneRandom, out var bScene))
+                payload.SyncedScene = bScene;
+            if (DeterministicSavePayload.RandomStateBlob.TryCapture(DXLevel.Current?.Random, out var bLvl))
+                payload.LevelRandom = bLvl;
+            if (DeterministicSavePayload.RandomStateBlob.TryCapture(GameBridge.GetGameStateRandom(), out var bGs))
+                payload.GameStateRandom = bGs;
+
+            lock (_behaviourSync)
+            {
+                if (_sharedBehaviourRandoms.Count > 0)
+                {
+                    var items = new List<DeterministicSavePayload.NamedRandomState>(_sharedBehaviourRandoms.Count);
+                    foreach (var kv in _sharedBehaviourRandoms)
+                    {
+                        if (kv.Key == null || kv.Value == null) continue;
+                        if (DeterministicSavePayload.RandomStateBlob.TryCapture(kv.Value, out var bBeh))
+                        {
+                            items.Add(new DeterministicSavePayload.NamedRandomState
+                            {
+                                TypeFullName = kv.Key.FullName ?? kv.Key.Name,
+                                State = bBeh
+                            });
+                        }
+                    }
+                    items.Sort((a, b) => string.CompareOrdinal(a.TypeFullName, b.TypeFullName));
+                    payload.BehaviourRandoms = items;
+                }
+            }
+
+            GameBridge.EnumerateLevelEventRandoms((idx, evId, rng) =>
+            {
+                if (DeterministicSavePayload.RandomStateBlob.TryCapture(rng, out var bEv))
+                {
+                    payload.LevelEventRandoms.Add(new DeterministicSavePayload.EventRandomState
+                    {
+                        Index = idx,
+                        EventId = evId,
+                        State = bEv
+                    });
+                }
+            });
+
+            CaptureDynamicPhysicsEntities(game, payload.DynamicPhysicsEntities);
+            DeterministicPathfindingPatch.ExportFlowStateForSave(out payload.FlowCacheSeeds, out payload.PendingFlowQueryKeys);
+
+            return payload;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static unsafe int FloatBits(float v) => *(int*)&v;
+
+        private static object FindMovableComponent(DXEntity e)
+        {
+            if (e == null || !e.HasComponents || _typeCMovable == null) return null;
+            var comps = e.Components;
+            if (comps == null) return null;
+            for (int i = 0; i < comps.Count; i++)
+            {
+                var c = comps[i];
+                if (c != null && _typeCMovable.IsInstanceOfType(c))
+                    return c;
+            }
+            return null;
+        }
+
+        private static void CaptureDynamicPhysicsEntities(DXGame game, List<DeterministicSavePayload.DynamicPhysicsEntityState> dest)
+        {
+            if (game == null || dest == null) return;
+            EnsureMovableReflectionMeta();
+
+            IList<DXEntity> entities = GameBridge.GetEntitiesList(game);
+            IEnumerable<DXEntity> source = (IEnumerable<DXEntity>)entities ?? game.Entities;
+            if (source == null) return;
+
+            foreach (var e in source)
+            {
+                if (e == null || e.Disposed || !e.InScene) continue;
+                if ((e.ID & 0x8000000000000000UL) != 0UL) continue;
+                if (e.PhysicalType == DXBodyType.Static) continue;
+
+                bool isProj = _typeProyectile != null && _typeProyectile.IsInstanceOfType(e);
+                object mov = FindMovableComponent(e);
+                if (e.PhysicalType == DXBodyType.None)
+                {
+                    if (!isProj && mov == null) continue;
+                }
+                else if (e.PhysicsDisabled)
+                {
+                    continue;
+                }
+
+                var b = e.Body;
+                bool hasBody = b != null && b.Handle != IntPtr.Zero && ReferenceEquals(b.GameEntity, e);
+                if (e.PhysicalType != DXBodyType.None && !hasBody) continue;
+                if (GameBridge.IsZombieType(e.GetType()) && GameBridge.GetLifeValue(e) <= 0) continue;
+
+                PointF pos = e.Position;
+                PointF lastPos = e.LastPosition;
+                PointF pPos = hasBody ? b.PhysicPosition : pos;
+                PointF pComp = hasBody ? b.PositionComputed : pos;
+                PointF lpComp = hasBody ? b.LastPositionComputed : pos;
+                PointF pVel = hasBody ? b.PhysicVelocity : PointF.Empty;
+                PointF vel = hasBody ? b.Velocity : PointF.Empty;
+                PointF pForce = hasBody ? b.PhysicForce : PointF.Empty;
+                float pMass = hasBody ? b.PhysicMass : 0f;
+                bool hasShape = hasBody && b.Shape != DXPhysicalShape.None && Marshal.ReadIntPtr(b.Handle, 0x88) != IntPtr.Zero;
+                uint colMask = hasShape ? b.CollisionMask : uint.MaxValue;
+                float idleTime = hasBody ? NativePhysicsDirectAccessor.ReadIdleTimeIfAwake(b.Handle) : 0f;
+
+                var rec = new DeterministicSavePayload.DynamicPhysicsEntityState
+                {
+                    EntityId = e.ID,
+                    EntityAngle = e.Angle,
+                    PosX = pos.X,
+                    PosY = pos.Y,
+                    PhysPosX = pPos.X,
+                    PhysPosY = pPos.Y,
+                    LastPosX = lastPos.X,
+                    LastPosY = lastPos.Y,
+                    PosCompX = pComp.X,
+                    PosCompY = pComp.Y,
+                    LastPosCompX = lpComp.X,
+                    LastPosCompY = lpComp.Y,
+                    PhysVelX = pVel.X,
+                    PhysVelY = pVel.Y,
+                    VelX = vel.X,
+                    VelY = vel.Y,
+                    PhysForceX = pForce.X,
+                    PhysForceY = pForce.Y,
+                    PhysMass = pMass,
+                    IdleTime = idleTime,
+                    CollisionMask = colMask
+                };
+
+                if (mov != null)
+                {
+                    rec.HasMovable = true;
+                    rec.MovCurrentSpeed = _fMovableCachedSpeed != null ? Convert.ToSingle(_fMovableCachedSpeed.GetValue(mov)) : 0f;
+                    rec.MovAppliedMass = _fMovableAppliedMass != null ? Convert.ToSingle(_fMovableAppliedMass.GetValue(mov)) : pMass;
+                    rec.MovBellFactor = _fMovableBellFactor != null ? Convert.ToSingle(_fMovableBellFactor.GetValue(mov)) : 0f;
+                    rec.MovPopNext = _fMovablePopNext != null && Convert.ToBoolean(_fMovablePopNext.GetValue(mov));
+                    rec.MovTimeTargetChanged = _pMovableTimeTargetChanged != null ? Convert.ToInt32(_pMovableTimeTargetChanged.GetValue(mov, null)) : 0;
+                    rec.MovTargetAngle = _pMovableTargetAngle != null ? Convert.ToSingle(_pMovableTargetAngle.GetValue(mov, null)) : 0f;
+                    rec.MovMode = _fMovableMode != null ? Convert.ToByte(_fMovableMode.GetValue(mov)) : (byte)0;
+                    rec.MovDirectPathFlag = _fMovableDirectPath != null && Convert.ToBoolean(_fMovableDirectPath.GetValue(mov));
+                    rec.MovWasInPathMode = _pMovableWasPathMode != null && Convert.ToBoolean(_pMovableWasPathMode.GetValue(mov, null));
+                    if (_fMovableStuckT5 != null) rec.MovStuckT5 = (int)_fMovableStuckT5.GetValue(mov);
+                    if (_fMovableStuckT2 != null) rec.MovStuckT2 = (int)_fMovableStuckT2.GetValue(mov);
+                    if (_fMovableStuckT1 != null) rec.MovStuckT1 = (int)_fMovableStuckT1.GetValue(mov);
+                    if (_fMovableStuckP5 != null) { var pt = (PointF)_fMovableStuckP5.GetValue(mov); rec.MovStuckP5X = pt.X; rec.MovStuckP5Y = pt.Y; }
+                    if (_fMovableStuckP2 != null) { var pt = (PointF)_fMovableStuckP2.GetValue(mov); rec.MovStuckP2X = pt.X; rec.MovStuckP2Y = pt.Y; }
+                    if (_fMovableStuckP1 != null) { var pt = (PointF)_fMovableStuckP1.GetValue(mov); rec.MovStuckP1X = pt.X; rec.MovStuckP1Y = pt.Y; }
+                    if (_fMovableTargetPos?.GetValue(mov) is PointF tp)
+                    {
+                        rec.HasMovTargetPos = true;
+                        rec.MovTargetPosX = tp.X;
+                        rec.MovTargetPosY = tp.Y;
+                    }
+                    if (_fMovableLastDestiny != null)
+                    {
+                        var ld = (PointF)_fMovableLastDestiny.GetValue(mov);
+                        rec.MovLastDestX = ld.X;
+                        rec.MovLastDestY = ld.Y;
+                    }
+                    if (_pMovableMinDist != null) rec.MovMinDist = Convert.ToSingle(_pMovableMinDist.GetValue(mov, null));
+                    if (_pMovableNTries != null) rec.MovNTries = Convert.ToInt32(_pMovableNTries.GetValue(mov, null));
+                    if (_fMovablePathList?.GetValue(mov) is List<Point> plist && plist.Count > 0)
+                        rec.MovPath = new List<Point>(plist);
+                    if (_fMovablePendingPathResult?.GetValue(mov) is List<Point> pendList && pendList.Count > 0)
+                        rec.MovPendingPath = new List<Point>(pendList);
+                }
+
+                if (_mGetSprite != null && _fSpriteCurAnim != null && _mGetSprite.DeclaringType.IsInstanceOfType(e))
+                {
+                    object spr = _mGetSprite.Invoke(e, null);
+                    if (spr != null)
+                    {
+                        object animBox = _fSpriteCurAnim.GetValue(spr);
+                        if (animBox != null)
+                        {
+                            rec.HasSprite = true;
+                            rec.SprAction = Convert.ToByte(_pAnimAction.GetValue(animBox, null));
+                            rec.SprSpriteAction = Convert.ToByte(_pAnimSpriteAction.GetValue(animBox, null));
+                            rec.SprDuration = Convert.ToInt32(_pAnimDuration.GetValue(animBox, null));
+                            bool loop = _pAnimLoop != null && Convert.ToBoolean(_pAnimLoop.GetValue(animBox, null));
+                            bool rev = _pAnimReverse != null && Convert.ToBoolean(_pAnimReverse.GetValue(animBox, null));
+                            bool back = _pAnimBackToBeg != null && Convert.ToBoolean(_pAnimBackToBeg.GetValue(animBox, null));
+                            bool pulled = _pSpriteIsPulled != null && Convert.ToBoolean(_pSpriteIsPulled.GetValue(spr, null));
+                            rec.SprFlags = (byte)((loop ? 1 : 0) | (rev ? 2 : 0) | (back ? 4 : 0) | (pulled ? 8 : 0));
+                            rec.SprTimeAnimStart = _pSpriteTimeAnimStart != null ? Convert.ToInt32(_pSpriteTimeAnimStart.GetValue(spr, null)) : 0;
+                            rec.SprAnimProgress = _fSpriteAnimProg != null ? Convert.ToSingle(_fSpriteAnimProg.GetValue(spr)) : 0f;
+                        }
+                    }
+                }
+
+                bool isFastSer = _pEntityUseFastSer != null
+                    && _pEntityUseFastSer.DeclaringType.IsInstanceOfType(e)
+                    && Convert.ToBoolean(_pEntityUseFastSer.GetValue(e, null));
+                if (_mGetBehaviour != null && _mGetBehaviour.DeclaringType.IsInstanceOfType(e))
+                {
+                    object cbeh = _mGetBehaviour.Invoke(e, null);
+                    object beh = cbeh != null ? _pCBehBehaviour?.GetValue(cbeh, null) : null;
+                    object bdataObj = beh != null ? _pBehData?.GetValue(beh, null) : null;
+                    if (bdataObj is DXBehaviourData behData)
+                    {
+                        rec.HasFastBehaviour = true;
+                        rec.BehWaitStart = behData.WaitStart;
+                        rec.BehWaitDuration = behData.WaitDuration;
+                        if (isFastSer)
+                            rec.BehInternal = behData.InternalData;
+                        rec.BehTargetPos = _pBDataTargetPos?.GetValue(bdataObj, null) as PointF?;
+                        rec.BehStandPos = _pBDataStandPos?.GetValue(bdataObj, null) as PointF?;
+                        rec.BehLastEnemyPos = _pBDataLastEnemyPos?.GetValue(bdataObj, null) as PointF?;
+                        rec.BehCellActivity = _pBDataCellActivity?.GetValue(bdataObj, null) as Point?;
+                        rec.BehNPathPoint = _pBDataNPathPoint?.GetValue(bdataObj, null) as int?;
+                        rec.BehTargetAngle = _pBDataTargetAngle?.GetValue(bdataObj, null) as float?;
+                        if (_pBDataLastSpecAnim != null)
+                            rec.BehLastSpecAnimTime = Convert.ToInt32(_pBDataLastSpecAnim.GetValue(bdataObj, null));
+                        if (_pBDataIDAction != null)
+                            rec.BehIdAction = Convert.ToInt32(_pBDataIDAction.GetValue(bdataObj, null));
+                        rec.BehActionPrepared = _pBDataActionPrepared != null && Convert.ToBoolean(_pBDataActionPrepared.GetValue(bdataObj, null));
+                        if (_fBDataActionTarget != null && _pCmdTargetSerPos != null)
+                        {
+                            object bTgt = _fBDataActionTarget.GetValue(bdataObj);
+                            if (bTgt != null)
+                            {
+                                var bPos = (PointF)_pCmdTargetSerPos.GetValue(bTgt, null);
+                                var bOrg = _pCmdTargetSerOrigin != null ? (PointF)_pCmdTargetSerOrigin.GetValue(bTgt, null) : PointF.Empty;
+                                var bSiz = _pCmdTargetSerSize != null ? (SizeF)_pCmdTargetSerSize.GetValue(bTgt, null) : SizeF.Empty;
+                                if (!bPos.IsEmpty || !bOrg.IsEmpty || !bSiz.IsEmpty)
+                                {
+                                    rec.BehHasActionTarget = true;
+                                    rec.BehActionTargetPos = bPos;
+                                    rec.BehActionTargetOrigin = bOrg;
+                                    rec.BehActionTargetSize = bSiz;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (_fCmdableTarget != null && _pCmdTargetSerPos != null)
+                {
+                    object cmdable = GameBridge.GetCommandableObject(e);
+                    if (cmdable != null)
+                    {
+                        object cTgt = _fCmdableTarget.GetValue(cmdable);
+                        if (cTgt != null)
+                        {
+                            var cPos = (PointF)_pCmdTargetSerPos.GetValue(cTgt, null);
+                            var cOrg = _pCmdTargetSerOrigin != null ? (PointF)_pCmdTargetSerOrigin.GetValue(cTgt, null) : PointF.Empty;
+                            var cSiz = _pCmdTargetSerSize != null ? (SizeF)_pCmdTargetSerSize.GetValue(cTgt, null) : SizeF.Empty;
+                            if (!cPos.IsEmpty || !cOrg.IsEmpty || !cSiz.IsEmpty)
+                            {
+                                rec.HasCmdTarget = true;
+                                rec.CmdTargetPos = cPos;
+                                rec.CmdTargetOrigin = cOrg;
+                                rec.CmdTargetSize = cSiz;
+                            }
+                        }
+                    }
+                }
+
+                if (isProj)
+                {
+                    rec.HasProjectile = true;
+                    rec.ProjOrigin = _pProjOrigin != null ? (PointF)_pProjOrigin.GetValue(e, null) : PointF.Empty;
+                    rec.ProjDestiny = _pProjDestiny != null ? (PointF)_pProjDestiny.GetValue(e, null) : PointF.Empty;
+                    rec.ProjLastAngled = _pProjLastPostionAngled != null ? (PointF)_pProjLastPostionAngled.GetValue(e, null) : PointF.Empty;
+                    rec.ProjDX = _pProjDX != null ? Convert.ToSingle(_pProjDX.GetValue(e, null)) : 0f;
+                    rec.ProjDY = _pProjDY != null ? Convert.ToSingle(_pProjDY.GetValue(e, null)) : 0f;
+                    rec.ProjDH = _pProjDH != null ? Convert.ToSingle(_pProjDH.GetValue(e, null)) : 0f;
+                    rec.ProjDTime = _pProjDTime != null ? Convert.ToSingle(_pProjDTime.GetValue(e, null)) : 0f;
+                    rec.ProjFactorTime = _pProjFactorTime != null ? Convert.ToSingle(_pProjFactorTime.GetValue(e, null)) : 0f;
+                    rec.ProjHDestiny = _pProjHDestiny != null ? Convert.ToSingle(_pProjHDestiny.GetValue(e, null)) : 0f;
+                    rec.ProjHFactor = _pProjHFactor != null ? Convert.ToSingle(_pProjHFactor.GetValue(e, null)) : 0f;
+                    rec.ProjFactorBurn = _pProjFactorBurn != null ? Convert.ToSingle(_pProjFactorBurn.GetValue(e, null)) : 0f;
+                    rec.ProjH = e.H;
+                    rec.ProjLastH = _pProjLastH != null ? Convert.ToSingle(_pProjLastH.GetValue(e, null)) : 0f;
+                    rec.ProjOriginH = _pProjOriginH != null ? Convert.ToSingle(_pProjOriginH.GetValue(e, null)) : 0f;
+                    rec.ProjDistanceH = _pProjDistanceH != null ? Convert.ToSingle(_pProjDistanceH.GetValue(e, null)) : 0f;
+                }
+
+                if (_typeCRallyPoint != null && _pRallyPath != null && e.HasComponents)
+                {
+                    object crally = GameBridge.FindComponent(e, _typeCRallyPoint);
+                    if (crally != null && _pRallyPath.GetValue(crally, null) is List<PointF> rpath && rpath.Count > 0)
+                        rec.RallyPath = new List<PointF>(rpath);
+                }
+
+                dest.Add(rec);
+            }
+
+            if (dest.Count > 1)
+                dest.Sort((a, b) => a.EntityId.CompareTo(b.EntityId));
+        }
+
+        internal static void ApplySavePayload(
+            DeterministicSavePayload payload,
+            DXGame game,
+            bool restoreSeed,
+            bool restoreCountersFromMax,
+            bool restoreClocksAndPhysics,
+            bool restoreMtStates,
+            bool restoreEntitiesAndPhysics = false)
+        {
+            if (payload == null) return;
+            game = game ?? DXGame.Current;
+
+            if (restoreClocksAndPhysics && game != null)
+            {
+                int prevIter = game.IAIterationInt;
+                double savedGt = BitConverter.Int64BitsToDouble(payload.GameTimeBits);
+                double savedLastIa = BitConverter.Int64BitsToDouble(payload.LastGameTimeIAUpdateBits);
+                SetDeterministicGameTime(game, savedGt);
+                game.IAIteration = payload.IAIteration;
+                game.IAIterationInt = payload.IAIterationInt;
+                DXGame.LastGameTimeIAUpdate = savedLastIa;
+
+                DXPhysicWorld.Iteration = payload.PhysicsIteration;
+                DXPhysicWorld.NUpdates = payload.PhysicsNUpdates;
+                DXPhysicWorld.LastGameTimeUpdatePhysics = BitConverter.Int64BitsToDouble(payload.PhysicsLastGameTimeUpdateBits);
+                DXPhysicWorld.TimeBodyPosition = BitConverter.Int64BitsToDouble(payload.PhysicsTimeBodyPositionBits);
+                DXPhysicWorld.TimeLastBodyPosition = BitConverter.Int64BitsToDouble(payload.PhysicsTimeLastBodyPositionBits);
+                DXPhysicWorld.FactorTimeForInterpolation = BitConverter.Int64BitsToDouble(payload.PhysicsFactorInterpolationBits);
+
+                if (payload.HasLogicOrigin)
+                    AnchorLogicTimeOrigin(payload.LogicOriginIteration, BitConverter.Int64BitsToDouble(payload.LogicOriginTimeMsBits));
+                else
+                    AnchorLogicTimeOrigin(payload.IAIteration, savedGt);
+
+                if (prevIter != game.IAIterationInt || ModLogger.IsVerbose)
+                    ModLogger.Info($"[LockstepClock] StageC restored clocks (#66): tick {prevIter}->{game.IAIterationInt} (physIter={DXPhysicWorld.Iteration}, physUpd={DXPhysicWorld.NUpdates}, gt={savedGt:F3}ms, lastIA={savedLastIa:F3}ms).");
+            }
+
+            if (restoreSeed)
+                _syncedRandomSeed = payload.SyncedRandomSeed;
+
+            if (restoreCountersFromMax)
+            {
+                long minId = SkipNegativeLow32Id(payload.SyncedEntityIdCounter);
+                if (minId > _syncedEntityIdCounter)
+                    _syncedEntityIdCounter = minId;
+                long minProj = SkipNegativeLow32Id(payload.SyncedProjectileIdCounter);
+                if (minProj > _syncedProjectileIdCounter)
+                    _syncedProjectileIdCounter = minProj;
+            }
+
+            if (restoreMtStates)
+            {
+                if (payload.SyncedGlobal != null)
+                    DXRandomCtorPatch.RestoreState(GetSyncedGlobalRandom(), payload.SyncedGlobal.Mt, payload.SyncedGlobal.Mti);
+                if (payload.AuxGlobal != null)
+                    DXRandomCtorPatch.RestoreState(GetAuxGlobalRandom(), payload.AuxGlobal.Mt, payload.AuxGlobal.Mti);
+                if (payload.SyncedScene != null)
+                    DXRandomCtorPatch.RestoreState(GetSyncedSceneRandom(), payload.SyncedScene.Mt, payload.SyncedScene.Mti);
+                if (payload.LevelRandom != null && DXLevel.Current?.Random != null)
+                    DXRandomCtorPatch.RestoreState(DXLevel.Current.Random, payload.LevelRandom.Mt, payload.LevelRandom.Mti);
+                var gsRng = GameBridge.GetGameStateRandom();
+                if (payload.GameStateRandom != null && gsRng != null)
+                    DXRandomCtorPatch.RestoreState(gsRng, payload.GameStateRandom.Mt, payload.GameStateRandom.Mti);
+
+                int restoredBeh = 0;
+                if (payload.BehaviourRandoms != null && payload.BehaviourRandoms.Count > 0)
+                {
+                    var map = new Dictionary<string, DeterministicSavePayload.RandomStateBlob>(payload.BehaviourRandoms.Count, StringComparer.Ordinal);
+                    for (int i = 0; i < payload.BehaviourRandoms.Count; i++)
+                    {
+                        var item = payload.BehaviourRandoms[i];
+                        if (!string.IsNullOrEmpty(item?.TypeFullName) && item.State != null)
+                            map[item.TypeFullName] = item.State;
+                    }
+                    lock (_behaviourSync)
+                    {
+                        foreach (var kv in _sharedBehaviourRandoms)
+                        {
+                            string full = kv.Key?.FullName ?? kv.Key?.Name;
+                            if (!string.IsNullOrEmpty(full) && map.TryGetValue(full, out var blob))
+                            {
+                                if (DXRandomCtorPatch.RestoreState(kv.Value, blob.Mt, blob.Mti))
+                                    restoredBeh++;
+                            }
+                        }
+                    }
+                    Interlocked.Increment(ref _behaviourResetGeneration);
+                }
+
+                int restoredEv = 0;
+                if (payload.LevelEventRandoms != null && payload.LevelEventRandoms.Count > 0)
+                {
+                    var byIdx = new Dictionary<int, DeterministicSavePayload.EventRandomState>(payload.LevelEventRandoms.Count);
+                    var byId = new Dictionary<int, DeterministicSavePayload.RandomStateBlob>(payload.LevelEventRandoms.Count);
+                    for (int i = 0; i < payload.LevelEventRandoms.Count; i++)
+                    {
+                        var ev = payload.LevelEventRandoms[i];
+                        if (ev?.State == null) continue;
+                        byIdx[ev.Index] = ev;
+                        if (ev.EventId != 0 && !byId.ContainsKey(ev.EventId))
+                            byId[ev.EventId] = ev.State;
+                    }
+                    GameBridge.EnumerateLevelEventRandoms((idx, evId, rng) =>
+                    {
+                        DeterministicSavePayload.RandomStateBlob blob = null;
+                        if (byIdx.TryGetValue(idx, out var match) && (evId == 0 || match.EventId == 0 || match.EventId == evId))
+                            blob = match.State;
+                        else if (evId != 0 && byId.TryGetValue(evId, out var byIdBlob))
+                            blob = byIdBlob;
+                        else if (match != null)
+                            blob = match.State;
+                        if (blob != null && DXRandomCtorPatch.RestoreState(rng, blob.Mt, blob.Mti))
+                            restoredEv++;
+                    });
+                }
+
+                _lastReanchoredSimTick = payload.LastReanchoredSimTick;
+                DXRandomCtorPatch.RestoreSeedCounters(payload.SeedCounter, payload.NonSimSeedCounter);
+                ModLogger.Info($"[LockstepClock] StageC restored MT19937 RNG (#64): beh={restoredBeh}, levelEvents={restoredEv}, reanchor={_lastReanchoredSimTick}, seedCnt={payload.SeedCounter}.");
+            }
+
+            if (restoreEntitiesAndPhysics && payload.DynamicPhysicsEntities != null && payload.DynamicPhysicsEntities.Count > 0 && game != null)
+            {
+                EnsureMovableReflectionMeta();
+                int restoredDyn = 0;
+                int restoredMov = 0;
+                var list = payload.DynamicPhysicsEntities;
+                for (int i = 0; i < list.Count; i++)
+                {
+                    var rec = list[i];
+                    var e = game.GetEntityByID(rec.EntityId);
+                    if (e == null || e.Disposed) continue;
+
+                    var savedPos = new PointF(rec.PosX, rec.PosY);
+                    if (FloatBits(e.Position.X) != FloatBits(savedPos.X) || FloatBits(e.Position.Y) != FloatBits(savedPos.Y))
+                        e.Position = savedPos;
+
+                    if (IsFinite(rec.EntityAngle) && FloatBits(e.Angle) != FloatBits(rec.EntityAngle))
+                        e.Angle = rec.EntityAngle;
+
+                    var savedLast = new PointF(rec.LastPosX, rec.LastPosY);
+                    if (FloatBits(e.LastPosition.X) != FloatBits(savedLast.X) || FloatBits(e.LastPosition.Y) != FloatBits(savedLast.Y))
+                        e.LastPosition = savedLast;
+
+                    var body = e.Body;
+                    if (body != null && body.Handle != IntPtr.Zero && e.PhysicalType != DXBodyType.Static)
+                    {
+                        var savedPhysPos = new PointF(rec.PhysPosX, rec.PhysPosY);
+                        var curPhysPos = body.PhysicPosition;
+                        if (FloatBits(curPhysPos.X) != FloatBits(savedPhysPos.X) || FloatBits(curPhysPos.Y) != FloatBits(savedPhysPos.Y))
+                            body.PhysicPosition = savedPhysPos;
+
+                        body.PhysicVelocity = new PointF(rec.PhysVelX, rec.PhysVelY);
+                        body.Velocity = new PointF(rec.VelX, rec.VelY);
+                        body.PhysicForce = new PointF(rec.PhysForceX, rec.PhysForceY);
+                        if (rec.PhysMass > 0f && IsFinite(rec.PhysMass) && FloatBits(body.PhysicMass) != FloatBits(rec.PhysMass))
+                            body.PhysicMass = rec.PhysMass;
+                        if (rec.CollisionMask != uint.MaxValue
+                            && body.Shape != DXPhysicalShape.None
+                            && Marshal.ReadIntPtr(body.Handle, 0x88) != IntPtr.Zero
+                            && body.CollisionMask != rec.CollisionMask)
+                        {
+                            body.CollisionMask = rec.CollisionMask;
+                        }
+                        body.PositionComputed = new PointF(rec.PosCompX, rec.PosCompY);
+                        body.LastPositionComputed = new PointF(rec.LastPosCompX, rec.LastPosCompY);
+                        NativePhysicsDirectAccessor.WriteIdleTimeIfAwake(body.Handle, rec.IdleTime);
+                        restoredDyn++;
+                    }
+
+                    if (rec.HasMovable)
+                    {
+                        object mov = FindMovableComponent(e);
+                        if (mov != null)
+                        {
+                            if (_fMovableMode != null)
+                                _fMovableMode.SetValue(mov, Enum.ToObject(_fMovableMode.FieldType, rec.MovMode));
+                            if (_fMovableCachedSpeed != null && rec.MovCurrentSpeed > 0f && IsFinite(rec.MovCurrentSpeed))
+                                _fMovableCachedSpeed.SetValue(mov, rec.MovCurrentSpeed);
+                            if (_fMovableAppliedMass != null && rec.MovAppliedMass > 0f && IsFinite(rec.MovAppliedMass))
+                                _fMovableAppliedMass.SetValue(mov, rec.MovAppliedMass);
+                            _fMovableBellFactor?.SetValue(mov, rec.MovBellFactor);
+                            _fMovablePopNext?.SetValue(mov, rec.MovPopNext);
+                            _pMovableTimeTargetChanged?.SetValue(mov, rec.MovTimeTargetChanged, null);
+                            _pMovableTargetAngle?.SetValue(mov, rec.MovTargetAngle, null);
+                            _fMovableDirectPath?.SetValue(mov, rec.MovDirectPathFlag);
+                            _pMovableWasPathMode?.SetValue(mov, rec.MovWasInPathMode, null);
+                            if (rec.HasMovStuck)
+                            {
+                                _fMovableStuckT5?.SetValue(mov, rec.MovStuckT5);
+                                _fMovableStuckT2?.SetValue(mov, rec.MovStuckT2);
+                                _fMovableStuckT1?.SetValue(mov, rec.MovStuckT1);
+                                _fMovableStuckP5?.SetValue(mov, new PointF(rec.MovStuckP5X, rec.MovStuckP5Y));
+                                _fMovableStuckP2?.SetValue(mov, new PointF(rec.MovStuckP2X, rec.MovStuckP2Y));
+                                _fMovableStuckP1?.SetValue(mov, new PointF(rec.MovStuckP1X, rec.MovStuckP1Y));
+                            }
+                            if (_fMovableTargetPos != null)
+                            {
+                                _fMovableTargetPos.SetValue(mov, rec.HasMovTargetPos
+                                    ? (PointF?)new PointF(rec.MovTargetPosX, rec.MovTargetPosY)
+                                    : (PointF?)null);
+                            }
+                            _fMovableLastDestiny?.SetValue(mov, new PointF(rec.MovLastDestX, rec.MovLastDestY));
+                            if (rec.HasFastBehaviour || rec.HasMovTargetPos)
+                            {
+                                _pMovableMinDist?.SetValue(mov, rec.MovMinDist, null);
+                                _pMovableNTries?.SetValue(mov, rec.MovNTries, null);
+                            }
+                            if (rec.MovPath != null && _fMovablePathList?.GetValue(mov) is List<Point> plist)
+                            {
+                                plist.Clear();
+                                plist.AddRange(rec.MovPath);
+                            }
+                            if (rec.MovPendingPath != null && rec.MovPendingPath.Count > 0 && _fMovablePendingPathResult != null)
+                            {
+                                _fMovablePendingPathResult.SetValue(mov, new List<Point>(rec.MovPendingPath));
+                            }
+                            restoredMov++;
+                        }
+                    }
+
+                    if (rec.HasSprite && _mGetSprite != null && _typeSpriteAnim != null && _typeZxAnimEnum != null
+                        && _mGetSprite.DeclaringType.IsInstanceOfType(e))
+                    {
+                        object spr = _mGetSprite.Invoke(e, null);
+                        if (spr != null)
+                        {
+                            object animBox = Activator.CreateInstance(_typeSpriteAnim);
+                            _pAnimAction?.SetValue(animBox, Enum.ToObject(_typeZxAnimEnum, (int)rec.SprAction), null);
+                            _pAnimSpriteAction?.SetValue(animBox, Enum.ToObject(_typeZxAnimEnum, (int)rec.SprSpriteAction), null);
+                            _pAnimDuration?.SetValue(animBox, rec.SprDuration, null);
+                            _pAnimLoop?.SetValue(animBox, (rec.SprFlags & 1) != 0, null);
+                            _pAnimReverse?.SetValue(animBox, (rec.SprFlags & 2) != 0, null);
+                            _pAnimBackToBeg?.SetValue(animBox, (rec.SprFlags & 4) != 0, null);
+                            _fSpriteCurAnim?.SetValue(spr, animBox);
+                            _pSpriteIsPulled?.SetValue(spr, (rec.SprFlags & 8) != 0, null);
+                            _pSpriteTimeAnimStart?.SetValue(spr, rec.SprTimeAnimStart, null);
+                            _fSpriteAnimProg?.SetValue(spr, rec.SprAnimProgress);
+                        }
+                    }
+
+                    if (rec.HasFastBehaviour && _mGetBehaviour != null && _mGetBehaviour.DeclaringType.IsInstanceOfType(e))
+                    {
+                        object cbeh = _mGetBehaviour.Invoke(e, null);
+                        object beh = cbeh != null ? _pCBehBehaviour?.GetValue(cbeh, null) : null;
+                        object bdataObj = beh != null ? _pBehData?.GetValue(beh, null) : null;
+                        if (bdataObj is DXBehaviourData behData)
+                        {
+                            _pBDataTargetPos?.SetValue(bdataObj, rec.BehTargetPos, null);
+                            _pBDataStandPos?.SetValue(bdataObj, rec.BehStandPos, null);
+                            _pBDataLastEnemyPos?.SetValue(bdataObj, rec.BehLastEnemyPos, null);
+                            _pBDataCellActivity?.SetValue(bdataObj, rec.BehCellActivity, null);
+                            _pBDataNPathPoint?.SetValue(bdataObj, rec.BehNPathPoint, null);
+                            _pBDataTargetAngle?.SetValue(bdataObj, rec.BehTargetAngle, null);
+                            _pBDataLastSpecAnim?.SetValue(bdataObj, rec.BehLastSpecAnimTime, null);
+                            if (rec.BehIdAction != 0)
+                                _pBDataIDAction?.SetValue(bdataObj, rec.BehIdAction, null);
+                            _pBDataActionPrepared?.SetValue(bdataObj, rec.BehActionPrepared, null);
+                            if (rec.BehHasActionTarget && _fBDataActionTarget != null && _pCmdTargetSerPos != null)
+                            {
+                                object bTgt = _fBDataActionTarget.GetValue(bdataObj);
+                                if (bTgt != null)
+                                {
+                                    _pCmdTargetSerPos.SetValue(bTgt, rec.BehActionTargetPos, null);
+                                    _pCmdTargetSerOrigin?.SetValue(bTgt, rec.BehActionTargetOrigin, null);
+                                    _pCmdTargetSerSize?.SetValue(bTgt, rec.BehActionTargetSize, null);
+                                    _fBDataActionTarget.SetValue(bdataObj, bTgt);
+                                }
+                            }
+                            behData.WaitStart = rec.BehWaitStart;
+                            behData.WaitDuration = rec.BehWaitDuration;
+                            if (rec.BehInternal != null)
+                            {
+                                var curSd = behData.InternalData;
+                                if (curSd != null)
+                                    rec.BehInternal.BehaviourModelCheckSum = curSd.BehaviourModelCheckSum;
+                                behData.InternalData = rec.BehInternal;
+                            }
+                        }
+                    }
+
+                    if (rec.HasCmdTarget && _fCmdableTarget != null && _pCmdTargetSerPos != null)
+                    {
+                        object cmdable = GameBridge.GetCommandableObject(e);
+                        if (cmdable != null)
+                        {
+                            object cTgt = _fCmdableTarget.GetValue(cmdable);
+                            if (cTgt != null)
+                            {
+                                _pCmdTargetSerPos.SetValue(cTgt, rec.CmdTargetPos, null);
+                                _pCmdTargetSerOrigin?.SetValue(cTgt, rec.CmdTargetOrigin, null);
+                                _pCmdTargetSerSize?.SetValue(cTgt, rec.CmdTargetSize, null);
+                                _fCmdableTarget.SetValue(cmdable, cTgt);
+                            }
+                        }
+                    }
+
+                    if (rec.HasProjectile && _typeProyectile != null && _typeProyectile.IsInstanceOfType(e))
+                    {
+                        _pProjOrigin?.SetValue(e, rec.ProjOrigin, null);
+                        _pProjDestiny?.SetValue(e, rec.ProjDestiny, null);
+                        _pProjLastPostionAngled?.SetValue(e, rec.ProjLastAngled, null);
+                        _pProjDX?.SetValue(e, rec.ProjDX, null);
+                        _pProjDY?.SetValue(e, rec.ProjDY, null);
+                        _pProjDH?.SetValue(e, rec.ProjDH, null);
+                        _pProjDTime?.SetValue(e, rec.ProjDTime, null);
+                        _pProjFactorTime?.SetValue(e, rec.ProjFactorTime, null);
+                        _pProjHDestiny?.SetValue(e, rec.ProjHDestiny, null);
+                        _pProjHFactor?.SetValue(e, rec.ProjHFactor, null);
+                        _pProjFactorBurn?.SetValue(e, rec.ProjFactorBurn, null);
+                        e.H = rec.ProjH;
+                        _pProjLastH?.SetValue(e, rec.ProjLastH, null);
+                        _pProjOriginH?.SetValue(e, rec.ProjOriginH, null);
+                        _pProjDistanceH?.SetValue(e, rec.ProjDistanceH, null);
+                    }
+
+                    if (rec.RallyPath != null && rec.RallyPath.Count > 0 && _typeCRallyPoint != null && _pRallyPath != null && e.HasComponents)
+                    {
+                        object crally = GameBridge.FindComponent(e, _typeCRallyPoint);
+                        if (crally != null && _pRallyPath.GetValue(crally, null) is List<PointF> rpath)
+                        {
+                            rpath.Clear();
+                            rpath.AddRange(rec.RallyPath);
+                        }
+                    }
+                }
+                ModLogger.Info($"[LockstepClock] StageC restored dynamic physics snapshot (#64/#66): bodies={restoredDyn}, movables={restoredMov}.");
+            }
+
+            if (restoreEntitiesAndPhysics
+                && ((payload.FlowCacheSeeds != null && payload.FlowCacheSeeds.Count > 0)
+                    || (payload.PendingFlowQueryKeys != null && payload.PendingFlowQueryKeys.Count > 0)))
+            {
+                DeterministicPathfindingPatch.ImportFlowStateFromSave(payload.FlowCacheSeeds, payload.PendingFlowQueryKeys);
+                ModLogger.Info($"[LockstepClock] StageC restored pathfinding flow state: seeds={payload.FlowCacheSeeds?.Count ?? 0}, pending={payload.PendingFlowQueryKeys?.Count ?? 0}.");
+            }
+        }
+
+        public static void SaveDeterministicStateToLevelScriptVariables()
+        {
+            try
+            {
+                if (!IsDeterministicModeActive) return;
+                var vars = GameBridge.GetLevelScriptVariables();
+                if (vars == null) return;
+                var payload = CaptureCurrentSavePayload(DXGame.Current);
+                byte[] bytes = payload.SerializeToBytes();
+                vars[DeterministicSavePayload.ScriptVarKey] = Convert.ToBase64String(bytes);
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[LockstepClock] SaveDeterministicStateToLevelScriptVariables failed: {ex.Message}");
+            }
+        }
+
+        private static bool TryReadSavedPayload(out DeterministicSavePayload payload)
+        {
+            payload = null;
+            try
+            {
+                var vars = GameBridge.GetLevelScriptVariables();
+                if (vars == null || !vars.Contains(DeterministicSavePayload.ScriptVarKey))
+                    return false;
+                if (!(vars[DeterministicSavePayload.ScriptVarKey] is string b64) || string.IsNullOrEmpty(b64))
+                    return false;
+                byte[] bytes = Convert.FromBase64String(b64);
+                return DeterministicSavePayload.TryDeserialize(bytes, out payload);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static bool HasSavedDeterministicStateInLevel() => TryReadSavedPayload(out _);
+
+        internal static void TryRestoreClocksOnlyFromScriptVariables()
+        {
+            if (TryReadSavedPayload(out var payload))
+                ApplySavePayload(payload, DXGame.Current, restoreSeed: false, restoreCountersFromMax: false, restoreClocksAndPhysics: true, restoreMtStates: false, restoreEntitiesAndPhysics: false);
+        }
+
+        public static bool TryRestoreDeterministicStateFromLevelScriptVariables(
+            bool restoreSeed,
+            bool restoreCountersFromMax,
+            bool restoreClocksAndPhysics,
+            bool restoreMtStates,
+            bool restoreEntitiesAndPhysics = true)
+        {
+            if (!TryReadSavedPayload(out var payload))
+                return false;
+            ApplySavePayload(payload, DXGame.Current, restoreSeed, restoreCountersFromMax, restoreClocksAndPhysics, restoreMtStates, restoreEntitiesAndPhysics);
+            return true;
+        }
+
         /// <summary>
         /// Runs on the main thread from ZXSystemGameLevel.#=zwK_pUIeRBpbp Postfix — the first moment
         /// the loaded level is fully restored. Calibrates synced entity IDs, sorts update order,
@@ -1586,7 +2625,19 @@ namespace TABCoopMod.Determinism
                             // Initial Host load before exporting coop_host_snapshot.zxsav: calibrate ID counter
                             // and suppress the 6s intro zoom/blur/HUD slide so the exported snapshot retains
                             // the normal starting camera and never leaks intro state into the snapshot reload.
+                            // Also restore Stage C clock/RNG metadata BEFORE snapshot export if loading an existing
+                            // co-op save so the +11.1% SetGameTime jump never corrupts tick numbers.
+                            TryRestoreClocksOnlyFromScriptVariables();
                             CalibrateEntityIdCounterFromLoadedLevel(seed);
+                            GameBridge.NormalizeBehaviourAndWatcherTargets(DXGame.Current);
+                            GameBridge.AlignSimulationClocks();
+                            if (DXGame.Current != null)
+                                AnchorLogicTimeOrigin(DXGame.Current.IAIteration, DXGame.Current.GameTime);
+                            TryRestoreDeterministicStateFromLevelScriptVariables(
+                                restoreSeed: false,
+                                restoreCountersFromMax: true,
+                                restoreClocksAndPhysics: true,
+                                restoreMtStates: true);
                             GameBridge.DisableCameraIntroAnimation();
                             LoadingLevel = false;
                             PausedBySession = true;
@@ -2147,6 +3198,27 @@ namespace TABCoopMod.Determinism
 
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
             internal static PointF ReadForce(IntPtr handle) => *(PointF*)((byte*)handle + BodyForceOffset);
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            internal static float ReadIdleTimeIfAwake(IntPtr handle)
+            {
+                if (!_enabled || handle == IntPtr.Zero) return 0f;
+                byte* b = (byte*)handle;
+                if (*(IntPtr*)(b + BodySleepingRootOffset) != IntPtr.Zero) return 0f;
+                float t = *(float*)(b + BodyIdleTimeOffset);
+                return (t > 0f && !float.IsNaN(t) && !float.IsInfinity(t)) ? t : 0f;
+            }
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            internal static void WriteIdleTimeIfAwake(IntPtr handle, float idleTime)
+            {
+                if (!_enabled || handle == IntPtr.Zero || idleTime <= 0f || float.IsNaN(idleTime) || float.IsInfinity(idleTime))
+                    return;
+                byte* b = (byte*)handle;
+                if (*(IntPtr*)(b + BodySleepingRootOffset) != IntPtr.Zero) return;
+                if (*(float*)(b + BodyIdleTimeOffset) < float.PositiveInfinity)
+                    *(float*)(b + BodyIdleTimeOffset) = idleTime;
+            }
 
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
             internal static bool HasActiveArbiter(IntPtr handle) =>
@@ -3137,6 +4209,896 @@ namespace TABCoopMod.Determinism
                 DeterministicSandboxPatches.DiagPhysQuantDynTotal += totalDyn;
             }
             return true;
+        }
+    }
+
+    /// <summary>
+    /// Stage C (#64, #66, #70): Versioned lossless persistence payload for deterministic simulation
+    /// ticks, physics counters, logic time origin, and full MT19937 RNG states saved inside
+    /// ZXLevelState.ScriptVariables["TABCoop_DetState"].
+    /// </summary>
+    public sealed class DeterministicSavePayload
+    {
+        public const int Magic = 0x54444554; // "TDET"
+        public const int CurrentVersion = 7;
+        public const string ScriptVarKey = "TABCoop_DetState";
+
+        public sealed class FlowCacheSeedState
+        {
+            public int CellSize;
+            public int TargetX;
+            public int TargetY;
+            public uint Mask;
+            public bool NearPath;
+            public int QueryCount;
+            public bool HasFlow;
+        }
+
+        public sealed class PendingFlowQueryKey
+        {
+            public int CellSize;
+            public int X1;
+            public int Y1;
+            public int X2;
+            public int Y2;
+            public uint Mask;
+            public bool NearPath;
+        }
+
+        public sealed class DynamicPhysicsEntityState
+        {
+            public ulong EntityId;
+            public float EntityAngle;
+            public float PosX;
+            public float PosY;
+            public float PhysPosX;
+            public float PhysPosY;
+            public float LastPosX;
+            public float LastPosY;
+            public float PosCompX;
+            public float PosCompY;
+            public float LastPosCompX;
+            public float LastPosCompY;
+            public float PhysVelX;
+            public float PhysVelY;
+            public float VelX;
+            public float VelY;
+            public float PhysForceX;
+            public float PhysForceY;
+            public float PhysMass;
+            public float IdleTime;
+            public uint CollisionMask;
+            public bool HasMovable;
+            public float MovCurrentSpeed;
+            public float MovAppliedMass;
+            public float MovBellFactor;
+            public bool MovPopNext;
+            public int MovTimeTargetChanged;
+            public float MovTargetAngle;
+            public byte MovMode;
+            public bool MovDirectPathFlag;
+            public bool MovWasInPathMode;
+            public bool HasMovStuck;
+            public int MovStuckT5;
+            public int MovStuckT2;
+            public int MovStuckT1;
+            public float MovStuckP5X;
+            public float MovStuckP5Y;
+            public float MovStuckP2X;
+            public float MovStuckP2Y;
+            public float MovStuckP1X;
+            public float MovStuckP1Y;
+            public bool HasMovTargetPos;
+            public float MovTargetPosX;
+            public float MovTargetPosY;
+            public float MovLastDestX;
+            public float MovLastDestY;
+            public float MovMinDist;
+            public int MovNTries;
+            public List<Point> MovPath;
+            public List<Point> MovPendingPath;
+            public bool HasSprite;
+            public byte SprAction;
+            public byte SprSpriteAction;
+            public int SprDuration;
+            public byte SprFlags;
+            public int SprTimeAnimStart;
+            public float SprAnimProgress;
+            public bool HasFastBehaviour;
+            public double? BehWaitStart;
+            public int BehWaitDuration;
+            public PointF? BehTargetPos;
+            public PointF? BehStandPos;
+            public PointF? BehLastEnemyPos;
+            public Point? BehCellActivity;
+            public int? BehNPathPoint;
+            public float? BehTargetAngle;
+            public int BehLastSpecAnimTime;
+            public int BehIdAction;
+            public bool BehActionPrepared;
+            public bool BehHasActionTarget;
+            public PointF BehActionTargetPos;
+            public PointF BehActionTargetOrigin;
+            public SizeF BehActionTargetSize;
+            public DXBehaviourData.SerializableData BehInternal;
+            public bool HasCmdTarget;
+            public PointF CmdTargetPos;
+            public PointF CmdTargetOrigin;
+            public SizeF CmdTargetSize;
+            public bool HasProjectile;
+            public PointF ProjOrigin;
+            public PointF ProjDestiny;
+            public PointF ProjLastAngled;
+            public float ProjDX;
+            public float ProjDY;
+            public float ProjDH;
+            public float ProjDTime;
+            public float ProjFactorTime;
+            public float ProjHDestiny;
+            public float ProjHFactor;
+            public float ProjFactorBurn;
+            public float ProjH;
+            public float ProjLastH;
+            public float ProjOriginH;
+            public float ProjDistanceH;
+            public List<PointF> RallyPath;
+        }
+
+        public sealed class RandomStateBlob
+        {
+            public uint[] Mt;
+            public int Mti;
+
+            public static bool TryCapture(DXRandom rng, out RandomStateBlob blob)
+            {
+                if (DXRandomCtorPatch.CaptureState(rng, out uint[] mt, out int mti))
+                {
+                    blob = new RandomStateBlob { Mt = mt, Mti = mti };
+                    return true;
+                }
+                blob = null;
+                return false;
+            }
+
+            public void Write(BinaryWriter w)
+            {
+                w.Write(Mti);
+                for (int i = 0; i < 624; i++)
+                    w.Write(Mt != null && i < Mt.Length ? Mt[i] : 0u);
+            }
+
+            public static RandomStateBlob Read(BinaryReader r)
+            {
+                int mti = r.ReadInt32();
+                var mt = new uint[624];
+                for (int i = 0; i < 624; i++)
+                    mt[i] = r.ReadUInt32();
+                return new RandomStateBlob { Mti = mti, Mt = mt };
+            }
+        }
+
+        public sealed class NamedRandomState
+        {
+            public string TypeFullName;
+            public RandomStateBlob State;
+        }
+
+        public sealed class EventRandomState
+        {
+            public int Index;
+            public int EventId;
+            public RandomStateBlob State;
+        }
+
+        public long IAIteration;
+        public int IAIterationInt;
+        public long GameTimeBits;
+        public long LastGameTimeIAUpdateBits;
+        public uint PhysicsIteration;
+        public uint PhysicsNUpdates;
+        public long PhysicsLastGameTimeUpdateBits;
+        public long PhysicsTimeBodyPositionBits;
+        public long PhysicsTimeLastBodyPositionBits;
+        public long PhysicsFactorInterpolationBits;
+        public bool HasLogicOrigin;
+        public long LogicOriginIteration;
+        public long LogicOriginTimeMsBits;
+
+        public int SyncedRandomSeed;
+        public long SyncedEntityIdCounter;
+        public long SyncedProjectileIdCounter;
+        public int LastReanchoredSimTick;
+        public long SeedCounter;
+        public long NonSimSeedCounter;
+
+        public RandomStateBlob SyncedGlobal;
+        public RandomStateBlob AuxGlobal;
+        public RandomStateBlob SyncedScene;
+        public RandomStateBlob LevelRandom;
+        public RandomStateBlob GameStateRandom;
+        public List<NamedRandomState> BehaviourRandoms = new List<NamedRandomState>();
+        public List<EventRandomState> LevelEventRandoms = new List<EventRandomState>();
+        public List<DynamicPhysicsEntityState> DynamicPhysicsEntities = new List<DynamicPhysicsEntityState>();
+        public List<FlowCacheSeedState> FlowCacheSeeds = new List<FlowCacheSeedState>();
+        public List<PendingFlowQueryKey> PendingFlowQueryKeys = new List<PendingFlowQueryKey>();
+
+        public byte[] SerializeToBytes()
+        {
+            using (var ms = new MemoryStream(32768))
+            using (var w = new BinaryWriter(ms, System.Text.Encoding.UTF8))
+            {
+                w.Write(Magic);
+                w.Write(CurrentVersion);
+
+                using (var bodyMs = new MemoryStream(32768))
+                {
+                    using (var df = new DeflateStream(bodyMs, CompressionLevel.Fastest, leaveOpen: true))
+                    using (var bw = new BinaryWriter(df, System.Text.Encoding.UTF8))
+                    {
+                        WritePayloadBody(bw);
+                        bw.Flush();
+                    }
+                    byte[] compressed = bodyMs.ToArray();
+                    w.Write(compressed.Length);
+                    w.Write(compressed);
+                }
+
+                w.Flush();
+                return ms.ToArray();
+            }
+        }
+
+        private void WritePayloadBody(BinaryWriter w)
+        {
+            w.Write(IAIteration);
+            w.Write(IAIterationInt);
+            w.Write(GameTimeBits);
+            w.Write(LastGameTimeIAUpdateBits);
+            w.Write(PhysicsIteration);
+            w.Write(PhysicsNUpdates);
+            w.Write(PhysicsLastGameTimeUpdateBits);
+            w.Write(PhysicsTimeBodyPositionBits);
+            w.Write(PhysicsTimeLastBodyPositionBits);
+            w.Write(PhysicsFactorInterpolationBits);
+            w.Write(HasLogicOrigin);
+            w.Write(LogicOriginIteration);
+            w.Write(LogicOriginTimeMsBits);
+
+            w.Write(SyncedRandomSeed);
+            w.Write(SyncedEntityIdCounter);
+            w.Write(SyncedProjectileIdCounter);
+            w.Write(LastReanchoredSimTick);
+            w.Write(SeedCounter);
+            w.Write(NonSimSeedCounter);
+
+            byte mask = (byte)(
+                (SyncedGlobal != null ? 1 : 0)
+                | (AuxGlobal != null ? 2 : 0)
+                | (SyncedScene != null ? 4 : 0)
+                | (LevelRandom != null ? 8 : 0)
+                | (GameStateRandom != null ? 16 : 0));
+            w.Write(mask);
+            SyncedGlobal?.Write(w);
+            AuxGlobal?.Write(w);
+            SyncedScene?.Write(w);
+            LevelRandom?.Write(w);
+            GameStateRandom?.Write(w);
+
+            int behCount = BehaviourRandoms?.Count ?? 0;
+            w.Write(behCount);
+            for (int i = 0; i < behCount; i++)
+            {
+                var item = BehaviourRandoms[i];
+                w.Write(item.TypeFullName ?? string.Empty);
+                item.State.Write(w);
+            }
+
+            int evCount = LevelEventRandoms?.Count ?? 0;
+            w.Write(evCount);
+            for (int i = 0; i < evCount; i++)
+            {
+                var item = LevelEventRandoms[i];
+                w.Write(item.Index);
+                w.Write(item.EventId);
+                item.State.Write(w);
+            }
+
+            int dynCount = DynamicPhysicsEntities?.Count ?? 0;
+            w.Write(dynCount);
+            for (int i = 0; i < dynCount; i++)
+            {
+                var d = DynamicPhysicsEntities[i];
+                w.Write(d.EntityId);
+                uint flags = 0u;
+                if (d.PhysPosX != d.PosX || d.PhysPosY != d.PosY) flags |= 1u;
+                if (d.LastPosX != d.PosX || d.LastPosY != d.PosY) flags |= 2u;
+                if (d.PosCompX != d.PosX || d.PosCompY != d.PosY || d.LastPosCompX != d.PosX || d.LastPosCompY != d.PosY) flags |= 4u;
+                if (d.PhysVelX != 0f || d.PhysVelY != 0f || d.VelX != 0f || d.VelY != 0f) flags |= 8u;
+                if (d.PhysForceX != 0f || d.PhysForceY != 0f) flags |= 16u;
+                if (d.IdleTime > 0f) flags |= 32u;
+                if (d.HasMovable) flags |= 64u;
+                if (d.MovPopNext) flags |= 128u;
+                if (d.HasSprite) flags |= 256u;
+                if (d.MovStuckT5 != 0 || d.MovStuckT2 != 0 || d.MovStuckT1 != 0) flags |= 512u;
+                if (d.HasMovTargetPos) flags |= 1024u;
+                if (d.MovPath != null && d.MovPath.Count > 0) flags |= 2048u;
+                if (d.HasFastBehaviour) flags |= 4096u;
+                if (d.HasCmdTarget) flags |= 8192u;
+                if (d.HasProjectile) flags |= 16384u;
+                if (d.MovPendingPath != null && d.MovPendingPath.Count > 0) flags |= 32768u;
+                if (d.RallyPath != null && d.RallyPath.Count > 0) flags |= 65536u;
+                w.Write(flags);
+                w.Write(d.EntityAngle);
+                w.Write(d.PosX);
+                w.Write(d.PosY);
+                w.Write(d.PhysMass);
+                w.Write(d.CollisionMask);
+                if ((flags & 1) != 0) { w.Write(d.PhysPosX); w.Write(d.PhysPosY); }
+                if ((flags & 2) != 0) { w.Write(d.LastPosX); w.Write(d.LastPosY); }
+                if ((flags & 4) != 0) { w.Write(d.PosCompX); w.Write(d.PosCompY); w.Write(d.LastPosCompX); w.Write(d.LastPosCompY); }
+                if ((flags & 8) != 0) { w.Write(d.PhysVelX); w.Write(d.PhysVelY); w.Write(d.VelX); w.Write(d.VelY); }
+                if ((flags & 16) != 0) { w.Write(d.PhysForceX); w.Write(d.PhysForceY); }
+                if ((flags & 32) != 0) { w.Write(d.IdleTime); }
+                if ((flags & 64) != 0)
+                {
+                    w.Write(d.MovCurrentSpeed);
+                    w.Write(d.MovAppliedMass);
+                    w.Write(d.MovBellFactor);
+                    w.Write(d.MovTimeTargetChanged);
+                    w.Write(d.MovTargetAngle);
+                    w.Write(d.MovMode);
+                    byte movBoolFlags = (byte)((d.MovDirectPathFlag ? 1 : 0) | (d.MovWasInPathMode ? 2 : 0));
+                    w.Write(movBoolFlags);
+                    w.Write(d.MovLastDestX);
+                    w.Write(d.MovLastDestY);
+                    w.Write(d.MovMinDist);
+                    w.Write(d.MovNTries);
+                    if ((flags & 1024) != 0) { w.Write(d.MovTargetPosX); w.Write(d.MovTargetPosY); }
+                    if ((flags & 2048) != 0)
+                    {
+                        w.Write(d.MovPath.Count);
+                        for (int k = 0; k < d.MovPath.Count; k++)
+                        {
+                            w.Write(d.MovPath[k].X);
+                            w.Write(d.MovPath[k].Y);
+                        }
+                    }
+                    if ((flags & 512) != 0)
+                    {
+                        w.Write(d.MovStuckT5); w.Write(d.MovStuckT2); w.Write(d.MovStuckT1);
+                        w.Write(d.MovStuckP5X); w.Write(d.MovStuckP5Y);
+                        w.Write(d.MovStuckP2X); w.Write(d.MovStuckP2Y);
+                        w.Write(d.MovStuckP1X); w.Write(d.MovStuckP1Y);
+                    }
+                }
+                if ((flags & 256) != 0)
+                {
+                    w.Write(d.SprAction);
+                    w.Write(d.SprSpriteAction);
+                    w.Write(d.SprDuration);
+                    w.Write(d.SprFlags);
+                    w.Write(d.SprTimeAnimStart);
+                    w.Write(d.SprAnimProgress);
+                }
+                if ((flags & 4096) != 0)
+                {
+                    WriteFastBehaviourData(w, d);
+                }
+                if ((flags & 8192) != 0)
+                {
+                    w.Write(d.CmdTargetPos.X); w.Write(d.CmdTargetPos.Y);
+                    w.Write(d.CmdTargetOrigin.X); w.Write(d.CmdTargetOrigin.Y);
+                    w.Write(d.CmdTargetSize.Width); w.Write(d.CmdTargetSize.Height);
+                }
+                if ((flags & 16384) != 0)
+                {
+                    w.Write(d.ProjOrigin.X); w.Write(d.ProjOrigin.Y);
+                    w.Write(d.ProjDestiny.X); w.Write(d.ProjDestiny.Y);
+                    w.Write(d.ProjLastAngled.X); w.Write(d.ProjLastAngled.Y);
+                    w.Write(d.ProjDX); w.Write(d.ProjDY); w.Write(d.ProjDH);
+                    w.Write(d.ProjDTime); w.Write(d.ProjFactorTime);
+                    w.Write(d.ProjHDestiny); w.Write(d.ProjHFactor); w.Write(d.ProjFactorBurn);
+                    w.Write(d.ProjH); w.Write(d.ProjLastH); w.Write(d.ProjOriginH); w.Write(d.ProjDistanceH);
+                }
+                if ((flags & 32768) != 0)
+                {
+                    w.Write(d.MovPendingPath.Count);
+                    for (int k = 0; k < d.MovPendingPath.Count; k++)
+                    {
+                        w.Write(d.MovPendingPath[k].X);
+                        w.Write(d.MovPendingPath[k].Y);
+                    }
+                }
+                if ((flags & 65536) != 0)
+                {
+                    w.Write(d.RallyPath.Count);
+                    for (int k = 0; k < d.RallyPath.Count; k++)
+                    {
+                        w.Write(d.RallyPath[k].X);
+                        w.Write(d.RallyPath[k].Y);
+                    }
+                }
+            }
+
+            int fsCnt = FlowCacheSeeds?.Count ?? 0;
+            w.Write(fsCnt);
+            for (int i = 0; i < fsCnt; i++)
+            {
+                var fs = FlowCacheSeeds[i];
+                w.Write(fs.CellSize);
+                w.Write(fs.TargetX);
+                w.Write(fs.TargetY);
+                w.Write(fs.Mask);
+                w.Write(fs.NearPath);
+                w.Write(fs.QueryCount);
+                w.Write(fs.HasFlow);
+            }
+            int pkCnt = PendingFlowQueryKeys?.Count ?? 0;
+            w.Write(pkCnt);
+            for (int i = 0; i < pkCnt; i++)
+            {
+                var pk = PendingFlowQueryKeys[i];
+                w.Write(pk.CellSize);
+                w.Write(pk.X1);
+                w.Write(pk.Y1);
+                w.Write(pk.X2);
+                w.Write(pk.Y2);
+                w.Write(pk.Mask);
+                w.Write(pk.NearPath);
+            }
+        }
+
+        private static void WriteFastBehaviourData(BinaryWriter w, DynamicPhysicsEntityState d)
+        {
+            byte bmask = (byte)(
+                (d.BehWaitStart.HasValue ? 1 : 0)
+                | (d.BehTargetPos.HasValue ? 2 : 0)
+                | (d.BehStandPos.HasValue ? 4 : 0)
+                | (d.BehLastEnemyPos.HasValue ? 8 : 0)
+                | (d.BehCellActivity.HasValue ? 16 : 0)
+                | (d.BehNPathPoint.HasValue ? 32 : 0)
+                | (d.BehTargetAngle.HasValue ? 64 : 0)
+                | (d.BehInternal != null ? 128 : 0));
+            w.Write(bmask);
+            w.Write(d.BehWaitDuration);
+            w.Write(d.BehLastSpecAnimTime);
+            w.Write(d.BehIdAction);
+            byte bx = (byte)((d.BehActionPrepared ? 1 : 0) | (d.BehHasActionTarget ? 2 : 0));
+            w.Write(bx);
+            if (d.BehHasActionTarget)
+            {
+                w.Write(d.BehActionTargetPos.X); w.Write(d.BehActionTargetPos.Y);
+                w.Write(d.BehActionTargetOrigin.X); w.Write(d.BehActionTargetOrigin.Y);
+                w.Write(d.BehActionTargetSize.Width); w.Write(d.BehActionTargetSize.Height);
+            }
+            if ((bmask & 1) != 0) w.Write(d.BehWaitStart.Value);
+            if ((bmask & 2) != 0) { w.Write(d.BehTargetPos.Value.X); w.Write(d.BehTargetPos.Value.Y); }
+            if ((bmask & 4) != 0) { w.Write(d.BehStandPos.Value.X); w.Write(d.BehStandPos.Value.Y); }
+            if ((bmask & 8) != 0) { w.Write(d.BehLastEnemyPos.Value.X); w.Write(d.BehLastEnemyPos.Value.Y); }
+            if ((bmask & 16) != 0) { w.Write(d.BehCellActivity.Value.X); w.Write(d.BehCellActivity.Value.Y); }
+            if ((bmask & 32) != 0) w.Write(d.BehNPathPoint.Value);
+            if ((bmask & 64) != 0) w.Write(d.BehTargetAngle.Value);
+            if ((bmask & 128) != 0)
+            {
+                var s = d.BehInternal;
+                w.Write(s.BehaviourModelCheckSum);
+                w.Write(s.CurrentFixedNode);
+                w.Write(s.CurrentNode);
+                WriteUIntList(w, s.OpenNodes);
+                WriteUIntList(w, s.RunningNodes);
+                WriteUIntList(w, s.FixedNodes);
+                WriteUIntIntDict(w, s.MemCompositorCurrentChild);
+                WriteUIntIntDict(w, s.StartingTimeNodes);
+                int nsCount = s.NodeStates != null ? s.NodeStates.Count : 0;
+                w.Write(nsCount);
+                if (nsCount > 0)
+                {
+                    foreach (var kv in s.NodeStates)
+                    {
+                        w.Write(kv.Key);
+                        WriteNodeStateObj(w, kv.Value);
+                    }
+                }
+            }
+        }
+
+        private static void WriteUIntList(BinaryWriter w, List<uint> list)
+        {
+            int c = list != null ? list.Count : 0;
+            w.Write(c);
+            for (int i = 0; i < c; i++) w.Write(list[i]);
+        }
+
+        private static void WriteUIntIntDict(BinaryWriter w, Dictionary<uint, int> dict)
+        {
+            int c = dict != null ? dict.Count : 0;
+            w.Write(c);
+            if (c > 0)
+            {
+                foreach (var kv in dict)
+                {
+                    w.Write(kv.Key);
+                    w.Write(kv.Value);
+                }
+            }
+        }
+
+        private static void WriteNodeStateObj(BinaryWriter w, object val)
+        {
+            if (val == null) { w.Write((byte)0); return; }
+            if (val is bool b) { w.Write((byte)1); w.Write(b); return; }
+            if (val is int iv) { w.Write((byte)2); w.Write(iv); return; }
+            if (val is uint uv) { w.Write((byte)3); w.Write(uv); return; }
+            if (val is float fv) { w.Write((byte)4); w.Write(fv); return; }
+            if (val is double dv) { w.Write((byte)5); w.Write(dv); return; }
+            if (val is string sv) { w.Write((byte)6); w.Write(sv); return; }
+            if (val is Point pt) { w.Write((byte)7); w.Write(pt.X); w.Write(pt.Y); return; }
+            if (val is PointF pf) { w.Write((byte)8); w.Write(pf.X); w.Write(pf.Y); return; }
+            w.Write((byte)0);
+        }
+
+        private static List<uint> ReadUIntList(BinaryReader r)
+        {
+            int c = r.ReadInt32();
+            if (c < 0 || c > 65536) return new List<uint>();
+            var list = new List<uint>(c);
+            for (int i = 0; i < c; i++) list.Add(r.ReadUInt32());
+            return list;
+        }
+
+        private static Dictionary<uint, int> ReadUIntIntDict(BinaryReader r)
+        {
+            int c = r.ReadInt32();
+            if (c < 0 || c > 65536) return new Dictionary<uint, int>();
+            var d = new Dictionary<uint, int>(c);
+            for (int i = 0; i < c; i++)
+            {
+                uint k = r.ReadUInt32();
+                int v = r.ReadInt32();
+                d[k] = v;
+            }
+            return d;
+        }
+
+        private static object ReadNodeStateObj(BinaryReader r)
+        {
+            byte kind = r.ReadByte();
+            switch (kind)
+            {
+                case 1: return r.ReadBoolean();
+                case 2: return r.ReadInt32();
+                case 3: return r.ReadUInt32();
+                case 4: return r.ReadSingle();
+                case 5: return r.ReadDouble();
+                case 6: return r.ReadString();
+                case 7: return new Point(r.ReadInt32(), r.ReadInt32());
+                case 8: return new PointF(r.ReadSingle(), r.ReadSingle());
+                default: return null;
+            }
+        }
+
+        private static void ReadFastBehaviourData(BinaryReader r, DynamicPhysicsEntityState d, int ver)
+        {
+            byte bmask = r.ReadByte();
+            d.BehWaitDuration = r.ReadInt32();
+            d.BehLastSpecAnimTime = r.ReadInt32();
+            d.BehIdAction = r.ReadInt32();
+            if (ver >= 5)
+            {
+                byte bx = r.ReadByte();
+                d.BehActionPrepared = (bx & 1) != 0;
+                d.BehHasActionTarget = (bx & 2) != 0;
+                if (d.BehHasActionTarget)
+                {
+                    d.BehActionTargetPos = new PointF(r.ReadSingle(), r.ReadSingle());
+                    d.BehActionTargetOrigin = new PointF(r.ReadSingle(), r.ReadSingle());
+                    d.BehActionTargetSize = new SizeF(r.ReadSingle(), r.ReadSingle());
+                }
+            }
+            if ((bmask & 1) != 0) d.BehWaitStart = r.ReadDouble();
+            if ((bmask & 2) != 0) d.BehTargetPos = new PointF(r.ReadSingle(), r.ReadSingle());
+            if ((bmask & 4) != 0) d.BehStandPos = new PointF(r.ReadSingle(), r.ReadSingle());
+            if ((bmask & 8) != 0) d.BehLastEnemyPos = new PointF(r.ReadSingle(), r.ReadSingle());
+            if ((bmask & 16) != 0) d.BehCellActivity = new Point(r.ReadInt32(), r.ReadInt32());
+            if ((bmask & 32) != 0) d.BehNPathPoint = r.ReadInt32();
+            if ((bmask & 64) != 0) d.BehTargetAngle = r.ReadSingle();
+            if ((bmask & 128) != 0)
+            {
+                var s = new DXBehaviourData.SerializableData
+                {
+                    BehaviourModelCheckSum = r.ReadUInt32(),
+                    CurrentFixedNode = r.ReadUInt32(),
+                    CurrentNode = r.ReadUInt32(),
+                    OpenNodes = ReadUIntList(r),
+                    RunningNodes = ReadUIntList(r),
+                    FixedNodes = ReadUIntList(r),
+                    MemCompositorCurrentChild = ReadUIntIntDict(r),
+                    StartingTimeNodes = ReadUIntIntDict(r)
+                };
+                int nsCount = r.ReadInt32();
+                s.NodeStates = new Dictionary<uint, object>(Math.Max(0, nsCount));
+                for (int i = 0; i < nsCount; i++)
+                {
+                    uint k = r.ReadUInt32();
+                    s.NodeStates[k] = ReadNodeStateObj(r);
+                }
+                d.BehInternal = s;
+            }
+        }
+
+        private static DeterministicSavePayload ReadPayloadBody(BinaryReader r, int ver)
+        {
+            var p = new DeterministicSavePayload
+            {
+                IAIteration = r.ReadInt64(),
+                IAIterationInt = r.ReadInt32(),
+                GameTimeBits = r.ReadInt64(),
+                LastGameTimeIAUpdateBits = r.ReadInt64(),
+                PhysicsIteration = r.ReadUInt32(),
+                PhysicsNUpdates = r.ReadUInt32(),
+                PhysicsLastGameTimeUpdateBits = r.ReadInt64(),
+                PhysicsTimeBodyPositionBits = r.ReadInt64(),
+                PhysicsTimeLastBodyPositionBits = r.ReadInt64(),
+                PhysicsFactorInterpolationBits = r.ReadInt64(),
+                HasLogicOrigin = r.ReadBoolean(),
+                LogicOriginIteration = r.ReadInt64(),
+                LogicOriginTimeMsBits = r.ReadInt64(),
+                SyncedRandomSeed = r.ReadInt32(),
+                SyncedEntityIdCounter = r.ReadInt64(),
+                SyncedProjectileIdCounter = r.ReadInt64(),
+                LastReanchoredSimTick = r.ReadInt32(),
+                SeedCounter = r.ReadInt64(),
+                NonSimSeedCounter = r.ReadInt64()
+            };
+
+            byte mask = r.ReadByte();
+            if ((mask & 1) != 0) p.SyncedGlobal = RandomStateBlob.Read(r);
+            if ((mask & 2) != 0) p.AuxGlobal = RandomStateBlob.Read(r);
+            if ((mask & 4) != 0) p.SyncedScene = RandomStateBlob.Read(r);
+            if ((mask & 8) != 0) p.LevelRandom = RandomStateBlob.Read(r);
+            if ((mask & 16) != 0) p.GameStateRandom = RandomStateBlob.Read(r);
+
+            int behCount = r.ReadInt32();
+            if (behCount < 0 || behCount > 2048) return null;
+            p.BehaviourRandoms = new List<NamedRandomState>(behCount);
+            for (int i = 0; i < behCount; i++)
+            {
+                string name = r.ReadString();
+                var blob = RandomStateBlob.Read(r);
+                p.BehaviourRandoms.Add(new NamedRandomState { TypeFullName = name, State = blob });
+            }
+
+            int evCount = r.ReadInt32();
+            if (evCount < 0 || evCount > 4096) return null;
+            p.LevelEventRandoms = new List<EventRandomState>(evCount);
+            for (int i = 0; i < evCount; i++)
+            {
+                int idx = r.ReadInt32();
+                int evId = r.ReadInt32();
+                var blob = RandomStateBlob.Read(r);
+                p.LevelEventRandoms.Add(new EventRandomState { Index = idx, EventId = evId, State = blob });
+            }
+
+            if (ver >= 2)
+            {
+                int dynCount = r.ReadInt32();
+                if (dynCount < 0 || dynCount > 250000) return null;
+                p.DynamicPhysicsEntities = new List<DynamicPhysicsEntityState>(dynCount);
+                for (int i = 0; i < dynCount; i++)
+                {
+                    ulong entityId = r.ReadUInt64();
+                    uint flags = ver >= 6 ? r.ReadUInt32() : (ver >= 3 ? r.ReadUInt16() : r.ReadByte());
+                    float entAngle = ver >= 3 ? r.ReadSingle() : 0f;
+                    float posX = r.ReadSingle();
+                    float posY = r.ReadSingle();
+                    float physMass = r.ReadSingle();
+                    uint colMask = r.ReadUInt32();
+                    var d = new DynamicPhysicsEntityState
+                    {
+                        EntityId = entityId,
+                        EntityAngle = entAngle,
+                        PosX = posX,
+                        PosY = posY,
+                        PhysPosX = posX,
+                        PhysPosY = posY,
+                        LastPosX = posX,
+                        LastPosY = posY,
+                        PosCompX = posX,
+                        PosCompY = posY,
+                        LastPosCompX = posX,
+                        LastPosCompY = posY,
+                        PhysMass = physMass,
+                        CollisionMask = colMask,
+                        HasMovable = (flags & 64) != 0,
+                        HasMovTargetPos = (flags & 1024) != 0,
+                        MovPopNext = (flags & 128) != 0,
+                        HasMovStuck = (flags & 512) != 0,
+                        HasSprite = (flags & 256) != 0,
+                        HasFastBehaviour = (flags & 4096) != 0
+                    };
+                    if ((flags & 1) != 0) { d.PhysPosX = r.ReadSingle(); d.PhysPosY = r.ReadSingle(); }
+                    if ((flags & 2) != 0) { d.LastPosX = r.ReadSingle(); d.LastPosY = r.ReadSingle(); }
+                    if ((flags & 4) != 0) { d.PosCompX = r.ReadSingle(); d.PosCompY = r.ReadSingle(); d.LastPosCompX = r.ReadSingle(); d.LastPosCompY = r.ReadSingle(); }
+                    if ((flags & 8) != 0) { d.PhysVelX = r.ReadSingle(); d.PhysVelY = r.ReadSingle(); d.VelX = r.ReadSingle(); d.VelY = r.ReadSingle(); }
+                    if ((flags & 16) != 0) { d.PhysForceX = r.ReadSingle(); d.PhysForceY = r.ReadSingle(); }
+                    if ((flags & 32) != 0) { d.IdleTime = r.ReadSingle(); }
+                    if ((flags & 64) != 0)
+                    {
+                        d.MovCurrentSpeed = r.ReadSingle();
+                        d.MovAppliedMass = r.ReadSingle();
+                        d.MovBellFactor = r.ReadSingle();
+                        if (ver >= 3)
+                        {
+                            d.MovTimeTargetChanged = r.ReadInt32();
+                            d.MovTargetAngle = r.ReadSingle();
+                            d.MovMode = r.ReadByte();
+                            byte movBoolFlags = r.ReadByte();
+                            d.MovDirectPathFlag = (movBoolFlags & 1) != 0;
+                            d.MovWasInPathMode = (movBoolFlags & 2) != 0;
+                            if (ver >= 4)
+                            {
+                                d.MovLastDestX = r.ReadSingle();
+                                d.MovLastDestY = r.ReadSingle();
+                                d.MovMinDist = r.ReadSingle();
+                                d.MovNTries = r.ReadInt32();
+                                if ((flags & 1024) != 0) { d.MovTargetPosX = r.ReadSingle(); d.MovTargetPosY = r.ReadSingle(); }
+                                if ((flags & 2048) != 0)
+                                {
+                                    int pCnt = r.ReadInt32();
+                                    if (pCnt > 0 && pCnt < 65536)
+                                    {
+                                        d.MovPath = new List<Point>(pCnt);
+                                        for (int k = 0; k < pCnt; k++)
+                                            d.MovPath.Add(new Point(r.ReadInt32(), r.ReadInt32()));
+                                    }
+                                }
+                            }
+                            if ((flags & 512) != 0)
+                            {
+                                d.MovStuckT5 = r.ReadInt32(); d.MovStuckT2 = r.ReadInt32(); d.MovStuckT1 = r.ReadInt32();
+                                d.MovStuckP5X = r.ReadSingle(); d.MovStuckP5Y = r.ReadSingle();
+                                d.MovStuckP2X = r.ReadSingle(); d.MovStuckP2Y = r.ReadSingle();
+                                d.MovStuckP1X = r.ReadSingle(); d.MovStuckP1Y = r.ReadSingle();
+                            }
+                        }
+                    }
+                    if ((flags & 256) != 0)
+                    {
+                        d.SprAction = r.ReadByte();
+                        d.SprSpriteAction = r.ReadByte();
+                        d.SprDuration = r.ReadInt32();
+                        d.SprFlags = r.ReadByte();
+                        d.SprTimeAnimStart = r.ReadInt32();
+                        d.SprAnimProgress = r.ReadSingle();
+                    }
+                    if ((flags & 4096) != 0)
+                    {
+                        ReadFastBehaviourData(r, d, ver);
+                    }
+                    if ((flags & 8192) != 0)
+                    {
+                        d.HasCmdTarget = true;
+                        d.CmdTargetPos = new PointF(r.ReadSingle(), r.ReadSingle());
+                        d.CmdTargetOrigin = new PointF(r.ReadSingle(), r.ReadSingle());
+                        d.CmdTargetSize = new SizeF(r.ReadSingle(), r.ReadSingle());
+                    }
+                    if ((flags & 16384) != 0)
+                    {
+                        d.HasProjectile = true;
+                        d.ProjOrigin = new PointF(r.ReadSingle(), r.ReadSingle());
+                        d.ProjDestiny = new PointF(r.ReadSingle(), r.ReadSingle());
+                        d.ProjLastAngled = new PointF(r.ReadSingle(), r.ReadSingle());
+                        d.ProjDX = r.ReadSingle(); d.ProjDY = r.ReadSingle(); d.ProjDH = r.ReadSingle();
+                        d.ProjDTime = r.ReadSingle(); d.ProjFactorTime = r.ReadSingle();
+                        d.ProjHDestiny = r.ReadSingle(); d.ProjHFactor = r.ReadSingle(); d.ProjFactorBurn = r.ReadSingle();
+                        d.ProjH = r.ReadSingle(); d.ProjLastH = r.ReadSingle(); d.ProjOriginH = r.ReadSingle(); d.ProjDistanceH = r.ReadSingle();
+                    }
+                    if ((flags & 32768) != 0)
+                    {
+                        int ppCnt = r.ReadInt32();
+                        if (ppCnt > 0 && ppCnt < 65536)
+                        {
+                            d.MovPendingPath = new List<Point>(ppCnt);
+                            for (int k = 0; k < ppCnt; k++)
+                                d.MovPendingPath.Add(new Point(r.ReadInt32(), r.ReadInt32()));
+                        }
+                    }
+                    if ((flags & 65536) != 0)
+                    {
+                        int rpCnt = r.ReadInt32();
+                        if (rpCnt > 0 && rpCnt < 4096)
+                        {
+                            d.RallyPath = new List<PointF>(rpCnt);
+                            for (int k = 0; k < rpCnt; k++)
+                                d.RallyPath.Add(new PointF(r.ReadSingle(), r.ReadSingle()));
+                        }
+                    }
+                    p.DynamicPhysicsEntities.Add(d);
+                }
+            }
+
+            if (ver >= 7)
+            {
+                int fsCnt = r.ReadInt32();
+                if (fsCnt > 0 && fsCnt < 4096)
+                {
+                    p.FlowCacheSeeds = new List<FlowCacheSeedState>(fsCnt);
+                    for (int i = 0; i < fsCnt; i++)
+                    {
+                        p.FlowCacheSeeds.Add(new FlowCacheSeedState
+                        {
+                            CellSize = r.ReadInt32(),
+                            TargetX = r.ReadInt32(),
+                            TargetY = r.ReadInt32(),
+                            Mask = r.ReadUInt32(),
+                            NearPath = r.ReadBoolean(),
+                            QueryCount = r.ReadInt32(),
+                            HasFlow = r.ReadBoolean()
+                        });
+                    }
+                }
+                int pkCnt = r.ReadInt32();
+                if (pkCnt > 0 && pkCnt < 8192)
+                {
+                    p.PendingFlowQueryKeys = new List<PendingFlowQueryKey>(pkCnt);
+                    for (int i = 0; i < pkCnt; i++)
+                    {
+                        p.PendingFlowQueryKeys.Add(new PendingFlowQueryKey
+                        {
+                            CellSize = r.ReadInt32(),
+                            X1 = r.ReadInt32(),
+                            Y1 = r.ReadInt32(),
+                            X2 = r.ReadInt32(),
+                            Y2 = r.ReadInt32(),
+                            Mask = r.ReadUInt32(),
+                            NearPath = r.ReadBoolean()
+                        });
+                    }
+                }
+            }
+
+            return p;
+        }
+
+        public static bool TryDeserialize(byte[] data, out DeterministicSavePayload payload)
+        {
+            payload = null;
+            if (data == null || data.Length < 12) return false;
+            try
+            {
+                using (var ms = new MemoryStream(data))
+                using (var r = new BinaryReader(ms, System.Text.Encoding.UTF8))
+                {
+                    int magic = r.ReadInt32();
+                    int ver = r.ReadInt32();
+                    if (magic != Magic) return false;
+
+                    if (ver == 1)
+                    {
+                        payload = ReadPayloadBody(r, 1);
+                        return payload != null;
+                    }
+                    if (ver >= 2 && ver <= CurrentVersion)
+                    {
+                        int compLen = r.ReadInt32();
+                        if (compLen <= 0 || compLen > 32 * 1024 * 1024) return false;
+                        byte[] comp = r.ReadBytes(compLen);
+                        if (comp.Length != compLen) return false;
+                        using (var cms = new MemoryStream(comp))
+                        using (var df = new DeflateStream(cms, CompressionMode.Decompress))
+                        using (var br = new BinaryReader(df, System.Text.Encoding.UTF8))
+                        {
+                            payload = ReadPayloadBody(br, ver);
+                            return payload != null;
+                        }
+                    }
+                    return false;
+                }
+            }
+            catch
+            {
+                return false;
+            }
         }
     }
 }

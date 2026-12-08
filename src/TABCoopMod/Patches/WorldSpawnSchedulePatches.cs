@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Reflection;
+using System.Reflection.Emit;
 using DXVision;
 using HarmonyLib;
 using TABCoopMod.Commands;
@@ -93,6 +94,18 @@ namespace TABCoopMod.Patches
             public int LastScheduledTick;
         }
 
+        private struct BossTickSnapshot
+        {
+            public PointF Pos;
+            public bool Alerted;
+            public ulong TargetEntityId;
+        }
+
+        private const int BossTickHistCapacity = 64;
+        private static readonly Dictionary<int, Dictionary<ulong, BossTickSnapshot>> _bossTickHistory =
+            new Dictionary<int, Dictionary<ulong, BossTickSnapshot>>(BossTickHistCapacity + 4);
+        private static readonly Queue<int> _bossTickHistoryOrder = new Queue<int>(BossTickHistCapacity + 4);
+
         private static readonly Dictionary<ulong, TrackedBossIntentState> _hostBossStates =
             new Dictionary<ulong, TrackedBossIntentState>(16);
         private static readonly List<ulong> _staleBossKeys = new List<ulong>(8);
@@ -111,6 +124,80 @@ namespace TABCoopMod.Patches
             && !LockstepClock.LoadingLevel
             && !GameBridge.IsGameLoading();
 
+        private static Func<IList> _nestListFactory;
+        private static bool _nestListFactoryInit;
+        [ThreadStatic]
+        private static List<DXComponent> _tlsComponentSortBuf;
+
+        private static Func<IList> GetOrCreateNestListFactory(Type compType)
+        {
+            if (_nestListFactoryInit) return _nestListFactory;
+            _nestListFactoryInit = true;
+            if (compType == null) return null;
+            try
+            {
+                Type listType = typeof(List<>).MakeGenericType(compType);
+                ConstructorInfo ctor = listType.GetConstructor(Type.EmptyTypes);
+                if (ctor != null)
+                {
+                    var dm = new DynamicMethod(
+                        "TABCoop_CreateNestSortList",
+                        typeof(IList),
+                        Type.EmptyTypes,
+                        typeof(WorldSpawnScheduler).Module,
+                        skipVisibility: true);
+                    var il = dm.GetILGenerator();
+                    il.Emit(OpCodes.Newobj, ctor);
+                    il.Emit(OpCodes.Ret);
+                    _nestListFactory = (Func<IList>)dm.CreateDelegate(typeof(Func<IList>));
+                }
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[WorldSpawnScheduler] Failed to compile nest list factory: {ex.Message}");
+            }
+            return _nestListFactory;
+        }
+
+        /// <summary>
+        /// Non-generic CLR 4.6-safe component sorter for internal component types such as
+        /// CInfectionNest; avoids MakeGenericMethod(internalType) cross-assembly TypeAccessException.
+        /// </summary>
+        public static object SortInfectionNestsEnumerable(object rawSource)
+        {
+            if (rawSource == null || !LockstepClock.IsDeterministicModeActive)
+                return rawSource;
+            if (!(rawSource is IEnumerable enumerable))
+                return rawSource;
+
+            Type tNest = _tInfectionNest ?? GameBridge.GameAssembly?.GetType(ObfuscatedSymbols.Type_CInfectionNest);
+            Func<IList> factory = GetOrCreateNestListFactory(tNest);
+            if (factory == null)
+                return rawSource;
+
+            List<DXComponent> buf = _tlsComponentSortBuf;
+            if (buf == null)
+            {
+                buf = new List<DXComponent>(16);
+                _tlsComponentSortBuf = buf;
+            }
+            buf.Clear();
+
+            foreach (object obj in enumerable)
+            {
+                if (obj is DXComponent comp)
+                    buf.Add(comp);
+            }
+            if (buf.Count > 1)
+                buf.Sort((a, b) => GameBridge.CompareEntitiesDeterministically(a?.Entity, b?.Entity));
+
+            IList typedList = factory();
+            for (int i = 0; i < buf.Count; i++)
+                typedList.Add(buf[i]);
+            buf.Clear();
+            return typedList;
+        }
+
         public static void ResetSessionState()
         {
             lock (_metaLock)
@@ -118,6 +205,8 @@ namespace TABCoopMod.Patches
                 _scheduledBuildingBursts.Clear();
                 _clientNotifyCooldownByEntity.Clear();
                 _hostBossStates.Clear();
+                _bossTickHistory.Clear();
+                _bossTickHistoryOrder.Clear();
                 _hostSpawnSeedCounter = unchecked(0x5753504E ^ CoopSessionManager.CurrentSessionSeed);
                 TotalScheduledWorldSpawns = 0;
                 TotalExecutedWorldSpawns = 0;
@@ -573,7 +662,7 @@ namespace TABCoopMod.Patches
                             cellY + 0.5f,
                             alignMoveTarget: true,
                             onlyIfLocalIdle: true);
-                        PollAndScheduleHostBossIntents(game.IAIterationInt);
+                        PollAndScheduleHostBossIntents(0);
                     }
                     break;
                 }
@@ -744,6 +833,63 @@ namespace TABCoopMod.Patches
         // Module 3: Planned-Tick Boss Intent & Melee-Engage Crowd-Barge Sync
         // ====================================================================
 
+        public static void RecordBossTickSnapshot(int completedTick)
+        {
+            if (completedTick <= 0 || !IsInterceptActive)
+                return;
+            var game = DXGame.Current;
+            if (game == null) return;
+
+            Dictionary<ulong, BossTickSnapshot> snap;
+            if (_bossTickHistory.TryGetValue(completedTick, out snap))
+            {
+                snap.Clear();
+            }
+            else
+            {
+                if (_bossTickHistoryOrder.Count >= BossTickHistCapacity)
+                {
+                    int oldTick = _bossTickHistoryOrder.Dequeue();
+                    if (_bossTickHistory.TryGetValue(oldTick, out Dictionary<ulong, BossTickSnapshot> recycled))
+                    {
+                        _bossTickHistory.Remove(oldTick);
+                        recycled.Clear();
+                        snap = recycled;
+                    }
+                }
+                if (snap == null)
+                    snap = new Dictionary<ulong, BossTickSnapshot>(8);
+                _bossTickHistoryOrder.Enqueue(completedTick);
+                _bossTickHistory[completedTick] = snap;
+            }
+
+            RecordBossSnapshotType(game, GameBridge.TypeZombieGiant, snap);
+            RecordBossSnapshotType(game, GameBridge.TypeZombieMutant, snap);
+        }
+
+        private static void RecordBossSnapshotType(DXGame game, Type bossType, Dictionary<ulong, BossTickSnapshot> snap)
+        {
+            if (bossType == null) return;
+            IEnumerable<DXEntity> set;
+            try { set = game.EntitiesOfType(bossType); }
+            catch { return; }
+            if (set == null) return;
+
+            foreach (var b in set)
+            {
+                if (b == null || b.Disposed || (b.ID & 0x8000000000000000UL) != 0UL || !GameBridge.IsEntityAlive(b))
+                    continue;
+                GameBridge.GetZombieAggroSignature(b, out bool alerted);
+                GameBridge.GetEntityCombatAndMoveTargets(b, out ulong tgtId, out _, out _);
+                snap[b.ID] = new BossTickSnapshot
+                {
+                    Pos = new PointF(LockstepClock.QuantizeCoord(b.Position.X), LockstepClock.QuantizeCoord(b.Position.Y)),
+                    Alerted = alerted,
+                    TargetEntityId = tgtId
+                };
+            }
+        }
+
         public static void PollAndScheduleHostBossIntents(int completedTick)
         {
             if (!IsInterceptActive || CoopSessionManager.Transport == null || !CoopSessionManager.Transport.IsHost)
@@ -830,7 +976,7 @@ namespace TABCoopMod.Patches
                     st.LastScheduledTick = completedTick;
                     _hostBossStates[b.ID] = st;
 
-                    ScheduleBossIntentCommand(b, BossIntentMode.MeleeEngage, tgtId, mx, my);
+                    ScheduleBossIntentCommand(b, BossIntentMode.MeleeEngage, tgtId, mx, my, completedTick);
                     continue;
                 }
 
@@ -857,7 +1003,7 @@ namespace TABCoopMod.Patches
                     st.LastScheduledTick = completedTick;
                     _hostBossStates[b.ID] = st;
 
-                    ScheduleBossIntentCommand(b, BossIntentMode.WakeOrRetarget, tgtId, mx, my);
+                    ScheduleBossIntentCommand(b, BossIntentMode.WakeOrRetarget, tgtId, mx, my, completedTick);
                 }
                 else
                 {
@@ -882,7 +1028,7 @@ namespace TABCoopMod.Patches
             return (float)Math.Sqrt(edx * edx + edy * edy);
         }
 
-        private static void ScheduleBossIntentCommand(DXEntity boss, BossIntentMode mode, ulong targetEntityId, float moveX, float moveY)
+        private static void ScheduleBossIntentCommand(DXEntity boss, BossIntentMode mode, ulong targetEntityId, float moveX, float moveY, int captureTick)
         {
             float ox = LockstepClock.QuantizeCoord(boss.Position.X);
             float oy = LockstepClock.QuantizeCoord(boss.Position.Y);
@@ -893,6 +1039,7 @@ namespace TABCoopMod.Patches
             {
                 Type = NetCommandType.ScheduledBossIntent,
                 PlayerId = 1,
+                CommandId = captureTick,
                 MayorOptionIndex = (byte)mode,
                 ExecutorEntityIds = new[] { boss.ID },
                 TargetOrigin = new PointF(ox, oy),
@@ -918,48 +1065,76 @@ namespace TABCoopMod.Patches
 
             var mode = (BossIntentMode)netCmd.MayorOptionIndex;
             bool isHost = CoopSessionManager.Transport != null && CoopSessionManager.Transport.IsHost;
+            int captureTick = netCmd.CommandId;
+            BossTickSnapshot clientAtCapture = default(BossTickSnapshot);
+            bool hasCaptureHist = !isHost && captureTick > 0
+                && _bossTickHistory.TryGetValue(captureTick, out Dictionary<ulong, BossTickSnapshot> tickSnap)
+                && tickSnap != null
+                && tickSnap.TryGetValue(bossId, out clientAtCapture);
 
-            if (!isHost && netCmd.TargetOrigin.X > 0.1f && netCmd.TargetOrigin.Y > 0.1f)
+            float maxSnap = mode == BossIntentMode.MeleeEngage ? MaxBossMeleeBargeCells : MaxBossWakeSnapCells;
+            float minSnap = mode == BossIntentMode.MeleeEngage ? 0.18f : 0.35f;
+            float histDx = 0f;
+            float histDy = 0f;
+            float histDist = 0f;
+            if (hasCaptureHist && netCmd.TargetOrigin.X > 0.1f && netCmd.TargetOrigin.Y > 0.1f)
+            {
+                int nCellsHist = DXWorldGrid.NCells;
+                float maxCoordHist = nCellsHist > 1 ? nCellsHist - 0.5f : 10000f;
+                float hx = LockstepClock.QuantizeCoord(Math.Max(0.5f, Math.Min(maxCoordHist, netCmd.TargetOrigin.X)));
+                float hy = LockstepClock.QuantizeCoord(Math.Max(0.5f, Math.Min(maxCoordHist, netCmd.TargetOrigin.Y)));
+                histDx = hx - clientAtCapture.Pos.X;
+                histDy = hy - clientAtCapture.Pos.Y;
+                histDist = (float)Math.Sqrt(histDx * histDx + histDy * histDy);
+            }
+
+            // Host is the reference authority and must never rewind a Boss toward stale captureTick coords.
+            if (isHost)
+            {
+                TotalExecutedBossIntents++;
+                return;
+            }
+
+            // Compare Host's captureTick position against Client's historical position at the exact same captureTick
+            // so normal lockstep motion between captureTick and execution tick never snaps Client backwards.
+            if (hasCaptureHist && histDist >= minSnap && histDist <= maxSnap)
             {
                 int nCells = DXWorldGrid.NCells;
                 float maxCoord = nCells > 1 ? nCells - 0.5f : 10000f;
-                float nx = LockstepClock.QuantizeCoord(Math.Max(0.5f, Math.Min(maxCoord, netCmd.TargetOrigin.X)));
-                float ny = LockstepClock.QuantizeCoord(Math.Max(0.5f, Math.Min(maxCoord, netCmd.TargetOrigin.Y)));
+                float nx = LockstepClock.QuantizeCoord(Math.Max(0.5f, Math.Min(maxCoord, boss.Position.X + histDx)));
+                float ny = LockstepClock.QuantizeCoord(Math.Max(0.5f, Math.Min(maxCoord, boss.Position.Y + histDy)));
 
-                float dx = nx - boss.Position.X;
-                float dy = ny - boss.Position.Y;
-                float dist = (float)Math.Sqrt(dx * dx + dy * dy);
-                float maxSnap = mode == BossIntentMode.MeleeEngage ? MaxBossMeleeBargeCells : MaxBossWakeSnapCells;
-                float minSnap = mode == BossIntentMode.MeleeEngage ? 0.18f : 0.35f;
-
-                if (dist >= minSnap && dist <= maxSnap)
+                Point prevCell = boss.Cell;
+                var newPos = new PointF(nx, ny);
+                boss.LastPosition = newPos;
+                boss.Position = newPos;
+                var body = boss.Body;
+                if (body != null && body.Handle != IntPtr.Zero)
                 {
-                    Point prevCell = boss.Cell;
-                    var newPos = new PointF(nx, ny);
-                    boss.LastPosition = newPos;
-                    boss.Position = newPos;
-                    var body = boss.Body;
-                    if (body != null && body.Handle != IntPtr.Zero)
-                    {
-                        body.LastPositionComputed = newPos;
-                        body.PositionComputed = newPos;
-                        body.PhysicPosition = newPos;
-                    }
-                    GameBridge.ResetZombieJumpAndVelocityAfterTeleport(boss);
-                    if (boss.Cell != prevCell)
-                        GameBridge.RefreshEntityFogVisibility(boss);
-                    if (dist <= MaxBossSmoothVisualGlideCells)
-                        RenderVisualInterpolationPatch.RecordVisualSnapOffset(boss.ID, -dx, -dy, MaxBossSmoothVisualGlideCells);
+                    body.LastPositionComputed = newPos;
+                    body.PositionComputed = newPos;
+                    body.PhysicPosition = newPos;
                 }
+                GameBridge.ResetZombieJumpAndVelocityAfterTeleport(boss);
+                if (boss.Cell != prevCell)
+                    GameBridge.RefreshEntityFogVisibility(boss);
+                if (histDist <= MaxBossSmoothVisualGlideCells)
+                    RenderVisualInterpolationPatch.RecordVisualSnapOffset(boss.ID, -histDx, -histDy, MaxBossSmoothVisualGlideCells);
             }
 
-            GameBridge.TryAlignEntityCombatAndMoveTarget(
-                boss,
-                netCmd.TargetEntityId,
-                netCmd.TargetPosition.X,
-                netCmd.TargetPosition.Y,
-                alignMoveTarget: true,
-                onlyIfLocalIdle: false);
+            GameBridge.GetZombieAggroSignature(boss, out bool curAlerted);
+            bool needsTargetCatchup = !curAlerted
+                || (hasCaptureHist && (histDist >= minSnap || !clientAtCapture.Alerted || clientAtCapture.TargetEntityId != netCmd.TargetEntityId));
+            if (needsTargetCatchup)
+            {
+                GameBridge.TryAlignEntityCombatAndMoveTarget(
+                    boss,
+                    netCmd.TargetEntityId,
+                    netCmd.TargetPosition.X,
+                    netCmd.TargetPosition.Y,
+                    alignMoveTarget: true,
+                    onlyIfLocalIdle: false);
+            }
 
             TotalExecutedBossIntents++;
         }
@@ -1006,6 +1181,40 @@ namespace TABCoopMod.Patches
                 return false;
             }
             return true;
+        }
+
+        [HarmonyTranspiler]
+        public static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
+        {
+            MethodInfo mHelper = AccessTools.Method(typeof(WorldSpawnScheduler), nameof(WorldSpawnScheduler.SortInfectionNestsEnumerable), new[] { typeof(object) });
+            var list = new List<CodeInstruction>(instructions);
+            if (mHelper == null)
+                return list;
+
+            int replaced = 0;
+            for (int i = 0; i < list.Count; i++)
+            {
+                CodeInstruction ins = list[i];
+                if ((ins.opcode == OpCodes.Callvirt || ins.opcode == OpCodes.Call)
+                    && ins.operand is MethodInfo mi
+                    && mi.DeclaringType == typeof(DXGame)
+                    && string.Equals(mi.Name, nameof(DXGame.ComponentsOfType), StringComparison.Ordinal)
+                    && mi.IsGenericMethod)
+                {
+                    Type retEnumType = mi.ReturnType;
+                    list.Insert(i + 1, new CodeInstruction(OpCodes.Call, mHelper));
+                    list.Insert(i + 2, new CodeInstruction(OpCodes.Castclass, retEnumType));
+                    i += 2;
+                    replaced++;
+                }
+            }
+
+            if (replaced < 1)
+                ModLogger.Warn($"[WorldSpawnScheduler] CInfectionNest.OnMessage expected >= 1 ComponentsOfType sort hook, got {replaced}.");
+            else
+                ModLogger.Info($"[WorldSpawnScheduler] Transpiled CInfectionNest.OnMessage chain nests sort (hooks={replaced}).");
+
+            return list;
         }
     }
 
@@ -1106,17 +1315,10 @@ namespace TABCoopMod.Patches
             if (CoopSessionManager.Transport.IsHost)
                 return true;
 
-            Type t = __instance.GetType();
-            if (GameBridge.IsBossZombieType(t))
-            {
-                GameBridge.GetZombieAggroSignature(__instance, out bool alerted);
-                if (!alerted)
-                {
-                    __result = null;
-                    return false;
-                }
-            }
-            else if (string.Equals(t.Name, "InfectedHole", StringComparison.Ordinal))
+            // Bosses (ZombieGiant / ZombieMutant) must evaluate DetectCellWithActivity() identically on
+            // Host and Client so scoped RNG draws, CellActivity targets, and noise reactions stay in lockstep.
+            // Suppressing it only on Client causes immediate behaviour/position divergence while unalerted.
+            if (string.Equals(__instance.GetType().Name, "InfectedHole", StringComparison.Ordinal))
             {
                 __result = null;
                 return false;

@@ -63,6 +63,7 @@ namespace TABCoopMod.Core
         private static MethodInfo _methodGetResourcesCost;
         private static Type _typeCreateEntityCommand;
         public static Type TypeStructure { get; private set; }
+        public static Type TypeDeffensiveStructure { get; private set; }
         public static Type TypeColonist { get; private set; }
         public static Type TypeBuilding { get; private set; }
         private static Type _typeEntityBonusCreation;
@@ -105,6 +106,8 @@ namespace TABCoopMod.Core
         private static MethodInfo _mGetEntityWatcher;
         private static Type _typeCEntityWatcher;
         private static FieldInfo _fieldWatcherTargetEntity;
+        private static FieldInfo _fieldWatcherTargetId;
+        private static Type _typeCBehaviour;
         private static MethodInfo _methodEntityGetDefaultParams;
         private static Type _typeUnit;
 
@@ -123,6 +126,8 @@ namespace TABCoopMod.Core
         private static PropertyInfo _propCBehavBehaviour;
         private static PropertyInfo _propBehavData;
         private static FieldInfo _fieldBDataTargetRef;
+        private static FieldInfo _fieldBDataActionTarget;
+        private static FieldInfo _fieldCmdTargetEntityRef;
         private static PropertyInfo _propTargetRefId;
         private static PropertyInfo _propBDataLastEnemy;
         private static FieldInfo _fieldMovableTargetPos;
@@ -323,7 +328,7 @@ namespace TABCoopMod.Core
         private static PropertyInfo _pLsNegGoldTurns, _pLsNegFoodTurns, _pLsNMarkets, _pLsMaxGoldExport, _pLsMaxColonists;
         private static PropertyInfo _pLsArmyGold, _pLsArmyFoodPen, _pLsStructGold, _pLsGoldPerCol;
         private static PropertyInfo _pLsBonusTemplates, _pLsOnlyOneCmds, _pLsShowFullMap, _pLsCurrentCc;
-        private static MethodInfo _mLsRecalculate, _mLsSetEnhancerBuildings, _mLsAddWoodMarket, _mLsAddStoneMarket;
+        private static MethodInfo _mLsRecalculate, _mLsSetEnhancerBuildings, _mLsGetEnhancerBuildings, _mLsAddWoodMarket, _mLsAddStoneMarket;
         private static MethodInfo _mLsAddIronMarket, _mLsAddOilMarket, _mLsAddGoldDirect, _mLsAddCost, _mLsConsumeCost;
         private static MethodInfo _mLsAddOnlyOne, _mLsHasOnlyOne;
         private static MethodInfo _mLsSellWood, _mLsSellStone, _mLsSellIron, _mLsSellOil;
@@ -336,12 +341,17 @@ namespace TABCoopMod.Core
         private static FieldInfo _fBldgResCost, _fEntityCachedColor, _fEntityBaseColor;
         private static PropertyInfo _pBldgCanSupply, _pBldgDisabledManual, _pBldgTotalFoodSup, _pBldgTotalWorkSup, _pBldgTotalEngSup;
         private static PropertyInfo _pBldgTotalWoodSup, _pBldgTotalStoneSup, _pBldgTotalIronSup, _pBldgTotalOilSup, _pBldgTotalGoldSup, _pBldgTotalFoodNeed;
+        private static PropertyInfo _pBldgEnhancerCellArea, _pBldgUnderEnhancer;
+        private static FieldInfo _fBldgEnhancerCacheIter;
+        private static FieldInfo _fSysColonistsList;
+        private static MethodInfo _mSysColonistsRebuild;
         private static PropertyInfo _pDefMaxInstances, _pDefReturnFactor, _pDefCanEnhance, _pDefResGenTime, _pDefConvertResToGold;
         private static PropertyInfo _pDefColonists, _pDefResStorage, _pDefGoldGen, _pDefGoldPerCol, _pDefFoodNeed, _pDefWorkNeed, _pDefWorkSupply, _pDefEngNeed;
         private static PropertyInfo _pDefWoodGen, _pDefStoneGen, _pDefIronGen, _pDefOilGen, _pDefResCollectRadius, _pDefGoldCost, _pDefLevel;
         private static PropertyInfo _pDefMinColonists, _pDefBuildingRequisite, _pDefEntityName, _pDefPower;
         private static MethodInfo _methodCLifeApplyDamage;
         private static FieldInfo _fieldWorldGridEntitiesAtCell;
+        private static FieldInfo _fieldWorldGridLocksEntitiesAtCell;
         private static MethodInfo _mCmdGetCost, _mCmdGetDefaultParams, _mCmdGetHelp;
         private static PropertyInfo _pHelpError, _pHelpResourcesCost;
         private static PropertyInfo _pCmdDefBuildingRequisite;
@@ -647,6 +657,16 @@ namespace TABCoopMod.Core
                 _typeCEntityWatcher = GameAssembly.GetType(ObfuscatedSymbols.Type_CEntityWatcher);
                 _fieldWatcherTargetEntity = _typeCEntityWatcher?.GetField(ObfuscatedSymbols.Field_CEntityWatcher_TargetEntity,
                     BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                _fieldWatcherTargetId = _typeCEntityWatcher?.GetField(ObfuscatedSymbols.Field_CEntityWatcher_TargetId,
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                if (_fieldWatcherTargetId == null && ModLoaderCompat.IsModLoaderRuntime && _typeCEntityWatcher != null)
+                {
+                    foreach (var f in _typeCEntityWatcher.GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly))
+                    {
+                        if (f.FieldType == typeof(ulong)) { _fieldWatcherTargetId = f; break; }
+                    }
+                }
+                _typeCBehaviour = GameAssembly.GetType(ObfuscatedSymbols.Type_CBehaviour);
                 _typeZombie = GameAssembly.GetType(ObfuscatedSymbols.Type_Zombie);
 
                 Check(_mGetEntityCmd, "ZXEntity.GetCommandable");
@@ -658,6 +678,8 @@ namespace TABCoopMod.Core
                 Check(_mGetEntityWatcher, "ZXEntity.GetWatcher");
                 Check(_typeCEntityWatcher, "Type ZX.Components.CEntityWatcher");
                 Check(_fieldWatcherTargetEntity, "CEntityWatcher.TargetEntity");
+                Check(_fieldWatcherTargetId, "CEntityWatcher.TargetId");
+                Check(_typeCBehaviour, "Type ZX.Components.CBehaviour");
                 Check(_typeZombie, "Type ZX.Entities.Zombie");
 
                 _mCurCmd = AccessTools.Method(typeof(CCommandable), ObfuscatedSymbols.Method_CCommandable_GetCurrentCmd, Type.EmptyTypes);
@@ -1066,6 +1088,8 @@ namespace TABCoopMod.Core
                     ? AccessTools.Method(TypeCLife, ObfuscatedSymbols.Method_CLife_ApplyDamage, new[] { typeof(int), typeof(bool), damageEnumType })
                     : null;
                 _fieldWorldGridEntitiesAtCell = AccessTools.Field(typeof(DXWorldGrid), "_EntitiesAtCell");
+                _fieldWorldGridLocksEntitiesAtCell = AccessTools.Field(typeof(DXWorldGrid), "_LocksEntitiesAtCell");
+                TypeDeffensiveStructure = GameAssembly.GetType("ZX.Entities.DeffensiveStructure");
                 TypeTrain = GameAssembly.GetType(ObfuscatedSymbols.Type_Train);
                 TypeUpgrade = GameAssembly.GetType(ObfuscatedSymbols.Type_Upgrade);
                 TypeCInvisibleWhenNotWatched = GameAssembly.GetType(ObfuscatedSymbols.Type_CInvisibleWhenNotWatched);
@@ -1109,7 +1133,30 @@ namespace TABCoopMod.Core
                     _methodBDataGetOwner = AccessTools.Method(_typeBData, ObfuscatedSymbols.Method_BData_GetOwner, Type.EmptyTypes);
                     _propBDataTargetPos = _typeBData.GetProperty("TargetPosition", BindingFlags.Public | BindingFlags.Instance);
                     _fieldBDataTargetRef = _typeBData.GetField(ObfuscatedSymbols.Field_BData_TargetRef, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    _fieldBDataActionTarget = _typeBData.GetField(ObfuscatedSymbols.Field_BData_ActionTarget, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    if (_fieldBDataActionTarget == null && ModLoaderCompat.IsModLoaderRuntime && TypeZXCommandTarget != null)
+                    {
+                        foreach (var f in _typeBData.GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance))
+                        {
+                            if (f.FieldType == TypeZXCommandTarget) { _fieldBDataActionTarget = f; break; }
+                        }
+                    }
                     _propBDataLastEnemy = _typeBData.GetProperty("LastEnemyPosition", BindingFlags.Public | BindingFlags.Instance);
+                }
+                if (TypeZXCommandTarget != null)
+                {
+                    _fieldCmdTargetEntityRef = TypeZXCommandTarget.GetField(ObfuscatedSymbols.Field_ZXCommandTarget_EntityRef, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    if (_fieldCmdTargetEntityRef == null && ModLoaderCompat.IsModLoaderRuntime)
+                    {
+                        foreach (var f in TypeZXCommandTarget.GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance))
+                        {
+                            if (f.FieldType.IsGenericType && f.FieldType.Name.StartsWith("DXEntityRef", StringComparison.Ordinal))
+                            {
+                                _fieldCmdTargetEntityRef = f;
+                                break;
+                            }
+                        }
+                    }
                 }
 
                 // 14. Phase 4 M2 & M3 bindings
@@ -1181,6 +1228,7 @@ namespace TABCoopMod.Core
 
                     _mLsRecalculate = AccessTools.Method(lsType, ObfuscatedSymbols.Method_LevelState_Recalculate, Type.EmptyTypes);
                     _mLsSetEnhancerBuildings = AccessTools.Method(lsType, ObfuscatedSymbols.Method_LevelState_SetEnhancerBuildings);
+                    _mLsGetEnhancerBuildings = AccessTools.Method(lsType, ObfuscatedSymbols.Method_LevelState_GetEnhancerBuildings, Type.EmptyTypes);
                     _mLsAddWoodMarket = AccessTools.Method(lsType, ObfuscatedSymbols.Method_LevelState_AddWoodWithMarket, new[] { typeof(int) });
                     _mLsAddStoneMarket = AccessTools.Method(lsType, ObfuscatedSymbols.Method_LevelState_AddStoneWithMarket, new[] { typeof(int) });
                     _mLsAddIronMarket = AccessTools.Method(lsType, ObfuscatedSymbols.Method_LevelState_AddIronWithMarket, new[] { typeof(int) });
@@ -1234,6 +1282,15 @@ namespace TABCoopMod.Core
                     _pBldgTotalOilSup = TypeBuilding.GetProperty("TotalOilSupply", bfInst);
                     _pBldgTotalGoldSup = TypeBuilding.GetProperty("TotalGoldSupply", bfInst);
                     _pBldgTotalFoodNeed = TypeBuilding.GetProperty("TotalFoodNeeded", bfInst);
+                    _pBldgEnhancerCellArea = TypeBuilding.GetProperty("EnhancerCellArea", bfInst);
+                    _pBldgUnderEnhancer = TypeBuilding.GetProperty("UnderEnhancerBuilding", bfInst);
+                    _fBldgEnhancerCacheIter = TypeBuilding.GetField(ObfuscatedSymbols.Field_Building_EnhancerCacheIter, bfInst);
+                }
+                Type tSysColonists = GameAssembly.GetType(ObfuscatedSymbols.Type_SysColonists);
+                if (tSysColonists != null)
+                {
+                    _fSysColonistsList = tSysColonists.GetField(ObfuscatedSymbols.Field_SysColonists_List, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    _mSysColonistsRebuild = AccessTools.Method(tSysColonists, ObfuscatedSymbols.Method_SysColonists_RebuildList, Type.EmptyTypes);
                 }
                 if (TypeZXEntity != null)
                 {
@@ -1552,6 +1609,13 @@ namespace TABCoopMod.Core
                 Check(_mLsAddOnlyOne, "ZXLevelState.AddOnlyOneExecuted");
                 Check(_mLsHasOnlyOne, "ZXLevelState.HasOnlyOneExecuted");
                 Check(_mLsRecalculate, "ZXLevelState.Recalculate");
+                Check(_mLsSetEnhancerBuildings, "ZXLevelState.SetEnhancerBuildings");
+                Check(_mLsGetEnhancerBuildings, "ZXLevelState.GetEnhancerBuildings");
+                Check(_pBldgEnhancerCellArea, "Building.EnhancerCellArea");
+                Check(_pBldgUnderEnhancer, "Building.UnderEnhancerBuilding");
+                Check(_fBldgEnhancerCacheIter, "Building._UnderEnhancerBuildingIterationUpdated");
+                Check(_fSysColonistsList, "SysColonists._WorkingBuildings");
+                Check(_mSysColonistsRebuild, "SysColonists.UpdateWorkingBuildings");
                 Check(_mLsAddWoodMarket, "ZXLevelState.AddWoodWithMarket");
                 Check(_mLsAddGoldDirect, "ZXLevelState.AddGoldDirect");
                 Check(_mLsConsumeCost, "ZXLevelState.ConsumeCost");
@@ -1799,6 +1863,23 @@ namespace TABCoopMod.Core
                 Check(tCampaignCheck, "Type ZX.ZXCampaign");
                 Check(tCampaignCheck != null ? AccessTools.DeclaredMethod(tCampaignCheck, ObfuscatedSymbols.Method_ZXCampaign_GetAll, Type.EmptyTypes) : null, "ZXCampaign.GetAll");
                 Check(tCampaignCheck != null ? AccessTools.DeclaredMethod(tCampaignCheck, ObfuscatedSymbols.Method_ZXCampaign_LoadAll, Type.EmptyTypes) : null, "ZXCampaign.LoadAll");
+
+                // 29. Stage B Determinism Bindings (AOE, Fire, ZXExplosion, ShockingTower, Retaliation, CWall/Gate)
+                Check(TypeDeffensiveStructure, "Type ZX.Entities.DeffensiveStructure");
+                Check(_fieldWorldGridLocksEntitiesAtCell, "DXWorldGrid._LocksEntitiesAtCell");
+                Check(GameAssembly.GetType("ZX.Entities.Fire"), "Type ZX.Entities.Fire");
+                Check(GameAssembly.GetType("ZX.ZXExplosion"), "Type ZX.ZXExplosion");
+                Check(GameAssembly.GetType("ZX.Entities.ShockingTower"), "Type ZX.Entities.ShockingTower");
+                Check(ResolveZXCommandGetTargetsMethod(), "ZXCommand.GetTargetsInAttackArea");
+                Check(ResolveZombieOnAttackedMethod(), "Zombie.OnAttacked");
+                Check(ResolveCEntityWatcherAlertOnAttackMethod(), "CEntityWatcher.AlertOnAttack");
+                Check(ResolveCEntityWatcherGetWallInRouteMethod(), "CEntityWatcher.GetWallInRoute");
+                Check(GetCWallPlacementGridField(), "CWall.WallGrid(bool[,])");
+
+                // 30. Stage C Save/Load Precision & Target Normalization Bindings
+                Check(TypePickableItem, "Type ZX.Entities.PickableItem");
+                Check(_fieldBDataActionTarget, "BData.SerialActionTarget");
+                Check(_fieldCmdTargetEntityRef, "ZXCommandTarget.SerEntityRef");
 
                 if (missingCount == 0)
                 {

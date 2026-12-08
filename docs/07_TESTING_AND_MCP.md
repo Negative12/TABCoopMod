@@ -76,9 +76,9 @@ pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/control_sm
 
 ## 2. 17 个 MCP 工具清单
 
-| 工具 | 说明 | 主要参数 |
+| **工具** | **说明** | **主要参数** |
 | :--- | :--- | :--- |
-| `game_state` | 当前 tick、暂停、资源、实体数、游戏模式/难度 | — |
+| `game_state` | 当前 tick、暂停、资源、实体数、游戏模式/难度与对局日历（含只读 `colonyDay` / `colonyHour` / `survivalDaysToWin`） | — |
 | `list_entities` | 列出实体（id/类型/坐标/HP/阵营/可移动） | `typeContains`, `onlyPlayer`, `movable`, `includeProjectiles`, `limit` |
 | `move_units` | 群体移动 | `ids[]`, `x`, `y`, `shift?` |
 | `place_building` | 放置建筑（走正常 `Build` 命令扣资源） | `buildingType`, `x`, `y`, `sizeW?`, `sizeH?`, `builderId?`, `isBonus?`, `instant?` |
@@ -141,6 +141,20 @@ pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/run_hetero
 pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/run_hetero_soak.ps1
 pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/run_swarm_opt_ab_bench.ps1
 ```
+
+### 3.3 全自然长局高密指令压测与时序取证（Preset + Backup Economy + Natural Match）
+> 完整方法论、2P 执政官实测时序数据与待修基线见 [`docs/28_FULL_NATURAL_MATCH_STRESS_AND_DRIFT_AUDIT.md`](28_FULL_NATURAL_MATCH_STRESS_AND_DRIFT_AUDIT.md)。
+
+```powershell
+# 运行 2P 执政官全自然对局压测（不主动催波，16x 持续并发注入建拆/训练/科技/修理/上塔等指令）
+pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/run_sniper_full_match.ps1 `
+    -Mode archon2p -SimSpeed 16 -MaxMinutes 55
+
+# 预设狙击手场景基础联调与预检验
+pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/verify_sniper_archon2p_scenario.ps1
+```
+- **设计要点**：使用目录外备份的预设开局存档（如 `D:\TAB_Saves_Backup\coop_sniper_archon2p.*`），开局配置狙击手部队与仅作操作余量的非均衡备用经济池，全程严禁 `trigger_final_swarm`，待自然结算（`levelEnded=true`）后自动输出逐日/逐拍 `Reload & Resync Events`、`Drift Events`（含 `NonCancelQ` 与 `CancelQueuedOrder` 错误分列）及里程碑全景图至 `reports/full_match_<mode>_<timestamp>.md`；[`ControlServer.cs`](../src/TABCoopMod/Testing/ControlServer.cs) 的 `game_state` 已同步暴露 `colonyDay`、`colonyHour`、`survivalDaysToWin` 只读字段。
+
 - 其他专项自动化回归脚本（`scripts/`）：
   - [`verify_lobby_flow.ps1`](../scripts/verify_lobby_flow.ps1)、[`verify_three_instance_coop.ps1`](../scripts/verify_three_instance_coop.ps1)、[`verify_new_survival_balance.ps1`](../scripts/verify_new_survival_balance.ps1)、[`verify_pause_place_building.ps1`](../scripts/verify_pause_place_building.ps1)、[`verify_pause_resume.ps1`](../scripts/verify_pause_resume.ps1)
   - [`verify_multifaction_m1.ps1`](../scripts/verify_multifaction_m1.ps1)、[`verify_multifaction_m2_m3.ps1`](../scripts/verify_multifaction_m2_m3.ps1)、[`verify_multifaction_m4.ps1`](../scripts/verify_multifaction_m4.ps1)、[`verify_multifaction_survival.ps1`](../scripts/verify_multifaction_survival.ps1)、[`verify_coop_tech_tree.ps1`](../scripts/verify_coop_tech_tree.ps1)、[`verify_tower_garrison.ps1`](../scripts/verify_tower_garrison.ps1)、[`verify_ally_alert_isolation.ps1`](../scripts/verify_ally_alert_isolation.ps1)
@@ -166,6 +180,7 @@ pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/run_swarm_
 | `bench_900_mf2p_cls.zxsav` / `bench_900_mf2p_sep.zxsav` | **Survival (900% MF 2P)** | 2 人独立基地（近距/分居）及 900% 终极波压力基准 |
 | `bench_900_mf3p_sep.zxsav` | **Survival (900% MF 3P)** | 3 人独立基地 900%（`416×416`，3w+ 动态刚体）极限尸潮压测 |
 | `servivalm2.zxsav` | **Survival (512×512 高压大图)** | 多阵营高密野怪 Stage 5 休眠与 LOD 实测对比 |
+| `coop_sniper_archon2p.zxsav` | **Survival (2P Archon 预设狙击手压测档)** | [`run_sniper_full_match.ps1`](../scripts/run_sniper_full_match.ps1) / [`verify_sniper_archon2p_scenario.ps1`](../scripts/verify_sniper_archon2p_scenario.ps1) 全自然长局高密指令压测与漂移取证（目录外原名备份于 `D:\TAB_Saves_Backup\`） |
 | `Survival.zxsav` / `test.zxsav` | **Survival** | 早期探索及通用功能烟雾测试（极易受战败清档机制影响，测试前必备份） |
 
 ---
@@ -179,5 +194,5 @@ pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/run_swarm_
 | 操作后画面无变化 | 存档处于暂停态（先 `set_paused{paused:false}`），或建造坐标/资源不合法被游戏拒绝。 |
 | 协议细节（ControlServer） | 仅监听 `127.0.0.1` 换行 JSON，单请求 10s 超时（示例：`{"id":1,"tool":"game_state","args":{}}`）。 |
 | 等候大厅端到端测试（[`verify_lobby_flow.ps1`](../scripts/verify_lobby_flow.ps1)） | 双开无 `TABCOOP_TEST`（控制端口 `27901`/`27902`），验证 `open_lobby`、`lobby_state`、`lobby_action`（`probe`/`host_loopback`/`join_loopback`/`toggle_ready`/`set_chaos`/`open_new_survival`/`close_top_modal`/`load_save`/`return_to_menu`）、动态随机种子滚动、读档同步与退回大厅全流程并保存截图。 |
-| `ControlServer` 扩展内部动作（供 `.ps1` Regression Scripts 直接调用） | 除 MCP 对外暴露的 17 个标准工具外，[`ControlServer.cs`](../src/TABCoopMod/Testing/ControlServer.cs) 还内置 30+ 内部测试动作：包含 `open_lobby` / `lobby_action`、`faction_state` / `wonder_status` / `transfer_resource` / `wonder_contribute` / `wonder_withdraw` / `toggle_mf_panel`、`coop_tech_diag`、`swarm_opt_config`、`tower_garrison` / `tower_ungarrison` / `get_tower_slots`、`test_swarm_audit`、`disconnect_pause` / `disconnect_save_exit` / `disconnect_dismiss`、`set_resume_countdown` / `set_ally_alerts_muted`、`trigger_game_end` / `trigger_mayor_popup` / `bonus_slots` / `invoke_bonus_slot` / `start_survival_gen` / `capture_panorama` / `map_metrics` 等。 |
+| `ControlServer` 扩展内部动作（供 `.ps1` Regression Scripts 直接调用） | 除 MCP 对外暴露的 17 个标准工具外，[`ControlServer.cs`](../src/TABCoopMod/Testing/ControlServer.cs) 还内置 30+ 内部测试动作：包含 `open_lobby` / `lobby_action`、`faction_state` / `wonder_status` / `transfer_resource` / `wonder_contribute` / `wonder_withdraw` / `toggle_mf_panel`、`coop_tech_diag`、`swarm_opt_config`、`tower_garrison` / `tower_ungarrison` / `get_tower_slots`、`test_swarm_audit`、`test_grant_resources` / `test_spawn_units`、`disconnect_pause` / `disconnect_save_exit` / `disconnect_dismiss`、`set_resume_countdown` / `set_ally_alerts_muted`、`trigger_game_end` / `trigger_mayor_popup` / `bonus_slots` / `invoke_bonus_slot` / `start_survival_gen` / `capture_panorama` / `map_metrics` 等。 |
 | 生存新局平衡与全景图测试 | [`verify_new_survival_balance.ps1`](../scripts/verify_new_survival_balance.ps1) 验证预设切换同步；[`generate_panorama_comparisons.ps1`](../scripts/generate_panorama_comparisons.ps1) 与 `generate_multifaction_panoramas.ps1` / `generate_m4_showcase_panoramas.ps1` 生成多模式全景指标报告至 `reports/`。 |

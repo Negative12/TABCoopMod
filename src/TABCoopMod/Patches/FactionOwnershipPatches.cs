@@ -795,6 +795,7 @@ namespace TABCoopMod.Patches
             }
 
             CoopTechManager.NotifyEntityDeadOrDisposed(__instance.ID);
+            GameBridge.MarkEnhancersDirty(__instance);
 
             if (!CoopSessionManager.IsMultiFactionActive)
             {

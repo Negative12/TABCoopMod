@@ -265,7 +265,29 @@ namespace TABCoopMod.Sync
         public const int FactionUnitPosSyncIntervalTicks = 15; // 0.5s at 30Hz
         public const int FactionPosHistoryDepth = 16;          // 240 ticks (8s) same-tick history
         public const float FactionUnitAlignDeadzoneCells = 0.35f;
-        public const float FactionUnitHardPathResetCells = 1.50f;
+        public const float FactionUnitHardPathResetCells = 1.00f;
+
+        /// <summary>
+        /// Computes deterministic alignment parameters for controller-authoritative MF snaps.
+        /// Always resets the local CMovable path list when snapping so units never steer back onto
+        /// an outdated branch, and avoids half-nudges when stationary since pkt.Tick.
+        /// </summary>
+        internal static void ComputeFactionUnitSnapParams(
+            float dist,
+            float moveSinceTickSq,
+            out float damping,
+            out bool resetPath,
+            out bool zeroVelocity)
+        {
+            resetPath = dist >= FactionUnitAlignDeadzoneCells;
+            zeroVelocity = dist >= FactionUnitHardPathResetCells;
+            if (dist >= FactionUnitHardPathResetCells)
+                damping = 1.0f;
+            else if (moveSinceTickSq <= 0.04f)
+                damping = 1.0f;
+            else
+                damping = 0.85f;
+        }
         public const int MaxFactionUnitsPerSync = 512;
         public const int MaxArchonStickyOwnedUnits = 4096;
         public const int MaxDirectZombieKillBatch = 256;
@@ -563,6 +585,12 @@ namespace TABCoopMod.Sync
         private static byte _lastSentSessionStartSwarmOptFlags;
         private static ushort _lastSentSessionStartWaveCapDiv10;
         private static ushort _lastSentSessionStartFarKinMinDiv10;
+        private static CoopGameMode _lastSentSessionStartGameMode;
+        private static MultiFactionSpawnMode _lastSentSessionStartSpawnMode;
+        private static MultiFactionDefeatRule _lastSentSessionStartDefeatRule;
+        private static bool _lastSentSessionStartIsModCreated;
+        private static byte _lastSentSessionStartSlotMask;
+        private static ulong _lastSentSessionStartConfigDigest;
         private static uint _rttPingSeq;
         private static double _lastRttProbeTicks = -100000.0;
         private static double _lastDelayAdjustTicks = -100000.0;
@@ -621,6 +649,12 @@ namespace TABCoopMod.Sync
         private static byte _deferredSessionStartSwarmOptFlags;
         private static ushort _deferredSessionStartWaveCapDiv10;
         private static ushort _deferredSessionStartFarKinMinDiv10;
+        private static CoopGameMode _deferredSessionStartGameMode;
+        private static MultiFactionSpawnMode _deferredSessionStartSpawnMode;
+        private static MultiFactionDefeatRule _deferredSessionStartDefeatRule;
+        private static bool _deferredSessionStartIsModCreated;
+        private static byte _deferredSessionStartSlotMask;
+        private static ulong _deferredSessionStartConfigDigest;
         private static bool _hasEnteredSyncedLevelInMatch;
         private static ulong[][] _pendingResyncSelectionGroups;
         private static bool _lateJoinInProgress;
@@ -886,6 +920,7 @@ namespace TABCoopMod.Sync
         {
             public int Generation;
             public byte SenderSlot;
+            public int KillTick;
             public List<ulong> ZombieIds;
         }
 
@@ -1098,6 +1133,14 @@ namespace TABCoopMod.Sync
             new ConcurrentQueue<PendingReverseAlignApply>();
         private static readonly ConcurrentQueue<PendingZombieFavorAlign> _incomingZombieFavorAlignQueue =
             new ConcurrentQueue<PendingZombieFavorAlign>();
+        private struct BossHistEntry
+        {
+            public PointF Pos;
+            public int Life;
+            public bool IsAlerted;
+            public ulong TargetEntityId;
+        }
+
         private struct BossFastSyncEntry
         {
             public ulong Id;
@@ -1142,20 +1185,23 @@ namespace TABCoopMod.Sync
             new ConcurrentQueue<PendingHostBossFastSync>();
         private static readonly ConcurrentQueue<PendingClientZombieKill> _incomingClientZombieKillQueue =
             new ConcurrentQueue<PendingClientZombieKill>();
+        private static readonly List<PendingClientZombieKill> _deferredClientZombieKills =
+            new List<PendingClientZombieKill>(32);
         private static readonly Dictionary<byte, PendingFactionUnitPosSync> _deferredFactionUnitPosByOwner =
             new Dictionary<byte, PendingFactionUnitPosSync>();
         private static PendingHostBossFastSync _deferredHostBossSync;
         private static readonly Dictionary<int, Dictionary<ulong, PointF>> _factionPosHistory =
             new Dictionary<int, Dictionary<ulong, PointF>>();
         private static readonly Queue<int> _factionPosHistoryOrder = new Queue<int>();
-        private static readonly Dictionary<int, Dictionary<ulong, PointF>> _bossPosHistory =
-            new Dictionary<int, Dictionary<ulong, PointF>>();
+        private static readonly Dictionary<int, Dictionary<ulong, BossHistEntry>> _bossPosHistory =
+            new Dictionary<int, Dictionary<ulong, BossHistEntry>>();
         private static readonly Queue<int> _bossPosHistoryOrder = new Queue<int>();
         private static readonly Dictionary<ulong, int> _lastFactionPosSyncedTick = new Dictionary<ulong, int>();
         private static readonly List<KeyValuePair<ulong, byte>> _scratchFactionOwners =
             new List<KeyValuePair<ulong, byte>>(256);
         private static readonly object _zombieKillSync = new object();
         private static readonly List<ulong> _pendingOutboundZombieKills = new List<ulong>(64);
+        private static int _pendingOutboundZombieKillTick;
         private static readonly HashSet<ulong> _pendingSentZombieKillSet = new HashSet<ulong>();
         private static readonly HashSet<ulong> _remotelyKilledZombieIdSet = new HashSet<ulong>();
         private static readonly Queue<ulong> _remotelyKilledZombieIdOrder = new Queue<ulong>();
@@ -1463,6 +1509,7 @@ namespace TABCoopMod.Sync
             while (_incomingHostBossSyncQueue.TryDequeue(out _)) { }
             while (_incomingClientZombieKillQueue.TryDequeue(out _)) { }
             while (_incomingWorldTriggerQueue.TryDequeue(out _)) { }
+            _deferredClientZombieKills.Clear();
             _deferredFactionUnitPosByOwner.Clear();
             _deferredHostBossSync = null;
             _factionPosHistory.Clear();
@@ -1477,6 +1524,7 @@ namespace TABCoopMod.Sync
             lock (_zombieKillSync)
             {
                 _pendingOutboundZombieKills.Clear();
+                _pendingOutboundZombieKillTick = 0;
                 _pendingSentZombieKillSet.Clear();
                 _remotelyKilledZombieIdSet.Clear();
                 _remotelyKilledZombieIdOrder.Clear();

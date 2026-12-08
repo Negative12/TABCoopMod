@@ -30,10 +30,12 @@ namespace TABCoopMod.Determinism
             public uint Mask;
             public bool NearPath;
             public int MaxNodes;
+            public byte SolverMode;
 
             public bool Equals(PathCacheKey o) =>
                 CellSize == o.CellSize && X1 == o.X1 && Y1 == o.Y1 && X2 == o.X2 && Y2 == o.Y2
-                && Mask == o.Mask && NearPath == o.NearPath && MaxNodes == o.MaxNodes;
+                && Mask == o.Mask && NearPath == o.NearPath && MaxNodes == o.MaxNodes
+                && SolverMode == o.SolverMode;
 
             public override bool Equals(object obj) => obj is PathCacheKey o && Equals(o);
 
@@ -49,6 +51,7 @@ namespace TABCoopMod.Determinism
                     h = (h * 397) ^ (int)Mask;
                     h = (h * 397) ^ (NearPath ? 1 : 0);
                     h = (h * 397) ^ MaxNodes;
+                    h = (h * 397) ^ SolverMode;
                     return h;
                 }
             }
@@ -471,9 +474,54 @@ namespace TABCoopMod.Determinism
 
         private static readonly object _flowCacheLock = new object();
         private static int _cachedFlowVersion = -1;
-        private static readonly Dictionary<FlowKey, FlowFieldEntry> _flowCache = new Dictionary<FlowKey, FlowFieldEntry>(16);
+        private static readonly Dictionary<FlowKey, FlowFieldEntry> _flowCache = new Dictionary<FlowKey, FlowFieldEntry>(64);
+        private static readonly Queue<FlowKey> _flowCacheOrder = new Queue<FlowKey>(260);
         private static readonly Dictionary<FlowKey, int> _targetQueryCounts = new Dictionary<FlowKey, int>(64);
-        private const int MaxFlowCacheEntries = 32;
+        private const int MaxFlowCacheEntries = 256;
+
+        private static void ClearFlowCacheAndQueriesLocked(int newVersion)
+        {
+            _flowCache.Clear();
+            _flowCacheOrder.Clear();
+            _targetQueryCounts.Clear();
+            _cachedFlowVersion = newVersion;
+        }
+
+        private static void InsertFlowCacheLocked(FlowKey fk, FlowFieldEntry entry)
+        {
+            if (entry == null)
+                return;
+            if (_flowCache.ContainsKey(fk))
+            {
+                _flowCache[fk] = entry;
+                return;
+            }
+            while (_flowCache.Count >= MaxFlowCacheEntries && _flowCacheOrder.Count > 0)
+            {
+                FlowKey oldest = _flowCacheOrder.Dequeue();
+                _flowCache.Remove(oldest);
+            }
+            if (_flowCache.Count >= MaxFlowCacheEntries)
+            {
+                _flowCache.Clear();
+                _flowCacheOrder.Clear();
+            }
+            _flowCache[fk] = entry;
+            _flowCacheOrder.Enqueue(fk);
+        }
+
+        private static int CompareFlowKeys(FlowKey a, FlowKey b)
+        {
+            int c = a.CellSize.CompareTo(b.CellSize);
+            if (c != 0) return c;
+            c = a.TargetX.CompareTo(b.TargetX);
+            if (c != 0) return c;
+            c = a.TargetY.CompareTo(b.TargetY);
+            if (c != 0) return c;
+            c = a.Mask.CompareTo(b.Mask);
+            if (c != 0) return c;
+            return a.NearPath.CompareTo(b.NearPath);
+        }
 
         private static void PushHeap(ref ulong[] heap, ref int count, ulong val)
         {
@@ -710,11 +758,7 @@ namespace TABCoopMod.Determinism
             lock (_flowCacheLock)
             {
                 if (_cachedFlowVersion != gridVersion)
-                {
-                    _flowCache.Clear();
-                    _targetQueryCounts.Clear();
-                    _cachedFlowVersion = gridVersion;
-                }
+                    ClearFlowCacheAndQueriesLocked(gridVersion);
                 if (_flowCache.TryGetValue(fk, out var existing) && existing != null && ReferenceEquals(existing.GridRef, grid))
                     return existing;
             }
@@ -725,16 +769,10 @@ namespace TABCoopMod.Determinism
             lock (_flowCacheLock)
             {
                 if (_cachedFlowVersion != gridVersion)
-                {
-                    _flowCache.Clear();
-                    _targetQueryCounts.Clear();
-                    _cachedFlowVersion = gridVersion;
-                }
+                    ClearFlowCacheAndQueriesLocked(gridVersion);
                 if (_flowCache.TryGetValue(fk, out var race) && race != null && ReferenceEquals(race.GridRef, grid))
                     return race;
-                if (_flowCache.Count >= MaxFlowCacheEntries)
-                    _flowCache.Clear();
-                _flowCache[fk] = built;
+                InsertFlowCacheLocked(fk, built);
                 return built;
             }
         }
@@ -1234,6 +1272,118 @@ namespace TABCoopMod.Determinism
             return p1;
         }
 
+        private static Dictionary<FlowKey, FlowFieldEntry> BuildAndCommitPrewarmFlowTargets(
+            Dictionary<int, uint[,]> grids,
+            int curVer,
+            List<FlowKey> sortedFlowKeys,
+            int maxWorkers)
+        {
+            var flowTargets = new Dictionary<FlowKey, FlowFieldEntry>(Math.Min(sortedFlowKeys.Count, MaxFlowCacheEntries));
+            if (sortedFlowKeys.Count == 0 || grids == null)
+                return flowTargets;
+
+            var builtFlows = new FlowFieldEntry[sortedFlowKeys.Count];
+            lock (_flowCacheLock)
+            {
+                if (_cachedFlowVersion != curVer)
+                    ClearFlowCacheAndQueriesLocked(curVer);
+
+                for (int fi = 0; fi < sortedFlowKeys.Count; fi++)
+                {
+                    var fk = sortedFlowKeys[fi];
+                    if (grids.TryGetValue(fk.CellSize, out var g) && g != null
+                        && _flowCache.TryGetValue(fk, out var existing)
+                        && existing != null && ReferenceEquals(existing.GridRef, g))
+                    {
+                        builtFlows[fi] = existing;
+                    }
+                }
+            }
+
+            int flowWorkers = Math.Min(Math.Max(1, maxWorkers), sortedFlowKeys.Count);
+            Parallel.For(0, flowWorkers, w =>
+            {
+                for (int fi = w; fi < sortedFlowKeys.Count; fi += flowWorkers)
+                {
+                    if (builtFlows[fi] != null) continue;
+                    var fk = sortedFlowKeys[fi];
+                    if (grids.TryGetValue(fk.CellSize, out var g) && g != null)
+                        builtFlows[fi] = BuildFlowFieldCore(g, fk.Mask, new Point(fk.TargetX, fk.TargetY), fk.NearPath);
+                }
+            });
+
+            // Commit in sorted deterministic order so _flowCache and FIFO eviction never depend
+            // on worker thread scheduling, and keep flowTargets identical to retained cache keys.
+            lock (_flowCacheLock)
+            {
+                if (_cachedFlowVersion != curVer)
+                    ClearFlowCacheAndQueriesLocked(curVer);
+
+                for (int fi = 0; fi < sortedFlowKeys.Count; fi++)
+                {
+                    var entry = builtFlows[fi];
+                    if (entry != null)
+                        InsertFlowCacheLocked(sortedFlowKeys[fi], entry);
+                }
+
+                for (int fi = 0; fi < sortedFlowKeys.Count; fi++)
+                {
+                    var fk = sortedFlowKeys[fi];
+                    if (_flowCache.TryGetValue(fk, out var retained) && retained != null)
+                        flowTargets[fk] = retained;
+                }
+            }
+
+            return flowTargets;
+        }
+
+        internal static List<Point> TestPrewarmAndLookupFlowSnapshot(
+            uint[,] grid,
+            int gridVer,
+            Point start,
+            Point[] uniqueTargets,
+            int targetIndexToLookup,
+            uint mask,
+            int workers,
+            out int cacheCount,
+            out bool targetRetainedInFlowCache)
+        {
+            var grids = new Dictionary<int, uint[,]> { { 1, grid } };
+            var keys = new List<FlowKey>(uniqueTargets.Length);
+            for (int i = 0; i < uniqueTargets.Length; i++)
+            {
+                keys.Add(new FlowKey
+                {
+                    CellSize = 1,
+                    TargetX = uniqueTargets[i].X,
+                    TargetY = uniqueTargets[i].Y,
+                    Mask = mask,
+                    NearPath = true
+                });
+            }
+            keys.Sort(CompareFlowKeys);
+            var flowTargets = BuildAndCommitPrewarmFlowTargets(grids, gridVer, keys, workers);
+            Point targetPt = uniqueTargets[targetIndexToLookup];
+            var lookupFk = new FlowKey
+            {
+                CellSize = 1,
+                TargetX = targetPt.X,
+                TargetY = targetPt.Y,
+                Mask = mask,
+                NearPath = true
+            };
+            FlowFieldEntry liveFlow = null;
+            lock (_flowCacheLock)
+            {
+                cacheCount = _flowCache.Count;
+                _flowCache.TryGetValue(lookupFk, out liveFlow);
+            }
+            targetRetainedInFlowCache = liveFlow != null && flowTargets.ContainsKey(lookupFk);
+            if (liveFlow != null && TryExtractFlowPath(liveFlow, grid, mask, start, targetPt, true, out var path))
+                return path;
+            return null;
+        }
+
         public static void PrewarmUniquePathsParallel(List<PathPrewarmItem> items)
         {
             if (!LockstepClock.IsDeterministicModeActive || items == null || items.Count < 4)
@@ -1266,6 +1416,15 @@ namespace TABCoopMod.Determinism
                     continue;
 
                 Point startPt = TryClusterOrigin(safeCellSize, it.Start, it.End, it.Mask, grids);
+                var preFk = new FlowKey { CellSize = safeCellSize, TargetX = it.End.X, TargetY = it.End.Y, Mask = it.Mask, NearPath = true };
+                bool hasPreFlow = false;
+                if (!it.MaxNodes.HasValue)
+                {
+                    lock (_flowCacheLock)
+                    {
+                        hasPreFlow = _cachedFlowVersion == curVer && _flowCache.ContainsKey(preFk);
+                    }
+                }
                 var key = new PathCacheKey
                 {
                     CellSize = safeCellSize,
@@ -1275,7 +1434,8 @@ namespace TABCoopMod.Determinism
                     Y2 = it.End.Y,
                     Mask = it.Mask,
                     NearPath = true,
-                    MaxNodes = it.MaxNodes ?? -1
+                    MaxNodes = it.MaxNodes ?? -1,
+                    SolverMode = (byte)(hasPreFlow ? 1 : 0)
                 };
                 if (!_exactPathCache.ContainsKey(key) && seenKeys.Add(key))
                     toCompute.Add(key);
@@ -1340,26 +1500,11 @@ namespace TABCoopMod.Determinism
                     flowKeysList.Add(kv.Key);
             }
 
+            flowKeysList.Sort(CompareFlowKeys);
+
             var flowSw = System.Diagnostics.Stopwatch.StartNew();
             if (flowKeysList.Count > 0)
-            {
-                var builtFlows = new FlowFieldEntry[flowKeysList.Count];
-                int flowWorkers = Math.Min(activeWorkers, flowKeysList.Count);
-                Parallel.For(0, flowWorkers, w =>
-                {
-                    for (int fi = w; fi < flowKeysList.Count; fi += flowWorkers)
-                    {
-                        var fk = flowKeysList[fi];
-                        if (grids.TryGetValue(fk.CellSize, out var g) && g != null)
-                            builtFlows[fi] = GetOrBuildFlowField(fk.CellSize, fk.Mask, new Point(fk.TargetX, fk.TargetY), fk.NearPath, g, curVer);
-                    }
-                });
-                for (int fi = 0; fi < flowKeysList.Count; fi++)
-                {
-                    if (builtFlows[fi] != null)
-                        flowTargets[flowKeysList[fi]] = builtFlows[fi];
-                }
-            }
+                flowTargets = BuildAndCommitPrewarmFlowTargets(grids, curVer, flowKeysList, activeWorkers);
             long flowMs = flowSw.ElapsedMilliseconds;
 
             int flowHits = 0;
@@ -1413,7 +1558,213 @@ namespace TABCoopMod.Determinism
             for (int i = 0; i < limit; i++)
             {
                 var p = results[i];
-                _exactPathCache[toCompute[i]] = p != null ? new List<Point>(p) : null;
+                var wk = toCompute[i];
+                if (wk.MaxNodes < 0 && flowTargets.ContainsKey(
+                    new FlowKey { CellSize = wk.CellSize, TargetX = wk.X2, TargetY = wk.Y2, Mask = wk.Mask, NearPath = true }))
+                {
+                    wk.SolverMode = 1;
+                }
+                _exactPathCache[wk] = p != null ? new List<Point>(p) : null;
+            }
+        }
+
+        internal static void ExportFlowStateForSave(
+            out List<DeterministicSavePayload.FlowCacheSeedState> flowSeeds,
+            out List<DeterministicSavePayload.PendingFlowQueryKey> pendingKeys)
+        {
+            flowSeeds = new List<DeterministicSavePayload.FlowCacheSeedState>();
+            pendingKeys = new List<DeterministicSavePayload.PendingFlowQueryKey>();
+            int curVer = System.Threading.Volatile.Read(ref _gridMutationVersion);
+            var pendingTargets = new HashSet<FlowKey>();
+
+            lock (_flowCacheLock)
+            {
+                if (_cachedFlowVersion != curVer)
+                    return;
+
+                foreach (var kv in _targetQueryCounts)
+                {
+                    bool hasFlow = _flowCache.ContainsKey(kv.Key);
+                    if (kv.Value <= 0 && !hasFlow) continue;
+                    flowSeeds.Add(new DeterministicSavePayload.FlowCacheSeedState
+                    {
+                        CellSize = kv.Key.CellSize,
+                        TargetX = kv.Key.TargetX,
+                        TargetY = kv.Key.TargetY,
+                        Mask = kv.Key.Mask,
+                        NearPath = kv.Key.NearPath,
+                        QueryCount = kv.Value,
+                        HasFlow = hasFlow
+                    });
+                    if (!hasFlow && kv.Value > 0 && kv.Value < 3)
+                        pendingTargets.Add(kv.Key);
+                }
+
+                foreach (var fk in _flowCache.Keys)
+                {
+                    if (_targetQueryCounts.ContainsKey(fk)) continue;
+                    flowSeeds.Add(new DeterministicSavePayload.FlowCacheSeedState
+                    {
+                        CellSize = fk.CellSize,
+                        TargetX = fk.TargetX,
+                        TargetY = fk.TargetY,
+                        Mask = fk.Mask,
+                        NearPath = fk.NearPath,
+                        QueryCount = 3,
+                        HasFlow = true
+                    });
+                }
+            }
+
+            if (_cachedGridVersion == curVer && pendingTargets.Count > 0)
+            {
+                foreach (var pk in _exactPathCache.Keys)
+                {
+                    if (pk.MaxNodes >= 0 || pk.SolverMode != 0) continue;
+                    var fk = new FlowKey
+                    {
+                        CellSize = pk.CellSize,
+                        TargetX = pk.X2,
+                        TargetY = pk.Y2,
+                        Mask = pk.Mask,
+                        NearPath = pk.NearPath
+                    };
+                    if (!pendingTargets.Contains(fk)) continue;
+                    pendingKeys.Add(new DeterministicSavePayload.PendingFlowQueryKey
+                    {
+                        CellSize = pk.CellSize,
+                        X1 = pk.X1,
+                        Y1 = pk.Y1,
+                        X2 = pk.X2,
+                        Y2 = pk.Y2,
+                        Mask = pk.Mask,
+                        NearPath = pk.NearPath
+                    });
+                }
+            }
+
+            flowSeeds.Sort((a, b) =>
+            {
+                int c = a.CellSize.CompareTo(b.CellSize);
+                if (c != 0) return c;
+                c = a.TargetX.CompareTo(b.TargetX);
+                if (c != 0) return c;
+                c = a.TargetY.CompareTo(b.TargetY);
+                if (c != 0) return c;
+                c = a.Mask.CompareTo(b.Mask);
+                if (c != 0) return c;
+                return a.NearPath.CompareTo(b.NearPath);
+            });
+            pendingKeys.Sort((a, b) =>
+            {
+                int c = a.CellSize.CompareTo(b.CellSize);
+                if (c != 0) return c;
+                c = a.X2.CompareTo(b.X2);
+                if (c != 0) return c;
+                c = a.Y2.CompareTo(b.Y2);
+                if (c != 0) return c;
+                c = a.X1.CompareTo(b.X1);
+                if (c != 0) return c;
+                c = a.Y1.CompareTo(b.Y1);
+                if (c != 0) return c;
+                c = a.Mask.CompareTo(b.Mask);
+                if (c != 0) return c;
+                return a.NearPath.CompareTo(b.NearPath);
+            });
+        }
+
+        internal static void ImportFlowStateFromSave(
+            List<DeterministicSavePayload.FlowCacheSeedState> flowSeeds,
+            List<DeterministicSavePayload.PendingFlowQueryKey> pendingKeys)
+        {
+            EnsureGridAccessorBound();
+            var grids = _fastGetGrids?.Invoke();
+            int curVer = System.Threading.Volatile.Read(ref _gridMutationVersion);
+            var toBuild = new List<FlowKey>();
+
+            lock (_flowCacheLock)
+            {
+                ClearFlowCacheAndQueriesLocked(curVer);
+
+                if (flowSeeds != null)
+                {
+                    for (int i = 0; i < flowSeeds.Count; i++)
+                    {
+                        var st = flowSeeds[i];
+                        var fk = new FlowKey
+                        {
+                            CellSize = st.CellSize,
+                            TargetX = st.TargetX,
+                            TargetY = st.TargetY,
+                            Mask = st.Mask,
+                            NearPath = st.NearPath
+                        };
+                        if (st.QueryCount > 0)
+                            _targetQueryCounts[fk] = st.QueryCount;
+                        if (st.HasFlow)
+                            toBuild.Add(fk);
+                    }
+                }
+            }
+
+            if (grids != null && toBuild.Count > 0)
+            {
+                for (int i = 0; i < toBuild.Count; i++)
+                {
+                    var fk = toBuild[i];
+                    if (grids.TryGetValue(fk.CellSize, out var g) && g != null)
+                        GetOrBuildFlowField(fk.CellSize, fk.Mask, new Point(fk.TargetX, fk.TargetY), fk.NearPath, g, curVer);
+                }
+            }
+
+            if (_cachedGridVersion != curVer)
+            {
+                _exactPathCache.Clear();
+                _cachedGridVersion = curVer;
+            }
+
+            if (grids != null && pendingKeys != null && pendingKeys.Count > 0)
+            {
+                for (int i = 0; i < pendingKeys.Count; i++)
+                {
+                    var pk = pendingKeys[i];
+                    if (!grids.TryGetValue(pk.CellSize, out var g) || g == null) continue;
+                    int gw = g.GetLength(0), gh = g.GetLength(1);
+                    if ((uint)pk.X2 >= (uint)gw || (uint)pk.Y2 >= (uint)gh) continue;
+
+                    Point p1 = new Point(pk.X1, pk.Y1);
+                    Point p2 = new Point(pk.X2, pk.Y2);
+                    bool p2Blocked = (g[p2.X, p2.Y] & pk.Mask) != 0u;
+                    bool fastUnreachable = false;
+                    Point queryEnd = p2;
+                    bool queryNear = pk.NearPath;
+                    if (!pk.NearPath && p2Blocked && p1 != p2)
+                    {
+                        fastUnreachable = true;
+                    }
+                    else if (p2Blocked || p1.DistanceMaxAxis(p2) >= 24)
+                    {
+                        var comp = GetOrBuildComponentMap(pk.CellSize, pk.Mask, g, curVer);
+                        fastUnreachable = TryResolveTargetWithComp(comp, g, pk.Mask, p1, p2, pk.NearPath, out queryEnd, out queryNear);
+                    }
+                    List<Point> solved = fastUnreachable
+                        ? null
+                        : SolveSyncAStar(pk.CellSize, g, p1, queryEnd, pk.Mask, queryNear, null);
+
+                    var cacheKey = new PathCacheKey
+                    {
+                        CellSize = pk.CellSize,
+                        X1 = pk.X1,
+                        Y1 = pk.Y1,
+                        X2 = pk.X2,
+                        Y2 = pk.Y2,
+                        Mask = pk.Mask,
+                        NearPath = pk.NearPath,
+                        MaxNodes = -1,
+                        SolverMode = 0
+                    };
+                    _exactPathCache[cacheKey] = solved != null ? new List<Point>(solved) : null;
+                }
             }
         }
 
@@ -1432,9 +1783,7 @@ namespace TABCoopMod.Determinism
             _cachedCosmeticGridVersion = -1;
             lock (_flowCacheLock)
             {
-                _flowCache.Clear();
-                _targetQueryCounts.Clear();
-                _cachedFlowVersion = -1;
+                ClearFlowCacheAndQueriesLocked(-1);
             }
             lock (_compCacheLock)
             {
@@ -1621,6 +1970,22 @@ namespace TABCoopMod.Determinism
             var grids = _fastGetGrids?.Invoke();
             Point clusteredP1 = TryClusterOrigin(safeCellSize, p1, p2, mask, grids);
 
+            uint[,] grid = null;
+            bool hasGrid = grids != null && grids.TryGetValue(safeCellSize, out grid) && grid != null;
+            bool p2InBounds = hasGrid && (uint)p2.X < (uint)grid.GetLength(0) && (uint)p2.Y < (uint)grid.GetLength(1);
+            FlowFieldEntry existingFlow = null;
+            var fk = new FlowKey { CellSize = safeCellSize, TargetX = p2.X, TargetY = p2.Y, Mask = mask, NearPath = nearPath };
+            if (!maxNodes.HasValue && p2InBounds)
+            {
+                lock (_flowCacheLock)
+                {
+                    if (_cachedFlowVersion != curVer)
+                        ClearFlowCacheAndQueriesLocked(curVer);
+                    if (!_flowCache.TryGetValue(fk, out existingFlow) || existingFlow == null || !ReferenceEquals(existingFlow.GridRef, grid))
+                        existingFlow = null;
+                }
+            }
+
             var key = new PathCacheKey
             {
                 CellSize = safeCellSize,
@@ -1628,7 +1993,8 @@ namespace TABCoopMod.Determinism
                 X2 = p2.X, Y2 = p2.Y,
                 Mask = mask,
                 NearPath = nearPath,
-                MaxNodes = maxNodes ?? -1
+                MaxNodes = maxNodes ?? -1,
+                SolverMode = (byte)(existingFlow != null ? 1 : 0)
             };
 
             if (_exactPathCache.TryGetValue(key, out List<Point> cachedPath))
@@ -1645,47 +2011,33 @@ namespace TABCoopMod.Determinism
                 bool queryNear = nearPath;
                 bool fastUnreachable = false;
 
-                uint[,] grid = null;
-                bool hasGrid = grids != null && grids.TryGetValue(safeCellSize, out grid) && grid != null;
-                if (hasGrid && (uint)p2.X < (uint)grid.GetLength(0) && (uint)p2.Y < (uint)grid.GetLength(1))
+                if (p2InBounds)
                 {
                     bool p2Blocked = (grid[p2.X, p2.Y] & mask) != 0u;
+                    FlowFieldEntry flow = existingFlow;
 
                     if (!maxNodes.HasValue)
                     {
-                        var fk = new FlowKey { CellSize = safeCellSize, TargetX = p2.X, TargetY = p2.Y, Mask = mask, NearPath = nearPath };
-                        FlowFieldEntry flow = null;
-                        lock (_flowCacheLock)
-                        {
-                            if (_cachedFlowVersion != curVer)
-                            {
-                                _flowCache.Clear();
-                                _targetQueryCounts.Clear();
-                                _cachedFlowVersion = curVer;
-                            }
-                            if (!_flowCache.TryGetValue(fk, out flow) || flow == null || !ReferenceEquals(flow.GridRef, grid))
-                            {
-                                flow = null;
-                                if (p2Blocked || clusteredP1.DistanceMaxAxis(p2) >= 24)
-                                {
-                                    _targetQueryCounts.TryGetValue(fk, out int qc);
-                                    _targetQueryCounts[fk] = qc + 1;
-                                }
-                            }
-                        }
-
                         if (flow == null && (p2Blocked || clusteredP1.DistanceMaxAxis(p2) >= 24))
                         {
                             int qc;
-                            lock (_flowCacheLock) { _targetQueryCounts.TryGetValue(fk, out qc); }
+                            lock (_flowCacheLock)
+                            {
+                                _targetQueryCounts.TryGetValue(fk, out qc);
+                                qc++;
+                                _targetQueryCounts[fk] = qc;
+                            }
                             if (qc >= 3)
                                 flow = GetOrBuildFlowField(safeCellSize, mask, p2, nearPath, grid, curVer);
+                            if (flow != null)
+                                key.SolverMode = 1;
                         }
 
                         if (flow != null && TryExtractFlowPath(flow, grid, mask, clusteredP1, p2, nearPath, out var flowPath))
                         {
                             solved = flowPath;
                             solvedByFlow = true;
+                            key.SolverMode = 1;
                         }
                     }
 

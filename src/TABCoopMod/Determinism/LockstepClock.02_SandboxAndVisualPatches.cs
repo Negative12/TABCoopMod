@@ -291,6 +291,8 @@ namespace TABCoopMod.Determinism
                         {
                             PrecomputedPerceptionManager.EndWatchWindow();
                         }
+                        LockstepClock.FinalizeStepDeterministicGameTime(game);
+                        Testing.TickBisectionTracer.TracePhase(game.IAIterationInt, "PostLogic");
                         double workerMs = (System.Diagnostics.Stopwatch.GetTimestamp() - launchTs) * swMs;
                         _diagWorkerLogicMs = _diagWorkerLogicMs <= 0.0 ? workerMs : _diagWorkerLogicMs * 0.9 + workerMs * 0.1;
                         DiagAvgTickLogicMs = _diagWorkerLogicMs;
@@ -339,6 +341,7 @@ namespace TABCoopMod.Determinism
             }
             _asyncTickInFlight = false;
             _dedicatedAsyncActive = false;
+            DeferPreTickPostMethods = false;
             _dedicatedPendingGame = null;
             _dedicatedTcs = null;
             _asyncPhysicsChained = false;
@@ -369,6 +372,62 @@ namespace TABCoopMod.Determinism
                 _deferredAsyncStartFrame.Clear();
             }
         }
+
+        internal static void DrainDeferredAsyncPostMethodsToEngine(DXGame game)
+        {
+            if (game == null)
+            {
+                ClearDeferredAsyncPostMethods();
+                return;
+            }
+            List<Action> defFinish = null;
+            List<Action> defSafe = null;
+            List<Action> defStart = null;
+            lock (_deferredAsyncLock)
+            {
+                if (_deferredAsyncFinishFrame.Count > 0)
+                {
+                    defFinish = new List<Action>(_deferredAsyncFinishFrame);
+                    _deferredAsyncFinishFrame.Clear();
+                }
+                if (_deferredAsyncSafeLogic.Count > 0)
+                {
+                    defSafe = new List<Action>(_deferredAsyncSafeLogic);
+                    _deferredAsyncSafeLogic.Clear();
+                }
+                if (_deferredAsyncStartFrame.Count > 0)
+                {
+                    defStart = new List<Action>(_deferredAsyncStartFrame);
+                    _deferredAsyncStartFrame.Clear();
+                }
+            }
+            if (defFinish != null && game.PostMethods_OnFinishFrame != null)
+            {
+                for (int i = 0; i < defFinish.Count; i++)
+                {
+                    Action act = defFinish[i];
+                    game.PostMethods_OnFinishFrame.Invoke(() => LockstepClock.RunInDeterministicContext(act));
+                }
+            }
+            if (defSafe != null && game.PostMethods_OnSafeLogicAndDrawing != null)
+            {
+                for (int i = 0; i < defSafe.Count; i++)
+                {
+                    Action act = defSafe[i];
+                    game.PostMethods_OnSafeLogicAndDrawing.Invoke(() => LockstepClock.RunInDeterministicContext(act));
+                }
+            }
+            if (defStart != null && game.PostMethods_OnStartFrame != null)
+            {
+                for (int i = 0; i < defStart.Count; i++)
+                {
+                    Action act = defStart[i];
+                    game.PostMethods_OnStartFrame.Invoke(() => LockstepClock.RunInDeterministicContext(act));
+                }
+            }
+        }
+
+        internal static volatile bool DeferPreTickPostMethods;
 
         internal static void EnqueueDeferredAsyncPostMethod(DeferredPostQueueKind kind, Action action)
         {
@@ -611,7 +670,7 @@ namespace TABCoopMod.Determinism
                 LockstepClock.LogicTickActive = true;
                 LockstepClock.InDeterministicContext = true;
                 LockstepClock.AllowPhysicsThisFrame = true;
-                LockstepClock.SetDeterministicGameTime(__instance, DXGame.LastGameTimeIAUpdate + LockstepClock.MsPerLogicTick);
+                LockstepClock.AdvanceStepDeterministicGameTime(__instance);
                 return true;
             }
 
@@ -834,7 +893,18 @@ namespace TABCoopMod.Determinism
                 Sync.CoopSessionManager.OnSimulationTickStarting(asyncNextTick);
                 if (LockstepClock.TickGate == null || LockstepClock.TickGate.IsTickReady(asyncNextTick))
                 {
-                    Sync.CoopSessionManager.FlushDueTurnCommands(asyncNextTick);
+                    // Defer pre-tick command PostMethods (e.g. Wall.Dispose -> RemoveFromScene())
+                    // until async WaitForGameLogic finishes at tick-end instead of letting RenderFrame()
+                    // drain DXGame.PostMethods_OnStartFrame concurrently with DedicatedSimWorker.
+                    DeferPreTickPostMethods = true;
+                    try
+                    {
+                        Sync.CoopSessionManager.FlushDueTurnCommands(asyncNextTick);
+                    }
+                    finally
+                    {
+                        DeferPreTickPostMethods = false;
+                    }
                     if (!LockstepClock.PausedBySession && !(__instance.IAIterationInt != asyncNextTick))
                     {
                         _pendingPostRenderCatchupTicks = maxTicksThisFrame > 1 ? (maxTicksThisFrame - 1) : 0;
@@ -852,7 +922,7 @@ namespace TABCoopMod.Determinism
                             LockstepClock.LogicTickActive = true;
                             LockstepClock.InDeterministicContext = false;
                             LockstepClock.AllowPhysicsThisFrame = false;
-                            LockstepClock.SetDeterministicGameTime(__instance, DXGame.LastGameTimeIAUpdate + LockstepClock.MsPerLogicTick);
+                            LockstepClock.AdvanceStepDeterministicGameTime(__instance);
                             DiagLastRanTicks = 1;
 
                             var tcs = new TaskCompletionSource<object>();
@@ -872,10 +942,11 @@ namespace TABCoopMod.Determinism
                         LockstepClock.LogicTickActive = true;
                         LockstepClock.InDeterministicContext = false;
                         LockstepClock.AllowPhysicsThisFrame = false;
-                        LockstepClock.SetDeterministicGameTime(__instance, DXGame.LastGameTimeIAUpdate + LockstepClock.MsPerLogicTick);
+                        LockstepClock.AdvanceStepDeterministicGameTime(__instance);
                         DiagLastRanTicks = 1;
                         return true;
                     }
+                    DrainDeferredAsyncPostMethodsToEngine(__instance);
                 }
 
                 _pendingPostRenderCatchupTicks = 0;
@@ -929,7 +1000,7 @@ namespace TABCoopMod.Determinism
                     LockstepClock.LogicTickActive = true;
                     LockstepClock.InDeterministicContext = true;
                     LockstepClock.AllowPhysicsThisFrame = true;
-                    LockstepClock.SetDeterministicGameTime(__instance, DXGame.LastGameTimeIAUpdate + LockstepClock.MsPerLogicTick);
+                    LockstepClock.AdvanceStepDeterministicGameTime(__instance);
                     try
                     {
                         _fastRunLogicLambda(__instance);
@@ -956,6 +1027,8 @@ namespace TABCoopMod.Determinism
                     }
                 }
                 double tLogicEnd = System.Diagnostics.Stopwatch.GetTimestamp() * swFreqMs;
+                LockstepClock.FinalizeStepDeterministicGameTime(__instance);
+                Testing.TickBisectionTracer.TracePhase(__instance.IAIterationInt, "PostLogic");
                 double lMs = tLogicEnd - tLogicStart;
                 DiagAvgTickLogicMs = DiagAvgTickLogicMs <= 0.0 ? lMs : DiagAvgTickLogicMs * 0.9 + lMs * 0.1;
 
@@ -981,7 +1054,7 @@ namespace TABCoopMod.Determinism
                 // Drain all tick-end PostMethods deterministically BEFORE state hashing so every
                 // deferred AddToScene/RemoveFromScene/build-completion settles at the identical tick boundary
                 // regardless of whether Host/Client ran this tick async-overlapped or multi-tick sync.
-                if (inCoop)
+                if (inCoop || Testing.DeterministicReplayVerifier.ShouldDrainPostMethodsAtTickEnd)
                 {
                     bool samplePerf = DiagPerfSamplingActive;
                     long tDrainStart = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
@@ -1003,10 +1076,13 @@ namespace TABCoopMod.Determinism
                     if (samplePerf)
                         DiagTickPostDrainTicks += System.Diagnostics.Stopwatch.GetTimestamp() - tDrainStart;
 
-                    long tHashStart = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
-                    Sync.CoopSessionManager.OnSimulationTickCompleted(__instance.IAIterationInt);
-                    if (samplePerf)
-                        DiagTickHashTicks += System.Diagnostics.Stopwatch.GetTimestamp() - tHashStart;
+                    if (inCoop)
+                    {
+                        long tHashStart = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
+                        Sync.CoopSessionManager.OnSimulationTickCompleted(__instance.IAIterationInt);
+                        if (samplePerf)
+                            DiagTickHashTicks += System.Diagnostics.Stopwatch.GetTimestamp() - tHashStart;
+                    }
                 }
 
                 if (Testing.RingBench.IsActive)
@@ -1131,6 +1207,8 @@ namespace TABCoopMod.Determinism
                     var cont = origTask.ContinueWith(_ =>
                     {
                         double swMs = 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                        LockstepClock.FinalizeStepDeterministicGameTime(__instance);
+                        Testing.TickBisectionTracer.TracePhase(__instance.IAIterationInt, "PostLogic");
                         double workerMs = (System.Diagnostics.Stopwatch.GetTimestamp() - launchTs) * swMs;
                         _diagWorkerLogicMs = _diagWorkerLogicMs <= 0.0 ? workerMs : _diagWorkerLogicMs * 0.9 + workerMs * 0.1;
                         DiagAvgTickLogicMs = _diagWorkerLogicMs;
@@ -1233,51 +1311,9 @@ namespace TABCoopMod.Determinism
                 //    ahead of worker-time detaches (b__40_0), preventing FIFO inversion crashes.
                 // 2) Preserves exact OnFinishFrame -> OnSafeLogicAndDrawing -> OnStartFrame ordering so
                 //    async overlapped ticks settle identically to multi-tick sync catchup ticks.
-                List<Action> defFinish = null;
-                List<Action> defSafe = null;
-                List<Action> defStart = null;
-                lock (_deferredAsyncLock)
-                {
-                    if (_deferredAsyncFinishFrame.Count > 0)
-                    {
-                        defFinish = new List<Action>(_deferredAsyncFinishFrame);
-                        _deferredAsyncFinishFrame.Clear();
-                    }
-                    if (_deferredAsyncSafeLogic.Count > 0)
-                    {
-                        defSafe = new List<Action>(_deferredAsyncSafeLogic);
-                        _deferredAsyncSafeLogic.Clear();
-                    }
-                    if (_deferredAsyncStartFrame.Count > 0)
-                    {
-                        defStart = new List<Action>(_deferredAsyncStartFrame);
-                        _deferredAsyncStartFrame.Clear();
-                    }
-                }
-                if (defFinish != null && __instance.PostMethods_OnFinishFrame != null)
-                {
-                    for (int i = 0; i < defFinish.Count; i++)
-                    {
-                        Action act = defFinish[i];
-                        __instance.PostMethods_OnFinishFrame.Invoke(() => LockstepClock.RunInDeterministicContext(act));
-                    }
-                }
-                if (defSafe != null && __instance.PostMethods_OnSafeLogicAndDrawing != null)
-                {
-                    for (int i = 0; i < defSafe.Count; i++)
-                    {
-                        Action act = defSafe[i];
-                        __instance.PostMethods_OnSafeLogicAndDrawing.Invoke(() => LockstepClock.RunInDeterministicContext(act));
-                    }
-                }
-                if (defStart != null && __instance.PostMethods_OnStartFrame != null)
-                {
-                    for (int i = 0; i < defStart.Count; i++)
-                    {
-                        Action act = defStart[i];
-                        __instance.PostMethods_OnStartFrame.Invoke(() => LockstepClock.RunInDeterministicContext(act));
-                    }
-                }
+                DrainDeferredAsyncPostMethodsToEngine(__instance);
+                if (!didChainedPhysics)
+                    LockstepClock.FinalizeStepDeterministicGameTime(__instance);
 
                 if (!didChainedPhysics && DXGame.IsIADeterministic && _mUpdatePhysics != null)
                 {
@@ -1399,6 +1435,8 @@ namespace TABCoopMod.Determinism
         {
             if (LockstepClock.InPhysicsStep)
                 LockstepClock.InPhysicsReadback = true;
+            if (Testing.TestHarnessConfig.TraceTickEnabled && LockstepClock.InPhysicsStep)
+                Testing.TickBisectionTracer.TracePhase(DXGame.Current != null ? DXGame.Current.IAIterationInt : 0, "PostStep");
         }
 
         [HarmonyPatch(typeof(DXGame), "UpdatePhysics")]
@@ -1420,6 +1458,7 @@ namespace TABCoopMod.Determinism
                 {
                     if (!mergedHandled)
                         LockstepClock.QuantizePhysicsBodiesPostStep();
+                    Testing.TickBisectionTracer.TracePhase(DXGame.Current != null ? DXGame.Current.IAIterationInt : 0, "PostPhys");
                     RenderVisualInterpolationPatch.PublishSnapshot();
                     if (_asyncTickInFlight)
                     {
@@ -1725,7 +1764,7 @@ namespace TABCoopMod.Determinism
                     LockstepClock.LogicTickActive = true;
                     LockstepClock.InDeterministicContext = true;
                     LockstepClock.AllowPhysicsThisFrame = true;
-                    LockstepClock.SetDeterministicGameTime(game, DXGame.LastGameTimeIAUpdate + LockstepClock.MsPerLogicTick);
+                    LockstepClock.AdvanceStepDeterministicGameTime(game);
                     try
                     {
                         _fastRunLogicLambda(game);
@@ -1753,6 +1792,8 @@ namespace TABCoopMod.Determinism
                 }
 
                 double lMs = System.Diagnostics.Stopwatch.GetTimestamp() * swFreqMs - tLogicStart;
+                LockstepClock.FinalizeStepDeterministicGameTime(game);
+                Testing.TickBisectionTracer.TracePhase(game.IAIterationInt, "PostLogic");
                 DiagAvgTickLogicMs = DiagAvgTickLogicMs <= 0.0 ? lMs : DiagAvgTickLogicMs * 0.9 + lMs * 0.1;
 
                 if (LockstepClock.PausedBySession && game.IAIterationInt == nextTick)
@@ -1774,7 +1815,7 @@ namespace TABCoopMod.Determinism
                     }
                 }
 
-                if (inCoop)
+                if (inCoop || Testing.DeterministicReplayVerifier.ShouldDrainPostMethodsAtTickEnd)
                 {
                     bool samplePerf = DiagPerfSamplingActive;
                     long tDrainStart = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
@@ -1796,10 +1837,13 @@ namespace TABCoopMod.Determinism
                     if (samplePerf)
                         DiagTickPostDrainTicks += System.Diagnostics.Stopwatch.GetTimestamp() - tDrainStart;
 
-                    long tHashStart = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
-                    Sync.CoopSessionManager.OnSimulationTickCompleted(game.IAIterationInt);
-                    if (samplePerf)
-                        DiagTickHashTicks += System.Diagnostics.Stopwatch.GetTimestamp() - tHashStart;
+                    if (inCoop)
+                    {
+                        long tHashStart = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
+                        Sync.CoopSessionManager.OnSimulationTickCompleted(game.IAIterationInt);
+                        if (samplePerf)
+                            DiagTickHashTicks += System.Diagnostics.Stopwatch.GetTimestamp() - tHashStart;
+                    }
                 }
 
                 if (Testing.RingBench.IsActive)

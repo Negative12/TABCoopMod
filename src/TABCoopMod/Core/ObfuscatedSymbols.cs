@@ -153,13 +153,16 @@ namespace TABCoopMod.Core
         public static string Method_CUnitsHolder_LayoutUnits    = "#=z$u_Vq_TD1u1$HY7FEWzXbL0=";
         public static string Method_LevelState_SpawnOverflowPickable = "#=z1IJD3jdQHb0_U6q0SvO_li0=";
         public static string Method_ZXCommand_ApplyDamageToTarget    = "#=zySWFpQVBW8aiJpKOR5RMuUQ=";
+        public static string Method_ZXCommand_GetTargetsInAttackArea = "#=zTtz1ERAsknELX0Zr0A==";
         public static string Method_ZXEntity_GetLife            = "#=zS6TvFuwF_68l";
         public static string Method_ZXEntity_GetMovable         = "#=zCv3n3xlGOMilHuHlHA==";
         public static string Method_ZXEntity_GetDefaultParams   = "#=zcODCID3ur9P9";
         public static string Method_ZXEntity_RefreshBodyMask    = "#=zIypU1vOCzKav";
+        public static string Method_Zombie_OnAttacked           = "#=zYgT24UvF4uULJ_0tEQ==";
         public static string Type_CEntityWatcher                = "ZX.Components.CEntityWatcher";
         public static string Method_CEntityWatcher_UpdateWatch  = "#=zeRH0JCyR0JcPKUO3SQ==";
         public static string Method_CEntityWatcher_GetWallInRoute = "#=zqyVWs5Nb64VULfbWHg==";
+        public static string Method_CEntityWatcher_AlertOnAttack  = "#=zXrMC4kibLpjfUD8$VHAoA1I=";
         public static string Field_CEntityWatcher_TargetMask    = "#=zQuhHE0hijiPHtz8vfQ==";
         public static string Field_CEntityWatcher_TargetEntity  = "#=zzHNTi1HK7zWIwekjb$Gg3RtTI7SD";
 
@@ -629,6 +632,14 @@ namespace TABCoopMod.Core
         public static string Method_CUnitGenerator_OnUpdate        = "#=zzHXxhbjNa0Zf";
         public static string Method_ZXLevelEvent_Trigger           = "#=zrITPs$A=";
 
+        // ====================================================================
+        // 30. Stage C Save/Load Precision & Target Normalization Symbols
+        // ====================================================================
+        public static string Field_CEntityWatcher_TargetId         = "#=zCpjgds6$9kwn7WRKPA==";
+        public static string Field_BData_ActionTarget              = "#=zr3x0gSk=";
+        public static string Field_ZXCommandTarget_EntityRef       = "#=zoTI4VMw72das";
+        public static string Type_CBehaviour                       = "ZX.Components.CBehaviour";
+
         /// <summary>
         /// Switches symbol bindings at startup when running inside JKstring's TABModLoader
         /// deobfuscated TheyAreBillions.exe runtime. No-op on vanilla Steam executable.
@@ -760,12 +771,15 @@ namespace TABCoopMod.Core
             Method_CUnitsHolder_LayoutUnits        = "DistributeUnits";
             Method_LevelState_SpawnOverflowPickable = "AddPickableItemToCommandCenter";
             Method_ZXCommand_ApplyDamageToTarget   = "PerformAttackEffectOnTarget";
+            Method_ZXCommand_GetTargetsInAttackArea = "GetTargetsInAttackArea";
             Method_ZXEntity_GetLife                = "get_CLife";
             Method_ZXEntity_GetMovable             = "get_CMovable";
             Method_ZXEntity_GetDefaultParams       = "get_Params";
             Method_ZXEntity_RefreshBodyMask        = "UpdateCategoryMask";
+            Method_Zombie_OnAttacked               = "OnAttackedBy";
             Method_CEntityWatcher_UpdateWatch      = "UpdateNearestEnemy";
             Method_CEntityWatcher_GetWallInRoute   = "GetWallInRoute";
+            Method_CEntityWatcher_AlertOnAttack    = "AlertOnAttack";
             Field_CEntityWatcher_TargetMask        = "_EnemyMask";
             Field_CEntityWatcher_TargetEntity      = "_NearestEntityEnemy";
 
@@ -1128,6 +1142,11 @@ namespace TABCoopMod.Core
             Method_ZXEntity_CanAttackTarget        = "IsEntityInAttackRange";
             Method_CUnitGenerator_OnUpdate         = "Entity_EventOnUpdate";
             Method_ZXLevelEvent_Trigger            = "Trigger";
+
+            // 30. Stage C Save/Load Precision & Target Normalization
+            Field_CEntityWatcher_TargetId          = "_IDNearestEntityEnemy";
+            Field_BData_ActionTarget               = "_SerialActionTarget";
+            Field_ZXCommandTarget_EntityRef        = "_SerEntityRef";
         }
     }
 }

@@ -31,7 +31,8 @@ namespace TABCoopMod.Commands
         SyncPhysicsIterations = 16,   // Host-authoritative lockstep cpSpace->iterations tier sync (10/7/6)
         SyncCommandCenterState = 17,  // Host-authoritative CommandCenter infection/destruction/repair state sync
         ScheduledWorldSpawn = 18,     // Host-scheduled planned-tick deterministic world spawn (nests, holes, infected buildings)
-        ScheduledBossIntent = 19      // Host-scheduled planned-tick Boss wake/retarget/melee-engage alignment
+        ScheduledBossIntent = 19,     // Host-scheduled planned-tick Boss wake/retarget/melee-engage alignment
+        TestSpawnUnits = 20           // Test-harness synced batch unit spawn on walkable cells
     }
 
     /// <summary>
@@ -563,6 +564,7 @@ namespace TABCoopMod.Commands
                         break;
 
                     case NetCommandType.MayorVoteOrSelect:
+                        TABCoopMod.Patches.MayorSyncPatch.ClearRemoteMayorCommitted();
                         if (!string.IsNullOrEmpty(netCmd.MayorId) && GameBridge.ApplyMayor(netCmd.MayorId))
                         {
                             if (netCmd.MayorId == TABCoopMod.Sync.FactionContextManager.CoopMayorZeroFeeId && TABCoopMod.Sync.FactionContextManager.IsInitialized)
@@ -683,6 +685,17 @@ namespace TABCoopMod.Commands
 
                     case NetCommandType.ScheduledBossIntent:
                         TABCoopMod.Patches.WorldSpawnScheduler.ExecuteScheduledBossIntent(netCmd);
+                        break;
+
+                    case NetCommandType.TestSpawnUnits:
+                        GameBridge.SpawnUnitsDeterministic(
+                            netCmd.BuildingTypeName,
+                            netCmd.CommandId,
+                            netCmd.TargetPosition.X,
+                            netCmd.TargetPosition.Y,
+                            (int)netCmd.TargetSize.Width,
+                            (int)netCmd.TargetSize.Height,
+                            netCmd.PlayerId);
                         break;
                 }
             }
@@ -1064,7 +1077,8 @@ namespace TABCoopMod.Commands
                 var ent = DXGame.Current?.GetEntityByID(id);
                 if (!IsLiveExecutableEntityForPlayer(ent, netCmd.PlayerId)) continue;
                 object cmdComp = GameBridge.GetCommandableObject(ent);
-                if (cmdComp != null) GameBridge.CancelQueueSlotObject(cmdComp, netCmd.QueueSlotIndex);
+                if (cmdComp != null)
+                    GameBridge.TryCancelQueueSlotObject(cmdComp, netCmd.QueueSlotIndex);
             }
         }
 
