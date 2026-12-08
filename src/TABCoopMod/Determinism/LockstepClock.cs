@@ -11298,6 +11298,7 @@ namespace TABCoopMod.Determinism
                 Array.Clear(DormantStreakBySlot, 0, clearLen);
             }
             _parkedTrackedSlots = 0;
+            ZombieSimulationLodManager.FlushAllDormantBucketsToActive();
         }
 
         internal static void Invalidate()
@@ -11312,6 +11313,7 @@ namespace TABCoopMod.Determinism
             _activeEntities.Clear();
             _slotByEntity.Clear();
             _tombstoneCount = 0;
+            ZombieSimulationLodManager.ClearDormantBucketsOnReset();
         }
 
         internal static void PrepareForTick(DXGame game)
@@ -11344,6 +11346,7 @@ namespace TABCoopMod.Determinism
 
             if (!_usingActiveList || _needsRebuildNextTick || !ReferenceEquals(_builtLevel, level))
             {
+                ZombieSimulationLodManager.ClearDormantBucketsOnReset();
                 ClearAllParkedSlots();
                 _activeEntities.Clear();
                 _slotByEntity.Clear();
@@ -11364,7 +11367,7 @@ namespace TABCoopMod.Determinism
                 _needsRebuildNextTick = false;
                 _usingActiveList = true;
             }
-            else if (_tombstoneCount >= 1024)
+            else if (_tombstoneCount >= 512)
             {
                 int write = 0;
                 int n = _activeEntities.Count;
@@ -11398,7 +11401,7 @@ namespace TABCoopMod.Determinism
             _pendingDirectPassThisTick = _usingActiveList;
             if (DeterministicSandboxPatches.DiagPerfSamplingActive)
             {
-                DeterministicSandboxPatches.DiagActiveUpdateEntitiesCount = _slotByEntity.Count;
+                DeterministicSandboxPatches.DiagActiveUpdateEntitiesCount = _slotByEntity.Count + ZombieSimulationLodManager.DormantBucketedCount;
                 DeterministicSandboxPatches.DiagTotalEntitiesCount = raw.Count;
             }
         }
@@ -11445,11 +11448,44 @@ namespace TABCoopMod.Determinism
             return _getRawEntities != null ? _getRawEntities(game) : null;
         }
 
+        internal static void ParkDormantSlot(DXEntity entity, int slot)
+        {
+            if (!_usingActiveList || entity == null || _disposedTombstone == null)
+                return;
+            if ((uint)slot < (uint)_activeEntities.Count && ReferenceEquals(_activeEntities[slot], entity))
+            {
+                _activeEntities[slot] = _disposedTombstone;
+                if ((uint)slot < (uint)ParkedTilePlusOne.Length)
+                {
+                    ParkedTilePlusOne[slot] = 0;
+                    DormantStreakBySlot[slot] = 0;
+                }
+                _slotByEntity.Remove(entity);
+                _tombstoneCount++;
+            }
+        }
+
+        internal static void WakeDormantEntity(DXEntity entity)
+        {
+            if (!_usingActiveList || entity == null || entity.Disposed || _slotByEntity.ContainsKey(entity))
+                return;
+            int slot = _activeEntities.Count;
+            EnsureSlotAuxCapacity(slot + 1);
+            ParkedTilePlusOne[slot] = 0;
+            DormantStreakBySlot[slot] = 0;
+            _slotByEntity[entity] = slot;
+            _activeEntities.Add(entity);
+            if (slot + 1 > _parkedTrackedSlots)
+                _parkedTrackedSlots = slot + 1;
+        }
+
         internal static void OnEntityAdded(DXEntity entity)
         {
             if (!_usingActiveList || entity == null || !LockstepClock.IsDeterministicModeActive || LockstepClock.LoadingLevel)
                 return;
             if (_getRawIndex != null && _getRawIndex(entity) < 0)
+                return;
+            if (ZombieSimulationLodManager.IsEntityInDormantBucket(entity))
                 return;
             if (!_slotByEntity.ContainsKey(entity) && ShouldEntityBeUpdated(entity))
             {
@@ -11480,12 +11516,21 @@ namespace TABCoopMod.Determinism
                 _slotByEntity.Remove(entity);
                 _tombstoneCount++;
             }
+            else
+            {
+                ZombieSimulationLodManager.RemoveFromDormantBucket(entity);
+            }
         }
 
         internal static void OnEntityEventOnUpdateSubscribed(DXEntity entity)
         {
             if (!_usingActiveList || _needsRebuildNextTick || entity == null || !LockstepClock.IsDeterministicModeActive || LockstepClock.LoadingLevel)
                 return;
+            if (ZombieSimulationLodManager.IsEntityInDormantBucket(entity))
+            {
+                ZombieSimulationLodManager.WakeDormantEntity(entity);
+                return;
+            }
             if ((_getRawIndex == null || _getRawIndex(entity) >= 0) && !_slotByEntity.ContainsKey(entity))
                 _needsRebuildNextTick = true;
         }
@@ -11494,6 +11539,11 @@ namespace TABCoopMod.Determinism
         {
             if (!_usingActiveList || _needsRebuildNextTick || entity == null || !LockstepClock.IsDeterministicModeActive || LockstepClock.LoadingLevel)
                 return;
+            if (ZombieSimulationLodManager.IsEntityInDormantBucket(entity))
+            {
+                ZombieSimulationLodManager.WakeDormantEntity(entity);
+                return;
+            }
             if ((_getRawIndex == null || _getRawIndex(entity) >= 0) && !_slotByEntity.ContainsKey(entity) && ShouldEntityBeUpdated(entity))
                 _needsRebuildNextTick = true;
         }

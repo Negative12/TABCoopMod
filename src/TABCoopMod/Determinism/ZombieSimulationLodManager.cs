@@ -94,6 +94,17 @@ namespace TABCoopMod.Determinism
         // Dense entity-index dormancy stamp table for O(1) Physics Loop 1 lookup
         private static int[] _entityDormantSimTick = new int[196608];
 
+        // 4x4-tile dormant buckets: parked Zone 2D zombies are removed from ActiveUpdateEntityManager._activeEntities
+        // so normal gameplay ticks iterate O(active + waking) instead of scanning 20k+ dormant entities per tick.
+        private static readonly List<DXEntity>[] _dormantBuckets = new List<DXEntity>[MaxTileDim * MaxTileDim];
+        private static readonly List<int> _nonEmptyBucketTiles = new List<int>(1024);
+        private static readonly byte[] _bucketTileQueued = new byte[MaxTileDim * MaxTileDim];
+        private static readonly List<int> _wakeTilesScratch = new List<int>(256);
+        private static int[] _entityDormantTilePlusOne = new int[196608];
+        private static int _dormantBucketedCount;
+
+        internal static int DormantBucketedCount => _dormantBucketedCount;
+
         // Current-entity single-pass LOD decision cached across CMovable.OnUpdate + ZXBehaviour.Run
         // inside the sequential UpdateEntityInDeterministicLoop call (eliminates duplicate inspection)
         private static DXEntity _activeSequentialZombie;
@@ -931,6 +942,8 @@ namespace TABCoopMod.Determinism
                 int neededIdx = Math.Max(activeCount * 2, 196608);
                 if (_entityDormantSimTick.Length < neededIdx)
                     _entityDormantSimTick = new int[neededIdx];
+                if (_entityDormantTilePlusOne.Length < neededIdx)
+                    _entityDormantTilePlusOne = new int[neededIdx];
             }
 
             var zombieSet = _tZombie != null ? game.EntitiesOfType(_tZombie) as HashSet<DXEntity> : null;
@@ -1053,10 +1066,176 @@ namespace TABCoopMod.Determinism
             _fastEntityUpdate?.Invoke(entity);
         }
 
+        internal static void ClearDormantBucketsOnReset()
+        {
+            for (int i = 0; i < _nonEmptyBucketTiles.Count; i++)
+            {
+                int tIdx = _nonEmptyBucketTiles[i];
+                if ((uint)tIdx < (uint)_dormantBuckets.Length)
+                {
+                    _dormantBuckets[tIdx]?.Clear();
+                    _bucketTileQueued[tIdx] = 0;
+                }
+            }
+            _nonEmptyBucketTiles.Clear();
+            Array.Clear(_entityDormantTilePlusOne, 0, _entityDormantTilePlusOne.Length);
+            _dormantBucketedCount = 0;
+        }
+
+        internal static void FlushAllDormantBucketsToActive()
+        {
+            if (_dormantBucketedCount <= 0 && _nonEmptyBucketTiles.Count == 0)
+                return;
+
+            _wakeTilesScratch.Clear();
+            for (int i = 0; i < _nonEmptyBucketTiles.Count; i++)
+                _wakeTilesScratch.Add(_nonEmptyBucketTiles[i]);
+            _wakeTilesScratch.Sort();
+
+            for (int i = 0; i < _wakeTilesScratch.Count; i++)
+                WakeTileBucketInternal(_wakeTilesScratch[i]);
+
+            _nonEmptyBucketTiles.Clear();
+            _dormantBucketedCount = 0;
+        }
+
+        private static void WakeTileBucketInternal(int tIdx)
+        {
+            if ((uint)tIdx >= (uint)_dormantBuckets.Length) return;
+            _bucketTileQueued[tIdx] = 0;
+            var bucket = _dormantBuckets[tIdx];
+            if (bucket == null || bucket.Count == 0) return;
+
+            if (bucket.Count > 1)
+            {
+                bucket.Sort((a, b) =>
+                {
+                    ulong idA = a != null ? a.ID : ulong.MaxValue;
+                    ulong idB = b != null ? b.ID : ulong.MaxValue;
+                    return idA.CompareTo(idB);
+                });
+            }
+
+            for (int i = 0; i < bucket.Count; i++)
+            {
+                DXEntity ent = bucket[i];
+                if (ent == null) continue;
+                int rawIdx = _fastGetRawIndex != null ? _fastGetRawIndex(ent) : -1;
+                if ((uint)rawIdx < (uint)_entityDormantTilePlusOne.Length && _entityDormantTilePlusOne[rawIdx] == tIdx + 1)
+                {
+                    _entityDormantTilePlusOne[rawIdx] = 0;
+                    if ((uint)rawIdx < (uint)_entityDormantSimTick.Length)
+                        _entityDormantSimTick[rawIdx] = 0;
+                    if (_dormantBucketedCount > 0) _dormantBucketedCount--;
+                }
+                if (!ent.Disposed)
+                    ActiveUpdateEntityManager.WakeDormantEntity(ent);
+            }
+            bucket.Clear();
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static bool IsEntityInDormantBucket(DXEntity entity)
+        {
+            if (_dormantBucketedCount <= 0 || entity == null || _fastGetRawIndex == null)
+                return false;
+            int rawIdx = _fastGetRawIndex(entity);
+            return (uint)rawIdx < (uint)_entityDormantTilePlusOne.Length && _entityDormantTilePlusOne[rawIdx] > 0;
+        }
+
+        internal static void WakeDormantEntity(DXEntity entity)
+        {
+            if (_dormantBucketedCount <= 0 || entity == null || _fastGetRawIndex == null)
+                return;
+            int rawIdx = _fastGetRawIndex(entity);
+            if ((uint)rawIdx >= (uint)_entityDormantTilePlusOne.Length)
+                return;
+            int tilePlusOne = _entityDormantTilePlusOne[rawIdx];
+            if (tilePlusOne <= 0)
+                return;
+
+            _entityDormantTilePlusOne[rawIdx] = 0;
+            if ((uint)rawIdx < (uint)_entityDormantSimTick.Length)
+                _entityDormantSimTick[rawIdx] = 0;
+            if (_dormantBucketedCount > 0) _dormantBucketedCount--;
+
+            int tIdx = tilePlusOne - 1;
+            var bucket = (uint)tIdx < (uint)_dormantBuckets.Length ? _dormantBuckets[tIdx] : null;
+            if (bucket != null)
+            {
+                for (int i = bucket.Count - 1; i >= 0; i--)
+                {
+                    if (ReferenceEquals(bucket[i], entity))
+                    {
+                        bucket.RemoveAt(i);
+                        break;
+                    }
+                }
+            }
+            if (!entity.Disposed)
+                ActiveUpdateEntityManager.WakeDormantEntity(entity);
+        }
+
+        internal static void RemoveFromDormantBucket(DXEntity entity)
+        {
+            if (_dormantBucketedCount <= 0 || entity == null || _fastGetRawIndex == null)
+                return;
+            int rawIdx = _fastGetRawIndex(entity);
+            if ((uint)rawIdx >= (uint)_entityDormantTilePlusOne.Length)
+                return;
+            int tilePlusOne = _entityDormantTilePlusOne[rawIdx];
+            if (tilePlusOne <= 0)
+                return;
+
+            _entityDormantTilePlusOne[rawIdx] = 0;
+            if ((uint)rawIdx < (uint)_entityDormantSimTick.Length)
+                _entityDormantSimTick[rawIdx] = 0;
+            if (_dormantBucketedCount > 0) _dormantBucketedCount--;
+
+            int tIdx = tilePlusOne - 1;
+            var bucket = (uint)tIdx < (uint)_dormantBuckets.Length ? _dormantBuckets[tIdx] : null;
+            if (bucket != null)
+            {
+                for (int i = bucket.Count - 1; i >= 0; i--)
+                {
+                    if (ReferenceEquals(bucket[i], entity))
+                    {
+                        bucket.RemoveAt(i);
+                        break;
+                    }
+                }
+            }
+        }
+
+        private static void ParkIntoDormantBucket(DXEntity entity, int slotIdx, int rawIndex, int tileIdx)
+        {
+            if (rawIndex >= _entityDormantTilePlusOne.Length)
+                Array.Resize(ref _entityDormantTilePlusOne, Math.Max(rawIndex + 16384, _entityDormantTilePlusOne.Length * 2));
+            if (rawIndex >= _entityDormantSimTick.Length)
+                Array.Resize(ref _entityDormantSimTick, Math.Max(rawIndex + 16384, _entityDormantSimTick.Length * 2));
+
+            var bucket = _dormantBuckets[tileIdx];
+            if (bucket == null)
+            {
+                bucket = new List<DXEntity>(8);
+                _dormantBuckets[tileIdx] = bucket;
+            }
+            bucket.Add(entity);
+            if (_bucketTileQueued[tileIdx] == 0)
+            {
+                _bucketTileQueued[tileIdx] = 1;
+                _nonEmptyBucketTiles.Add(tileIdx);
+            }
+            _entityDormantTilePlusOne[rawIndex] = tileIdx + 1;
+            _entityDormantSimTick[rawIndex] = int.MaxValue;
+            _dormantBucketedCount++;
+            ActiveUpdateEntityManager.ParkDormantSlot(entity, slotIdx);
+        }
+
         /// <summary>
         /// Drives the deterministic entity update loop over ActiveUpdateEntityManager._activeEntities,
-        /// skipping parked Zone 2D dormant slots via L1-packed slot arrays without dereferencing DXEntity
-        /// pointers on 7 out of 8 ticks while waking immediately (0-tick delay) when _tileFlags != 0.
+        /// waking 4x4 dormant tile buckets deterministically when _tileFlags != 0 and skipping parked
+        /// Zone 2D entities in O(active + waking) without scanning dormant zombies every tick.
         /// </summary>
         internal static void RunDeterministicEntityLoop(DXGame game, List<DXEntity> activeList)
         {
@@ -1065,6 +1244,72 @@ namespace TABCoopMod.Determinism
             bool allowParking = EffectiveDormancyEnabled && !_bypassDormancyEndgame && _fieldReadyForTick;
             byte[] tileFlags = _tileFlags;
             int tileLen = tileFlags.Length;
+
+            if (_dormantBucketedCount > 0 || _nonEmptyBucketTiles.Count > 0)
+            {
+                if (!allowParking)
+                {
+                    FlushAllDormantBucketsToActive();
+                }
+                else
+                {
+                    _wakeTilesScratch.Clear();
+                    int writeTile = 0;
+                    for (int i = 0; i < _nonEmptyBucketTiles.Count; i++)
+                    {
+                        int tIdx = _nonEmptyBucketTiles[i];
+                        var bucket = (uint)tIdx < (uint)_dormantBuckets.Length ? _dormantBuckets[tIdx] : null;
+                        if (bucket == null || bucket.Count == 0)
+                        {
+                            if ((uint)tIdx < (uint)_bucketTileQueued.Length)
+                                _bucketTileQueued[tIdx] = 0;
+                            continue;
+                        }
+
+                        if ((uint)tIdx < (uint)tileLen && tileFlags[tIdx] != 0)
+                        {
+                            _wakeTilesScratch.Add(tIdx);
+                            continue;
+                        }
+
+                        _nonEmptyBucketTiles[writeTile++] = tIdx;
+
+                        if (!_curTickShowFullMap && _curTickHideEnemies && ((simTick + tIdx) & 7) == 0 && _curTickMapLayers != null)
+                        {
+                            for (int b = 0; b < bucket.Count; b++)
+                            {
+                                DXEntity bz = bucket[b];
+                                var so = bz?.SceneObject;
+                                if (so == null || bz.Disposed) continue;
+                                Point bCell = bz.Cell;
+                                bool watched = DeterministicFogWatchHelpers.IsCellWatchedForVisibility(_curTickMapLayers, bCell);
+                                if (watched)
+                                {
+                                    if (!so.Visible) so.Visible = true;
+                                    if (so.Opacity < 1f) so.Opacity = 1f;
+                                }
+                                else if (so.Opacity > 0f)
+                                {
+                                    so.Opacity = 0f;
+                                }
+                            }
+                        }
+                    }
+                    if (writeTile < _nonEmptyBucketTiles.Count)
+                        _nonEmptyBucketTiles.RemoveRange(writeTile, _nonEmptyBucketTiles.Count - writeTile);
+
+                    if (_wakeTilesScratch.Count > 0)
+                    {
+                        if (_wakeTilesScratch.Count > 1)
+                            _wakeTilesScratch.Sort();
+                        for (int i = 0; i < _wakeTilesScratch.Count; i++)
+                            WakeTileBucketInternal(_wakeTilesScratch[i]);
+                    }
+                }
+            }
+
+            _curTickZombieTotal += _dormantBucketedCount;
+            _curTickDormantCount += _dormantBucketedCount;
 
             for (int j = 0; j < activeList.Count; j++)
             {
@@ -1235,16 +1480,15 @@ namespace TABCoopMod.Determinism
                         _entityDormantSimTick[rawIndex] = simTick + 1;
                     }
 
-                    if ((uint)slotIdx < (uint)ActiveUpdateEntityManager.ParkedTilePlusOne.Length && tileIdx >= 0 && tileIdx < 65534)
+                    if ((uint)slotIdx < (uint)ActiveUpdateEntityManager.ParkedTilePlusOne.Length && (uint)tileIdx < (uint)_dormantBuckets.Length)
                     {
                         byte streak = ActiveUpdateEntityManager.DormantStreakBySlot[slotIdx];
                         if (streak < 8) streak++;
                         ActiveUpdateEntityManager.DormantStreakBySlot[slotIdx] = streak;
-                        if (streak >= 2)
+                        if (streak >= 2 && rawIndex >= 0)
                         {
-                            ActiveUpdateEntityManager.SlotHashCode[slotIdx] = entity.HashCode;
-                            ActiveUpdateEntityManager.SlotRawIndex[slotIdx] = rawIndex;
-                            ActiveUpdateEntityManager.ParkedTilePlusOne[slotIdx] = (ushort)(tileIdx + 1);
+                            ParkIntoDormantBucket(entity, slotIdx, rawIndex, tileIdx);
+                            return;
                         }
                     }
 
@@ -1414,7 +1658,7 @@ namespace TABCoopMod.Determinism
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static bool TryGetDormancyTableForPhys1(out int[] dormArr, out int dormStamp)
         {
-            if (_metaValid && _fieldReadyForTick && _builtSimTick >= 0 && EffectivePhys1BypassEnabled && EffectiveDormancyEnabled && _curTickDormantCount > 0)
+            if (_metaValid && _fieldReadyForTick && _builtSimTick >= 0 && EffectivePhys1BypassEnabled && EffectiveDormancyEnabled && (_curTickDormantCount > 0 || _dormantBucketedCount > 0))
             {
                 dormArr = _entityDormantSimTick;
                 dormStamp = _builtSimTick + 1;
@@ -1429,7 +1673,7 @@ namespace TABCoopMod.Determinism
         {
             if (!_metaValid || _fastStartUpdatePhysics == null || _fastGetRawIndex == null)
                 return false;
-            bool wantDorm = EffectivePhys1BypassEnabled && _fieldReadyForTick && _builtSimTick >= 0 && EffectiveDormancyEnabled && _curTickDormantCount >= 256;
+            bool wantDorm = EffectivePhys1BypassEnabled && _fieldReadyForTick && _builtSimTick >= 0 && EffectiveDormancyEnabled && (_curTickDormantCount >= 256 || _dormantBucketedCount >= 256);
             bool wantKin = SwarmAlgorithmicOptManager.IsFarKinematicEngaged || SwarmAlgorithmicOptManager.HasParkedOrPendingKinematicBodies;
             if (!wantDorm && !wantKin)
                 return false;
@@ -1464,7 +1708,7 @@ namespace TABCoopMod.Determinism
                     }
                     int rawIdx = _fastGetRawIndex(ent);
                     if (wantDorm && (uint)rawIdx < (uint)dormLen
-                        && dormArr[rawIdx] == dormStamp
+                        && (dormArr[rawIdx] == dormStamp || dormArr[rawIdx] == int.MaxValue)
                         && LockstepClock.NativePhysicsDirectAccessor.IsBodyAtRestZeroVelAndForce(b.Handle))
                     {
                         skipped++;

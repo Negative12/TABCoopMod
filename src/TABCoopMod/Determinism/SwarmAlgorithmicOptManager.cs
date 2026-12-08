@@ -1566,7 +1566,7 @@ namespace TABCoopMod.Determinism
                 }
 
                 if (hasDorm && (uint)rawIdx < (uint)dormLen
-                    && dormArr[rawIdx] == dormStamp
+                    && (dormArr[rawIdx] == dormStamp || dormArr[rawIdx] == int.MaxValue)
                     && LockstepClock.NativePhysicsDirectAccessor.IsBodyAtRestZeroVelAndForce(h))
                 {
                     skipCount++;
@@ -3209,7 +3209,10 @@ namespace TABCoopMod.Determinism
         public static void Prefix(DXComponent __instance)
         {
             if (__instance?.Entity != null)
+            {
                 SwarmAlgorithmicOptManager.UnparkKinematicBody(__instance.Entity);
+                ZombieSimulationLodManager.WakeDormantEntity(__instance.Entity);
+            }
         }
     }
 }
