@@ -1656,6 +1656,7 @@ namespace TABCoopMod.Determinism
             if (bodies == null || bodies.Count == 0) return;
 
             bool samplePerf = DeterministicSandboxPatches.DiagPerfSamplingActive;
+            long tP2Start = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
             long t0 = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
             double posScale = posScaleInt > 0 ? posScaleInt : 0.0;
             double invPosScale = posScaleInt > 0 ? (1.0 / posScale) : 0.0;
@@ -2576,6 +2577,7 @@ namespace TABCoopMod.Determinism
             bool directPhys = NativePhysicsDirectAccessor.IsEnabled;
             bool allowAwakeArb = SwarmAlgorithmicOptManager.OptPhysBridgeParActive;
             bool samplePerf = DeterministicSandboxPatches.DiagPerfSamplingActive;
+            long tP2Start = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
             long arbDirectCount = 0;
 
             for (int i = sliceStart; i < sliceEnd; i++)
@@ -2866,6 +2868,7 @@ namespace TABCoopMod.Determinism
             }
 
             bool samplePerf = DeterministicSandboxPatches.DiagPerfSamplingActive;
+            long tP2Start = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
             int posScaleInt = EffectivePhysicsPosQuantScale;
             int velScaleInt = EffectivePhysicsVelQuantScale;
             double posScale = posScaleInt > 0 ? posScaleInt : 0.0;
@@ -2899,6 +2902,7 @@ namespace TABCoopMod.Determinism
                 });
             }
 
+            long tP2AfterPar = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
             if (collectPull)
             {
                 _physPullWorkerCount = workerCount;
@@ -2931,11 +2935,15 @@ namespace TABCoopMod.Determinism
                 nq.Clear();
             }
 
+            long tP2AfterNat = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
+            int crossedCount = 0;
+
             // Phase 2B: Drain ALL crossed writes (Chipmunk + managed ent.Position / DXWorldGrid.SetNewCellFor)
             // sequentially in ascending worker + body index order.
             for (int w = 0; w < workerCount; w++)
             {
                 var cq = _physCrossedQueues[w];
+                crossedCount += cq.Count;
                 for (int i = 0; i < cq.Count; i++)
                 {
                     var c = cq[i];
@@ -2963,7 +2971,18 @@ namespace TABCoopMod.Determinism
                 cq.Clear();
             }
 
+            long tP2AfterCross = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
             SwarmAlgorithmicOptManager.AdvanceKinematicCrowdPostPhysicsStep();
+            long tP2AfterM6 = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
+
+            if (samplePerf)
+            {
+                DeterministicSandboxPatches.DiagPhysFor2ParTicks += tP2AfterPar - tP2Start;
+                DeterministicSandboxPatches.DiagPhysFor2NativeTicks += tP2AfterNat - tP2AfterPar;
+                DeterministicSandboxPatches.DiagPhysFor2CrossedTicks += tP2AfterCross - tP2AfterNat;
+                DeterministicSandboxPatches.DiagPhysFor2CrossedCount += crossedCount;
+                DeterministicSandboxPatches.DiagPhysFor2M6Ticks += tP2AfterM6 - tP2AfterCross;
+            }
 
             if (midpointMode != ZombieMidpointCanceller.ModeOff)
             {
@@ -3389,6 +3408,11 @@ namespace TABCoopMod.Determinism
         internal static long DiagTickPostDrainTicks;
         internal static long DiagPhysFor1Ticks;
         internal static long DiagPhysFor2Ticks;
+        internal static long DiagPhysFor2ParTicks;
+        internal static long DiagPhysFor2NativeTicks;
+        internal static long DiagPhysFor2CrossedTicks;
+        internal static long DiagPhysFor2CrossedCount;
+        internal static long DiagPhysFor2M6Ticks;
         internal static long DiagPhysQuantTicks;
         internal static long DiagPhysQuantModified;
         internal static long DiagPhysQuantDynTotal;
@@ -3962,6 +3986,11 @@ namespace TABCoopMod.Determinism
                 double drainMs = DiagTickPostDrainTicks * _swTickToMs / tc;
                 double pFor1Ms = DiagPhysFor1Ticks * _swTickToMs / Math.Max(1, DiagPhysStepWindowCount);
                 double pFor2Ms = DiagPhysFor2Ticks * _swTickToMs / Math.Max(1, DiagPhysStepWindowCount);
+                double p2ParMs = DiagPhysFor2ParTicks * _swTickToMs / Math.Max(1, DiagPhysStepWindowCount);
+                double p2NatMs = DiagPhysFor2NativeTicks * _swTickToMs / Math.Max(1, DiagPhysStepWindowCount);
+                double p2XMs = DiagPhysFor2CrossedTicks * _swTickToMs / Math.Max(1, DiagPhysStepWindowCount);
+                long p2XCnt = DiagPhysFor2CrossedCount / Math.Max(1, DiagPhysStepWindowCount);
+                double p2M6Ms = DiagPhysFor2M6Ticks * _swTickToMs / Math.Max(1, DiagPhysStepWindowCount);
                 double pQuantMs = DiagPhysQuantTicks * _swTickToMs / Math.Max(1, DiagPhysStepWindowCount);
                 long pQuantMod = DiagPhysQuantModified / Math.Max(1, DiagPhysStepWindowCount);
                 long pQuantDyn = DiagPhysQuantDynTotal / Math.Max(1, DiagPhysStepWindowCount);
@@ -3974,7 +4003,7 @@ namespace TABCoopMod.Determinism
                 string optSuffix = SwarmAlgorithmicOptManager.FormatPerfSummary(tc, DiagPhysStepWindowCount);
                 ModLogger.Info($"[Perf] tick={game.IAIterationInt} frame={DiagAvgFrameMs:F1}ms logic={DiagAvgTickLogicMs:F1}ms(wait={_diagAsyncWaitMs:F1}ms) phys={DiagAvgPhysicsMs:F1}ms(x{DiagPhysStepWindowCount}/60t) " +
                     $"| movSync={movMs:F2}ms({DiagTickMovableSyncCalls / tc}/t) pullSync={pullMs:F2}ms({DiagTickPullSyncCalls / Math.Max(1, DiagPhysStepWindowCount)}/p) " +
-                    $"physFor1={pFor1Ms:F2}ms(skip={p1SkipAvg}/p) physFor2={pFor2Ms:F2}ms quant={pQuantMs:F2}ms({pQuantMod}/{pQuantDyn}) pIter={AdaptivePhysicsStepPatch.CurrentIterations} path={pathMs:F2}ms({DiagTickPathfindCalls / tc}/t,hit={DiagTickPathfindCacheHits / tc}/t) p1uFast={DiagTickPath1uBypassed / tc}+{DiagTickPath1uRejected / tc}/t " +
+                    $"physFor1={pFor1Ms:F2}ms(skip={p1SkipAvg}/p) physFor2={pFor2Ms:F2}ms p2=({p2ParMs:F2}/{p2NatMs:F2}/{p2XMs:F2}[{p2XCnt}]/{p2M6Ms:F2}) quant={pQuantMs:F2}ms({pQuantMod}/{pQuantDyn}) pIter={AdaptivePhysicsStepPatch.CurrentIterations} path={pathMs:F2}ms({DiagTickPathfindCalls / tc}/t,hit={DiagTickPathfindCacheHits / tc}/t) p1uFast={DiagTickPath1uBypassed / tc}+{DiagTickPath1uRejected / tc}/t " +
                     $"watch={watchMs:F2}ms({DiagTickWatcherCalls / tc}/t,pre={DiagTickWatcherPrecompHits / tc}/t,skip={DiagTickWatcherBypassed / tc}/t) precomp={preMs:F2}ms({DiagTickPrecompBuilt / tc}/t) zDorm={zDormAvg}/{zTotAvg} behSkip={behSkipAvg}/t actEnt={DiagActiveUpdateEntitiesCount}/{DiagTotalEntitiesCount} coopTick={hashMs:F2}ms drain={drainMs:F2}ms " +
                     $"| calls/t: rngG={DiagRngGlobalCalls / tc} scoped={DiagRngScopedCalls / tc} gen={DiagRngGenCalls / tc} ctor={DiagRngCtorCalls / tc} guid={DiagGuidCalls / tc} post={DiagPostWrapCalls / tc} want={DiagLastWantedTicks} ran={ranThisFrame} {optSuffix}");
                 if (!Testing.TestHarnessConfig.Enabled && !Testing.TestHarnessConfig.ForcePerfDiag)
@@ -3996,6 +4025,7 @@ namespace TABCoopMod.Determinism
             DiagTickPathfindTicks = 0; DiagTickPathfindCalls = 0; DiagTickPathfindCacheHits = 0;
             DiagTickHashTicks = 0; DiagTickPostDrainTicks = 0;
             DiagPhysFor1Ticks = 0; DiagPhysFor2Ticks = 0;
+            DiagPhysFor2ParTicks = 0; DiagPhysFor2NativeTicks = 0; DiagPhysFor2CrossedTicks = 0; DiagPhysFor2CrossedCount = 0; DiagPhysFor2M6Ticks = 0;
             DiagPhysQuantTicks = 0; DiagPhysQuantModified = 0;
             DiagPhysQuantDynTotal = 0;
             DiagRngGlobalCalls = 0; DiagRngScopedCalls = 0; DiagRngGenCalls = 0; DiagRngCtorCalls = 0; DiagGuidCalls = 0; DiagPostWrapCalls = 0;
@@ -4013,6 +4043,7 @@ namespace TABCoopMod.Determinism
             DiagTickPathfindTicks = 0; DiagTickPathfindCalls = 0; DiagTickPathfindCacheHits = 0;
             DiagTickHashTicks = 0; DiagTickPostDrainTicks = 0;
             DiagPhysFor1Ticks = 0; DiagPhysFor2Ticks = 0;
+            DiagPhysFor2ParTicks = 0; DiagPhysFor2NativeTicks = 0; DiagPhysFor2CrossedTicks = 0; DiagPhysFor2CrossedCount = 0; DiagPhysFor2M6Ticks = 0;
             DiagPhysQuantTicks = 0; DiagPhysQuantModified = 0;
             DiagPhysQuantDynTotal = 0;
             DiagRngGlobalCalls = 0; DiagRngScopedCalls = 0; DiagRngGenCalls = 0; DiagRngCtorCalls = 0; DiagGuidCalls = 0; DiagPostWrapCalls = 0;
@@ -7313,6 +7344,7 @@ namespace TABCoopMod.Determinism
             int? maxNodes)
         {
             bool samplePerf = DeterministicSandboxPatches.DiagPerfSamplingActive;
+            long tP2Start = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
             long t0 = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
             int safeCellSize = cellSize < 1 ? 1 : (cellSize > 3 ? 3 : cellSize);
             var req = new DXWorldGrid.PathFindingRequest(safeCellSize, p1, p2, mask, nearPath, onPathFound, userData, maxNodes, false);
@@ -7990,6 +8022,7 @@ namespace TABCoopMod.Determinism
         {
             if (!LockstepClock.IsDeterministicModeActive || __instance == null) return;
             bool samplePerf = DeterministicSandboxPatches.DiagPerfSamplingActive;
+            long tP2Start = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
             long t0 = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
             var game = DXGame.Current;
             if (game == null) return;
@@ -8049,6 +8082,7 @@ namespace TABCoopMod.Determinism
         {
             if (!LockstepClock.IsDeterministicModeActive) return true;
             bool samplePerf = DeterministicSandboxPatches.DiagPerfSamplingActive;
+            long tP2Start = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
             if (samplePerf)
                 System.Threading.Interlocked.Increment(ref DeterministicSandboxPatches.DiagRngGenCalls);
 
@@ -8765,6 +8799,7 @@ namespace TABCoopMod.Determinism
 
             EnsureFastDelegates();
             bool samplePerf = DeterministicSandboxPatches.DiagPerfSamplingActive;
+            long tP2Start = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
             long t0 = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
             int calls = 0;
 
@@ -12484,6 +12519,7 @@ namespace TABCoopMod.Determinism
             int simTick = game.IAIterationInt;
             double gameTime = game.GameTime;
             bool samplePerf = DeterministicSandboxPatches.DiagPerfSamplingActive;
+            long tP2Start = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
             long t0 = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
             long builtCount = 0;
 
