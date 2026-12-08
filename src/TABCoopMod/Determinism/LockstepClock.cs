@@ -11703,6 +11703,7 @@ namespace TABCoopMod.Determinism
         public static void Postfix(DXEntity entity)
         {
             ActiveUpdateEntityManager.OnEntityRemoved(entity);
+            ZombieSimulationLodManager.ClearEntityTypeCache(entity);
         }
     }
 

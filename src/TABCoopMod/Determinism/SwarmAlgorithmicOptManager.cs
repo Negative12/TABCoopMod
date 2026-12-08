@@ -1666,7 +1666,7 @@ namespace TABCoopMod.Determinism
         // =====================================================================
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static bool IsStandardZombieUpdateType(Type t)
+        internal static bool IsStandardZombieUpdateType(Type t)
         {
             RuntimeTypeHandle h = t.TypeHandle;
             if (_stdZombieUpdateTypeCache.TryGetValue(h, out byte v))
@@ -1698,9 +1698,10 @@ namespace TABCoopMod.Determinism
             int simTick,
             bool skipLodStep,
             bool showFullMap,
-            bool hideEnemies)
+            bool hideEnemies,
+            bool knownStdUpdate)
         {
-            if (!OptFlatMarchActive || entity == null)
+            if (!knownStdUpdate || !OptFlatMarchActive || entity == null)
                 return false;
             if (!_metaInit) EnsureMeta();
             if (_fastFlatZombieStep == null)
@@ -1713,9 +1714,6 @@ namespace TABCoopMod.Determinism
 
             // Even ticks (%2 == 0) execute CBehaviour & CMovable gate unless skipLodStep, and CInvisibleWhenNotWatched unless showFullMap || !hideEnemies.
             if ((signedSum % 2) == 0 && (!skipLodStep || (!showFullMap && hideEnemies)))
-                return false;
-
-            if (!IsStandardZombieUpdateType(entity.GetType()))
                 return false;
 
             if (!_fastFlatZombieStep(entity))

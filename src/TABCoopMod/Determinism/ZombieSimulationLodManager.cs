@@ -102,6 +102,7 @@ namespace TABCoopMod.Determinism
         private static readonly List<int> _wakeTilesScratch = new List<int>(256);
         private static int[] _entityDormantTilePlusOne = new int[196608];
         private static int _dormantBucketedCount;
+        private static byte[] _entityTypeCacheByRawIdx = new byte[196608];
 
         internal static int DormantBucketedCount => _dormantBucketedCount;
 
@@ -247,6 +248,9 @@ namespace TABCoopMod.Determinism
             _prevShowFullMap = false;
             _activeSequentialZombie = null;
             _activeSequentialSkipStep = false;
+            _activeSequentialSkipMovGate = false;
+            if (_entityTypeCacheByRawIdx.Length > 0)
+                Array.Clear(_entityTypeCacheByRawIdx, 0, _entityTypeCacheByRawIdx.Length);
             _curTickDormantCount = 0;
             _curTickZombieTotal = 0;
             LastTickDormantZombieCount = 0;
@@ -937,6 +941,9 @@ namespace TABCoopMod.Determinism
             _curTickZombieTotal = 0;
             _activeSequentialZombie = null;
             _activeSequentialSkipStep = false;
+            _activeSequentialSkipMovGate = false;
+            if (_entityTypeCacheByRawIdx.Length > 0)
+                Array.Clear(_entityTypeCacheByRawIdx, 0, _entityTypeCacheByRawIdx.Length);
 
             EnsureMeta();
             if (!_metaValid || game == null || LockstepClock.LoadingLevel || (!EffectiveDormancyEnabled && !EffectiveBehaviourLodEnabled))
@@ -1396,6 +1403,15 @@ namespace TABCoopMod.Determinism
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void ClearEntityTypeCache(DXEntity entity)
+        {
+            if (entity == null || _fastGetRawIndex == null) return;
+            int rawIdx = _fastGetRawIndex(entity);
+            if ((uint)rawIdx < (uint)_entityTypeCacheByRawIdx.Length)
+                _entityTypeCacheByRawIdx[rawIdx] = 0;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static void UpdateEntitySlotInDeterministicLoop(DXEntity entity, int slotIdx)
         {
             if (entity == null) return;
@@ -1407,7 +1423,30 @@ namespace TABCoopMod.Determinism
                 return;
             }
 
-            byte kind = ClassifyZombieType(entity.GetType());
+            int cachedRawIdx = _fastGetRawIndex != null ? _fastGetRawIndex(entity) : -1;
+            byte packedType = (uint)cachedRawIdx < (uint)_entityTypeCacheByRawIdx.Length
+                ? _entityTypeCacheByRawIdx[cachedRawIdx]
+                : (byte)0;
+            byte kind;
+            bool isStdZombieUpdate;
+            if (packedType != 0)
+            {
+                kind = (byte)((packedType & 0x07) - 1);
+                isStdZombieUpdate = (packedType & 0x08) != 0;
+            }
+            else
+            {
+                Type entType = entity.GetType();
+                kind = ClassifyZombieType(entType);
+                isStdZombieUpdate = (kind == ZombieKind_StandardMelee || kind == ZombieKind_SpecialRanged)
+                    && SwarmAlgorithmicOptManager.IsStandardZombieUpdateType(entType);
+                if (cachedRawIdx >= 0)
+                {
+                    if (cachedRawIdx >= _entityTypeCacheByRawIdx.Length)
+                        Array.Resize(ref _entityTypeCacheByRawIdx, Math.Max(cachedRawIdx + 16384, _entityTypeCacheByRawIdx.Length * 2));
+                    _entityTypeCacheByRawIdx[cachedRawIdx] = (byte)(((kind + 1) & 0x07) | (isStdZombieUpdate ? 0x08 : 0));
+                }
+            }
             if (kind == ZombieKind_NotZombie)
             {
                 long t0 = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
@@ -1610,7 +1649,7 @@ namespace TABCoopMod.Determinism
 
             long tFlat0 = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
             if ((stateMask & (StateBit_UrgentActive | StateBit_Disabled)) == 0
-                && SwarmAlgorithmicOptManager.TryRunFlatZombieUpdate(entity, simTick, skipLodStep, _curTickShowFullMap, _curTickHideEnemies))
+                && SwarmAlgorithmicOptManager.TryRunFlatZombieUpdate(entity, simTick, skipLodStep, _curTickShowFullMap, _curTickHideEnemies, isStdZombieUpdate))
             {
                 if (samplePerf)
                 {
