@@ -193,7 +193,7 @@ $allResults = @()
 foreach ($spec in $expandedConfigs) {
     $cfg = Parse-ConfigSpec $spec
     $logName = "TABCoopMod.ab_$($cfg.Name).log"
-    $logPath = Join-Path $GameDir $logName
+    $logPath = Join-Path (Join-Path $GameDir "TABCoopMod_Logs") $logName
 
     Stop-TabGame
     Remove-Item $logPath -Force -ErrorAction SilentlyContinue
