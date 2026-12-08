@@ -2029,6 +2029,8 @@ namespace TABCoopMod.UI
         private static string TranslatePathSummary(string raw)
         {
             if (string.IsNullOrEmpty(raw)) return "探测中";
+            if (raw == "Direct PublicRelayUdp")
+                return "UDP 隧道 (FRP/公网)";
             if (raw.StartsWith("Direct ", StringComparison.Ordinal))
                 return "UDP直连 (" + raw.Substring("Direct ".Length) + ")";
             if (raw == "Steam Relay") return "Steam 中继 (Relay)";
@@ -2131,7 +2133,11 @@ namespace TABCoopMod.UI
 
             GameBridge.ShowInputBox(
                 "创建局域网房间",
-                "监听端口（默认 27099，本地 UDP 默认同端口；可选 TCP,UDP@公网UDP地址:端口）：",
+                "请输入本地监听端口（默认 27099，本地 UDP 默认同端口）：\n" +
+                "• 仅填端口：27099（仅 TCP，或靠自动打洞）\n" +
+                "• 带 FRP UDP 隧道：27099@公网地址:UDP端口\n" +
+                "  例：27099@frp-hip.com:58979\n" +
+                "• 本地 TCP/UDP 分端口：27099,27100@公网地址:UDP端口",
                 defaultInput,
                 text =>
                 {
