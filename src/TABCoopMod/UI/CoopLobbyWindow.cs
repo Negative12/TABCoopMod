@@ -1277,7 +1277,6 @@ namespace TABCoopMod.UI
 
             bool isMultiFaction = CoopSessionManager.GameMode == CoopGameMode.MultiFaction;
             bool isBalanced = CoopSessionManager.BalancePreset == CoopBalancePreset.Balanced;
-            var linkSnapshots = CoopSessionManager.GetRoomPeerConnectionSnapshots();
             if (isMultiFaction)
             {
                 var fCounts = CoopSessionManager.GetFactionMemberCounts();
