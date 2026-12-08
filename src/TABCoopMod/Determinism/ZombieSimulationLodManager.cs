@@ -152,10 +152,17 @@ namespace TABCoopMod.Determinism
         internal static long DiagLogicZU2Count;
         internal static long DiagLogicZUOtherTicks;
         internal static long DiagLogicZUOtherCount;
-        internal static bool DiagMeasuringZ2M;
+        internal static int DiagMeasuringZoneBucket = -1; // 1=Zone1, 2=Zone2M, 4=zSU
+        internal static long DiagZ1BehTicks;
+        internal static long DiagZ1MovTicks;
         internal static long DiagZ2MBehTicks;
         internal static long DiagZ2MMovTicks;
-        internal static long _diagZ2MMovStart;
+        internal static long DiagZSUMovTicks;
+        internal static long DiagZSU15Ticks;
+        internal static long DiagZSU15Count;
+        internal static readonly Dictionary<Type, long> DiagNotZTicksByType = new Dictionary<Type, long>(64);
+        internal static readonly Dictionary<Type, long> DiagNotZCountByType = new Dictionary<Type, long>(64);
+        internal static long _diagZoneMovStart;
 
         internal static bool EffectiveDormancyEnabled =>
             Sync.CoopSessionManager.IsInSyncedLevel
@@ -235,7 +242,10 @@ namespace TABCoopMod.Determinism
             DiagLogicZU1Ticks = 0; DiagLogicZU1Count = 0;
             DiagLogicZU2Ticks = 0; DiagLogicZU2Count = 0;
             DiagLogicZUOtherTicks = 0; DiagLogicZUOtherCount = 0;
+            DiagZ1BehTicks = 0; DiagZ1MovTicks = 0;
             DiagZ2MBehTicks = 0; DiagZ2MMovTicks = 0;
+            DiagZSUMovTicks = 0; DiagZSU15Ticks = 0; DiagZSU15Count = 0;
+            DiagNotZTicksByType.Clear(); DiagNotZCountByType.Clear();
         }
 
         internal static void Invalidate()
@@ -1454,9 +1464,13 @@ namespace TABCoopMod.Determinism
                 if (samplePerf)
                 {
                     long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
-                    DiagLogicNotZTicks += t1 - t0;
+                    long dt = t1 - t0;
+                    DiagLogicNotZTicks += dt;
                     DiagLogicLoopTicks += t1 - tLoop0;
                     DiagLogicNotZCount++;
+                    Type nt = entity.GetType();
+                    DiagNotZTicksByType[nt] = (DiagNotZTicksByType.TryGetValue(nt, out long prevT) ? prevT : 0L) + dt;
+                    DiagNotZCountByType[nt] = (DiagNotZCountByType.TryGetValue(nt, out long prevC) ? prevC : 0L) + 1L;
                 }
                 return;
             }
@@ -1667,15 +1681,23 @@ namespace TABCoopMod.Determinism
             {
                 _activeSequentialZombie = entity;
                 _activeSequentialSkipStep = true;
+                if (samplePerf) DiagMeasuringZoneBucket = 4;
                 InvokeEntityUpdate(entity);
+                DiagMeasuringZoneBucket = -1;
                 _activeSequentialSkipStep = false;
                 _activeSequentialZombie = null;
                 if (samplePerf)
                 {
                     long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
-                    DiagLogicZSkipUpdTicks += t1 - tZ0;
+                    long dt = t1 - tZ0;
+                    DiagLogicZSkipUpdTicks += dt;
                     DiagLogicLoopTicks += t1 - tLoop0;
                     DiagLogicZSkipUpdCount++;
+                    if (((simTick + entity.HashCode) % 15) == 0)
+                    {
+                        DiagZSU15Ticks += dt;
+                        DiagZSU15Count++;
+                    }
                 }
             }
             else
@@ -1689,9 +1711,9 @@ namespace TABCoopMod.Determinism
                     _activeSequentialSkipMovGate = true;
                     _activeSequentialSkipStep = true;
                 }
-                if (samplePerf && zUBucket == 2) DiagMeasuringZ2M = true;
+                if (samplePerf && (zUBucket == 1 || zUBucket == 2)) DiagMeasuringZoneBucket = zUBucket;
                 InvokeEntityUpdate(entity);
-                DiagMeasuringZ2M = false;
+                DiagMeasuringZoneBucket = -1;
                 if (skipMovGate)
                 {
                     _activeSequentialSkipStep = false;
@@ -1889,17 +1911,21 @@ namespace TABCoopMod.Determinism
         [HarmonyPrefix]
         public static void Prefix()
         {
-            if (ZombieSimulationLodManager.DiagMeasuringZ2M)
-                ZombieSimulationLodManager._diagZ2MMovStart = System.Diagnostics.Stopwatch.GetTimestamp();
+            if (ZombieSimulationLodManager.DiagMeasuringZoneBucket >= 0)
+                ZombieSimulationLodManager._diagZoneMovStart = System.Diagnostics.Stopwatch.GetTimestamp();
         }
 
         [HarmonyFinalizer]
         public static void Finalizer()
         {
-            if (ZombieSimulationLodManager.DiagMeasuringZ2M && ZombieSimulationLodManager._diagZ2MMovStart != 0L)
+            int zb = ZombieSimulationLodManager.DiagMeasuringZoneBucket;
+            if (zb >= 0 && ZombieSimulationLodManager._diagZoneMovStart != 0L)
             {
-                ZombieSimulationLodManager.DiagZ2MMovTicks += System.Diagnostics.Stopwatch.GetTimestamp() - ZombieSimulationLodManager._diagZ2MMovStart;
-                ZombieSimulationLodManager._diagZ2MMovStart = 0L;
+                long dt = System.Diagnostics.Stopwatch.GetTimestamp() - ZombieSimulationLodManager._diagZoneMovStart;
+                if (zb == 1) ZombieSimulationLodManager.DiagZ1MovTicks += dt;
+                else if (zb == 2) ZombieSimulationLodManager.DiagZ2MMovTicks += dt;
+                else if (zb == 4) ZombieSimulationLodManager.DiagZSUMovTicks += dt;
+                ZombieSimulationLodManager._diagZoneMovStart = 0L;
             }
         }
 
