@@ -200,7 +200,7 @@ namespace TABCoopMod.Patches
             if (CoopSessionManager.IsMultiFactionActive && FactionContextManager.IsInitialized && !LockstepClock.LoadingLevel)
             {
                 byte pid = FactionContextManager.CurrentActiveOwner;
-                if (pid >= 1 && pid <= 3)
+                if (pid >= 1 && pid <= CoopLimits.MaxFactions)
                     FactionContextManager.Execute8HourStepForPlayer(pid);
                 return false;
             }
@@ -2145,7 +2145,7 @@ namespace TABCoopMod.Patches
                 return;
 
             byte owner = FactionOwnershipTracker.GetOwner(__instance.ID);
-            if (owner >= 1 && owner <= 3)
+            if (owner >= 1 && owner <= CoopLimits.MaxFactions)
                 __result = FactionOwnershipTracker.GetPlayerColor(owner);
         }
     }
@@ -2233,7 +2233,7 @@ namespace TABCoopMod.Patches
             state = default;
             if (!CoopSessionManager.IsMultiFactionActive || !FactionOwnershipTracker.IsInitialized)
                 return;
-            if (ownerPid < 1 || ownerPid > 3)
+            if (ownerPid < 1 || ownerPid > CoopLimits.MaxFactions)
                 return;
 
             DXEntity targetCc = FactionOwnershipTracker.GetPrimaryCommandCenterForPlayer(ownerPid)
@@ -2533,14 +2533,15 @@ namespace TABCoopMod.Patches
                 if (CoopSessionManager.IsMultiFactionActive && FactionContextManager.IsInitialized)
                 {
                     // Compute per-faction energy supply & demand directly without mutating ZXLevelState on _TaskLogic worker thread.
-                    var supplyByOwner = new int[4];
-                    var neededByOwner = new int[4];
-                    var byOwner = new List<(DXEntity Bldg, int EngNeed, bool SkipBudget)>[4];
+                    int maxF = CoopLimits.MaxFactions;
+                    var supplyByOwner = new int[maxF + 1];
+                    var neededByOwner = new int[maxF + 1];
+                    var byOwner = new List<(DXEntity Bldg, int EngNeed, bool SkipBudget)>[maxF + 1];
                     var sharedGroup = new List<(DXEntity Bldg, int EngNeed, bool SkipBudget)>(64);
                     bool spireAliveEnabled = false;
                     Type tSpire = GameBridge.TypeTheSpire;
 
-                    for (byte p = 1; p <= 3; p++)
+                    for (byte p = 1; p <= maxF; p++)
                     {
                         byOwner[p] = new List<(DXEntity, int, bool)>(32);
                         var ledger = FactionContextManager.GetLedger(p);
@@ -2560,7 +2561,7 @@ namespace TABCoopMod.Patches
                             GameBridge.AccumulateStructureActiveReservations(st, ref fr, ref wr, ref er, ref wpr, ref spr, ref ipr, ref opr);
                             if (er == 0) continue;
                             byte sOwner = FactionOwnershipTracker.ResolveOrAssignOwner(st);
-                            if (sOwner < 1 || sOwner > 3) continue;
+                            if (sOwner < 1 || sOwner > maxF) continue;
                             neededByOwner[sOwner] += er;
                         }
                     }
@@ -2569,7 +2570,7 @@ namespace TABCoopMod.Patches
                     {
                         if (b == null || b.Disposed || !GameBridge.IsPlayerEntity(b)) continue;
                         byte bOwner = FactionOwnershipTracker.ResolveOrAssignOwner(b);
-                        if (bOwner < 1 || bOwner > 3) continue;
+                        if (bOwner < 1 || bOwner > maxF) continue;
 
                         object dp = GameBridge.GetEntityDefaultParamsBoxed(b);
                         if (dp == null) continue;
@@ -2621,7 +2622,7 @@ namespace TABCoopMod.Patches
                             int uEngNeed = GetCachedUnitEnergyNeed(u);
                             if (uEngNeed <= 0) continue;
                             byte uOwner = FactionOwnershipTracker.ResolveOrAssignOwner(u);
-                            if (uOwner >= 1 && uOwner <= 3)
+                            if (uOwner >= 1 && uOwner <= maxF)
                                 neededByOwner[uOwner] += uEngNeed;
                         }
                     }
@@ -2637,7 +2638,7 @@ namespace TABCoopMod.Patches
                             int uEngNeed = GetCachedUnitEnergyNeed(dm);
                             if (uEngNeed <= 0) continue;
                             byte uOwner = FactionOwnershipTracker.ResolveOrAssignOwner(dm);
-                            if (uOwner >= 1 && uOwner <= 3)
+                            if (uOwner >= 1 && uOwner <= maxF)
                                 neededByOwner[uOwner] += uEngNeed;
                         }
                     }
@@ -2645,7 +2646,7 @@ namespace TABCoopMod.Patches
                     if (spireAliveEnabled)
                     {
                         int totalSup = 0, totalNeed = 0;
-                        for (byte pid = 1; pid <= 3; pid++)
+                        for (byte pid = 1; pid <= maxF; pid++)
                         {
                             if (FactionContextManager.GetLedger(pid) == null || FactionOwnershipTracker.IsExiled(pid)) continue;
                             totalSup += supplyByOwner[pid];
@@ -2655,7 +2656,7 @@ namespace TABCoopMod.Patches
                     }
                     else
                     {
-                        for (byte pid = 1; pid <= 3; pid++)
+                        for (byte pid = 1; pid <= maxF; pid++)
                         {
                             if (FactionContextManager.GetLedger(pid) == null || FactionOwnershipTracker.IsExiled(pid)) continue;
                             ApplyEnergyBudgetToGroup(byOwner[pid], supplyByOwner[pid] - neededByOwner[pid]);

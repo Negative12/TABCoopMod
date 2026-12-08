@@ -5247,7 +5247,7 @@ namespace TABCoopMod.Core
                 ent.InvokeAddToScene();
                 FlushStartFramePostMethods();
 
-                if (Sync.CoopSessionManager.IsMultiFactionActive && ownerPlayerId >= 1 && ownerPlayerId <= 3)
+                if (Sync.CoopSessionManager.IsMultiFactionActive && ownerPlayerId >= 1 && ownerPlayerId <= CoopLimits.MaxFactions)
                 {
                     Sync.FactionOwnershipTracker.SetOwner(hostEntityId, ownerPlayerId);
                     RefreshEntityFactionColor(ent, Sync.FactionOwnershipTracker.GetPlayerColor(ownerPlayerId));
@@ -5690,7 +5690,7 @@ namespace TABCoopMod.Core
                 ent.InvokeAddToScene();
                 FlushStartFramePostMethods();
 
-                if (Sync.CoopSessionManager.IsMultiFactionActive && ownerPlayerId >= 1 && ownerPlayerId <= 3)
+                if (Sync.CoopSessionManager.IsMultiFactionActive && ownerPlayerId >= 1 && ownerPlayerId <= CoopLimits.MaxFactions)
                 {
                     Sync.FactionOwnershipTracker.SetOwner(hostEntityId, ownerPlayerId);
                     RefreshEntityFactionColor(ent, Sync.FactionOwnershipTracker.GetPlayerColor(ownerPlayerId));
@@ -7688,7 +7688,7 @@ namespace TABCoopMod.Core
                             }
                             else if (overrideMultiFaction == true && !Sync.CoopSessionManager.IsSessionActive)
                             {
-                                int pCount = Math.Max(2, Math.Min(3, overridePlayerCount ?? 2));
+                                int pCount = Math.Max(2, Math.Min(CoopLimits.MaxFactions, overridePlayerCount ?? 2));
                                 var effPreset = overridePreset ?? Sync.CoopBalancePreset.Balanced;
                                 Sync.CoopSessionManager.ApplySyncedMultiFactionSettings(
                                     Sync.CoopGameMode.MultiFaction,
@@ -10085,7 +10085,7 @@ namespace TABCoopMod.Core
                         hasLocalOwner = true;
                         return 0;
                     }
-                    if (allyOwner == 0 && owner >= 1 && owner <= 3)
+                    if (allyOwner == 0 && owner >= 1 && owner <= CoopLimits.MaxFactions)
                         allyOwner = owner;
                 }
             }
@@ -10117,7 +10117,7 @@ namespace TABCoopMod.Core
                     }
                 }
             }
-            if (allyOwner >= 1 && allyOwner <= 3)
+            if (allyOwner >= 1 && allyOwner <= CoopLimits.MaxFactions)
             {
                 steadyColor = Sync.FactionOwnershipTracker.GetPlayerColor(allyOwner);
                 return true;
@@ -11316,7 +11316,7 @@ namespace TABCoopMod.Core
                 int allyIron = extraIron > 0 ? (extraIron + 1) / 2 : 0;
                 int allyOil = extraOil > 0 ? (extraOil + 1) / 2 : 0;
 
-                for (byte pid = 1; pid <= 3; pid++)
+                for (byte pid = 1; pid <= CoopLimits.MaxFactions; pid++)
                 {
                     if (pid == appliedOwner) continue;
                     if (Sync.FactionOwnershipTracker.IsInitialized)

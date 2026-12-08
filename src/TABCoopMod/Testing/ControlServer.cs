@@ -1548,7 +1548,7 @@ namespace TABCoopMod.Testing
         {
             FactionContextManager.FlushActiveOwnerFromLevelState();
             var players = new List<Dictionary<string, object>>();
-            for (byte pid = 1; pid <= 3; pid++)
+            for (byte pid = 1; pid <= CoopLimits.MaxFactions; pid++)
             {
                 if (!Sync.FactionOwnershipTracker.IsSlotParticipating(pid)) continue;
                 var l = FactionContextManager.GetLedger(pid);

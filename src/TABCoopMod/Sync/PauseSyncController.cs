@@ -79,7 +79,7 @@ namespace TABCoopMod.Sync
                         GameBridge.ShowTopBanner("Resume requested...", Color.Gold, 900);
                     else
                         GameBridge.ShowTopBanner("Resumed", Color.Gold, 900);
-                    Apply(false, CommandInterceptor.LocalPlayerId);
+                    Apply(false, CoopSessionManager.LocalTransportPlayerId);
                     return;
                 }
 
@@ -96,7 +96,7 @@ namespace TABCoopMod.Sync
                     return;
                 }
 
-                StartAuthoritativeCountdown(CommandInterceptor.LocalPlayerId);
+                StartAuthoritativeCountdown(CoopSessionManager.LocalTransportPlayerId);
                 return;
             }
             else

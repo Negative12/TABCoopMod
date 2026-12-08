@@ -193,7 +193,7 @@ namespace TABCoopMod.Core
                 return false;
 
             byte owner = FactionOwnershipTracker.PeekOwnerReadOnly(entity);
-            return owner >= 1 && owner <= 3 && owner != CommandInterceptor.LocalPlayerId;
+            return owner >= 1 && owner <= CoopLimits.MaxFactions && owner != CommandInterceptor.LocalPlayerId;
         }
 
         private static void Save()

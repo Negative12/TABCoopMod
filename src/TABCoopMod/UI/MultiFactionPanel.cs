@@ -39,7 +39,7 @@ namespace TABCoopMod.UI
 
         // Tab 0
         private static DXTextObject _marketStatusLabel;
-        private static readonly NativeUiToolkit.NativeActionButton[] _recipientButtons = new NativeUiToolkit.NativeActionButton[3];
+        private static readonly NativeUiToolkit.NativeActionButton[] _recipientButtons = new NativeUiToolkit.NativeActionButton[CoopLimits.MaxFactions];
         private static readonly DXTextObject[] _resRowLabels = new DXTextObject[5];
 
         // Tab 1
@@ -101,14 +101,14 @@ namespace TABCoopMod.UI
         private static void EnsureDefaultRecipient()
         {
             byte me = CommandInterceptor.LocalPlayerId;
-            if (SelectedRecipientPlayer >= 1 && SelectedRecipientPlayer <= 3
+            if (SelectedRecipientPlayer >= 1 && SelectedRecipientPlayer <= CoopLimits.MaxFactions
                 && SelectedRecipientPlayer != me
                 && FactionOwnershipTracker.IsSlotParticipating(SelectedRecipientPlayer)
                 && !FactionOwnershipTracker.IsExiled(SelectedRecipientPlayer))
             {
                 return;
             }
-            for (byte p = 1; p <= 3; p++)
+            for (byte p = 1; p <= CoopLimits.MaxFactions; p++)
             {
                 if (p != me && FactionOwnershipTracker.IsSlotParticipating(p) && !FactionOwnershipTracker.IsExiled(p))
                 {
@@ -180,7 +180,7 @@ namespace TABCoopMod.UI
                     ? $" | 共享电网 {FactionContextManager.SharedEnergyNeeded}/{FactionContextManager.SharedEnergySupply}"
                     : "";
                 NativeUiToolkit.SetLabelText(_headerText,
-                    $"多阵营协作中心 — 你: P{localPid}{energyTag}",
+                    $"多阵营协作中心 — 你: 阵营{localPid}{energyTag}",
                     myColor == Color.White ? NativeUiToolkit.GoldText : myColor);
 
                 _btnTabMarket?.UpdateState(
@@ -220,7 +220,7 @@ namespace TABCoopMod.UI
                 unlocked ? (feePct == 0 ? NativeUiToolkit.MintText : NativeUiToolkit.GoldText) : Color.OrangeRed);
 
             EnsureDefaultRecipient();
-            for (int i = 0; i < 3; i++)
+            for (int i = 0; i < CoopLimits.MaxFactions; i++)
             {
                 byte pid = (byte)(i + 1);
                 var btn = _recipientButtons[i];
@@ -232,7 +232,7 @@ namespace TABCoopMod.UI
                 bool sel = SelectedRecipientPlayer == pid;
                 Color slotColor = FactionOwnershipTracker.GetPlayerColor(pid);
                 btn.UpdateState(
-                    exiled ? $"P{pid}(沦陷)" : $"发送至 P{pid}",
+                    exiled ? $"阵营{pid}(沦陷)" : $"发送至 阵营{pid}",
                     exiled ? Color.Gray : (sel ? slotColor : NativeUiToolkit.IvoryText),
                     hueRotation: sel ? 0f : 0f,
                     colorHue: sel ? Color.White : Color.FromArgb(255, 148, 152, 145));
@@ -251,7 +251,7 @@ namespace TABCoopMod.UI
                 if (_resRowLabels[i] == null) continue;
                 int mine = myLedger != null ? FactionContextManager.GetStockByResourceType(in myLedger.Economy, (int)kinds[i]) : 0;
                 int theirs = dstLedger != null ? FactionContextManager.GetStockByResourceType(in dstLedger.Economy, (int)kinds[i]) : 0;
-                NativeUiToolkit.SetLabelText(_resRowLabels[i], $"{names[i]}:  你 {mine} -> P{SelectedRecipientPlayer} {theirs}",
+                NativeUiToolkit.SetLabelText(_resRowLabels[i], $"{names[i]}:  本阵营 {mine} -> 阵营{SelectedRecipientPlayer} {theirs}",
                     NativeUiToolkit.IvoryText);
             }
         }
@@ -460,13 +460,16 @@ namespace TABCoopMod.UI
                 Math.Max(8.5f, 9.2f * u), FontStyle.Bold, NativeUiToolkit.GoldText, ContentAlignment.MiddleLeft,
                 ZBase + 15, areaInPixels: true));
 
-            for (int i = 0; i < 3; i++)
+            int recipBtnCount = CoopLimits.MaxFactions;
+            float recipBtnGap = 6f * u;
+            float recipBtnW = Math.Min(128f * u, (cw - recipBtnGap * Math.Max(0, recipBtnCount - 1)) / Math.Max(1, recipBtnCount));
+            for (int i = 0; i < recipBtnCount; i++)
             {
                 byte pid = (byte)(i + 1);
                 _recipientButtons[i] = AddPanelWidget(grid, _marketWidgets, NativeUiToolkit.CreateButton(
                     NativeButtonStyle.BarSmall,
-                    cx + i * 124f * u, ty + 34f * u, 118f * u, 30f * u,
-                    Math.Max(8.5f, 9.2f * u), $"发送至 P{pid}", NativeUiToolkit.IvoryText,
+                    cx + i * (recipBtnW + recipBtnGap), ty + 34f * u, recipBtnW, 30f * u,
+                    Math.Max(8.5f, 9.2f * u), $"发送至 阵营{pid}", NativeUiToolkit.IvoryText,
                     () => { SelectedRecipientPlayer = pid; RefreshNow(); },
                     ZBase + 20, areaInPixels: true));
             }

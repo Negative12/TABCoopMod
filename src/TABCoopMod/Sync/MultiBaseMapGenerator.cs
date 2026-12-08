@@ -121,7 +121,7 @@ namespace TABCoopMod.Sync
 
             MutationTendency tendency = PickMutationTendency(ref rngState);
             RectangleF playable = generatedLevel.PlayableArea;
-            int playerCount = Math.Max(2, Math.Min(3, profile.PlayerCount));
+            int playerCount = Math.Max(2, Math.Min(CoopLimits.MaxFactions, profile.PlayerCount));
 
             // Match-level quota gate for authentic vanilla [19, 34) close Doom Village experience (~10-15% effective hit rate, max 1 village).
             bool allowCloseDoomQuota = (Mix64((ulong)(uint)mapSeed ^ 0x444F4F4D5F515441UL) % 100UL) < 22UL;
@@ -614,8 +614,10 @@ namespace TABCoopMod.Sync
             ref ulong rng)
         {
             double baseTheta = NextDouble(ref rng) * Math.PI * 2.0;
-            double targetRing = playerCount >= 3 ? 50.0 : 45.0;
-            double[] radii = { 32.0, 36.0, 40.0, 44.0, 48.0, 52.0, 56.0, 60.0 };
+            double targetRing = playerCount >= 4 ? 54.0 : (playerCount >= 3 ? 50.0 : 45.0);
+            double[] radii = playerCount >= 4
+                ? new[] { 36.0, 42.0, 48.0, 54.0, 60.0, 66.0, 72.0 }
+                : new[] { 32.0, 36.0, 40.0, 44.0, 48.0, 52.0, 56.0, 60.0 };
             const int angleSamples = 72;
 
             // Pre-scan all valid mainland candidates across the full 360-degree annulus once (~3-5 ms).
@@ -679,7 +681,9 @@ namespace TABCoopMod.Sync
             for (int pass = 0; pass < 2; pass++)
             {
                 double maxSectorHalfRad = pass == 0 ? (40.0 * Math.PI / 180.0) : (66.0 * Math.PI / 180.0);
-                int minCcDist = pass == 0 ? (playerCount >= 3 ? 68 : 74) : (playerCount >= 3 ? 58 : 64);
+                int minCcDist = pass == 0
+                    ? (playerCount >= 4 ? 64 : (playerCount >= 3 ? 68 : 74))
+                    : (playerCount >= 4 ? 54 : (playerCount >= 3 ? 58 : 64));
                 long minCcDistSq = (long)minCcDist * minCcDist;
 
                 double bestTupleMetric = double.MinValue;
@@ -810,77 +814,66 @@ namespace TABCoopMod.Sync
             bestMinScore = double.MinValue;
             bestSumScore = 0.0;
             bestStoneSum = 0;
+            if (n < 2) return false;
+
             int maxClose = allowAtMostOneCloseDoom ? 1 : 0;
-            const int capPerSector = 12;
+            int capPerSector = n >= 4 ? 10 : 12;
+            var current = new CandidateSpot[n];
 
-            int lim0 = Math.Min(capPerSector, sectorLists[0].Count);
-            int lim1 = Math.Min(capPerSector, sectorLists[1].Count);
+            CandidateSpot[] foundTuple = null;
+            double foundMinScore = double.MinValue;
+            double foundSumScore = 0.0;
+            int foundStoneSum = 0;
 
-            if (n == 2)
+            void Search(int depth, int closeCount, double curMin, double curSum, int curStone)
             {
-                for (int i = 0; i < lim0; i++)
+                if (depth == n)
                 {
-                    var c0 = sectorLists[0][i];
-                    int cl0 = c0.NearestNestDist < 34.0 ? 1 : 0;
-                    if (cl0 > maxClose) continue;
-                    for (int j = 0; j < lim1; j++)
+                    bool better = foundTuple == null
+                        || (curStone >= 4 && foundStoneSum < 4)
+                        || ((curStone >= 4) == (foundStoneSum >= 4)
+                            && (curMin * 2.0 + curSum / n > foundMinScore * 2.0 + foundSumScore / n));
+                    if (better)
                     {
-                        var c1 = sectorLists[1][j];
-                        if (cl0 + (c1.NearestNestDist < 34.0 ? 1 : 0) > maxClose) continue;
-                        if (DistSq(c0.Pos.X, c0.Pos.Y, c1.Pos.X, c1.Pos.Y) < minCcDistSq) continue;
-                        double minS = Math.Min(c0.BaseScore, c1.BaseScore);
-                        double sumS = c0.BaseScore + c1.BaseScore;
-                        int st = c0.Stone24 + c1.Stone24;
-                        bool better = bestTuple == null
-                            || (st >= 4 && bestStoneSum < 4)
-                            || ((st >= 4) == (bestStoneSum >= 4) && (minS * 2.0 + sumS * 0.5 > bestMinScore * 2.0 + bestSumScore * 0.5));
-                        if (better)
+                        foundTuple = new CandidateSpot[n];
+                        Array.Copy(current, foundTuple, n);
+                        foundMinScore = curMin;
+                        foundSumScore = curSum;
+                        foundStoneSum = curStone;
+                    }
+                    return;
+                }
+
+                var list = sectorLists[depth];
+                int lim = Math.Min(capPerSector, list.Count);
+                for (int i = 0; i < lim; i++)
+                {
+                    var cand = list[i];
+                    int nextClose = closeCount + (cand.NearestNestDist < 34.0 ? 1 : 0);
+                    if (nextClose > maxClose) continue;
+
+                    bool clash = false;
+                    for (int prev = 0; prev < depth; prev++)
+                    {
+                        if (DistSq(current[prev].Pos.X, current[prev].Pos.Y, cand.Pos.X, cand.Pos.Y) < minCcDistSq)
                         {
-                            bestTuple = new[] { c0, c1 };
-                            bestMinScore = minS;
-                            bestSumScore = sumS;
-                            bestStoneSum = st;
+                            clash = true;
+                            break;
                         }
                     }
-                }
-                return bestTuple != null;
-            }
+                    if (clash) continue;
 
-            int lim2 = Math.Min(capPerSector, sectorLists[2].Count);
-            for (int i = 0; i < lim0; i++)
-            {
-                var c0 = sectorLists[0][i];
-                int cl0 = c0.NearestNestDist < 34.0 ? 1 : 0;
-                if (cl0 > maxClose) continue;
-                for (int j = 0; j < lim1; j++)
-                {
-                    var c1 = sectorLists[1][j];
-                    int cl01 = cl0 + (c1.NearestNestDist < 34.0 ? 1 : 0);
-                    if (cl01 > maxClose) continue;
-                    if (DistSq(c0.Pos.X, c0.Pos.Y, c1.Pos.X, c1.Pos.Y) < minCcDistSq) continue;
-                    for (int k = 0; k < lim2; k++)
-                    {
-                        var c2 = sectorLists[2][k];
-                        if (cl01 + (c2.NearestNestDist < 34.0 ? 1 : 0) > maxClose) continue;
-                        if (DistSq(c0.Pos.X, c0.Pos.Y, c2.Pos.X, c2.Pos.Y) < minCcDistSq) continue;
-                        if (DistSq(c1.Pos.X, c1.Pos.Y, c2.Pos.X, c2.Pos.Y) < minCcDistSq) continue;
-
-                        double minS = Math.Min(c0.BaseScore, Math.Min(c1.BaseScore, c2.BaseScore));
-                        double sumS = c0.BaseScore + c1.BaseScore + c2.BaseScore;
-                        int st = c0.Stone24 + c1.Stone24 + c2.Stone24;
-                        bool better = bestTuple == null
-                            || (st >= 4 && bestStoneSum < 4)
-                            || ((st >= 4) == (bestStoneSum >= 4) && (minS * 2.0 + sumS / 3.0 > bestMinScore * 2.0 + bestSumScore / 3.0));
-                        if (better)
-                        {
-                            bestTuple = new[] { c0, c1, c2 };
-                            bestMinScore = minS;
-                            bestSumScore = sumS;
-                            bestStoneSum = st;
-                        }
-                    }
+                    current[depth] = cand;
+                    double nextMin = depth == 0 ? cand.BaseScore : Math.Min(curMin, cand.BaseScore);
+                    Search(depth + 1, nextClose, nextMin, curSum + cand.BaseScore, curStone + cand.Stone24);
                 }
             }
+
+            Search(0, 0, double.MaxValue, 0.0, 0);
+            bestTuple = foundTuple;
+            bestMinScore = foundMinScore;
+            bestSumScore = foundSumScore;
+            bestStoneSum = foundStoneSum;
             return bestTuple != null;
         }
 
@@ -1401,7 +1394,7 @@ namespace TABCoopMod.Sync
             }
 
             // Guarantee at least targetMinClusters across the map (2P >= 2, 3P >= 3).
-            int targetMinClusters = playerCount >= 3 ? 3 : 2;
+            int targetMinClusters = Math.Max(2, playerCount);
             if (factorPop < 0.5f) targetMinClusters = Math.Max(1, targetMinClusters - 1);
 
             int attempts = 0;

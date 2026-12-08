@@ -87,10 +87,18 @@ namespace TABCoopMod.Sync
         public static int BalanceEnhancementPlayers { get; private set; } = 0;
         /// <summary>
         /// Number of assignable faction/slot ids for the current mode.
-        /// Multi-faction caps at MaxFactionPlayers (3); Archon uses MaxPlayers (6).
+        /// Multi-faction uses CoopLimits.MaxFactions (default 3); Archon uses CoopLimits.MaxPlayers (6).
         /// </summary>
         public static int MaxFactionSlots =>
-            GameMode == CoopGameMode.MultiFaction ? CoopLimits.MaxFactionPlayers : CoopLimits.MaxPlayers;
+            GameMode == CoopGameMode.MultiFaction ? CoopLimits.MaxFactions : CoopLimits.MaxPlayers;
+        /// <summary>
+        /// Transport-level local player id (1..MaxPlayers). Distinct from CommandInterceptor.LocalPlayerId
+        /// which represents the active in-game FactionId (1..MaxFactions) in Multi-Faction mode.
+        /// </summary>
+        public static byte LocalTransportPlayerId =>
+            (Transport != null && Transport.LocalPlayerId >= 1)
+                ? Transport.LocalPlayerId
+                : (CommandInterceptor.LocalPlayerId >= 1 ? CommandInterceptor.LocalPlayerId : (byte)1);
         public static CoopGameMode GameMode { get; private set; } = CoopGameMode.Archon;
         public static MultiFactionDefeatRule DefeatRule { get; private set; } = MultiFactionDefeatRule.AllBasesLost;
         public static MultiFactionSpawnMode SpawnMode { get; private set; } = MultiFactionSpawnMode.Separated;
@@ -819,8 +827,7 @@ namespace TABCoopMod.Sync
             public FactionEconEntry[] Factions;
             public TechEntry[] Techs;
             public bool HasCoopTechState;
-            public byte CoopTechWonderFlags;
-            public byte CoopTechMask1, CoopTechMask2, CoopTechMask3;
+            public ulong CoopTechPackedState;
         }
 
         private struct StructSampleMeta
@@ -1080,7 +1087,7 @@ namespace TABCoopMod.Sync
             public FactionEconEntry[] MultiFactionEconDeltas;
             public List<TechFixItem> TechFixes;
             public bool ApplyCoopTechAlign;
-            public byte HostCoopTechWonderFlags, HostCoopTechMask1, HostCoopTechMask2, HostCoopTechMask3;
+            public ulong HostCoopTechPackedState;
             public List<ProdQueueFixItem> ProdQueueFixes;
             public List<StructSampleMeta> StructBuilds;
             public List<ulong> StructDestroys;
@@ -1767,12 +1774,85 @@ namespace TABCoopMod.Sync
         {
             if (!IsSessionActive || !Transport.IsHost) return;
             if (GameMode == mode) return;
+
             GameMode = mode;
+            if (mode == CoopGameMode.MultiFaction)
+                NormalizeRosterFactionsForMultiFaction();
             ModLogger.Info($"[CoopSessionManager] GameMode changed to {mode}.");
             BroadcastLobbyRoster();
             LobbyStateChanged?.Invoke();
         }
 
+        /// <summary>
+        /// Ensures every peer in the lobby holds a valid faction slot in 1..CoopLimits.MaxFactions
+        /// when switching into Multi-Faction mode. Players whose Archon seat exceeded MaxFactions
+        /// are placed into the least-populated faction automatically.
+        /// </summary>
+        private static void NormalizeRosterFactionsForMultiFaction()
+        {
+            int maxF = CoopLimits.MaxFactions;
+            if (maxF < 1) return;
+            var counts = new int[maxF + 1];
+            for (int i = 0; i < _lobbyRoster.Count; i++)
+            {
+                var p = _lobbyRoster[i];
+                if (p == null) continue;
+                byte s = p.EffectiveFactionSlot;
+                if (s >= 1 && s <= maxF)
+                {
+                    p.FactionSlot = s;
+                    counts[s]++;
+                }
+            }
+            for (int i = 0; i < _lobbyRoster.Count; i++)
+            {
+                var p = _lobbyRoster[i];
+                if (p == null) continue;
+                if (p.FactionSlot >= 1 && p.FactionSlot <= maxF) continue;
+                byte best = 1;
+                for (byte f = 2; f <= maxF; f++)
+                {
+                    if (counts[f] < counts[best])
+                        best = f;
+                }
+                p.FactionSlot = best;
+                counts[best]++;
+            }
+            SyncLocalFactionSlotFromRoster();
+        }
+
+        /// <summary>
+        /// Validates whether the current lobby state can launch in the selected GameMode.
+        /// In Multi-Faction mode, at least 2 distinct factions must have at least 1 player
+        /// (empty factions do not spawn bases).
+        /// </summary>
+        public static bool CanLaunchCurrentMode(out string blockReason)
+        {
+            blockReason = null;
+            if (GameMode != CoopGameMode.MultiFaction)
+                return true;
+            var peers = GetEffectivePeers();
+            if (peers.Count < 2)
+                return true;
+            byte[] occupied = GetOccupiedFactionSlotsSorted();
+            if (occupied.Length < 2)
+            {
+                blockReason = $"多基地模式至少需要 2 个不同阵营有玩家（当前所有玩家都在阵营{(occupied.Length > 0 ? occupied[0] : 1)}），请切换阵营或点击【随机均匀分配】";
+                return false;
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// Multi-Faction now supports up to CoopLimits.MaxPlayers (6) sharing CoopLimits.MaxFactions bases.
+        /// Keep this helper as a defensive normalization hook when the roster changes.
+        /// </summary>
+        private static void EnforceGameModePlayerLimit()
+        {
+            if (!IsSessionActive || Transport == null || !Transport.IsHost) return;
+            if (GameMode == CoopGameMode.MultiFaction)
+                NormalizeRosterFactionsForMultiFaction();
+        }
         public static void ToggleGameMode()
         {
             if (!IsSessionActive || !Transport.IsHost) return;
@@ -1908,7 +1988,7 @@ namespace TABCoopMod.Sync
         {
             bool paused = LockstepClock.PausedBySession || (DXGame.Current != null && DXGame.Current.Paused);
             int durationMs = paused ? 0 : 2200;
-            string who = initiatorSlot >= 1 && initiatorSlot <= 3 ? $"P{initiatorSlot}" : "Player";
+            string who = initiatorSlot >= 1 && initiatorSlot <= CoopLimits.MaxPlayers ? $"P{initiatorSlot}" : "Player";
             string msg = enabled
                 ? $"{who} 已开启解除暂停倒计时 (3s)"
                 : $"{who} 已关闭解除暂停倒计时 (瞬时恢复)";
@@ -2056,23 +2136,37 @@ namespace TABCoopMod.Sync
         public static byte[] GetOccupiedFactionSlotsSorted()
         {
             var set = new SortedSet<byte>();
+            int maxSlot = GameMode == CoopGameMode.MultiFaction ? CoopLimits.MaxFactions : CoopLimits.MaxPlayers;
             if (IsSessionActive)
             {
                 foreach (var p in GetEffectivePeers())
                 {
                     if (p == null) continue;
                     byte s = p.EffectiveFactionSlot;
-                    if (s >= 1 && s <= 3) set.Add(s);
+                    if (s >= 1 && s <= maxSlot) set.Add(s);
                 }
             }
             if (set.Count == 0)
             {
-                byte fallback = (byte)(CommandInterceptor.LocalPlayerId >= 1 && CommandInterceptor.LocalPlayerId <= 3 ? CommandInterceptor.LocalPlayerId : 1);
+                byte fallback = (byte)(CommandInterceptor.LocalPlayerId >= 1 && CommandInterceptor.LocalPlayerId <= maxSlot ? CommandInterceptor.LocalPlayerId : 1);
                 set.Add(fallback);
             }
             var arr = new byte[set.Count];
             set.CopyTo(arr);
             return arr;
+        }
+
+        public static int[] GetFactionMemberCounts()
+        {
+            var counts = new int[CoopLimits.MaxFactions + 1];
+            foreach (var p in GetEffectivePeers())
+            {
+                if (p == null) continue;
+                byte s = p.EffectiveFactionSlot;
+                if (s >= 1 && s <= CoopLimits.MaxFactions)
+                    counts[s]++;
+            }
+            return counts;
         }
 
         private static void SyncLocalFactionSlotFromRoster()
@@ -2082,12 +2176,18 @@ namespace TABCoopMod.Sync
                 CommandInterceptor.LocalPlayerId = 1;
                 return;
             }
+            int maxSlot = MaxFactionSlots;
             byte slot = GetFactionSlotForTransportId(Transport.LocalPlayerId);
-            if (slot < 1 || slot > 3) slot = Transport.LocalPlayerId;
+            if (slot < 1 || slot > maxSlot)
+            {
+                slot = (byte)(GameMode == CoopGameMode.MultiFaction
+                    ? ((Transport.LocalPlayerId - 1) % CoopLimits.MaxFactions) + 1
+                    : Transport.LocalPlayerId);
+            }
             if (CommandInterceptor.LocalPlayerId != slot)
             {
                 CommandInterceptor.LocalPlayerId = slot;
-                ModLogger.Info($"[CoopSessionManager] Local FactionSlot bound to P{slot} (TransportPlayerId={Transport.LocalPlayerId}).");
+                ModLogger.Info($"[CoopSessionManager] Local FactionSlot bound to {(GameMode == CoopGameMode.MultiFaction ? $"Faction {slot}" : $"P{slot}")} (TransportPlayerId={Transport.LocalPlayerId}).");
             }
             if (IsMultiFactionActive && FactionContextManager.IsInitialized)
             {
@@ -2095,8 +2195,93 @@ namespace TABCoopMod.Sync
             }
         }
 
+        /// <summary>
+        /// Called deterministically on all peers during AllBasesLost exile handover when a faction loses
+        /// its last CommandCenter: reassigns every member of the fallen faction into recipientFaction so
+        /// they continue playing cooperatively as Archon teammates in the surviving base.
+        /// </summary>
+        internal static void ReassignExiledFactionMembers(byte deadFaction, byte recipientFaction)
+        {
+            if (!IsMultiFactionActive || deadFaction < 1 || recipientFaction < 1
+                || deadFaction > CoopLimits.MaxFactions || recipientFaction > CoopLimits.MaxFactions
+                || deadFaction == recipientFaction)
+            {
+                return;
+            }
+
+            bool changed = false;
+            for (int i = 0; i < _lobbyRoster.Count; i++)
+            {
+                var p = _lobbyRoster[i];
+                if (p != null && p.EffectiveFactionSlot == deadFaction)
+                {
+                    p.FactionSlot = recipientFaction;
+                    changed = true;
+                }
+            }
+            var peers = Transport?.ConnectedPeers;
+            if (peers != null)
+            {
+                for (int i = 0; i < peers.Count; i++)
+                {
+                    var p = peers[i];
+                    if (p != null && p.EffectiveFactionSlot == deadFaction)
+                    {
+                        p.FactionSlot = recipientFaction;
+                        changed = true;
+                    }
+                }
+            }
+            for (int i = 0; i < DisconnectedMatchPeers.Count; i++)
+            {
+                if (DisconnectedMatchPeers[i].FactionSlot == deadFaction)
+                    DisconnectedMatchPeers[i].FactionSlot = recipientFaction;
+            }
+
+            SyncLocalFactionSlotFromRoster();
+            if (changed)
+            {
+                FactionOwnershipTracker.CaptureCurrentLobbySlotBindings(clearExisting: false);
+                ModLogger.Info($"[CoopSessionManager] Reassigned exiled Faction {deadFaction} members -> Faction {recipientFaction}.");
+            }
+        }
+
         private static byte AllocateFreeFactionSlotForJoiningPeer(PeerInfo peer, byte? preferredSlot = null)
         {
+            if (GameMode == CoopGameMode.MultiFaction)
+            {
+                int maxF = CoopLimits.MaxFactions;
+                if (preferredSlot.HasValue && preferredSlot.Value >= 1 && preferredSlot.Value <= maxF)
+                    return preferredSlot.Value;
+                if (peer != null
+                    && FactionOwnershipTracker.IsInitialized
+                    && FactionOwnershipTracker.TryResolveSavedSlotForPeer(peer.SteamId64, peer.PlayerName, null, out byte savedSlot)
+                    && savedSlot >= 1 && savedSlot <= maxF)
+                {
+                    return savedSlot;
+                }
+                if (peer != null && peer.FactionSlot >= 1 && peer.FactionSlot <= maxF)
+                    return peer.FactionSlot;
+
+                // Place new Multi-Faction player into the least-populated faction (even distribution by default).
+                var counts = new int[maxF + 1];
+                for (int i = 0; i < _lobbyRoster.Count; i++)
+                {
+                    var p = _lobbyRoster[i];
+                    if (p == null || (peer != null && p.PlayerId == peer.PlayerId)) continue;
+                    byte s = p.EffectiveFactionSlot;
+                    if (s >= 1 && s <= maxF) counts[s]++;
+                }
+                byte best = 1;
+                for (byte f = 2; f <= maxF; f++)
+                {
+                    if (counts[f] < counts[best])
+                        best = f;
+                }
+                return best;
+            }
+
+            int maxArchon = CoopLimits.MaxPlayers;
             var used = new HashSet<byte>();
             for (int i = 0; i < _lobbyRoster.Count; i++)
             {
@@ -2105,20 +2290,14 @@ namespace TABCoopMod.Sync
                 used.Add(p.EffectiveFactionSlot);
             }
 
-            if (preferredSlot.HasValue && preferredSlot.Value >= 1 && preferredSlot.Value <= 3 && !used.Contains(preferredSlot.Value))
+            if (preferredSlot.HasValue && preferredSlot.Value >= 1 && preferredSlot.Value <= maxArchon && !used.Contains(preferredSlot.Value))
                 return preferredSlot.Value;
-            if (peer != null
-                && FactionOwnershipTracker.IsInitialized
-                && FactionOwnershipTracker.TryResolveSavedSlotForPeer(peer.SteamId64, peer.PlayerName, used, out byte savedSlot))
-            {
-                return savedSlot;
-            }
-            if (peer != null && peer.FactionSlot >= 1 && peer.FactionSlot <= 3 && !used.Contains(peer.FactionSlot))
+            if (peer != null && peer.FactionSlot >= 1 && peer.FactionSlot <= maxArchon && !used.Contains(peer.FactionSlot))
                 return peer.FactionSlot;
-            if (peer != null && peer.PlayerId >= 1 && peer.PlayerId <= 3 && !used.Contains(peer.PlayerId))
+            if (peer != null && peer.PlayerId >= 1 && peer.PlayerId <= maxArchon && !used.Contains(peer.PlayerId))
                 return peer.PlayerId;
 
-            for (byte s = 1; s <= 3; s++)
+            for (byte s = 1; s <= maxArchon; s++)
             {
                 if (!used.Contains(s)) return s;
             }
@@ -2130,30 +2309,33 @@ namespace TABCoopMod.Sync
             if (_lobbyRoster.Count == 0 || !FactionOwnershipTracker.HasSavedSlotBindings)
                 return;
 
-            var assignedSlots = new HashSet<byte>();
+            int maxF = CoopLimits.MaxFactions;
             var assignedByPeerId = new Dictionary<byte, byte>();
+            var counts = new int[maxF + 1];
 
-            // Pass 1: exact SteamId64 matches
+            // Pass 1: exact SteamId64 matches (non-exclusive: multiple players may share one faction).
             for (int i = 0; i < _lobbyRoster.Count; i++)
             {
                 var p = _lobbyRoster[i];
                 if (p == null || p.SteamId64 == 0UL) continue;
-                if (FactionOwnershipTracker.TryResolveSavedSlotForPeer(p.SteamId64, null, assignedSlots, out byte slot))
+                if (FactionOwnershipTracker.TryResolveSavedSlotForPeer(p.SteamId64, null, null, out byte slot)
+                    && slot >= 1 && slot <= maxF)
                 {
-                    assignedSlots.Add(slot);
                     assignedByPeerId[p.PlayerId] = slot;
+                    counts[slot]++;
                 }
             }
 
-            // Pass 2: unique PlayerName fallback (LAN / Loopback / renamed or offline SteamId=0)
+            // Pass 2: PlayerName fallback (LAN / Loopback / offline SteamId=0).
             for (int i = 0; i < _lobbyRoster.Count; i++)
             {
                 var p = _lobbyRoster[i];
                 if (p == null || assignedByPeerId.ContainsKey(p.PlayerId)) continue;
-                if (FactionOwnershipTracker.TryResolveSavedSlotForPeer(p.SteamId64, p.PlayerName, assignedSlots, out byte slot))
+                if (FactionOwnershipTracker.TryResolveSavedSlotForPeer(p.SteamId64, p.PlayerName, null, out byte slot)
+                    && slot >= 1 && slot <= maxF)
                 {
-                    assignedSlots.Add(slot);
                     assignedByPeerId[p.PlayerId] = slot;
+                    counts[slot]++;
                 }
             }
 
@@ -2171,63 +2353,39 @@ namespace TABCoopMod.Sync
                     continue;
                 }
 
+                // Unmatched player: prefer least-populated alive participating faction.
                 byte fallback = 0;
-                if (p.EffectiveFactionSlot >= 1 && p.EffectiveFactionSlot <= 3
-                    && !assignedSlots.Contains(p.EffectiveFactionSlot)
-                    && FactionOwnershipTracker.IsSlotParticipating(p.EffectiveFactionSlot))
-                {
-                    fallback = p.EffectiveFactionSlot;
-                }
-                if (fallback == 0 && participating != null)
+                int bestCnt = int.MaxValue;
+                if (participating != null)
                 {
                     for (int k = 0; k < participating.Length; k++)
                     {
                         byte cand = participating[k];
-                        if (!assignedSlots.Contains(cand) && !FactionOwnershipTracker.IsExiled(cand))
+                        if (cand < 1 || cand > maxF || FactionOwnershipTracker.IsExiled(cand)) continue;
+                        if (counts[cand] < bestCnt)
                         {
+                            bestCnt = counts[cand];
                             fallback = cand;
-                            break;
                         }
                     }
-                    if (fallback == 0)
-                    {
-                        for (int k = 0; k < participating.Length; k++)
-                        {
-                            byte cand = participating[k];
-                            if (!assignedSlots.Contains(cand))
-                            {
-                                fallback = cand;
-                                break;
-                            }
-                        }
-                    }
+                    if (fallback == 0 && participating.Length > 0)
+                        fallback = participating[0];
                 }
                 if (fallback == 0)
-                {
-                    for (byte s = 1; s <= 3; s++)
-                    {
-                        if (!assignedSlots.Contains(s))
-                        {
-                            fallback = s;
-                            break;
-                        }
-                    }
-                }
-                if (fallback != 0)
-                {
-                    assignedSlots.Add(fallback);
-                    p.FactionSlot = fallback;
-                }
+                    fallback = 1;
+                p.FactionSlot = fallback;
+                counts[fallback]++;
             }
 
             SyncLocalFactionSlotFromRoster();
             FactionOwnershipTracker.CaptureCurrentLobbySlotBindings(clearExisting: false);
-            ModLogger.Info($"[CoopSessionManager] Restored {assignedByPeerId.Count} player seat binding(s) from Multi-Faction save.");
+            ModLogger.Info($"[CoopSessionManager] Restored {assignedByPeerId.Count} player faction binding(s) from Multi-Faction save.");
         }
 
         public static void RequestSeatSwap(byte targetSlot)
         {
-            if (targetSlot < 1 || targetSlot > 3) return;
+            int maxSlot = MaxFactionSlots;
+            if (targetSlot < 1 || targetSlot > maxSlot) return;
             if (!IsSessionActive || Transport == null || IsInSyncedLevel || RoomPhase != LobbyRoomPhase.InLobby)
                 return;
             if (Transport.LocalPlayerId == 0) return;
@@ -2244,23 +2402,105 @@ namespace TABCoopMod.Sync
             });
         }
 
+        /// <summary>
+        /// Host-only helper: directly assign any player in the lobby to a target faction (1..MaxFactions)
+        /// in Multi-Faction mode without displacing other players in that faction.
+        /// </summary>
+        public static void RequestHostAssignFaction(byte targetTransportPlayerId, byte targetFaction)
+        {
+            if (!IsSessionActive || Transport == null || !Transport.IsHost) return;
+            if (IsInSyncedLevel || RoomPhase != LobbyRoomPhase.InLobby) return;
+            if (GameMode != CoopGameMode.MultiFaction) return;
+            if (targetFaction < 1 || targetFaction > CoopLimits.MaxFactions) return;
+            ApplyHostSeatSwap(targetTransportPlayerId, targetFaction);
+        }
+
+        /// <summary>
+        /// Host-only helper: randomly and evenly distributes all online lobby players across
+        /// Math.Min(playerCount, CoopLimits.MaxFactions) distinct factions (max size difference <= 1).
+        /// </summary>
+        public static void RandomizeFactionsEvenly()
+        {
+            if (!IsSessionActive || Transport == null || !Transport.IsHost) return;
+            if (IsInSyncedLevel || RoomPhase != LobbyRoomPhase.InLobby) return;
+            if (GameMode != CoopGameMode.MultiFaction) return;
+            if (_lobbyRoster.Count == 0) return;
+
+            int n = _lobbyRoster.Count;
+            int maxF = CoopLimits.MaxFactions;
+            int k = Math.Min(n, maxF);
+            if (k < 1) return;
+
+            var rng = new Random(unchecked(Environment.TickCount ^ Guid.NewGuid().GetHashCode()));
+
+            var shuffledPeers = new List<PeerInfo>(_lobbyRoster);
+            for (int i = shuffledPeers.Count - 1; i > 0; i--)
+            {
+                int j = rng.Next(i + 1);
+                var tmp = shuffledPeers[i];
+                shuffledPeers[i] = shuffledPeers[j];
+                shuffledPeers[j] = tmp;
+            }
+
+            var factions = new List<byte>(maxF);
+            for (byte f = 1; f <= maxF; f++) factions.Add(f);
+            for (int i = factions.Count - 1; i > 0; i--)
+            {
+                int j = rng.Next(i + 1);
+                byte tmp = factions[i];
+                factions[i] = factions[j];
+                factions[j] = tmp;
+            }
+
+            for (int i = 0; i < shuffledPeers.Count; i++)
+            {
+                shuffledPeers[i].FactionSlot = factions[i % k];
+            }
+
+            var assignLog = new System.Text.StringBuilder();
+            for (int i = 0; i < _lobbyRoster.Count; i++)
+            {
+                var p = _lobbyRoster[i];
+                if (p == null) continue;
+                if (assignLog.Length > 0) assignLog.Append(", ");
+                assignLog.Append('P').Append(p.PlayerId).Append('(').Append(p.PlayerName).Append(")->F").Append(p.EffectiveFactionSlot);
+            }
+            ModLogger.Info($"[CoopSessionManager] Randomized {n} player(s) evenly across {k} faction(s): {assignLog}");
+            SyncLocalFactionSlotFromRoster();
+            BroadcastLobbyRoster();
+            LobbyStateChanged?.Invoke();
+        }
+
         private static void ApplyHostSeatSwap(byte requesterTransportId, byte targetSlot)
         {
             if (!IsSessionActive || Transport == null || !Transport.IsHost) return;
-            if (IsInSyncedLevel || RoomPhase != LobbyRoomPhase.InLobby || targetSlot < 1 || targetSlot > 3) return;
+            int maxSlot = MaxFactionSlots;
+            if (IsInSyncedLevel || RoomPhase != LobbyRoomPhase.InLobby || targetSlot < 1 || targetSlot > maxSlot) return;
 
             var requester = _lobbyRoster.Find(p => p.PlayerId == requesterTransportId);
             if (requester == null) return;
             byte oldSlot = requester.EffectiveFactionSlot;
             if (oldSlot == targetSlot) return;
 
-            var occupant = _lobbyRoster.Find(p => p.PlayerId != requesterTransportId && p.EffectiveFactionSlot == targetSlot);
-            if (occupant != null)
-                occupant.FactionSlot = oldSlot;
-            requester.FactionSlot = targetSlot;
+            if (GameMode == CoopGameMode.MultiFaction)
+            {
+                // Multi-Faction allows unlimited players per faction (cooperative team Archon):
+                // never displace existing members of targetSlot.
+                requester.FactionSlot = targetSlot;
+                ModLogger.Info($"[CoopSessionManager] Lobby faction select: Transport P{requesterTransportId} ({requester.PlayerName}) Faction {oldSlot} -> Faction {targetSlot}.");
+            }
+            else
+            {
+                var occupant = _lobbyRoster.Find(p => p.PlayerId != requesterTransportId && p.EffectiveFactionSlot == targetSlot);
+                if (occupant != null)
+                    occupant.FactionSlot = oldSlot;
+                requester.FactionSlot = targetSlot;
 
-            ModLogger.Info($"[CoopSessionManager] Lobby seat swap: Transport P{requesterTransportId} ({requester.PlayerName}) P{oldSlot} -> P{targetSlot}" +
-                (occupant != null ? $" (swapped with Transport P{occupant.PlayerId})" : " (empty slot)"));
+                ModLogger.Info($"[CoopSessionManager] Lobby seat swap: Transport P{requesterTransportId} ({requester.PlayerName}) P{oldSlot} -> P{targetSlot}" +
+                    (occupant != null ? $" (swapped with Transport P{occupant.PlayerId})" : " (empty slot)"));
+            }
+
+            SyncLocalFactionSlotFromRoster();
             BroadcastLobbyRoster();
             LobbyStateChanged?.Invoke();
         }
@@ -3017,6 +3257,28 @@ namespace TABCoopMod.Sync
                     occupied.Add(p.EffectiveFactionSlot);
             }
 
+            if (GameMode == CoopGameMode.MultiFaction)
+            {
+                // Multi-Faction allows shared factions: reconnect directly to the player's own reservation without requiring exclusivity.
+                if (peer.SteamId64 != 0)
+                {
+                    var exactSteam = DisconnectedMatchPeers.Find(r => r.SteamId64 == peer.SteamId64);
+                    if (exactSteam != null) return exactSteam.FactionSlot;
+                }
+                if (DisconnectedMatchPeers.Count > 0)
+                {
+                    string cleanName = (peer.PlayerName ?? string.Empty).Split('#')[0];
+                    var nameMatch = DisconnectedMatchPeers.Find(r =>
+                        !string.IsNullOrEmpty(r.PlayerName)
+                        && string.Equals(r.PlayerName.Split('#')[0], cleanName, StringComparison.OrdinalIgnoreCase));
+                    if (nameMatch != null) return nameMatch.FactionSlot;
+
+                    var anyRes = DisconnectedMatchPeers.Find(r => !occupied.Contains(r.FactionSlot)) ?? DisconnectedMatchPeers[0];
+                    if (anyRes != null) return anyRes.FactionSlot;
+                }
+                return FactionOwnershipTracker.PickReconnectFactionSlot(peer.SteamId64, occupied, peer.PlayerName);
+            }
+
             if (peer.SteamId64 != 0)
             {
                 var exactSteam = DisconnectedMatchPeers.Find(r => r.SteamId64 == peer.SteamId64 && !occupied.Contains(r.FactionSlot));
@@ -3036,9 +3298,8 @@ namespace TABCoopMod.Sync
                 if (anyRes != null) return anyRes.FactionSlot;
             }
 
-            if (GameMode == CoopGameMode.MultiFaction)
-                return FactionOwnershipTracker.PickReconnectFactionSlot(peer.SteamId64, occupied, peer.PlayerName);
-
+            // Archon supports up to MaxPlayers (6). Prefer the peer's own slot (PlayerId), then any
+            // free slot up to the cap (so a 4th..6th player can join mid-game, not just 2..3).
             int archonCap = CoopLimits.MaxPlayers;
             if (peer.PlayerId >= 1 && peer.PlayerId <= archonCap && !occupied.Contains(peer.PlayerId))
                 return peer.PlayerId;
@@ -3096,9 +3357,11 @@ namespace TABCoopMod.Sync
                     if (p != null && p.PlayerId != 1 && p.PlayerId != peer.PlayerId)
                         otherClientCount++;
                 }
-                if (otherClientCount >= 2)
+                int lateJoinCap = CoopLimits.MaxPlayers;
+                int maxClients = Math.Max(1, lateJoinCap - 1); // host + clients
+                if (otherClientCount >= maxClients)
                 {
-                    reason = "房间已满（最多 3 人）";
+                    reason = $"房间已满（最多 {lateJoinCap} 人）";
                 }
                 else
                 {
@@ -4070,6 +4333,9 @@ namespace TABCoopMod.Sync
                 return;
             }
 
+            if (cmd != null && cmd.SenderPlayerId == 0)
+                cmd.SenderPlayerId = LocalTransportPlayerId;
+
             if (cmd != null && cmd.TraceId == 0)
             {
                 cmd.TraceId = ++_nextTraceSeq;
@@ -4142,6 +4408,7 @@ namespace TABCoopMod.Sync
             var prev = list[list.Count - 1];
             if (prev == null || prev.Type != NetCommandType.ExecuteCommand) return false;
             if (prev.PlayerId != incoming.PlayerId
+                || prev.EffectiveSenderPlayerId != incoming.EffectiveSenderPlayerId
                 || prev.CommandId != incoming.CommandId
                 || prev.IsShiftQueued != incoming.IsShiftQueued
                 || prev.TargetEntityId != incoming.TargetEntityId
@@ -4499,7 +4766,7 @@ namespace TABCoopMod.Sync
             lock (_unitOwnershipSync)
             {
                 _archonTrackedUnitIds.Add(entity.ID);
-                if (explicitOwner >= 1 && explicitOwner <= 3 && !_unitOwnership.ContainsKey(entity.ID))
+                if (explicitOwner >= 1 && explicitOwner <= CoopLimits.MaxPlayers && !_unitOwnership.ContainsKey(entity.ID))
                 {
                     _unitOwnership[entity.ID] = new UnitOwnershipEntry
                     {
@@ -4523,7 +4790,7 @@ namespace TABCoopMod.Sync
 
         public static void SetArchonBuildingTrainer(ulong buildingId, byte playerId)
         {
-            if (buildingId == 0UL || playerId < 1 || playerId > 3) return;
+            if (buildingId == 0UL || playerId < 1 || playerId > CoopLimits.MaxPlayers) return;
             lock (_unitOwnershipSync)
             {
                 if (_archonBuildingTrainer.Count > 1024)
@@ -4548,7 +4815,7 @@ namespace TABCoopMod.Sync
             {
                 foreach (var kv in _unitOwnership)
                 {
-                    if (kv.Value.PlayerId >= 1 && kv.Value.PlayerId <= 3)
+                    if (kv.Value.PlayerId >= 1 && kv.Value.PlayerId <= CoopLimits.MaxPlayers)
                         dest.Add(new KeyValuePair<ulong, byte>(kv.Key, kv.Value.PlayerId));
                 }
             }
@@ -4568,7 +4835,7 @@ namespace TABCoopMod.Sync
                 for (int i = 0; i < n; i++)
                 {
                     var e = entities[i];
-                    outOwners[i] = (e != null && _unitOwnership.TryGetValue(e.ID, out var entry) && entry.PlayerId >= 1 && entry.PlayerId <= 3)
+                    outOwners[i] = (e != null && _unitOwnership.TryGetValue(e.ID, out var entry) && entry.PlayerId >= 1 && entry.PlayerId <= CoopLimits.MaxPlayers)
                         ? entry.PlayerId
                         : (byte)0;
                 }
@@ -4593,7 +4860,7 @@ namespace TABCoopMod.Sync
                     lastOrderTick = entry.LastOrderTick;
                 }
             }
-            return (sticky >= 1 && sticky <= 3) ? sticky : (byte)1;
+            return (sticky >= 1 && sticky <= CoopLimits.MaxPlayers) ? sticky : (byte)1;
         }
 
         private static bool TryGetActiveUnitOwner(ulong entityId, int curTick, DXEntity entity, out byte ownerPlayerId)
@@ -4666,7 +4933,7 @@ namespace TABCoopMod.Sync
 
             if (Transport == null || Transport.IsHost) return null;
             byte localPid = CommandInterceptor.LocalPlayerId;
-            if (localPid < 1 || localPid > 3) return null;
+            if (localPid < 1 || localPid > MaxFactionSlots) return null;
 
             Dictionary<ulong, UnitOwnershipEntry> ownedSnapshot = null;
             List<ulong> expired = null;
@@ -5471,11 +5738,12 @@ namespace TABCoopMod.Sync
                     _lastSentCamArea = camArea;
 
                     int broadcastTick = DXGame.Current?.IAIterationInt ?? 0;
+                    byte localTransportPid = LocalTransportPlayerId;
                     if (_useCompactWireProtocol)
                     {
                         Transport.Broadcast(SendChannel.UnreliableSequenced, PacketType.AllyCursorAndCamera, w =>
                         {
-                            w.Write((byte)(CommandInterceptor.LocalPlayerId | 0x80));
+                            w.Write((byte)(localTransportPid | 0x80));
                             w.Write(QuantizeCursorCoord(mouseWorldPos.X));
                             w.Write(QuantizeCursorCoord(mouseWorldPos.Y));
                             w.Write(QuantizeCursorCoord(camArea.X));
@@ -5489,7 +5757,7 @@ namespace TABCoopMod.Sync
                     {
                         Transport.Broadcast(SendChannel.UnreliableSequenced, PacketType.AllyCursorAndCamera, w =>
                         {
-                            w.Write(CommandInterceptor.LocalPlayerId);
+                            w.Write(localTransportPid);
                             w.Write(mouseWorldPos.X);
                             w.Write(mouseWorldPos.Y);
                             w.Write(camArea.X);
@@ -5686,6 +5954,8 @@ namespace TABCoopMod.Sync
             if (b == null) return 1;
             int t = a.TargetSimTick.CompareTo(b.TargetSimTick);
             if (t != 0) return t;
+            int s = a.EffectiveSenderPlayerId.CompareTo(b.EffectiveSenderPlayerId);
+            if (s != 0) return s;
             int p = a.PlayerId.CompareTo(b.PlayerId);
             if (p != 0) return p;
             return a.TraceId.CompareTo(b.TraceId);
@@ -6801,7 +7071,7 @@ namespace TABCoopMod.Sync
 
             if (batch == null || batch.Count == 0) return;
             byte senderSlot = CommandInterceptor.LocalPlayerId;
-            if (senderSlot < 1 || senderSlot > 3)
+            if (senderSlot < 1 || senderSlot > MaxFactionSlots)
                 senderSlot = GetFactionSlotForTransportId(Transport.LocalPlayerId);
             int gen = _asyncGeneration;
             Transport.SendToPeer(1, SendChannel.ReliableOrdered, PacketType.ClientZombieKill, w =>
@@ -6832,7 +7102,7 @@ namespace TABCoopMod.Sync
                         continue;
                     }
                     byte owner = 1;
-                    if (_unitOwnership.TryGetValue(id, out var entry) && entry.PlayerId >= 1 && entry.PlayerId <= 3)
+                    if (_unitOwnership.TryGetValue(id, out var entry) && entry.PlayerId >= 1 && entry.PlayerId <= CoopLimits.MaxPlayers)
                         owner = entry.PlayerId;
                     dest.Add(new KeyValuePair<ulong, byte>(id, owner));
                 }
@@ -6860,9 +7130,10 @@ namespace TABCoopMod.Sync
             List<FactionUnitPosEntry> outbound = null;
 
             byte localPid = CommandInterceptor.LocalPlayerId;
-            if (localPid < 1 || localPid > 3)
+            if (localPid < 1 || localPid > MaxFactionSlots)
                 localPid = Transport.IsHost ? (byte)1 : GetFactionSlotForTransportId(Transport.LocalPlayerId);
-            bool canSendLocal = Transport.IsHost || !IsMultiFactionActive || !FactionOwnershipTracker.IsExiled(localPid);
+            bool isPrimaryForFaction = IsPrimaryControllerForLocalFaction();
+            bool canSendLocal = isPrimaryForFaction && (Transport.IsHost || !IsMultiFactionActive || !FactionOwnershipTracker.IsExiled(localPid));
 
             int startIdx = totalTracked > 0 ? (_controllerUnitSyncCursor % totalTracked) : 0;
             for (int n = 0; n < totalTracked; n++)
@@ -7029,18 +7300,34 @@ namespace TABCoopMod.Sync
         /// Pings are purely visual UI signals (not deterministic world mutations) so they travel over
         /// PacketType.TacticalPing immediately without consuming a lockstep command slot.
         /// </summary>
+        private static bool IsPrimaryControllerForLocalFaction()
+        {
+            if (!IsMultiFactionActive || Transport == null) return true;
+            byte myFaction = CommandInterceptor.LocalPlayerId;
+            byte myTransport = Transport.LocalPlayerId;
+            foreach (var p in GetEffectivePeers())
+            {
+                if (p != null && p.EffectiveFactionSlot == myFaction && p.PlayerId >= 1 && p.PlayerId < myTransport)
+                    return false;
+            }
+            return true;
+        }
+
         public static void SendTacticalPing(Point cell, string label = null)
         {
-            byte pid = CommandInterceptor.LocalPlayerId;
-            string effectiveLabel = string.IsNullOrEmpty(label) ? $"Player {pid}" : label;
+            byte transportPid = LocalTransportPlayerId;
+            byte factionPid = CommandInterceptor.LocalPlayerId;
+            string effectiveLabel = string.IsNullOrEmpty(label)
+                ? (IsMultiFactionActive ? $"P{transportPid} (阵营{factionPid})" : $"Player {transportPid}")
+                : label;
 
-            AllyOverlayRenderer.TriggerMinimapAndGroundPing(pid, cell, effectiveLabel);
+            AllyOverlayRenderer.TriggerMinimapAndGroundPing(transportPid, cell, effectiveLabel);
 
             if (!IsSessionActive || !IsInSyncedLevel || Transport == null) return;
 
             Transport.Broadcast(SendChannel.ReliableCommand, PacketType.TacticalPing, w =>
             {
-                w.Write(pid);
+                w.Write(transportPid);
                 w.Write(cell.X);
                 w.Write(cell.Y);
                 w.Write(effectiveLabel);
@@ -7126,7 +7413,7 @@ namespace TABCoopMod.Sync
                         for (int i = 0; i < slotCount && r.BaseStream.Position < r.BaseStream.Length; i++)
                         {
                             byte slot = r.ReadByte();
-                            if (i < _lobbyRoster.Count && slot >= 1 && slot <= 3)
+                            if (i < _lobbyRoster.Count && slot >= 1 && slot <= CoopLimits.MaxPlayers)
                                 _lobbyRoster[i].FactionSlot = slot;
                         }
                     }
@@ -8083,7 +8370,7 @@ namespace TABCoopMod.Sync
                     byte hdr = r.ReadByte();
                     bool isCompact = (hdr & 0x80) != 0;
                     byte pid = (byte)(hdr & 0x7F);
-                    if (pid == CommandInterceptor.LocalPlayerId) break;
+                    if (pid == LocalTransportPlayerId) break;
 
                     PointF mouseWorld;
                     RectangleF camWorld;
@@ -8177,11 +8464,12 @@ namespace TABCoopMod.Sync
                     }
 
                     byte localPid = CommandInterceptor.LocalPlayerId;
+                    int maxSlot = MaxFactionSlots;
                     if (Transport.IsHost)
                     {
                         byte senderSlot = GetFactionSlotForTransportId(senderId);
-                        if (senderSlot < 1 || senderSlot > 3) senderSlot = wireOwner;
-                        if (senderSlot <= 1 || (IsMultiFactionActive && FactionOwnershipTracker.IsExiled(senderSlot))) break;
+                        if (senderSlot < 1 || senderSlot > maxSlot) senderSlot = wireOwner;
+                        if (senderSlot == localPid || (IsMultiFactionActive && FactionOwnershipTracker.IsExiled(senderSlot))) break;
 
                         _incomingFactionUnitPosQueue.Enqueue(new PendingFactionUnitPosSync
                         {
@@ -8207,7 +8495,7 @@ namespace TABCoopMod.Sync
                     }
                     else
                     {
-                        if (wireOwner != localPid && wireOwner >= 1 && wireOwner <= 3)
+                        if (wireOwner != localPid && wireOwner >= 1 && wireOwner <= maxSlot)
                         {
                             _incomingFactionUnitPosQueue.Enqueue(new PendingFactionUnitPosSync
                             {
@@ -8236,7 +8524,7 @@ namespace TABCoopMod.Sync
                     if (Transport.IsHost)
                     {
                         byte senderSlot = GetFactionSlotForTransportId(senderId);
-                        if (senderSlot < 1 || senderSlot > 3) senderSlot = wireSlot;
+                        if (senderSlot < 1 || senderSlot > MaxFactionSlots) senderSlot = wireSlot;
                         _incomingClientZombieKillQueue.Enqueue(new PendingClientZombieKill
                         {
                             Generation = gen,
@@ -8561,11 +8849,7 @@ namespace TABCoopMod.Sync
             if (CoopTechManager.IsFeatureEnabled)
             {
                 snap.HasCoopTechState = true;
-                CoopTechManager.GetAuthorityState(
-                    out snap.CoopTechWonderFlags,
-                    out snap.CoopTechMask1,
-                    out snap.CoopTechMask2,
-                    out snap.CoopTechMask3);
+                snap.CoopTechPackedState = CoopTechManager.GetAuthorityDigestU64();
             }
 
             _tickEconCache[tick] = snap;
@@ -8645,10 +8929,11 @@ namespace TABCoopMod.Sync
                 bw.Write((byte)0);
                 return;
             }
-            bw.Write((byte)(1 | ((snap.CoopTechWonderFlags & 0x03) << 1)));
-            bw.Write(snap.CoopTechMask1);
-            bw.Write(snap.CoopTechMask2);
-            bw.Write(snap.CoopTechMask3);
+            byte wf = (byte)(snap.CoopTechPackedState & 0x03UL);
+            byte count = (byte)Math.Min(7, CoopLimits.MaxFactions);
+            bw.Write((byte)(1 | (wf << 1) | (count << 3)));
+            for (int p = 1; p <= count; p++)
+                bw.Write((byte)((snap.CoopTechPackedState >> (p * 8)) & 0xFFUL));
         }
 
         private static void ReadCoopTechAsyncState(BinaryReader br, ref EconSnapshot snap)
@@ -8657,13 +8942,20 @@ namespace TABCoopMod.Sync
             if ((flags & 1) == 0)
             {
                 snap.HasCoopTechState = false;
+                snap.CoopTechPackedState = 0UL;
                 return;
             }
             snap.HasCoopTechState = true;
-            snap.CoopTechWonderFlags = (byte)((flags >> 1) & 0x03);
-            snap.CoopTechMask1 = br.ReadByte();
-            snap.CoopTechMask2 = br.ReadByte();
-            snap.CoopTechMask3 = br.ReadByte();
+            ulong packed = (ulong)((flags >> 1) & 0x03);
+            int count = (flags >> 3) & 0x1F;
+            if (count == 0) count = 3; // legacy 3-slot wire compat
+            for (int p = 1; p <= count; p++)
+            {
+                byte m = br.ReadByte();
+                if (p <= 7)
+                    packed |= ((ulong)m) << (p * 8);
+            }
+            snap.CoopTechPackedState = packed;
         }
 
         private static void AppendTechDiffs(byte pid, TechEntry[] hostTechs, TechEntry[] clientTechs, ref List<TechFixItem> fixes)
@@ -9685,7 +9977,7 @@ namespace TABCoopMod.Sync
                         for (int i = 0; i < item.TechFixes.Count; i++)
                         {
                             var tf = item.TechFixes[i];
-                            if (tf.PlayerId >= 1 && tf.PlayerId <= 3 && isMultiActive)
+                            if (tf.PlayerId >= 1 && tf.PlayerId <= CoopLimits.MaxFactions && isMultiActive)
                             {
                                 if (FactionContextManager.ApplyAsyncTechDeltaForPlayer(tf.PlayerId, tf.CommandId, tf.ExpectedClientCount, tf.HostCount))
                                     techFixed++;
@@ -9708,11 +10000,7 @@ namespace TABCoopMod.Sync
 
                     if (item.ApplyCoopTechAlign)
                     {
-                        coopTechApplied = CoopTechManager.ApplyAuthoritativeStateFromAsync(
-                            item.HostCoopTechWonderFlags,
-                            item.HostCoopTechMask1,
-                            item.HostCoopTechMask2,
-                            item.HostCoopTechMask3);
+                        coopTechApplied = CoopTechManager.ApplyAuthoritativeStateFromPackedAsync(item.HostCoopTechPackedState);
                     }
 
                     if (techFixed > 0 || coopTechApplied)
@@ -10724,7 +11012,7 @@ namespace TABCoopMod.Sync
 
             int curTick = game.IAIterationInt;
             byte localPid = CommandInterceptor.LocalPlayerId;
-            if (localPid < 1 || localPid > 3)
+            if (localPid < 1 || localPid > MaxFactionSlots)
                 localPid = GetFactionSlotForTransportId(Transport.LocalPlayerId);
 
             while (_incomingFactionUnitPosQueue.TryDequeue(out var msg))
@@ -12288,10 +12576,7 @@ namespace TABCoopMod.Sync
 
                         if (hostEcon.HasCoopTechState
                             && (!clientEcon.HasCoopTechState
-                                || hostEcon.CoopTechWonderFlags != clientEcon.CoopTechWonderFlags
-                                || hostEcon.CoopTechMask1 != clientEcon.CoopTechMask1
-                                || hostEcon.CoopTechMask2 != clientEcon.CoopTechMask2
-                                || hostEcon.CoopTechMask3 != clientEcon.CoopTechMask3))
+                                || hostEcon.CoopTechPackedState != clientEcon.CoopTechPackedState))
                         {
                             applyCoopTechAlign = true;
                         }
@@ -12541,10 +12826,7 @@ namespace TABCoopMod.Sync
                         MultiFactionEconDeltas = mfDeltas,
                         TechFixes = techFixes,
                         ApplyCoopTechAlign = applyCoopTechAlign,
-                        HostCoopTechWonderFlags = hostEcon.CoopTechWonderFlags,
-                        HostCoopTechMask1 = hostEcon.CoopTechMask1,
-                        HostCoopTechMask2 = hostEcon.CoopTechMask2,
-                        HostCoopTechMask3 = hostEcon.CoopTechMask3,
+                        HostCoopTechPackedState = hostEcon.CoopTechPackedState,
                         ProdQueueFixes = prodQueueFixes,
                         StructBuilds = structBuilds,
                         StructDestroys = structDestroys,

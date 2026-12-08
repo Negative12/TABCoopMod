@@ -41,6 +41,9 @@ namespace TABCoopMod.Commands
     {
         public NetCommandType Type { get; set; }
         public byte PlayerId { get; set; } = 1;
+        /// <summary>Transport-level sender PlayerId (1..MaxPlayers). When 0, falls back to PlayerId.</summary>
+        public byte SenderPlayerId { get; set; }
+        public byte EffectiveSenderPlayerId => SenderPlayerId != 0 ? SenderPlayerId : PlayerId;
         public int TargetSimTick { get; set; }
         public bool IsShiftQueued { get; set; }
 
@@ -137,6 +140,7 @@ namespace TABCoopMod.Commands
             if (GameSpeed != 1f) mask |= 1u << 15;
             if (!string.IsNullOrEmpty(MayorId)) mask |= 1u << 16;
             if (TraceId != 0u) mask |= 1u << 17;
+            if (SenderPlayerId != 0 && SenderPlayerId != PlayerId) mask |= 1u << 18;
             WriteVarUInt32(w, mask);
 
             if ((mask & (1u << 1)) != 0) WriteZigZagVarInt32(w, CommandId);
@@ -170,6 +174,7 @@ namespace TABCoopMod.Commands
             if ((mask & (1u << 15)) != 0) w.Write(GameSpeed);
             if ((mask & (1u << 16)) != 0) w.Write(MayorId);
             if ((mask & (1u << 17)) != 0) WriteVarUInt32(w, TraceId);
+            if ((mask & (1u << 18)) != 0) w.Write(SenderPlayerId);
         }
 
         private void WriteLegacy(BinaryWriter w)
@@ -307,6 +312,7 @@ namespace TABCoopMod.Commands
             if ((mask & (1u << 15)) != 0) cmd.GameSpeed = r.ReadSingle();
             if ((mask & (1u << 16)) != 0) cmd.MayorId = r.ReadString();
             if ((mask & (1u << 17)) != 0) cmd.TraceId = ReadVarUInt32(r);
+            if ((mask & (1u << 18)) != 0) cmd.SenderPlayerId = r.ReadByte();
             return cmd;
         }
 
@@ -473,8 +479,9 @@ namespace TABCoopMod.Commands
             object suspendedBuildCursor = GameBridge.SuspendLocalBuildCursorEnergyPreview();
             IsReplayingCommand = true;
             ActiveCommandPlayerId = netCmd.PlayerId;
+            byte localSenderId = TABCoopMod.Sync.CoopSessionManager.LocalTransportPlayerId;
             IsReplayingLocalBuild = TABCoopMod.Sync.CoopSessionManager.IsSessionActive
-                && netCmd.PlayerId == TABCoopMod.Patches.CommandInterceptor.LocalPlayerId
+                && netCmd.EffectiveSenderPlayerId == localSenderId
                 && (netCmd.Type == NetCommandType.PlaceBuilding
                     || netCmd.Type == NetCommandType.ExecuteCommand
                     || netCmd.Type == NetCommandType.CancelCurrentOrder
@@ -533,7 +540,7 @@ namespace TABCoopMod.Commands
             bool swappedContext = false;
             if (TABCoopMod.Sync.CoopSessionManager.IsMultiFactionActive
                 && TABCoopMod.Sync.FactionContextManager.IsInitialized
-                && netCmd.PlayerId >= 1 && netCmd.PlayerId <= TABCoopMod.Core.CoopLimits.MaxFactionPlayers)
+                && netCmd.PlayerId >= 1 && netCmd.PlayerId <= TABCoopMod.Core.CoopLimits.MaxFactions)
             {
                 TABCoopMod.Sync.FactionContextManager.PushContext(netCmd.PlayerId);
                 swappedContext = true;

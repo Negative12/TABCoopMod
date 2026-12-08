@@ -565,7 +565,7 @@ namespace TABCoopMod.Determinism
                 if (TABCoopMod.Sync.CoopSessionManager.IsMultiFactionActive)
                 {
                     int exiledMask = 0;
-                    for (byte pid = 1; pid <= 3; pid++)
+                    for (byte pid = 1; pid <= TABCoopMod.Core.CoopLimits.MaxFactions; pid++)
                     {
                         if (TABCoopMod.Sync.FactionOwnershipTracker.IsExiled(pid))
                             exiledMask |= 1 << pid;

@@ -26,6 +26,8 @@ namespace TABCoopMod.UI
             public DXTextObject NameLabel;
             public DXTextObject RoleBadge;
             public CompactLobbyButton SwapButton;
+            public byte BoundTransportPlayerId;
+            public byte BoundFactionId;
         }
 
         private sealed class CompactLobbyButton : DXButton
@@ -129,6 +131,11 @@ namespace TABCoopMod.UI
         private static DXTextComboBox _cmbDefeatRule;
         private static DXTextObject _lblBalanceEnhance;
         private static DXTextComboBox _cmbBalanceEnhance;
+        private static DXTextObject _lblHostMyFaction;
+        private static DXTextComboBox _cmbHostMyFaction;
+        private static CompactLobbyButton _btnRandomFactions;
+        private static DXTextObject _lblClientMyFaction;
+        private static DXTextComboBox _cmbClientMyFaction;
         private static bool _suppressComboEvents;
         private static bool _comboThemeApplied;
         private static System.Reflection.FieldInfo _comboTextField;
@@ -202,6 +209,14 @@ namespace TABCoopMod.UI
                     return true;
                 case "swap_seat_3":
                     CoopSessionManager.RequestSeatSwap(3);
+                    RefreshUI();
+                    return true;
+                case "swap_seat_4":
+                    CoopSessionManager.RequestSeatSwap(4);
+                    RefreshUI();
+                    return true;
+                case "randomize_factions":
+                    CoopSessionManager.RandomizeFactionsEvenly();
                     RefreshUI();
                     return true;
                 case "toggle_balance_preset":
@@ -449,6 +464,8 @@ namespace TABCoopMod.UI
             try { _cmbSpawnMode?.ListView?.RemoveFromScene(); } catch { }
             try { _cmbDefeatRule?.ListView?.RemoveFromScene(); } catch { }
             try { _cmbBalanceEnhance?.ListView?.RemoveFromScene(); } catch { }
+            try { _cmbHostMyFaction?.ListView?.RemoveFromScene(); } catch { }
+            try { _cmbClientMyFaction?.ListView?.RemoveFromScene(); } catch { }
         }
 
         private static void CloseLobbyModalOnly(Action onClosed)
@@ -666,6 +683,7 @@ namespace TABCoopMod.UI
                     ContentAlignment.MiddleRight, Color.Transparent, Color.Transparent, 0f);
                 bg.AddObject(badgeLbl);
 
+                int rowIndex = i;
                 byte targetSlot = (byte)(i + 1);
                 var swapBtn = CreateCompactButton(
                     "移至此",
@@ -677,7 +695,7 @@ namespace TABCoopMod.UI
                     Color.FromArgb(225, 28, 42, 58),
                     BorderDimColor,
                     Color.WhiteSmoke,
-                    () => CoopSessionManager.RequestSeatSwap(targetSlot));
+                    () => OnSlotActionClicked(rowIndex, targetSlot));
                 bg.AddObject(swapBtn);
 
                 _slots[i] = new PlayerSlotRow
@@ -742,17 +760,19 @@ namespace TABCoopMod.UI
 
             float lblH = 14f * u;
             float cmbH = 22f * u;
-            float settingsTop = ry + _btnHostCustomMap.Height + 8f * u;
+            float settingsTop = ry + _btnHostCustomMap.Height + 6f * u;
             float row1LblY = settingsTop + 5f * u;
             float row1CmbY = row1LblY + lblH + 2f * u;
             float row2LblY = row1CmbY + cmbH + 5f * u;
             float row2CmbY = row2LblY + lblH + 2f * u;
-            float settingsH = (row2CmbY + cmbH + 6f * u) - settingsTop;
+            float row3LblY = row2CmbY + cmbH + 5f * u;
+            float row3CmbY = row3LblY + lblH + 2f * u;
+            float settingsH = (row3CmbY + cmbH + 6f * u) - settingsTop;
 
             float leaveY = bodyH - _btnInviteSteam.Height + 2f * u;
             float settingsBottom = settingsTop + settingsH;
-            if (leaveY < settingsBottom + 10f * u)
-                leaveY = settingsBottom + 10f * u;
+            if (leaveY < settingsBottom + 8f * u)
+                leaveY = settingsBottom + 8f * u;
 
             _roomSettingsPanelBg = CreateSolidBox(rightX, settingsTop, rightW, settingsH, PanelBgColor, BorderGoldColor, 1f);
             _roomSettingsPanelBg.Z = -10;
@@ -765,7 +785,7 @@ namespace TABCoopMod.UI
             _roomView.AddObject(_lblGameMode);
 
             _cmbGameMode = CreateNativeComboBox(
-                new List<string> { "执政官共控", "独立基地 (M4, 最多3人)" },
+                new List<string> { "执政官共控", $"独立基地 ({CoopLimits.MaxFactions}阵营·最多{CoopLimits.MaxPlayers}人)" },
                 CoopSessionManager.GameMode == CoopGameMode.MultiFaction ? 1 : 0,
                 col1X, row1CmbY, colW, cmbH, idx =>
                 {
@@ -826,6 +846,49 @@ namespace TABCoopMod.UI
             _cmbDefeatRule.Z = 10;
             _roomView.AddObject(_cmbDefeatRule);
 
+            var factionOptions = new List<string>(CoopLimits.MaxFactions);
+            for (int f = 1; f <= CoopLimits.MaxFactions; f++)
+                factionOptions.Add(CoopLimits.GetFactionDisplayName(f));
+
+            _lblHostMyFaction = CreateTextBox(col1X, row3LblY, colW, lblH, 9f * u, FontStyle.Bold, Color.Gold,
+                ContentAlignment.MiddleLeft, Color.Transparent, Color.Transparent, 0f);
+            _lblHostMyFaction.Text = "我的阵营 (自由选择)";
+            _lblHostMyFaction.Z = 5;
+            _roomView.AddObject(_lblHostMyFaction);
+
+            _cmbHostMyFaction = CreateNativeComboBox(
+                factionOptions,
+                0,
+                col1X, row3CmbY, colW, cmbH, idx =>
+                {
+                    byte targetFaction = (byte)(idx + 1);
+                    if (targetFaction >= 1 && targetFaction <= CoopLimits.MaxFactions)
+                    {
+                        CoopSessionManager.RequestSeatSwap(targetFaction);
+                        RefreshUI();
+                    }
+                });
+            _cmbHostMyFaction.Z = 12;
+            _roomView.AddObject(_cmbHostMyFaction);
+
+            _btnRandomFactions = CreateCompactButton(
+                "随机均匀分配",
+                col2X,
+                row3CmbY - 2f * u,
+                colW,
+                cmbH + 4f * u,
+                9.5f * u,
+                Color.FromArgb(230, 38, 52, 68),
+                BorderGoldColor,
+                Color.Gold,
+                () =>
+                {
+                    CoopSessionManager.RandomizeFactionsEvenly();
+                    RefreshUI();
+                });
+            _btnRandomFactions.Z = 10;
+            _roomView.AddObject(_btnRandomFactions);
+
             _lblBalanceEnhance = CreateTextBox(col1X, row2LblY, rightW - settingsPadX * 2f, lblH, 9f * u, FontStyle.Bold, Color.Khaki,
                 ContentAlignment.MiddleLeft, Color.Transparent, Color.Transparent, 0f);
             _lblBalanceEnhance.Text = "平衡增强 (仅联机均衡生效)";
@@ -850,8 +913,30 @@ namespace TABCoopMod.UI
             _btnClientReady = CreateNativeButton("进入准备状态", rightX, 40f * u, -30, ClientReadyClicked);
             _roomView.AddObject(_btnClientReady);
 
-            float hintY = 40f * u + _btnClientReady.Height + 16f * u;
-            _clientHintText = CreateTextBox(rightX, hintY, rightW, 170f * u, 10.5f * u, FontStyle.Regular, Color.LightGray,
+            float clientFactionY = 40f * u + _btnClientReady.Height + 10f * u;
+            _lblClientMyFaction = CreateTextBox(rightX, clientFactionY, rightW, lblH + 2f * u, 9.5f * u, FontStyle.Bold, Color.Gold,
+                ContentAlignment.MiddleLeft, Color.Transparent, Color.Transparent, 0f);
+            _lblClientMyFaction.Text = "选择我的阵营 (同阵营共控同一基地)";
+            _lblClientMyFaction.Z = 5;
+            _roomView.AddObject(_lblClientMyFaction);
+
+            _cmbClientMyFaction = CreateNativeComboBox(
+                new List<string>(factionOptions),
+                0,
+                rightX, clientFactionY + lblH + 4f * u, rightW, cmbH + 2f * u, idx =>
+                {
+                    byte targetFaction = (byte)(idx + 1);
+                    if (targetFaction >= 1 && targetFaction <= CoopLimits.MaxFactions)
+                    {
+                        CoopSessionManager.RequestSeatSwap(targetFaction);
+                        RefreshUI();
+                    }
+                });
+            _cmbClientMyFaction.Z = 12;
+            _roomView.AddObject(_cmbClientMyFaction);
+
+            float hintY = clientFactionY + lblH + cmbH + 16f * u;
+            _clientHintText = CreateTextBox(rightX, hintY, rightW, 150f * u, 10f * u, FontStyle.Regular, Color.LightGray,
                 ContentAlignment.MiddleLeft, PanelBgColor, BorderDimColor, 1f);
             _roomView.AddObject(_clientHintText);
 
@@ -1053,6 +1138,28 @@ namespace TABCoopMod.UI
             SetDynamicText(_entryMessageText, _entryStatusMessage ?? string.Empty);
         }
 
+        private static void OnSlotActionClicked(int rowIndex, byte archonTargetSlot)
+        {
+            if (rowIndex < 0 || rowIndex >= _slots.Length) return;
+            if (CoopSessionManager.GameMode == CoopGameMode.MultiFaction)
+            {
+                var row = _slots[rowIndex];
+                if (row == null || row.BoundTransportPlayerId == 0) return;
+                byte curFaction = row.BoundFactionId >= 1 && row.BoundFactionId <= CoopLimits.MaxFactions
+                    ? row.BoundFactionId
+                    : (byte)1;
+                byte nextFaction = (byte)((curFaction % CoopLimits.MaxFactions) + 1);
+                if (CoopSessionManager.Transport != null && CoopSessionManager.Transport.IsHost)
+                    CoopSessionManager.RequestHostAssignFaction(row.BoundTransportPlayerId, nextFaction);
+                else if (CoopSessionManager.Transport != null && row.BoundTransportPlayerId == CoopSessionManager.Transport.LocalPlayerId)
+                    CoopSessionManager.RequestSeatSwap(nextFaction);
+                RefreshUI();
+                return;
+            }
+
+            CoopSessionManager.RequestSeatSwap(archonTargetSlot);
+        }
+
         private static void RefreshRoomView()
         {
             bool isHost = CoopSessionManager.Transport.IsHost;
@@ -1061,89 +1168,173 @@ namespace TABCoopMod.UI
 
             bool isMultiFaction = CoopSessionManager.GameMode == CoopGameMode.MultiFaction;
             bool isBalanced = CoopSessionManager.BalancePreset == CoopBalancePreset.Balanced;
-            string modeTitle = isMultiFaction ? "独立基地合作 (M4)" : "执政官共控模式";
-            SetDynamicText(_rosterHeaderText, $"房间成员 ({peers.Count} / {CoopLimits.MaxPlayers}) — {modeTitle}");
+            if (isMultiFaction)
+            {
+                var fCounts = CoopSessionManager.GetFactionMemberCounts();
+                var sb = new System.Text.StringBuilder();
+                for (int f = 1; f <= CoopLimits.MaxFactions; f++)
+                {
+                    if (f > 1) sb.Append('/');
+                    sb.Append("阵营").Append(f).Append(':').Append(fCounts[f]);
+                }
+                SetDynamicText(_rosterHeaderText, $"房间成员 ({peers.Count}/{CoopLimits.MaxPlayers}) — 独立基地 ({sb})");
+            }
+            else
+            {
+                SetDynamicText(_rosterHeaderText, $"房间成员 ({peers.Count} / {CoopLimits.MaxPlayers}) — 执政官共控模式");
+            }
 
             byte localSlot = CoopSessionManager.GetFactionSlotForTransportId(localId);
-            bool canSwapSeat = CoopSessionManager.IsSessionActive
+            bool inLobbyEditable = CoopSessionManager.IsSessionActive
                 && !CoopSessionManager.IsInSyncedLevel
                 && CoopSessionManager.RoomPhase == LobbyRoomPhase.InLobby
-                && localId != 0
-                && localSlot <= CoopSessionManager.MaxFactionSlots;
+                && localId != 0;
+            bool canSwapSeat = inLobbyEditable && localSlot <= CoopSessionManager.MaxFactionSlots;
             int maxSwapSlot = CoopSessionManager.MaxFactionSlots;
 
-            for (int i = 0; i < CoopLimits.MaxPlayers; i++)
+            if (isMultiFaction)
             {
-                byte slotFactionId = (byte)(i + 1);
-                PeerInfo match = null;
-                foreach (var p in peers)
+                var sortedPeers = new List<PeerInfo>(peers.Count);
+                for (int i = 0; i < peers.Count; i++)
                 {
-                    if (p != null && p.EffectiveFactionSlot == slotFactionId) { match = p; break; }
+                    if (peers[i] != null) sortedPeers.Add(peers[i]);
                 }
+                sortedPeers.Sort((a, b) => a.PlayerId.CompareTo(b.PlayerId));
 
-                var row = _slots[i];
-                if (match != null)
+                for (int i = 0; i < CoopLimits.MaxPlayers; i++)
                 {
-                    bool isMe = match.PlayerId == localId;
-                    bool isSlotHost = match.PlayerId == 1;
-                    Color slotColor = CoopLimits.GetPlayerColor(slotFactionId);
-                    SetSolidBoxColors(row.Background, SlotBgActiveColor, isMe ? slotColor : BorderGoldColor);
-                    SetSolidBoxColors(row.Swatch, slotColor, Color.Transparent);
-
-                    SetDynamicText(row.NameLabel, $"P{slotFactionId} · {match.PlayerName}{(isMe ? " (我)" : "")}",
-                        textColor: Color.WhiteSmoke);
-
-                    if (isSlotHost)
+                    var row = _slots[i];
+                    PeerInfo match = i < sortedPeers.Count ? sortedPeers[i] : null;
+                    if (match != null)
                     {
-                        SetDynamicText(row.RoleBadge, "★ 房主", textColor: Color.Gold);
-                    }
-                    else if (match.IsReady)
-                    {
-                        SetDynamicText(row.RoleBadge, "✓ 已准备", textColor: Color.SpringGreen);
+                        bool isMe = match.PlayerId == localId;
+                        bool isSlotHost = match.PlayerId == 1;
+                        byte factionId = match.EffectiveFactionSlot;
+                        if (factionId < 1 || factionId > CoopLimits.MaxFactions) factionId = 1;
+                        row.BoundTransportPlayerId = match.PlayerId;
+                        row.BoundFactionId = factionId;
+
+                        Color factionColor = CoopLimits.GetFactionColor(factionId);
+                        SetSolidBoxColors(row.Background, SlotBgActiveColor, isMe ? factionColor : BorderGoldColor);
+                        SetSolidBoxColors(row.Swatch, factionColor, Color.Transparent);
+
+                        SetDynamicText(row.NameLabel,
+                            $"P{match.PlayerId} [{CoopLimits.GetFactionShortLabel(factionId)}] · {match.PlayerName}{(isMe ? " (我)" : "")}",
+                            textColor: Color.WhiteSmoke);
+
+                        if (isSlotHost)
+                            SetDynamicText(row.RoleBadge, "★ 房主", textColor: Color.Gold);
+                        else if (match.IsReady)
+                            SetDynamicText(row.RoleBadge, "✓ 已准备", textColor: Color.SpringGreen);
+                        else
+                            SetDynamicText(row.RoleBadge, "○ 未准备", textColor: Color.Orange);
+
+                        if (row.SwapButton != null)
+                        {
+                            row.SwapButton.Visible = inLobbyEditable && (isMe || isHost);
+                            if (row.SwapButton.Visible)
+                            {
+                                SetCompactButtonStyle(
+                                    row.SwapButton,
+                                    $"阵营{factionId} ▸",
+                                    Color.FromArgb(225, 28, 42, 58),
+                                    Color.FromArgb(240, 46, 72, 100),
+                                    factionColor,
+                                    Color.Gold,
+                                    factionColor);
+                            }
+                        }
                     }
                     else
                     {
-                        SetDynamicText(row.RoleBadge, "○ 未准备", textColor: Color.Orange);
-                    }
-
-                    if (row.SwapButton != null)
-                    {
-                        row.SwapButton.Visible = canSwapSeat && !isMe && slotFactionId <= maxSwapSlot;
-                        if (row.SwapButton.Visible)
-                        {
-                            SetCompactButtonStyle(
-                                row.SwapButton,
-                                "互换",
-                                Color.FromArgb(225, 28, 42, 58),
-                                Color.FromArgb(240, 46, 72, 100),
-                                BorderGoldColor,
-                                Color.Gold,
-                                Color.WhiteSmoke);
-                        }
+                        row.BoundTransportPlayerId = 0;
+                        row.BoundFactionId = 0;
+                        SetSolidBoxColors(row.Background, SlotBgEmptyColor, BorderDimColor);
+                        SetSolidBoxColors(row.Swatch, Color.FromArgb(65, Color.Gray), Color.Transparent);
+                        SetDynamicText(row.NameLabel, $"空位 {i + 1}（等待玩家加入，可任选阵营）", textColor: Color.DimGray);
+                        SetDynamicText(row.RoleBadge, "空位", textColor: Color.DimGray);
+                        if (row.SwapButton != null)
+                            row.SwapButton.Visible = false;
                     }
                 }
-                else
+            }
+            else
+            {
+                for (int i = 0; i < CoopLimits.MaxPlayers; i++)
                 {
-                    SetSolidBoxColors(row.Background, SlotBgEmptyColor, BorderDimColor);
-                    SetSolidBoxColors(row.Swatch, Color.FromArgb(90, CoopLimits.GetPlayerColor(slotFactionId)), Color.Transparent);
-
-                    SetDynamicText(row.NameLabel, $"P{slotFactionId} · 空位（等待玩家加入）",
-                        textColor: Color.DimGray);
-                    SetDynamicText(row.RoleBadge, "空位", textColor: Color.DimGray);
-
-                    if (row.SwapButton != null)
+                    byte slotFactionId = (byte)(i + 1);
+                    PeerInfo match = null;
+                    foreach (var p in peers)
                     {
-                        row.SwapButton.Visible = canSwapSeat && slotFactionId != localSlot && slotFactionId <= maxSwapSlot;
-                        if (row.SwapButton.Visible)
+                        if (p != null && p.EffectiveFactionSlot == slotFactionId) { match = p; break; }
+                    }
+
+                    var row = _slots[i];
+                    row.BoundTransportPlayerId = match != null ? match.PlayerId : (byte)0;
+                    row.BoundFactionId = slotFactionId;
+                    if (match != null)
+                    {
+                        bool isMe = match.PlayerId == localId;
+                        bool isSlotHost = match.PlayerId == 1;
+                        Color slotColor = CoopLimits.GetPlayerColor(slotFactionId);
+                        SetSolidBoxColors(row.Background, SlotBgActiveColor, isMe ? slotColor : BorderGoldColor);
+                        SetSolidBoxColors(row.Swatch, slotColor, Color.Transparent);
+
+                        SetDynamicText(row.NameLabel, $"P{slotFactionId} · {match.PlayerName}{(isMe ? " (我)" : "")}",
+                            textColor: Color.WhiteSmoke);
+
+                        if (isSlotHost)
                         {
-                            SetCompactButtonStyle(
-                                row.SwapButton,
-                                "移至此",
-                                Color.FromArgb(225, 28, 42, 58),
-                                Color.FromArgb(240, 46, 72, 100),
-                                BorderDimColor,
-                                Color.Gold,
-                                Color.LightGray);
+                            SetDynamicText(row.RoleBadge, "★ 房主", textColor: Color.Gold);
+                        }
+                        else if (match.IsReady)
+                        {
+                            SetDynamicText(row.RoleBadge, "✓ 已准备", textColor: Color.SpringGreen);
+                        }
+                        else
+                        {
+                            SetDynamicText(row.RoleBadge, "○ 未准备", textColor: Color.Orange);
+                        }
+
+                        if (row.SwapButton != null)
+                        {
+                            row.SwapButton.Visible = canSwapSeat && !isMe && slotFactionId <= maxSwapSlot;
+                            if (row.SwapButton.Visible)
+                            {
+                                SetCompactButtonStyle(
+                                    row.SwapButton,
+                                    "互换",
+                                    Color.FromArgb(225, 28, 42, 58),
+                                    Color.FromArgb(240, 46, 72, 100),
+                                    BorderGoldColor,
+                                    Color.Gold,
+                                    Color.WhiteSmoke);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        SetSolidBoxColors(row.Background, SlotBgEmptyColor, BorderDimColor);
+                        SetSolidBoxColors(row.Swatch, Color.FromArgb(90, CoopLimits.GetPlayerColor(slotFactionId)), Color.Transparent);
+
+                        SetDynamicText(row.NameLabel, $"P{slotFactionId} · 空位（等待玩家加入）",
+                            textColor: Color.DimGray);
+                        SetDynamicText(row.RoleBadge, "空位", textColor: Color.DimGray);
+
+                        if (row.SwapButton != null)
+                        {
+                            row.SwapButton.Visible = canSwapSeat && slotFactionId != localSlot && slotFactionId <= maxSwapSlot;
+                            if (row.SwapButton.Visible)
+                            {
+                                SetCompactButtonStyle(
+                                    row.SwapButton,
+                                    "移至此",
+                                    Color.FromArgb(225, 28, 42, 58),
+                                    Color.FromArgb(240, 46, 72, 100),
+                                    BorderDimColor,
+                                    Color.Gold,
+                                    Color.LightGray);
+                            }
                         }
                     }
                 }
@@ -1164,18 +1355,36 @@ namespace TABCoopMod.UI
             if (_cmbSpawnMode != null) _cmbSpawnMode.Visible = isHost && isMultiFaction;
             if (_lblDefeatRule != null) _lblDefeatRule.Visible = isHost && isMultiFaction;
             if (_cmbDefeatRule != null) _cmbDefeatRule.Visible = isHost && isMultiFaction;
+            if (_lblHostMyFaction != null) _lblHostMyFaction.Visible = isHost && isMultiFaction;
+            if (_cmbHostMyFaction != null) _cmbHostMyFaction.Visible = isHost && isMultiFaction;
+            if (_btnRandomFactions != null)
+            {
+                _btnRandomFactions.Visible = isHost && isMultiFaction;
+                _btnRandomFactions.Enabled = inLobbyEditable && peers.Count >= 2;
+            }
             if (_lblBalanceEnhance != null) _lblBalanceEnhance.Visible = isHost && isBalanced && !isMultiFaction;
             if (_cmbBalanceEnhance != null) _cmbBalanceEnhance.Visible = isHost && isBalanced && !isMultiFaction;
+            if (_lblClientMyFaction != null) _lblClientMyFaction.Visible = !isHost && isMultiFaction;
+            if (_cmbClientMyFaction != null) _cmbClientMyFaction.Visible = !isHost && isMultiFaction;
             if (!isHost || !isMultiFaction)
             {
                 try { _cmbSpawnMode?.ListView?.RemoveFromScene(); } catch { }
                 try { _cmbDefeatRule?.ListView?.RemoveFromScene(); } catch { }
+                try { _cmbHostMyFaction?.ListView?.RemoveFromScene(); } catch { }
+            }
+            if (isHost || !isMultiFaction)
+            {
+                try { _cmbClientMyFaction?.ListView?.RemoveFromScene(); } catch { }
             }
             if (!isHost || !isBalanced || isMultiFaction)
             {
                 try { _cmbBalanceEnhance?.ListView?.RemoveFromScene(); } catch { }
             }
-            if (!isHost) DismissOpenComboDropdowns();
+            if (!isHost)
+            {
+                try { _cmbGameMode?.ListView?.RemoveFromScene(); } catch { }
+                try { _cmbBalancePreset?.ListView?.RemoveFromScene(); } catch { }
+            }
             _btnDisbandRoom.Visible = isHost;
 
             _btnClientReady.Visible = !isHost;
@@ -1183,6 +1392,7 @@ namespace TABCoopMod.UI
             _btnLeaveRoom.Visible = !isHost;
 
             string presetDesc = CoopBalanceManager.DescribePreset(CoopSessionManager.BalancePreset);
+            EnsureComboBoxThemeApplied();
 
             if (isHost)
             {
@@ -1202,17 +1412,17 @@ namespace TABCoopMod.UI
                 GameBridge.SetZXButtonSteamHue(_btnInviteSteam, hasLobbyErr ? 140 : 0);
 
                 bool canStart = CoopSessionManager.CanHostStartGame;
+                bool modeReady = CoopSessionManager.CanLaunchCurrentMode(out _);
                 bool hasSaves = GameBridge.HasAnySaveGames();
 
                 _btnHostLoadSave.Enabled = canStart && hasSaves;
-                _btnHostNewSurvival.Enabled = canStart;
-                _btnHostCustomMap.Enabled = canStart;
+                _btnHostNewSurvival.Enabled = canStart && modeReady;
+                _btnHostCustomMap.Enabled = canStart && modeReady;
 
                 GameBridge.SetZXButtonSteamHue(_btnHostLoadSave, (canStart && hasSaves) ? -30 : 0);
-                GameBridge.SetZXButtonSteamHue(_btnHostNewSurvival, canStart ? -30 : 0);
-                GameBridge.SetZXButtonSteamHue(_btnHostCustomMap, canStart ? -30 : 0);
+                GameBridge.SetZXButtonSteamHue(_btnHostNewSurvival, (canStart && modeReady) ? -30 : 0);
+                GameBridge.SetZXButtonSteamHue(_btnHostCustomMap, (canStart && modeReady) ? -30 : 0);
 
-                EnsureComboBoxThemeApplied();
                 _suppressComboEvents = true;
                 try
                 {
@@ -1252,6 +1462,15 @@ namespace TABCoopMod.UI
                             _cmbDefeatRule.SelectedIndex = desired;
                         }
                     }
+                    if (_cmbHostMyFaction != null && isMultiFaction)
+                    {
+                        int desired = Math.Max(0, Math.Min(CoopLimits.MaxFactions - 1, localSlot - 1));
+                        if (_cmbHostMyFaction.SelectedIndex != desired)
+                        {
+                            ResetComboTextSurface(_cmbHostMyFaction);
+                            _cmbHostMyFaction.SelectedIndex = desired;
+                        }
+                    }
                     if (_cmbBalanceEnhance != null)
                     {
                         int desired = BalanceEnhancementToIndex(CoopSessionManager.BalanceEnhancementPlayers);
@@ -1277,14 +1496,34 @@ namespace TABCoopMod.UI
                     !joined ? "正在连接房主..." : (ready ? "取消准备" : "进入准备状态"));
                 GameBridge.SetZXButtonSteamHue(_btnClientReady, ready ? 0 : -30);
 
+                if (_cmbClientMyFaction != null && isMultiFaction)
+                {
+                    _cmbClientMyFaction.Enabled = inLobbyEditable;
+                    _suppressComboEvents = true;
+                    try
+                    {
+                        int desired = Math.Max(0, Math.Min(CoopLimits.MaxFactions - 1, localSlot - 1));
+                        if (_cmbClientMyFaction.SelectedIndex != desired)
+                        {
+                            ResetComboTextSurface(_cmbClientMyFaction);
+                            _cmbClientMyFaction.SelectedIndex = desired;
+                        }
+                    }
+                    finally
+                    {
+                        _suppressComboEvents = false;
+                    }
+                }
+
                 string defeatDesc = CoopSessionManager.DefeatRule == MultiFactionDefeatRule.AnyBaseLost
                     ? "一损俱损 (任意基地沦陷即败)"
-                    : "流亡交接 (全员基地沦陷才败)";
+                    : "流亡交接 (全灭败·沦陷并入存活阵营)";
                 string spawnDesc = CoopSessionManager.SpawnMode == MultiFactionSpawnMode.Clustered
                     ? "聚集联城 (18~24格并网)"
                     : "分离分城 (85~105格对称)";
+                int occupiedBases = CoopSessionManager.GetOccupiedFactionSlotsSorted().Length;
                 string modeDesc = isMultiFaction
-                    ? $"\n  合作模式: 独立基地 (M4)\n  出生布局: {spawnDesc}\n  败北规则: {defeatDesc}"
+                    ? $"\n  合作模式: 独立基地 (当前 {occupiedBases} 基地 / 最多 {CoopLimits.MaxFactions} 阵营)\n  出生布局: {spawnDesc}\n  败北规则: {defeatDesc}"
                     : "\n  合作模式: 执政官共控";
 
                 SetDynamicText(_clientHintText, (CoopSessionManager.RoomPhase == LobbyRoomPhase.InGame
@@ -1466,15 +1705,29 @@ namespace TABCoopMod.UI
                         $"已有 {peerCount} 名玩家在房间，等待所有客机进入准备状态...",
                         textColor: Color.Gold, borderColor: Color.Goldenrod);
                 }
+                else if (!CoopSessionManager.CanLaunchCurrentMode(out string modeBlock))
+                {
+                    SetDynamicText(_roomStatusBanner, modeBlock, textColor: Color.OrangeRed, borderColor: Color.OrangeRed);
+                }
                 else
                 {
                     string presetLabel = CoopBalanceManager.DescribePreset(CoopSessionManager.BalancePreset);
-                    string enhLabel = CoopSessionManager.BalancePreset == CoopBalancePreset.Balanced
-                        ? $" / 增强 {CoopSessionManager.GetEffectiveBalanceEnhancementPlayers()}人"
-                        : string.Empty;
-                    SetDynamicText(_roomStatusBanner,
-                        $"全员已准备就绪！请在右侧开启游戏\n新生存预设: {presetLabel}{enhLabel}（读原版档/自定义图固定为执政官原版）",
-                        textColor: Color.SpringGreen, borderColor: Color.SpringGreen);
+                    if (CoopSessionManager.GameMode == CoopGameMode.MultiFaction)
+                    {
+                        int baseCount = CoopSessionManager.GetOccupiedFactionSlotsSorted().Length;
+                        SetDynamicText(_roomStatusBanner,
+                            $"全员已准备就绪！将仅为有人选择的 {baseCount} 个阵营生成基地\n新生存预设: {presetLabel}（可在右侧自由选阵营或随机均匀分配）",
+                            textColor: Color.SpringGreen, borderColor: Color.SpringGreen);
+                    }
+                    else
+                    {
+                        string enhLabel = CoopSessionManager.BalancePreset == CoopBalancePreset.Balanced
+                            ? $" / 增强 {CoopSessionManager.GetEffectiveBalanceEnhancementPlayers()}人"
+                            : string.Empty;
+                        SetDynamicText(_roomStatusBanner,
+                            $"全员已准备就绪！请在右侧开启游戏\n新生存预设: {presetLabel}{enhLabel}（读原版档/自定义图固定为执政官原版）",
+                            textColor: Color.SpringGreen, borderColor: Color.SpringGreen);
+                    }
                 }
                 return;
             }
@@ -1541,8 +1794,11 @@ namespace TABCoopMod.UI
                 return;
             }
 
-            byte mySlot = CoopSessionManager.GetFactionSlotForTransportId(CoopSessionManager.Transport.LocalPlayerId);
-            string role = CoopSessionManager.Transport.IsHost ? $"房主 P{mySlot}" : $"客机 P{mySlot}";
+            byte myTransportId = CoopSessionManager.LocalTransportPlayerId;
+            byte mySlot = CoopSessionManager.GetFactionSlotForTransportId(myTransportId);
+            string role = CoopSessionManager.GameMode == CoopGameMode.MultiFaction
+                ? (CoopSessionManager.Transport.IsHost ? $"房主 P{myTransportId} · 阵营{mySlot}" : $"客机 P{myTransportId} · 阵营{mySlot}")
+                : (CoopSessionManager.Transport.IsHost ? $"房主 P{mySlot}" : $"客机 P{mySlot}");
             var snapshots = CoopSessionManager.GetRoomPeerConnectionSnapshots();
             int delayTicks = CoopSessionManager.InputDelayTicks;
             int delayMs = (int)Math.Round(delayTicks * Determinism.LockstepClock.MsPerLogicTick);
@@ -1642,6 +1898,12 @@ namespace TABCoopMod.UI
             HostLaunchKind launchKind)
         {
             if (!CoopSessionManager.CanHostStartGame) return;
+            if (launchKind != HostLaunchKind.LoadSave && !CoopSessionManager.CanLaunchCurrentMode(out string modeBlock))
+            {
+                GameBridge.ShowAlertMessageBox("无法开始多基地模式", modeBlock);
+                RefreshUI();
+                return;
+            }
 
             // Ensure any return-to-menu fade-out object (#=zbvwh$ickzalV) is detached before opening
             // singleplayer menus; otherwise ZXGame.#=zXAMaTPI= silently no-ops on Play if still in Scene.
@@ -1930,7 +2192,11 @@ namespace TABCoopMod.UI
         private static void EnsureComboBoxThemeApplied()
         {
             if (_comboThemeApplied) return;
-            if (_cmbGameMode == null || _cmbGameMode.Scene == null) return;
+            if ((_cmbGameMode == null || _cmbGameMode.Scene == null)
+                && (_cmbClientMyFaction == null || _cmbClientMyFaction.Scene == null))
+            {
+                return;
+            }
             _comboThemeApplied = true;
             float u = DXScene.Unit > 0f ? DXScene.Unit : 1f;
             StyleLobbyComboBox(_cmbGameMode, u);
@@ -1938,6 +2204,8 @@ namespace TABCoopMod.UI
             StyleLobbyComboBox(_cmbSpawnMode, u);
             StyleLobbyComboBox(_cmbDefeatRule, u);
             StyleLobbyComboBox(_cmbBalanceEnhance, u);
+            StyleLobbyComboBox(_cmbHostMyFaction, u);
+            StyleLobbyComboBox(_cmbClientMyFaction, u);
         }
 
         private static void StyleLobbyComboBox(DXTextComboBox cb, float u)

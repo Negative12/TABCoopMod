@@ -94,9 +94,9 @@ namespace TABCoopMod.Networking
     public sealed class PeerInfo
     {
         public byte PlayerId { get; set; }
-        /// <summary>1-based in-game faction/seat slot (1=Blue, 2=Green, 3=Orange). Defaults to PlayerId when 0.</summary>
+        /// <summary>1-based in-game faction/seat slot (1..MaxFactions in Multi-Faction, 1..MaxPlayers in Archon). Defaults to PlayerId when 0.</summary>
         public byte FactionSlot { get; set; }
-        public byte EffectiveFactionSlot => (byte)(FactionSlot >= 1 && FactionSlot <= 3 ? FactionSlot : PlayerId);
+        public byte EffectiveFactionSlot => (byte)(FactionSlot >= 1 && FactionSlot <= Core.CoopLimits.MaxPlayers ? FactionSlot : PlayerId);
         public string PlayerName { get; set; } = string.Empty;
         public ulong SteamId64 { get; set; }
         public bool IsReady { get; set; }

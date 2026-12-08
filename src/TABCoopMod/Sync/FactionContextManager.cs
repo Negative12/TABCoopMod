@@ -60,7 +60,7 @@ namespace TABCoopMod.Sync
             }
         }
 
-        private static readonly FactionLedger[] _factions = new FactionLedger[4]; // 1..3
+        private static readonly FactionLedger[] _factions = new FactionLedger[CoopLimits.MaxFactions + 1]; // 1..MaxFactions
         private static readonly Stack<byte> _contextStack = new Stack<byte>();
         private static byte _activeLevelStateOwner;
 
@@ -96,7 +96,7 @@ namespace TABCoopMod.Sync
         private static byte GetRestingPlayerId()
         {
             byte lid = CommandInterceptor.LocalPlayerId;
-            if (lid >= 1 && lid <= 3) return lid;
+            if (lid >= 1 && lid <= CoopLimits.MaxFactions) return lid;
             return 1;
         }
 
@@ -115,14 +115,14 @@ namespace TABCoopMod.Sync
 
         public static FactionLedger GetLedger(byte playerId)
         {
-            if (playerId < 1 || playerId > 3) return null;
+            if (playerId < 1 || playerId > CoopLimits.MaxFactions) return null;
             return _factions[playerId];
         }
 
         public static bool AnyAlivePlayerHasMarket()
         {
             if (!IsInitialized) return (GameBridge.ReadRawLevelEconomyState(out var s) && s.NMarkets > 0);
-            const int maxP = 3;
+            int maxP = CoopLimits.MaxFactions;
             for (byte p = 1; p <= maxP; p++)
             {
                 if (FactionOwnershipTracker.IsExiled(p)) continue;
@@ -137,7 +137,7 @@ namespace TABCoopMod.Sync
         {
             if (!IsInitialized) return GameBridge.ReadRawLevelEconomyState(out var s) ? s.NMarkets : 0;
             int total = 0;
-            int maxP = Math.Max(1, Math.Min(3, (int)FactionOwnershipTracker.ActivePlayerCount));
+            int maxP = CoopLimits.MaxFactions;
             for (byte p = 1; p <= maxP; p++)
             {
                 if (FactionOwnershipTracker.IsExiled(p)) continue;
@@ -155,7 +155,7 @@ namespace TABCoopMod.Sync
             if (!GameBridge.ReadRawLevelEconomyState(out var baseEcon))
                 return;
 
-            int count = Math.Max(1, Math.Min(3, playerCount));
+            int count = Math.Max(1, Math.Min(CoopLimits.MaxFactions, playerCount));
             var baseBonus = GameBridge.GetLevelBonusTemplatesDict() ?? new Dictionary<ulong, int>();
             var baseTechs = GameBridge.GetLevelOnlyOneCommandsDict() ?? new Dictionary<int, int>();
 
@@ -173,7 +173,7 @@ namespace TABCoopMod.Sync
                     activeSlots.Add(p);
             }
 
-            for (byte p = 1; p <= 3; p++)
+            for (byte p = 1; p <= CoopLimits.MaxFactions; p++)
             {
                 if (!activeSlots.Contains(p))
                 {
@@ -219,7 +219,7 @@ namespace TABCoopMod.Sync
             if (slots != null && slots.Length > 0)
             {
                 FactionLedger template = null;
-                for (byte p = 1; p <= 3; p++)
+                for (byte p = 1; p <= CoopLimits.MaxFactions; p++)
                 {
                     if (_factions[p] != null) { template = _factions[p]; break; }
                 }
@@ -231,7 +231,7 @@ namespace TABCoopMod.Sync
                 for (int i = 0; i < slots.Length; i++)
                 {
                     byte s = slots[i];
-                    if (s >= 1 && s <= 3 && _factions[s] == null)
+                    if (s >= 1 && s <= CoopLimits.MaxFactions && _factions[s] == null)
                     {
                         var cloned = template.Clone();
                         cloned.BonusEntityTemplates.Clear();
@@ -242,7 +242,7 @@ namespace TABCoopMod.Sync
 
             _contextStack.Clear();
             byte rest = GetRestingPlayerId();
-            if (_activeLevelStateOwner >= 1 && _activeLevelStateOwner <= 3 && _activeLevelStateOwner != rest)
+            if (_activeLevelStateOwner >= 1 && _activeLevelStateOwner <= CoopLimits.MaxFactions && _activeLevelStateOwner != rest)
                 FlushActiveOwnerFromLevelState();
             LoadOwnerIntoLevelState(rest);
             RecalculateAllFactions();
@@ -264,7 +264,7 @@ namespace TABCoopMod.Sync
             var restLedger = GetLedger(rest);
             if (_activeLevelStateOwner != rest)
             {
-                if (_activeLevelStateOwner >= 1 && _activeLevelStateOwner <= 3)
+                if (_activeLevelStateOwner >= 1 && _activeLevelStateOwner <= CoopLimits.MaxFactions)
                     FlushActiveOwnerFromLevelState();
                 LoadOwnerIntoLevelState(rest);
                 Commands.CommandExecutor.RequestCommandPanelRefresh();
@@ -292,7 +292,7 @@ namespace TABCoopMod.Sync
             if (!CoopSessionManager.IsMultiFactionActive || !IsInitialized)
                 return;
             EnsureSimIdleOnMainThread();
-            if (playerId < 1 || playerId > 3)
+            if (playerId < 1 || playerId > CoopLimits.MaxFactions)
                 playerId = 1;
 
             // Lazy flush: when ZXLevelState already holds playerId's ledger, pushing again needs
@@ -327,7 +327,7 @@ namespace TABCoopMod.Sync
 
         public static void FlushActiveOwnerFromLevelState()
         {
-            if (_activeLevelStateOwner < 1 || _activeLevelStateOwner > 3) return;
+            if (_activeLevelStateOwner < 1 || _activeLevelStateOwner > CoopLimits.MaxFactions) return;
             var ledger = _factions[_activeLevelStateOwner];
             if (ledger == null) return;
 
@@ -345,7 +345,7 @@ namespace TABCoopMod.Sync
             {
                 // ShowFullMap is global via shared ZXSystemMapLayers fog: propagate any vanilla trigger
                 // (FinalSwarm ShowAllMap / Telescope) across all faction ledgers so PopContext() never reverts it.
-                for (byte p = 1; p <= 3; p++)
+                for (byte p = 1; p <= CoopLimits.MaxFactions; p++)
                 {
                     if (_factions[p] != null)
                         _factions[p].ShowFullMap = true;
@@ -375,7 +375,7 @@ namespace TABCoopMod.Sync
 
             if (CoopSessionManager.IsMultiFactionActive && IsInitialized)
             {
-                for (byte p = 1; p <= 3; p++)
+                for (byte p = 1; p <= CoopLimits.MaxFactions; p++)
                 {
                     if (_factions[p] != null)
                         _factions[p].ShowFullMap = true;
@@ -393,7 +393,7 @@ namespace TABCoopMod.Sync
 
         private static void LoadOwnerIntoLevelState(byte playerId)
         {
-            if (playerId < 1 || playerId > 3) playerId = 1;
+            if (playerId < 1 || playerId > CoopLimits.MaxFactions) playerId = 1;
             var ledger = _factions[playerId];
             if (ledger == null) return;
 
@@ -427,7 +427,7 @@ namespace TABCoopMod.Sync
                 return;
 
             FlushActiveOwnerFromLevelState();
-            byte savedOwner = _activeLevelStateOwner >= 1 && _activeLevelStateOwner <= 3 ? _activeLevelStateOwner : GetRestingPlayerId();
+            byte savedOwner = _activeLevelStateOwner >= 1 && _activeLevelStateOwner <= CoopLimits.MaxFactions ? _activeLevelStateOwner : GetRestingPlayerId();
 
             InRecalculateAll = true;
             try
@@ -466,13 +466,14 @@ namespace TABCoopMod.Sync
                     enhancers.Sort(GameBridge.CompareEntitiesDeterministically);
             }
 
-            var resFood = new int[4];
-            var resWork = new int[4];
-            var resEng = new int[4];
-            var resWoodProd = new int[4];
-            var resStoneProd = new int[4];
-            var resIronProd = new int[4];
-            var resOilProd = new int[4];
+            int maxP = CoopLimits.MaxFactions;
+            var resFood = new int[maxP + 1];
+            var resWork = new int[maxP + 1];
+            var resEng = new int[maxP + 1];
+            var resWoodProd = new int[maxP + 1];
+            var resStoneProd = new int[maxP + 1];
+            var resIronProd = new int[maxP + 1];
+            var resOilProd = new int[maxP + 1];
             if (!Patches.CommandInterceptor.InQueueAutoAdvance)
             {
                 Type tStructure = GameBridge.TypeStructure;
@@ -489,7 +490,7 @@ namespace TABCoopMod.Sync
                         if ((fr | wr | er | wpr | spr | ipr | opr) == 0)
                             continue;
                         byte sOwner = FactionOwnershipTracker.ResolveOrAssignOwner(ent);
-                        if (sOwner >= 1 && sOwner <= 3)
+                        if (sOwner >= 1 && sOwner <= maxP)
                         {
                             resFood[sOwner] += fr;
                             resWork[sOwner] += wr;
@@ -524,8 +525,7 @@ namespace TABCoopMod.Sync
             }
             if (allUnits.Count > 1)
                 allUnits.Sort(GameBridge.CompareEntitiesDeterministically);
-            const int maxP = 3;
-            var enhancersByOwner = new List<DXEntity>[4];
+            var enhancersByOwner = new List<DXEntity>[maxP + 1];
             for (byte pid = 1; pid <= maxP; pid++)
                 enhancersByOwner[pid] = new List<DXEntity>(8);
             for (int i = 0; i < enhancers.Count; i++)
@@ -792,7 +792,7 @@ namespace TABCoopMod.Sync
             int dFoodRes, int dWorkRes, int dEngRes,
             int dWoodProdRes, int dStoneProdRes, int dIronProdRes, int dOilProdRes)
         {
-            if (!IsInitialized || pid < 1 || pid > 3) return false;
+            if (!IsInitialized || pid < 1 || pid > CoopLimits.MaxFactions) return false;
             if (dGold == 0 && dWood == 0 && dStone == 0 && dIron == 0 && dOil == 0
                 && dFoodRes == 0 && dWorkRes == 0 && dEngRes == 0
                 && dWoodProdRes == 0 && dStoneProdRes == 0 && dIronProdRes == 0 && dOilProdRes == 0)
@@ -819,7 +819,7 @@ namespace TABCoopMod.Sync
 
         public static bool ApplyAsyncTechDeltaForPlayer(byte pid, int commandId, int expectedClientCount, int hostCount)
         {
-            if (!IsInitialized || pid < 1 || pid > 3 || commandId == 0) return false;
+            if (!IsInitialized || pid < 1 || pid > CoopLimits.MaxFactions || commandId == 0) return false;
             EnsureSimIdleOnMainThread();
             if (_activeLevelStateOwner == pid)
                 FlushActiveOwnerFromLevelState();
@@ -843,7 +843,7 @@ namespace TABCoopMod.Sync
 
         public static void Execute8HourStepForPlayer(byte pid)
         {
-            if (!IsInitialized || pid < 1 || pid > 3 || FactionOwnershipTracker.IsExiled(pid))
+            if (!IsInitialized || pid < 1 || pid > CoopLimits.MaxFactions || FactionOwnershipTracker.IsExiled(pid))
                 return;
 
             int desertedCount = 0;
@@ -971,8 +971,8 @@ namespace TABCoopMod.Sync
         {
             if (gold <= 0 || !IsInitialized) return;
             FlushActiveOwnerFromLevelState();
-            const int maxP = 3;
-            var alive = new List<byte>(3);
+            int maxP = CoopLimits.MaxFactions;
+            var alive = new List<byte>(maxP);
             for (byte p = 1; p <= maxP; p++)
             {
                 if (!FactionOwnershipTracker.IsExiled(p) && FactionOwnershipTracker.IsSlotParticipating(p) && _factions[p] != null)
@@ -991,7 +991,7 @@ namespace TABCoopMod.Sync
                 l.Economy.Gold = Math.Min(maxGold, l.Economy.Gold + grant);
             }
 
-            if (_activeLevelStateOwner >= 1 && _activeLevelStateOwner <= 3)
+            if (_activeLevelStateOwner >= 1 && _activeLevelStateOwner <= maxP)
                 LoadOwnerIntoLevelState(_activeLevelStateOwner);
         }
 
@@ -1000,7 +1000,7 @@ namespace TABCoopMod.Sync
             reason = null;
             if (!CoopSessionManager.IsMultiFactionActive || !IsInitialized) { reason = "not in multi-faction match"; return false; }
             if (!AnyAlivePlayerHasMarket()) { reason = "requires at least 1 Market in the team"; return false; }
-            if (fromPid == toPid || fromPid < 1 || toPid < 1 || fromPid > 3 || toPid > 3) { reason = "invalid peer"; return false; }
+            if (fromPid == toPid || fromPid < 1 || toPid < 1 || fromPid > CoopLimits.MaxFactions || toPid > CoopLimits.MaxFactions) { reason = "invalid peer"; return false; }
             if (FactionOwnershipTracker.IsExiled(fromPid) || FactionOwnershipTracker.IsExiled(toPid)) { reason = "player is exiled"; return false; }
             if (grossAmount <= 0 || resType < 0 || resType > 4) { reason = "invalid amount or resource"; return false; }
 
@@ -1079,7 +1079,7 @@ namespace TABCoopMod.Sync
 
         public static void AdjustResourcesForTesting(byte pid, int gold, int wood, int stone, int iron, int oil, int extraStorage = 0, int extraWorkers = 0, int extraColonists = 0, int extraFood = 0, int extraEnergy = 0)
         {
-            if (!IsInitialized || pid < 1 || pid > 3) return;
+            if (!IsInitialized || pid < 1 || pid > CoopLimits.MaxFactions) return;
             FlushActiveOwnerFromLevelState();
             var l = _factions[pid];
             if (l != null)
@@ -1116,13 +1116,13 @@ namespace TABCoopMod.Sync
                 if (iron != 0) AdjustStockOnActive(ref l.Economy, 3, iron);
                 if (oil != 0) AdjustStockOnActive(ref l.Economy, 4, oil);
             }
-            if (_activeLevelStateOwner >= 1 && _activeLevelStateOwner <= 3)
+            if (_activeLevelStateOwner >= 1 && _activeLevelStateOwner <= CoopLimits.MaxFactions)
                 LoadOwnerIntoLevelState(_activeLevelStateOwner);
         }
 
         public static bool HasUnlockedOnlyOneCommandForPlayer(byte pid, int commandId)
         {
-            if (pid < 1 || pid > 3 || _factions[pid] == null) return false;
+            if (pid < 1 || pid > CoopLimits.MaxFactions || _factions[pid] == null) return false;
             return _factions[pid].OnlyOneExecutedCommands.TryGetValue(commandId, out int c) && c > 0;
         }
 
@@ -1130,7 +1130,7 @@ namespace TABCoopMod.Sync
         {
             if (commandId == 0 || !IsInitialized) return;
             FlushActiveOwnerFromLevelState();
-            const int maxP = 3;
+            int maxP = CoopLimits.MaxFactions;
             for (byte p = 1; p <= maxP; p++)
             {
                 if (FactionOwnershipTracker.IsExiled(p)) continue;
@@ -1138,7 +1138,7 @@ namespace TABCoopMod.Sync
                 if (l != null && !l.OnlyOneExecutedCommands.ContainsKey(commandId))
                     l.OnlyOneExecutedCommands[commandId] = 1;
             }
-            if (_activeLevelStateOwner >= 1 && _activeLevelStateOwner <= 3)
+            if (_activeLevelStateOwner >= 1 && _activeLevelStateOwner <= maxP)
                 LoadOwnerIntoLevelState(_activeLevelStateOwner);
         }
 
@@ -1147,18 +1147,18 @@ namespace TABCoopMod.Sync
             if (!IsInitialized) return;
             ModLogger.Info($"[FogSync] SetShowFullMapForAllPlayers({show}) (tick={DXVision.DXGame.Current?.IAIterationInt ?? 0}).");
             FlushActiveOwnerFromLevelState();
-            for (byte p = 1; p <= 3; p++)
+            for (byte p = 1; p <= CoopLimits.MaxFactions; p++)
             {
                 if (_factions[p] != null)
                     _factions[p].ShowFullMap = show;
             }
-            if (_activeLevelStateOwner >= 1 && _activeLevelStateOwner <= 3)
+            if (_activeLevelStateOwner >= 1 && _activeLevelStateOwner <= CoopLimits.MaxFactions)
                 LoadOwnerIntoLevelState(_activeLevelStateOwner);
         }
 
         public static void HandleExileHandover(byte exiledPid, byte recipientPid)
         {
-            if (!IsInitialized || exiledPid < 1 || exiledPid > 3 || recipientPid < 1 || recipientPid > 3 || exiledPid == recipientPid)
+            if (!IsInitialized || exiledPid < 1 || exiledPid > CoopLimits.MaxFactions || recipientPid < 1 || recipientPid > CoopLimits.MaxFactions || exiledPid == recipientPid)
                 return;
 
             FlushActiveOwnerFromLevelState();
@@ -1179,22 +1179,24 @@ namespace TABCoopMod.Sync
             }
             src.BonusEntityTemplates.Clear();
 
-            if (_activeLevelStateOwner >= 1 && _activeLevelStateOwner <= 3)
+            if (_activeLevelStateOwner >= 1 && _activeLevelStateOwner <= CoopLimits.MaxFactions)
                 LoadOwnerIntoLevelState(_activeLevelStateOwner);
         }
 
         public static void WriteState(BinaryWriter w)
         {
             FlushActiveOwnerFromLevelState();
-            // Header byte: bit 0 = IsInitialized, bits 7..1 = context format version (v2 adds TestExtraColonists).
-            // Old saves wrote Boolean (0x00 or 0x01 => ctxVer == 0).
-            byte hdr = (byte)((IsInitialized ? 1 : 0) | (2 << 1));
+            // Header byte: bit 0 = IsInitialized, bits 7..1 = context format version
+            // (v2 = 3 slots + TestExtraColonists; v3 = explicit slotCount byte for configurable MaxFactions).
+            byte hdr = (byte)((IsInitialized ? 1 : 0) | (3 << 1));
             w.Write(hdr);
             w.Write(ZeroTransferFeeActive);
             w.Write(SharedEnergyGridActive);
             w.Write(SharedEnergySupply);
             w.Write(SharedEnergyNeeded);
-            for (byte p = 1; p <= 3; p++)
+            byte slotCount = (byte)CoopLimits.MaxFactions;
+            w.Write(slotCount);
+            for (byte p = 1; p <= slotCount; p++)
             {
                 var l = _factions[p];
                 w.Write(l != null);
@@ -1239,8 +1241,11 @@ namespace TABCoopMod.Sync
             bool sharedEng = r.ReadBoolean();
             int sharedSup = r.ReadInt32();
             int sharedNeed = r.ReadInt32();
-            var staged = new FactionLedger[4];
-            for (byte p = 1; p <= 3; p++)
+            int slotCount = ctxVer >= 3 ? r.ReadByte() : 3;
+            if (slotCount < 1 || slotCount > 32)
+                throw new InvalidDataException($"Invalid FactionContext slotCount={slotCount}");
+            var staged = new FactionLedger[CoopLimits.MaxFactions + 1];
+            for (int p = 1; p <= slotCount; p++)
             {
                 bool has = r.ReadBoolean();
                 if (!has) continue;
@@ -1273,10 +1278,11 @@ namespace TABCoopMod.Sync
                 int tc = r.ReadInt32();
                 if (tc < 0 || tc > 65536) throw new InvalidDataException($"Invalid OnlyOneExecutedCommands count={tc}");
                 for (int i = 0; i < tc; i++) l.OnlyOneExecutedCommands[r.ReadInt32()] = r.ReadInt32();
-                staged[p] = l;
+                if (p <= CoopLimits.MaxFactions)
+                    staged[p] = l;
             }
 
-            for (byte p = 1; p <= 3; p++)
+            for (byte p = 1; p <= CoopLimits.MaxFactions; p++)
                 _factions[p] = staged[p];
             IsInitialized = init;
             ZeroTransferFeeActive = zeroFee;
@@ -1296,7 +1302,7 @@ namespace TABCoopMod.Sync
             gold = 0; wood = 0; stone = 0; iron = 0; oil = 0;
             if (!IsInitialized) return;
             FlushActiveOwnerFromLevelState();
-            const int maxP = 3;
+            int maxP = CoopLimits.MaxFactions;
             for (byte p = 1; p <= maxP; p++)
             {
                 if (!FactionOwnershipTracker.IsSlotParticipating(p)) continue;
@@ -1318,7 +1324,7 @@ namespace TABCoopMod.Sync
             ulong h = 0x517CC1B727220A95UL;
             h = Mix(h, ZeroTransferFeeActive ? 1UL : 0UL);
             h = Mix(h, SharedEnergyGridActive ? 1UL : 0UL);
-            const int maxP = 3;
+            int maxP = CoopLimits.MaxFactions;
             for (byte p = 1; p <= maxP; p++)
             {
                 if (!FactionOwnershipTracker.IsSlotParticipating(p)) continue;

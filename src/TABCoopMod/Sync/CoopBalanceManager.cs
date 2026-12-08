@@ -66,9 +66,34 @@ namespace TABCoopMod.Sync
 
         public static SurvivalBalanceProfile GetMultiFactionProfileForPlayerCount(int playerCount, CoopBalancePreset preset)
         {
-            int n = Math.Max(2, Math.Min(CoopLimits.MaxFactionPlayers, playerCount));
+            int n = Math.Max(2, Math.Min(CoopLimits.MaxFactions, playerCount));
             bool scaleMapProps = preset != CoopBalancePreset.Vanilla;
-            int targetNCells = n >= 3 ? 416 : 360;
+            int targetNCells;
+            float areaScale;
+            float earlyScale;
+            float lateScale;
+            if (n >= 4)
+            {
+                // 4-base sizing keeps a ~24-cell perimeter buffer inside the engine's fixed 512x512 world grid.
+                targetNCells = 464;
+                areaScale = 3.25f;
+                earlyScale = 0.50f;
+                lateScale = 0.90f;
+            }
+            else if (n == 3)
+            {
+                targetNCells = 416;
+                areaScale = 2.64f;
+                earlyScale = 0.58f;
+                lateScale = 0.98f;
+            }
+            else
+            {
+                targetNCells = 360;
+                areaScale = 1.98f;
+                earlyScale = 0.68f;
+                lateScale = 1.08f;
+            }
             return new SurvivalBalanceProfile
             {
                 PlayerCount = n,
@@ -78,14 +103,14 @@ namespace TABCoopMod.Sync
                 IsActive = true,
                 TargetNCells = targetNCells,
                 MapScale = targetNCells / 256f,
-                AreaScale = scaleMapProps ? (n >= 3 ? 2.64f : 1.98f) : 1.0f,
+                AreaScale = scaleMapProps ? areaScale : 1.0f,
                 ExtraRangers = 0,
                 ExtraSoldiers = 0,
                 ExtraWorkers = 0,
                 ExtraFood = 0,
                 RoamingDensityScale = 1.0,
-                EarlySwarmScale = preset == CoopBalancePreset.Vanilla ? (1.0f / n) : (n >= 3 ? 0.58f : 0.68f),
-                LateSwarmScale = preset == CoopBalancePreset.Vanilla ? (1.0f / n) : (n >= 3 ? 0.98f : 1.08f)
+                EarlySwarmScale = preset == CoopBalancePreset.Vanilla ? (1.0f / n) : earlyScale,
+                LateSwarmScale = preset == CoopBalancePreset.Vanilla ? (1.0f / n) : lateScale
             };
         }
 
@@ -240,8 +265,12 @@ namespace TABCoopMod.Sync
 
             if (CoopSessionManager.IsMultiFactionActive)
             {
+                // Spawn bases ONLY for factions that have at least 1 player selected.
+                int activeFactions = CoopSessionManager.GetOccupiedFactionSlotsSorted().Length;
+                if (activeFactions < 2)
+                    return false;
                 FactionOwnershipTracker.MarkPendingModCreatedGeneration(CoopGameMode.MultiFaction, CoopSessionManager.BalancePreset);
-                profile = GetMultiFactionProfileForPlayerCount(players, CoopSessionManager.BalancePreset);
+                profile = GetMultiFactionProfileForPlayerCount(activeFactions, CoopSessionManager.BalancePreset);
                 return true;
             }
 

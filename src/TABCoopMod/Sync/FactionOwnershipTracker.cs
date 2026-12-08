@@ -73,7 +73,7 @@ namespace TABCoopMod.Sync
         [ThreadStatic] internal static bool IsApplyingSyncedCcState;
         private static readonly Dictionary<ulong, byte> _subSwarmEventTargets = new Dictionary<ulong, byte>();
         private static readonly Dictionary<ulong, byte> _zombieSwarmTargets = new Dictionary<ulong, byte>();
-        private static readonly Dictionary<byte, SlotPlayerBinding> _slotBindings = new Dictionary<byte, SlotPlayerBinding>();
+        private static readonly List<SlotPlayerBinding> _slotBindings = new List<SlotPlayerBinding>();
         private static System.Runtime.CompilerServices.ConditionalWeakTable<DXEntity, OwnerBox> _pendingInstanceOwners =
             new System.Runtime.CompilerServices.ConditionalWeakTable<DXEntity, OwnerBox>();
 
@@ -167,7 +167,7 @@ namespace TABCoopMod.Sync
                     var cc = orderedCcs[i];
                     if (cc != null && cc.ID != 0UL)
                     {
-                        byte slot = (preferredSlots != null && i < preferredSlots.Length && preferredSlots[i] >= 1 && preferredSlots[i] <= 3)
+                        byte slot = (preferredSlots != null && i < preferredSlots.Length && preferredSlots[i] >= 1 && preferredSlots[i] <= CoopLimits.MaxFactions)
                             ? preferredSlots[i]
                             : (byte)(i + 1);
                         _pendingCcOwners[cc.ID] = slot;
@@ -178,7 +178,7 @@ namespace TABCoopMod.Sync
 
         public static bool IsSlotParticipating(byte pid)
         {
-            if (pid < 1 || pid > 3) return false;
+            if (pid < 1 || pid > CoopLimits.MaxFactions) return false;
             lock (_sync)
             {
                 foreach (var owner in _entityOwners.Values)
@@ -193,11 +193,11 @@ namespace TABCoopMod.Sync
             lock (_sync)
             {
                 foreach (var owner in _entityOwners.Values)
-                    if (owner >= 1 && owner <= 3) set.Add(owner);
+                    if (owner >= 1 && owner <= CoopLimits.MaxFactions) set.Add(owner);
             }
             if (set.Count == 0)
             {
-                int cnt = Math.Max(1, Math.Min(3, (int)ActivePlayerCount));
+                int cnt = Math.Max(1, Math.Min(CoopLimits.MaxFactions, (int)ActivePlayerCount));
                 for (byte p = 1; p <= cnt; p++) set.Add(p);
             }
             var arr = new byte[set.Count];
@@ -207,24 +207,32 @@ namespace TABCoopMod.Sync
 
         public static byte PickReconnectFactionSlot(ulong steamId64, ICollection<byte> occupiedSlots, string playerName = null)
         {
-            if (TryResolveSavedSlotForPeer(steamId64, playerName, occupiedSlots, out byte savedSlot) && !IsExiled(savedSlot))
-                return savedSlot;
+            // First try non-exclusive saved binding so a player rejoining a shared faction returns to their own team.
+            if (TryResolveSavedSlotForPeer(steamId64, playerName, null, out byte exactSaved) && !IsExiled(exactSaved))
+                return exactSaved;
 
             var ccs = GameBridge.GetAllCommandCenters(aliveOnly: true);
             for (int i = 0; i < ccs.Count; i++)
             {
                 byte owner = GetOwner(ccs[i].ID);
-                if (owner >= 1 && owner <= 3 && !IsExiled(owner) && (occupiedSlots == null || !occupiedSlots.Contains(owner)))
+                if (owner >= 1 && owner <= CoopLimits.MaxFactions && !IsExiled(owner) && (occupiedSlots == null || !occupiedSlots.Contains(owner)))
                     return owner;
-            }
-            for (byte pid = 1; pid <= Math.Max((byte)1, ActivePlayerCount); pid++)
-            {
-                if (!IsExiled(pid) && (occupiedSlots == null || !occupiedSlots.Contains(pid)))
-                    return pid;
             }
             foreach (byte pid in GetParticipatingSlotsSorted())
             {
                 if (!IsExiled(pid) && (occupiedSlots == null || !occupiedSlots.Contains(pid)))
+                    return pid;
+            }
+            // All participating factions already have at least one online player: join the first alive faction.
+            for (int i = 0; i < ccs.Count; i++)
+            {
+                byte owner = GetOwner(ccs[i].ID);
+                if (owner >= 1 && owner <= CoopLimits.MaxFactions && !IsExiled(owner))
+                    return owner;
+            }
+            foreach (byte pid in GetParticipatingSlotsSorted())
+            {
+                if (!IsExiled(pid))
                     return pid;
             }
             return 0;
@@ -252,13 +260,34 @@ namespace TABCoopMod.Sync
                     var p = peers[i];
                     if (p == null) continue;
                     byte slot = p.EffectiveFactionSlot;
-                    if (slot < 1 || slot > 3) continue;
-                    _slotBindings[slot] = new SlotPlayerBinding
+                    if (slot < 1 || slot > CoopLimits.MaxFactions) continue;
+                    string cleanName = NormalizeBindingPlayerName(p.PlayerName);
+                    int existingIdx = -1;
+                    for (int k = 0; k < _slotBindings.Count; k++)
+                    {
+                        var b = _slotBindings[k];
+                        if (p.SteamId64 != 0UL && b.SteamId64 == p.SteamId64)
+                        {
+                            existingIdx = k;
+                            break;
+                        }
+                        if (p.SteamId64 == 0UL && b.SteamId64 == 0UL && !string.IsNullOrEmpty(cleanName)
+                            && string.Equals(NormalizeBindingPlayerName(b.PlayerName), cleanName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            existingIdx = k;
+                            break;
+                        }
+                    }
+                    var updated = new SlotPlayerBinding
                     {
                         Slot = slot,
                         SteamId64 = p.SteamId64,
                         PlayerName = p.PlayerName ?? string.Empty
                     };
+                    if (existingIdx >= 0)
+                        _slotBindings[existingIdx] = updated;
+                    else
+                        _slotBindings.Add(updated);
                 }
             }
         }
@@ -273,13 +302,13 @@ namespace TABCoopMod.Sync
 
                 if (steamId64 != 0UL)
                 {
-                    foreach (var kv in _slotBindings.OrderBy(k => k.Key))
+                    foreach (var b in _slotBindings.OrderBy(x => x.Slot))
                     {
-                        if (kv.Value.SteamId64 == steamId64
-                            && kv.Key >= 1 && kv.Key <= 3
-                            && (takenSlots == null || !takenSlots.Contains(kv.Key)))
+                        if (b.SteamId64 == steamId64
+                            && b.Slot >= 1 && b.Slot <= CoopLimits.MaxFactions
+                            && (takenSlots == null || !takenSlots.Contains(b.Slot)))
                         {
-                            resolvedSlot = kv.Key;
+                            resolvedSlot = b.Slot;
                             return true;
                         }
                     }
@@ -290,14 +319,14 @@ namespace TABCoopMod.Sync
                 {
                     byte matchedSlot = 0;
                     int matchCount = 0;
-                    foreach (var kv in _slotBindings.OrderBy(k => k.Key))
+                    foreach (var b in _slotBindings.OrderBy(x => x.Slot))
                     {
-                        if (kv.Key < 1 || kv.Key > 3) continue;
-                        if (takenSlots != null && takenSlots.Contains(kv.Key)) continue;
-                        string candName = NormalizeBindingPlayerName(kv.Value.PlayerName);
+                        if (b.Slot < 1 || b.Slot > CoopLimits.MaxFactions) continue;
+                        if (takenSlots != null && takenSlots.Contains(b.Slot)) continue;
+                        string candName = NormalizeBindingPlayerName(b.PlayerName);
                         if (!string.IsNullOrEmpty(candName) && string.Equals(candName, cleanName, StringComparison.OrdinalIgnoreCase))
                         {
-                            matchedSlot = kv.Key;
+                            matchedSlot = b.Slot;
                             matchCount++;
                         }
                     }
@@ -333,7 +362,7 @@ namespace TABCoopMod.Sync
             {
                 for (int i = 0; i < ccs.Count; i++)
                 {
-                    if (_entityOwners.TryGetValue(ccs[i].ID, out byte pid) && pid >= 1 && pid <= 3)
+                    if (_entityOwners.TryGetValue(ccs[i].ID, out byte pid) && pid >= 1 && pid <= CoopLimits.MaxFactions)
                         ccOwners.Add((ccs[i], pid));
                 }
             }
@@ -414,23 +443,23 @@ namespace TABCoopMod.Sync
             byte owner;
             lock (_sync)
             {
-                if (_entityOwners.TryGetValue(ent.ID, out byte existing) && existing >= 1 && existing <= 3)
+                if (_entityOwners.TryGetValue(ent.ID, out byte existing) && existing >= 1 && existing <= CoopLimits.MaxFactions)
                     return 0;
                 owner = _pendingInstanceOwners.TryGetValue(ent, out var box) ? box.Owner : (byte)0;
             }
 
-            if (owner < 1 || owner > 3)
+            if (owner < 1 || owner > CoopLimits.MaxFactions)
             {
                 owner = 0;
                 if (ccOwners == null)
                 {
-                    ccOwners = new List<(DXEntity Cc, byte PlayerId)>(4);
+                    ccOwners = new List<(DXEntity Cc, byte PlayerId)>(CoopLimits.MaxFactions);
                     var ccs = GameBridge.GetAllCommandCenters(aliveOnly: true);
                     lock (_sync)
                     {
                         for (int i = 0; i < ccs.Count; i++)
                         {
-                            if (_entityOwners.TryGetValue(ccs[i].ID, out byte pid) && pid >= 1 && pid <= 3)
+                            if (_entityOwners.TryGetValue(ccs[i].ID, out byte pid) && pid >= 1 && pid <= CoopLimits.MaxFactions)
                                 ccOwners.Add((ccs[i], pid));
                         }
                     }
@@ -450,7 +479,7 @@ namespace TABCoopMod.Sync
                 }
             }
 
-            if (owner < 1 || owner > 3) return 0;
+            if (owner < 1 || owner > CoopLimits.MaxFactions) return 0;
             lock (_sync)
             {
                 if (_entityOwners.ContainsKey(ent.ID)) return 0;
@@ -482,7 +511,7 @@ namespace TABCoopMod.Sync
             {
                 for (int i = 0; i < ccs.Count; i++)
                 {
-                    if (_entityOwners.TryGetValue(ccs[i].ID, out byte pid) && pid >= 1 && pid <= 3)
+                    if (_entityOwners.TryGetValue(ccs[i].ID, out byte pid) && pid >= 1 && pid <= CoopLimits.MaxFactions)
                         ccOwners.Add((ccs[i], pid));
                 }
             }
@@ -667,7 +696,7 @@ namespace TABCoopMod.Sync
 
         public static void BindEntityInstanceOwner(DXEntity entity, byte playerId)
         {
-            if (entity == null || playerId < 1 || playerId > 3)
+            if (entity == null || playerId < 1 || playerId > CoopLimits.MaxFactions)
                 return;
             lock (_sync)
             {
@@ -701,7 +730,7 @@ namespace TABCoopMod.Sync
             owner = GetBoundInstanceOwner(entity);
             if (owner != 0) return owner;
             owner = Patches.FactionSpawnContext.ActiveSpawningOwner;
-            return (owner >= 1 && owner <= 3) ? owner : (byte)0;
+            return (owner >= 1 && owner <= CoopLimits.MaxFactions) ? owner : (byte)0;
         }
 
         /// <summary>
@@ -839,7 +868,7 @@ namespace TABCoopMod.Sync
                 else
                     _entityOwners[entityId] = playerId;
             }
-            if (CoopSessionManager.IsMultiFactionActive && playerId >= 1 && playerId <= 3)
+            if (CoopSessionManager.IsMultiFactionActive && playerId >= 1 && playerId <= CoopLimits.MaxFactions)
             {
                 var ent = DXGame.Current?.GetEntityByID(entityId);
                 if (ent != null) GameBridge.RefreshEntityFactionColor(ent, GetPlayerColor(playerId));
@@ -988,21 +1017,21 @@ namespace TABCoopMod.Sync
         public static void AssignInitialOwnershipFromLevel(int playerCount, byte[] targetSlots = null)
         {
             byte[] occupiedSlots = targetSlots ?? CoopSessionManager.GetOccupiedFactionSlotsSorted();
-            int count = Math.Max(1, Math.Min(3, Math.Max(playerCount, occupiedSlots?.Length ?? 0)));
+            int count = Math.Max(1, Math.Min(CoopLimits.MaxFactions, Math.Max(playerCount, occupiedSlots?.Length ?? 0)));
             var ccs = GameBridge.GetAllCommandCenters(aliveOnly: true);
             var ccOwners = new List<(DXEntity Cc, byte PlayerId)>(ccs.Count);
 
-            var assignOrder = new List<byte>(3);
+            var assignOrder = new List<byte>(CoopLimits.MaxFactions);
             if (occupiedSlots != null)
             {
                 for (int i = 0; i < occupiedSlots.Length; i++)
                 {
                     byte s = occupiedSlots[i];
-                    if (s >= 1 && s <= 3 && !assignOrder.Contains(s))
+                    if (s >= 1 && s <= CoopLimits.MaxFactions && !assignOrder.Contains(s))
                         assignOrder.Add(s);
                 }
             }
-            for (byte s = 1; s <= 3; s++)
+            for (byte s = 1; s <= CoopLimits.MaxFactions; s++)
             {
                 if (!assignOrder.Contains(s))
                     assignOrder.Add(s);
@@ -1019,7 +1048,7 @@ namespace TABCoopMod.Sync
                 for (int i = 0; i < ccs.Count; i++)
                 {
                     if (_pendingCcOwners.TryGetValue(ccs[i].ID, out byte preferred)
-                        && preferred >= 1 && preferred <= 3 && !usedPids.Contains(preferred))
+                        && preferred >= 1 && preferred <= CoopLimits.MaxFactions && !usedPids.Contains(preferred))
                     {
                         assignedCcs[i] = preferred;
                         usedPids.Add(preferred);
@@ -1042,7 +1071,7 @@ namespace TABCoopMod.Sync
                     ccOwners.Add((ccs[i], pid));
                 }
 
-                ActivePlayerCount = (byte)Math.Max(count, Math.Min(3, usedPids.Count));
+                ActivePlayerCount = (byte)Math.Max(count, Math.Min(CoopLimits.MaxFactions, usedPids.Count));
 
                 var game = DXGame.Current;
                 var entities = GameBridge.GetEntitiesList(game);
@@ -1219,31 +1248,33 @@ namespace TABCoopMod.Sync
                 }
             }
 
+            byte prevLocalFaction = CommandInterceptor.LocalPlayerId;
             FactionContextManager.HandleExileHandover(deadOwner, targetAllyId);
+            CoopSessionManager.ReassignExiledFactionMembers(deadOwner, targetAllyId);
             RefreshAllTrackedEntityColors();
 
-            ModLogger.InfoImmediate($"[FactionOwnership] P{deadOwner} lost last CommandCenter -> EXILED; transferred {transferred} entities to P{targetAllyId}.");
+            ModLogger.InfoImmediate($"[FactionOwnership] Faction {deadOwner} lost last CommandCenter -> EXILED; transferred {transferred} entities and online members to Faction {targetAllyId}.");
 
-            if (deadOwner == CommandInterceptor.LocalPlayerId)
+            if (deadOwner == prevLocalFaction)
             {
                 GameBridge.UnselectAllEntities();
                 GameBridge.SetLevelSysCurrentCommandCenter(targetAllyCc);
                 GameBridge.NotifyLocalPlayerBannerAndSound(
-                    $"你的指挥中心已沦陷！剩余 {transferred} 个单位/建筑已移交 P{targetAllyId}（进入观战状态）",
+                    $"阵营{deadOwner} 指挥中心已沦陷！剩余 {transferred} 个单位/建筑已并入阵营{targetAllyId}，你将加入阵营{targetAllyId}继续协同作战",
                     Color.OrangeRed,
                     5000);
             }
-            else if (targetAllyId == CommandInterceptor.LocalPlayerId)
+            else if (targetAllyId == prevLocalFaction)
             {
                 GameBridge.NotifyLocalPlayerBannerAndSound(
-                    $"盟友 P{deadOwner} 指挥中心沦陷！你接管了其剩余 {transferred} 个单位/建筑",
+                    $"盟友 阵营{deadOwner} 指挥中心沦陷！其剩余 {transferred} 个单位/建筑与队友已并入本阵营",
                     Color.Gold,
                     5000);
             }
             else
             {
                 GameBridge.NotifyLocalPlayerBannerAndSound(
-                    $"盟友 P{deadOwner} 指挥中心沦陷！其剩余部队已移交 P{targetAllyId}",
+                    $"盟友 阵营{deadOwner} 指挥中心沦陷！其剩余部队与队友已并入阵营{targetAllyId}",
                     Color.Orange,
                     4500);
             }
@@ -1631,7 +1662,7 @@ namespace TABCoopMod.Sync
             byte[] desiredSlots = targetSlots;
             if (desiredSlots == null || desiredSlots.Length == 0)
             {
-                int n = Math.Max(1, Math.Min(3, playerCount));
+                int n = Math.Max(1, Math.Min(CoopLimits.MaxFactions, playerCount));
                 desiredSlots = new byte[n];
                 for (int i = 0; i < n; i++) desiredSlots[i] = (byte)(i + 1);
             }
@@ -1922,7 +1953,12 @@ namespace TABCoopMod.Sync
                         w.Write(zTargets[i].Value);
                     }
 
-                    var seatList = _slotBindings.Values.Where(b => b.Slot >= 1 && b.Slot <= 3).OrderBy(b => b.Slot).ToArray();
+                    var seatList = _slotBindings
+                        .Where(b => b.Slot >= 1 && b.Slot <= CoopLimits.MaxFactions)
+                        .OrderBy(b => b.Slot)
+                        .ThenBy(b => b.SteamId64)
+                        .ThenBy(b => b.PlayerName ?? string.Empty, StringComparer.Ordinal)
+                        .ToArray();
                     w.Write((byte)seatList.Length);
                     for (int i = 0; i < seatList.Length; i++)
                     {
@@ -2060,7 +2096,7 @@ namespace TABCoopMod.Sync
                             byte slot = r.ReadByte();
                             ulong sid = r.ReadUInt64();
                             string pname = r.ReadString();
-                            if (slot >= 1 && slot <= 3)
+                            if (slot >= 1 && slot <= CoopLimits.MaxFactions)
                             {
                                 loadedSeats.Add(new SlotPlayerBinding
                                 {
@@ -2073,7 +2109,7 @@ namespace TABCoopMod.Sync
                         lock (_sync)
                         {
                             for (int i = 0; i < loadedSeats.Count; i++)
-                                _slotBindings[loadedSeats[i].Slot] = loadedSeats[i];
+                                _slotBindings.Add(loadedSeats[i]);
                         }
                     }
 

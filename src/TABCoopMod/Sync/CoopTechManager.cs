@@ -76,7 +76,7 @@ namespace TABCoopMod.Sync
     public static class CoopTechManager
     {
         public const string ScriptVarKey = "TABCoop_CoopTechState";
-        private const byte StateFormatVersion = 1;
+        private const byte StateFormatVersion = 2;
 
         // Deterministic fixed command IDs (positive, unique, collision-free with vanilla DXHelper_HashCode)
         public const int CmdId_GridMobility         = 0x6C4A1001;
@@ -191,7 +191,7 @@ namespace TABCoopMod.Sync
         private static bool _baselineDumped;
 
         // Per-match deterministic state
-        private static readonly byte[] _unlockedMask = new byte[4]; // index 1..3 (Archon uses index 1)
+        private static readonly byte[] _unlockedMask = new byte[CoopLimits.MaxFactions + 1]; // index 1..MaxFactions (Archon uses index 1)
         public static bool AcademyEverCompleted { get; private set; }
         public static bool SpireEverCompleted { get; private set; }
 
@@ -395,16 +395,16 @@ namespace TABCoopMod.Sync
             if (CoopSessionManager.IsMultiFactionActive && FactionOwnershipTracker.IsInitialized)
             {
                 byte pid = entity != null ? FactionOwnershipTracker.GetOwner(entity.ID) : (byte)0;
-                if (pid >= 1 && pid <= 3) return pid;
+                if (pid >= 1 && pid <= CoopLimits.MaxFactions) return pid;
                 pid = entity != null ? FactionOwnershipTracker.ResolveOrAssignOwner(entity) : (byte)0;
-                if (pid >= 1 && pid <= 3) return pid;
+                if (pid >= 1 && pid <= CoopLimits.MaxFactions) return pid;
             }
             return 1;
         }
 
         public static bool HasTechFast(byte playerSlot, byte techBit)
         {
-            if (playerSlot < 1 || playerSlot > 3) playerSlot = 1;
+            if (playerSlot < 1 || playerSlot > CoopLimits.MaxFactions) playerSlot = 1;
             return (_unlockedMask[playerSlot] & techBit) != 0;
         }
 
@@ -415,7 +415,7 @@ namespace TABCoopMod.Sync
 
         public static void MarkTechUnlocked(byte playerSlot, CoopTechKind kind)
         {
-            if (playerSlot < 1 || playerSlot > 3) playerSlot = 1;
+            if (playerSlot < 1 || playerSlot > CoopLimits.MaxFactions) playerSlot = 1;
             var spec = _specs[(int)kind];
             bool wasSet = (_unlockedMask[playerSlot] & spec.Bit) != 0;
             _unlockedMask[playerSlot] |= spec.Bit;
@@ -445,7 +445,7 @@ namespace TABCoopMod.Sync
         {
             if (CoopSessionManager.IsMultiFactionActive && FactionContextManager.IsInitialized)
             {
-                for (byte p = 1; p <= 3; p++)
+                for (byte p = 1; p <= CoopLimits.MaxFactions; p++)
                 {
                     var ledger = FactionContextManager.GetLedger(p);
                     if (ledger == null) continue;
@@ -988,9 +988,10 @@ namespace TABCoopMod.Sync
                 w.Write(StateFormatVersion);
                 byte wonderFlags = (byte)((AcademyEverCompleted ? 1 : 0) | (SpireEverCompleted ? 2 : 0));
                 w.Write(wonderFlags);
-                w.Write(_unlockedMask[1]);
-                w.Write(_unlockedMask[2]);
-                w.Write(_unlockedMask[3]);
+                byte maskCount = (byte)CoopLimits.MaxFactions;
+                w.Write(maskCount);
+                for (int p = 1; p <= maskCount; p++)
+                    w.Write(_unlockedMask[p]);
 
                 var activeShock = new List<KeyValuePair<ulong, int>>(_shockSlowExpireTicks.Count);
                 foreach (var kv in _shockSlowExpireTicks)
@@ -1036,9 +1037,13 @@ namespace TABCoopMod.Sync
                             byte wonderFlags = r.ReadByte();
                             AcademyEverCompleted = (wonderFlags & 1) != 0;
                             SpireEverCompleted = (wonderFlags & 2) != 0;
-                            _unlockedMask[1] = r.ReadByte();
-                            _unlockedMask[2] = r.ReadByte();
-                            _unlockedMask[3] = r.ReadByte();
+                            int maskCount = ver >= 2 ? r.ReadByte() : 3;
+                            for (int p = 1; p <= maskCount; p++)
+                            {
+                                byte m = r.ReadByte();
+                                if (p <= CoopLimits.MaxFactions)
+                                    _unlockedMask[p] = m;
+                            }
 
                             int shockCount = r.ReadInt32();
                             if (shockCount >= 0 && shockCount <= 65536)
@@ -1055,7 +1060,13 @@ namespace TABCoopMod.Sync
                     }
 
                     RefreshSceneStateAfterLoad();
-                    ModLogger.Info($"[CoopTech] Restored state from ScriptVariables: Academy={AcademyEverCompleted}, Spire={SpireEverCompleted}, Masks=[P1=0x{_unlockedMask[1]:X}, P2=0x{_unlockedMask[2]:X}, P3=0x{_unlockedMask[3]:X}], ActiveShock={_shockSlowExpireTicks.Count}.");
+                    var maskSummary = new System.Text.StringBuilder();
+                    for (int p = 1; p <= CoopLimits.MaxFactions; p++)
+                    {
+                        if (p > 1) maskSummary.Append(", ");
+                        maskSummary.Append('F').Append(p).Append("=0x").Append(_unlockedMask[p].ToString("X"));
+                    }
+                    ModLogger.Info($"[CoopTech] Restored state from ScriptVariables: Academy={AcademyEverCompleted}, Spire={SpireEverCompleted}, Masks=[{maskSummary}], ActiveShock={_shockSlowExpireTicks.Count}.");
                     return true;
                 }
                 catch (Exception ex)
@@ -1080,9 +1091,8 @@ namespace TABCoopMod.Sync
             int curTick = DXGame.Current?.IAIterationInt ?? 0;
             ulong h = 0x7F4A7C159E3779B9UL;
             h = Mix(h, (ulong)((AcademyEverCompleted ? 1 : 0) | (SpireEverCompleted ? 2 : 0)));
-            h = Mix(h, _unlockedMask[1]);
-            h = Mix(h, _unlockedMask[2]);
-            h = Mix(h, _unlockedMask[3]);
+            for (int p = 1; p <= CoopLimits.MaxFactions; p++)
+                h = Mix(h, _unlockedMask[p]);
 
             ulong sum = 0UL;
             ulong xor = 0UL;
@@ -1103,44 +1113,41 @@ namespace TABCoopMod.Sync
             return h;
         }
 
-        public static void GetAuthorityState(out byte wonderFlags, out byte m1, out byte m2, out byte m3)
-        {
-            wonderFlags = (byte)((AcademyEverCompleted ? 1 : 0) | (SpireEverCompleted ? 2 : 0));
-            m1 = _unlockedMask[1];
-            m2 = _unlockedMask[2];
-            m3 = _unlockedMask[3];
-        }
-
         public static ulong GetAuthorityDigestU64()
         {
-            uint wf = (uint)((AcademyEverCompleted ? 1 : 0) | (SpireEverCompleted ? 2 : 0));
-            return (ulong)wf
-                | ((ulong)_unlockedMask[1] << 8)
-                | ((ulong)_unlockedMask[2] << 16)
-                | ((ulong)_unlockedMask[3] << 24);
+            ulong packed = (ulong)((AcademyEverCompleted ? 1 : 0) | (SpireEverCompleted ? 2 : 0));
+            int limit = Math.Min(7, CoopLimits.MaxFactions);
+            for (int p = 1; p <= limit; p++)
+                packed |= ((ulong)_unlockedMask[p]) << (p * 8);
+            return packed;
         }
 
-        public static bool ApplyAuthoritativeStateFromAsync(byte wonderFlags, byte m1, byte m2, byte m3)
+        public static bool ApplyAuthoritativeStateFromPackedAsync(ulong packedState)
         {
             if (!IsFeatureEnabled) return false;
 
+            byte wonderFlags = (byte)(packedState & 0xFFUL);
             bool targetAcademy = (wonderFlags & 1) != 0;
             bool targetSpire = (wonderFlags & 2) != 0;
-            bool changed = AcademyEverCompleted != targetAcademy
-                || SpireEverCompleted != targetSpire
-                || _unlockedMask[1] != m1
-                || _unlockedMask[2] != m2
-                || _unlockedMask[3] != m3;
+            bool changed = AcademyEverCompleted != targetAcademy || SpireEverCompleted != targetSpire;
+
+            int limit = Math.Min(7, CoopLimits.MaxFactions);
+            for (int p = 1; p <= limit; p++)
+            {
+                byte m = (byte)((packedState >> (p * 8)) & 0xFFUL);
+                if (_unlockedMask[p] != m)
+                {
+                    changed = true;
+                    _unlockedMask[p] = m;
+                }
+            }
             if (!changed)
                 return false;
 
             AcademyEverCompleted = targetAcademy;
             SpireEverCompleted = targetSpire;
-            _unlockedMask[1] = m1;
-            _unlockedMask[2] = m2;
-            _unlockedMask[3] = m3;
             SyncUnlockedMasksFromAuthority();
-            Core.ModLogger.Info($"[AsyncTechAlign] Synced CoopTech authority from Host: Academy={AcademyEverCompleted}, Spire={SpireEverCompleted}, Masks=[P1=0x{m1:X}, P2=0x{m2:X}, P3=0x{m3:X}].");
+            Core.ModLogger.Info($"[AsyncTechAlign] Synced CoopTech authority from Host: Academy={AcademyEverCompleted}, Spire={SpireEverCompleted}, Packed=0x{packedState:X}.");
             return true;
         }
 

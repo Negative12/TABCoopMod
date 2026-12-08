@@ -104,8 +104,8 @@ namespace TABCoopMod.Sync
             public CostBundle ResearchContributed;
             public CostBundle BuildTarget;
             public CostBundle BuildContributed;
-            public CostBundle[] PlayerResearchContrib = new CostBundle[4]; // index 1..3
-            public CostBundle[] PlayerBuildContrib = new CostBundle[4];    // index 1..3
+            public CostBundle[] PlayerResearchContrib = new CostBundle[CoopLimits.MaxFactions + 1]; // index 1..MaxFactions
+            public CostBundle[] PlayerBuildContrib = new CostBundle[CoopLimits.MaxFactions + 1];    // index 1..MaxFactions
             public byte BuilderPlayerId;
             public ulong BuildingEntityId;
 
@@ -246,7 +246,7 @@ namespace TABCoopMod.Sync
                     if (!GameBridge.IsPlayerEntity(ent)) continue;
 
                     byte owner = FactionOwnershipTracker.GetOwner(ent.ID);
-                    if (owner >= 1 && owner <= 3 && FactionOwnershipTracker.IsExiled(owner))
+                    if (owner >= 1 && owner <= CoopLimits.MaxFactions && FactionOwnershipTracker.IsExiled(owner))
                         continue;
                     return true;
                 }
@@ -278,7 +278,7 @@ namespace TABCoopMod.Sync
         public static int ScaleCost(int baseVal, int playerCount)
         {
             if (baseVal <= 0) return 0;
-            int n = Math.Max(1, Math.Min(3, playerCount));
+            int n = Math.Max(1, Math.Min(CoopLimits.MaxFactions, playerCount));
             return (baseVal * (2 + n - 1)) / 2;
         }
 
@@ -298,7 +298,7 @@ namespace TABCoopMod.Sync
 
         public static void Initialize(int playerCount)
         {
-            PlayerCount = Math.Max(1, Math.Min(3, playerCount));
+            PlayerCount = Math.Max(1, Math.Min(CoopLimits.MaxFactions, playerCount));
             for (int i = 0; i < 3; i++)
             {
                 var kind = (FunctionalWonderType)i;
@@ -470,7 +470,7 @@ namespace TABCoopMod.Sync
         /// </summary>
         public static int TryContribute(byte pid, FunctionalWonderType kind, ResourceTransferKind res, int amount)
         {
-            if (!IsInitialized || pid < 1 || pid > 3 || amount <= 0) return 0;
+            if (!IsInitialized || pid < 1 || pid > CoopLimits.MaxFactions || amount <= 0) return 0;
             if (FactionOwnershipTracker.IsExiled(pid)) return 0;
 
             var st = _wonders[(int)kind];
@@ -582,7 +582,7 @@ namespace TABCoopMod.Sync
         /// </summary>
         public static int TryWithdraw(byte pid, FunctionalWonderType kind, ResourceTransferKind res, int amount)
         {
-            if (!IsInitialized || pid < 1 || pid > 3 || amount <= 0) return 0;
+            if (!IsInitialized || pid < 1 || pid > CoopLimits.MaxFactions || amount <= 0) return 0;
             var st = _wonders[(int)kind];
             if (st == null || !st.IsCurrentPhaseFunding) return 0;
 
@@ -684,7 +684,7 @@ namespace TABCoopMod.Sync
             if (st == null || st.Phase != WonderPhase.Building) return;
 
             int pct = Math.Max(0, Math.Min(100, returnPctInt));
-            for (byte pid = 1; pid <= 3; pid++)
+            for (byte pid = 1; pid <= CoopLimits.MaxFactions; pid++)
             {
                 var contrib = st.PlayerBuildContrib[pid];
                 var ledger = FactionContextManager.GetLedger(pid);
@@ -727,7 +727,7 @@ namespace TABCoopMod.Sync
                 return;
             }
 
-            for (int p = 1; p <= 3; p++) st.PlayerBuildContrib[p].Clear();
+            for (int p = 1; p <= CoopLimits.MaxFactions; p++) st.PlayerBuildContrib[p].Clear();
             st.BuildContributed.Clear();
             st.BuilderPlayerId = 0;
             st.BuildingEntityId = 0;
@@ -749,10 +749,15 @@ namespace TABCoopMod.Sync
 
         public static void WriteState(BinaryWriter w)
         {
-            w.Write(IsInitialized);
+            // Header byte: bit 0 = IsInitialized, bits 7..1 = format version
+            // (v0 = legacy Boolean with 3 slots; v2 = explicit slotCount byte for configurable MaxFactions).
+            byte hdr = (byte)((IsInitialized ? 1 : 0) | (2 << 1));
+            w.Write(hdr);
             w.Write((byte)PlayerCount);
             if (!IsInitialized) return;
 
+            byte slotCount = (byte)CoopLimits.MaxFactions;
+            w.Write(slotCount);
             for (int i = 0; i < 3; i++)
             {
                 var st = _wonders[i];
@@ -766,7 +771,7 @@ namespace TABCoopMod.Sync
                 WriteBundle(w, st.ResearchContributed);
                 WriteBundle(w, st.BuildTarget);
                 WriteBundle(w, st.BuildContributed);
-                for (int p = 1; p <= 3; p++)
+                for (int p = 1; p <= slotCount; p++)
                 {
                     WriteBundle(w, st.PlayerResearchContrib[p]);
                     WriteBundle(w, st.PlayerBuildContrib[p]);
@@ -776,14 +781,19 @@ namespace TABCoopMod.Sync
 
         public static void ReadState(BinaryReader r)
         {
-            bool init = r.ReadBoolean();
+            byte hdr = r.ReadByte();
+            bool init = (hdr & 1) != 0;
+            int wVer = hdr >> 1;
             int pc = r.ReadByte();
             if (!init)
             {
                 Reset();
                 return;
             }
-            PlayerCount = Math.Max(1, Math.Min(3, pc));
+            int slotCount = wVer >= 2 ? r.ReadByte() : 3;
+            if (slotCount < 1 || slotCount > 32)
+                throw new InvalidDataException($"Invalid WonderCrowdfund slotCount={slotCount}");
+            PlayerCount = Math.Max(1, Math.Min(CoopLimits.MaxFactions, pc));
             for (int i = 0; i < 3; i++)
             {
                 var st = new WonderState { Kind = (FunctionalWonderType)i };
@@ -797,10 +807,15 @@ namespace TABCoopMod.Sync
                 st.ResearchContributed = ReadBundle(r);
                 st.BuildTarget = ReadBundle(r);
                 st.BuildContributed = ReadBundle(r);
-                for (int p = 1; p <= 3; p++)
+                for (int p = 1; p <= slotCount; p++)
                 {
-                    st.PlayerResearchContrib[p] = ReadBundle(r);
-                    st.PlayerBuildContrib[p] = ReadBundle(r);
+                    var rc = ReadBundle(r);
+                    var bc = ReadBundle(r);
+                    if (p <= CoopLimits.MaxFactions)
+                    {
+                        st.PlayerResearchContrib[p] = rc;
+                        st.PlayerBuildContrib[p] = bc;
+                    }
                 }
                 _wonders[i] = st;
             }
@@ -840,7 +855,7 @@ namespace TABCoopMod.Sync
                 h = Mix(h, st.BuildingEntityId);
                 h = MixBundle(h, st.ResearchContributed);
                 h = MixBundle(h, st.BuildContributed);
-                for (int p = 1; p <= 3; p++)
+                for (int p = 1; p <= CoopLimits.MaxFactions; p++)
                 {
                     h = MixBundle(h, st.PlayerResearchContrib[p]);
                     h = MixBundle(h, st.PlayerBuildContrib[p]);

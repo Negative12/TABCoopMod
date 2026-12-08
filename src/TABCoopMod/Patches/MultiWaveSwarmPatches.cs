@@ -102,9 +102,9 @@ namespace TABCoopMod.Patches
 
         internal static List<byte> CollectAlivePlayerSlots(out byte aliveMask)
         {
-            var alivePids = new List<byte>(3);
+            var alivePids = new List<byte>(CoopLimits.MaxFactions);
             byte mask = 0;
-            for (byte pid = 1; pid <= 3; pid++)
+            for (byte pid = 1; pid <= CoopLimits.MaxFactions; pid++)
             {
                 if (FactionOwnershipTracker.GetAliveCommandCentersForPlayer(pid).Count > 0)
                 {
@@ -691,8 +691,8 @@ namespace TABCoopMod.Patches
             if (isFinalSwarm)
             {
                 int nPlayers = FactionOwnershipTracker.ActivePlayerCount >= 2
-                    ? Math.Min(3, (int)FactionOwnershipTracker.ActivePlayerCount)
-                    : Math.Max(2, Math.Min(3, CoopBalanceManager.TestOverridePlayerCount ?? 2));
+                    ? Math.Min(CoopLimits.MaxFactions, (int)FactionOwnershipTracker.ActivePlayerCount)
+                    : Math.Max(2, Math.Min(CoopLimits.MaxFactions, CoopBalanceManager.TestOverridePlayerCount ?? 2));
 
                 double remPerPlayer = totalRemovedAll / (double)nPlayers;
                 int mPerPlayer = Math.Min(maxMutantsPerPlayer, (int)Math.Round(remPerPlayer * 0.25 * mutantBoost / 200.0));
