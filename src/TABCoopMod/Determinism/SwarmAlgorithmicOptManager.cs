@@ -131,6 +131,10 @@ namespace TABCoopMod.Determinism
         internal static long DiagRoamerStaggerPending;
         internal static long DiagFarKinematicActiveSum;
         internal static long DiagFarKinematicQueuedSteps;
+        internal static long DiagM6PhaseATicks;
+        internal static long DiagM6PhaseBTicks;
+        internal static long DiagM6CrossCount;
+        internal static long DiagM6UnparkCount;
 
         internal static void ResetPerfCounters()
         {
@@ -144,6 +148,10 @@ namespace TABCoopMod.Determinism
             DiagWaveMeterDeferred = 0;
             DiagFarKinematicActiveSum = 0;
             DiagFarKinematicQueuedSteps = 0;
+            DiagM6PhaseATicks = 0;
+            DiagM6PhaseBTicks = 0;
+            DiagM6CrossCount = 0;
+            DiagM6UnparkCount = 0;
         }
 
         internal static string FormatPerfSummary(int tickCount, int physCount)
@@ -159,7 +167,12 @@ namespace TABCoopMod.Determinism
             long hPreHit = DiagHumanPrecompHits / tc;
             long kinAvg = DiagFarKinematicActiveSum / tc;
             long kinQ = DiagFarKinematicQueuedSteps / pc;
-            return $"| opt[p1Par={p1Fast}/{p1Fast + p1Fb} p2Arb={p2Arb} flat={flatHit}/t topSel={topSel}/t hPre={hPreHit}/{hPreBuilt}/t wHold={DiagWaveMeterDeferred}(pend={DiagRoamerStaggerPending}) fKin={kinAvg}(q={kinQ})]";
+            double swToMs = 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+            double m6AMs = DiagM6PhaseATicks * swToMs / pc;
+            double m6BMs = DiagM6PhaseBTicks * swToMs / pc;
+            long m6X = DiagM6CrossCount / pc;
+            long m6U = DiagM6UnparkCount / pc;
+            return $"| opt[p1Par={p1Fast}/{p1Fast + p1Fb} p2Arb={p2Arb} flat={flatHit}/t topSel={topSel}/t hPre={hPreHit}/{hPreBuilt}/t wHold={DiagWaveMeterDeferred}(pend={DiagRoamerStaggerPending}) fKin={kinAvg}(q={kinQ})] m6=({m6AMs:F2}/{m6BMs:F2},x={m6X},u={m6U})";
         }
 
         // =====================================================================
@@ -2762,6 +2775,9 @@ namespace TABCoopMod.Determinism
 
             int workers = count >= 256 ? Math.Min(MaxWorkers, Math.Max(1, Testing.TestHarnessConfig.ParallelWorkers)) : 1;
 
+            bool samplePerf = DeterministicSandboxPatches.DiagPerfSamplingActive;
+            long tM6Start = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
+
             // Phase A: Evaluate steering & handle same-cell moves in parallel (zero DXWorldGrid contention).
             if (workers <= 1)
             {
@@ -2777,8 +2793,12 @@ namespace TABCoopMod.Determinism
                 });
             }
 
+            long tM6AfterA = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
+
             // Phase B: Sequential commit for unparks and cross-cell moves in ascending Entity.ID order.
             long queuedSteps = 0;
+            long crossSteps = 0;
+            long unparkSteps = 0;
             int writeIdx = 0;
             for (int i = 0; i < count; i++)
             {
@@ -2789,6 +2809,7 @@ namespace TABCoopMod.Determinism
                 DXEntity ent = item.Ent;
                 if (item.Action == KinStepUnpark)
                 {
+                    unparkSteps++;
                     UnparkKinematicBodyOnPhysicsThread(ent);
                     lock (_kinematicStagingLock) { _stagedKinematicDesired.Remove(ent); }
                     continue;
@@ -2797,6 +2818,8 @@ namespace TABCoopMod.Determinism
                 _kinematicOrdered[writeIdx++] = ent;
                 if (item.Action == KinStepDone)
                     continue;
+
+                crossSteps++;
 
                 // KinStepCrossCell: check target cell density & lateral flanking sequentially
                 var parked = item.Parked;
@@ -2879,8 +2902,15 @@ namespace TABCoopMod.Determinism
             if (writeIdx < _kinematicOrdered.Count)
                 _kinematicOrdered.RemoveRange(writeIdx, _kinematicOrdered.Count - writeIdx);
 
-            if (DeterministicSandboxPatches.DiagPerfSamplingActive)
+            if (samplePerf)
+            {
+                long tM6End = System.Diagnostics.Stopwatch.GetTimestamp();
                 DiagFarKinematicQueuedSteps += queuedSteps;
+                DiagM6PhaseATicks += tM6AfterA - tM6Start;
+                DiagM6PhaseBTicks += tM6End - tM6AfterA;
+                DiagM6CrossCount += crossSteps;
+                DiagM6UnparkCount += unparkSteps;
+            }
         }
 
         private static void AdvanceKinematicPhaseA(
