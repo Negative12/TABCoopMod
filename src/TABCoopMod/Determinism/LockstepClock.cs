@@ -3991,6 +3991,15 @@ namespace TABCoopMod.Determinism
                 double p2XMs = DiagPhysFor2CrossedTicks * _swTickToMs / Math.Max(1, DiagPhysStepWindowCount);
                 long p2XCnt = DiagPhysFor2CrossedCount / Math.Max(1, DiagPhysStepWindowCount);
                 double p2M6Ms = DiagPhysFor2M6Ticks * _swTickToMs / Math.Max(1, DiagPhysStepWindowCount);
+                double lPrepMs = ZombieSimulationLodManager.DiagLogicPrepTicks * _swTickToMs / tc;
+                double lLoopMs = ZombieSimulationLodManager.DiagLogicLoopTicks * _swTickToMs / tc;
+                double lNotZMs = ZombieSimulationLodManager.DiagLogicNotZTicks * _swTickToMs / tc;
+                double lFlatMs = ZombieSimulationLodManager.DiagLogicFlatTicks * _swTickToMs / tc;
+                double lZUpdMs = ZombieSimulationLodManager.DiagLogicZUpdTicks * _swTickToMs / tc;
+                double lZSkipMs = ZombieSimulationLodManager.DiagLogicZSkipUpdTicks * _swTickToMs / tc;
+                long lNotZCnt = ZombieSimulationLodManager.DiagLogicNotZCount / tc;
+                long lZUpdCnt = ZombieSimulationLodManager.DiagLogicZUpdCount / tc;
+                long lZSkipCnt = ZombieSimulationLodManager.DiagLogicZSkipUpdCount / tc;
                 double pQuantMs = DiagPhysQuantTicks * _swTickToMs / Math.Max(1, DiagPhysStepWindowCount);
                 long pQuantMod = DiagPhysQuantModified / Math.Max(1, DiagPhysStepWindowCount);
                 long pQuantDyn = DiagPhysQuantDynTotal / Math.Max(1, DiagPhysStepWindowCount);
@@ -4005,7 +4014,7 @@ namespace TABCoopMod.Determinism
                     $"| movSync={movMs:F2}ms({DiagTickMovableSyncCalls / tc}/t) pullSync={pullMs:F2}ms({DiagTickPullSyncCalls / Math.Max(1, DiagPhysStepWindowCount)}/p) " +
                     $"physFor1={pFor1Ms:F2}ms(skip={p1SkipAvg}/p) physFor2={pFor2Ms:F2}ms quant={pQuantMs:F2}ms({pQuantMod}/{pQuantDyn}) pIter={AdaptivePhysicsStepPatch.CurrentIterations} path={pathMs:F2}ms({DiagTickPathfindCalls / tc}/t,hit={DiagTickPathfindCacheHits / tc}/t) p1uFast={DiagTickPath1uBypassed / tc}+{DiagTickPath1uRejected / tc}/t " +
                     $"watch={watchMs:F2}ms({DiagTickWatcherCalls / tc}/t,pre={DiagTickWatcherPrecompHits / tc}/t,skip={DiagTickWatcherBypassed / tc}/t) precomp={preMs:F2}ms({DiagTickPrecompBuilt / tc}/t) zDorm={zDormAvg}/{zTotAvg} behSkip={behSkipAvg}/t actEnt={DiagActiveUpdateEntitiesCount}/{DiagTotalEntitiesCount} coopTick={hashMs:F2}ms drain={drainMs:F2}ms " +
-                    $"| calls/t: rngG={DiagRngGlobalCalls / tc} scoped={DiagRngScopedCalls / tc} gen={DiagRngGenCalls / tc} ctor={DiagRngCtorCalls / tc} guid={DiagGuidCalls / tc} post={DiagPostWrapCalls / tc} want={DiagLastWantedTicks} ran={ranThisFrame} {optSuffix} p2=({p2ParMs:F2}/{p2NatMs:F2}/{p2XMs:F2}[{p2XCnt}]/{p2M6Ms:F2})");
+                    $"| calls/t: rngG={DiagRngGlobalCalls / tc} scoped={DiagRngScopedCalls / tc} gen={DiagRngGenCalls / tc} ctor={DiagRngCtorCalls / tc} guid={DiagGuidCalls / tc} post={DiagPostWrapCalls / tc} want={DiagLastWantedTicks} ran={ranThisFrame} {optSuffix} p2=({p2ParMs:F2}/{p2NatMs:F2}/{p2XMs:F2}[{p2XCnt}]/{p2M6Ms:F2}) lg=(prep={lPrepMs:F2},loop={lLoopMs:F2},notZ={lNotZMs:F2}[{lNotZCnt}],flat={lFlatMs:F2},zU={lZUpdMs:F2}[{lZUpdCnt}],zSU={lZSkipMs:F2}[{lZSkipCnt}])");
                 if (!Testing.TestHarnessConfig.Enabled && !Testing.TestHarnessConfig.ForcePerfDiag)
                 {
                     DiagPerfSamplingActive = false;
@@ -7681,6 +7690,8 @@ namespace TABCoopMod.Determinism
                 var game = DXGame.Current;
                 if (game != null)
                 {
+                    bool samplePerf = DeterministicSandboxPatches.DiagPerfSamplingActive;
+                    long tPrep0 = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
                     ZombieWatcherCoarseGrid.RebuildForTick(game);
                     Physics1uGrid.EnsureSynced(game);
                     ActiveUpdateEntityManager.PrepareForTick(game);
@@ -7688,6 +7699,8 @@ namespace TABCoopMod.Determinism
                     ZombieSimulationLodManager.RebuildForTick(game);
                     PrecomputedPerceptionManager.PrecomputeForTick(game);
                     SwarmAlgorithmicOptManager.PrecomputePlayerWatchersForTick(game);
+                    if (samplePerf)
+                        ZombieSimulationLodManager.DiagLogicPrepTicks += System.Diagnostics.Stopwatch.GetTimestamp() - tPrep0;
                 }
             }
         }

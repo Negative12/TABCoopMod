@@ -133,6 +133,15 @@ namespace TABCoopMod.Determinism
         internal static long DiagWindowZombieTotalTicks;
         internal static long DiagWindowBehLodSkipped;
         internal static long DiagWindowPhys1Bypassed;
+        internal static long DiagLogicPrepTicks;
+        internal static long DiagLogicLoopTicks;
+        internal static long DiagLogicNotZTicks;
+        internal static long DiagLogicFlatTicks;
+        internal static long DiagLogicZUpdTicks;
+        internal static long DiagLogicZSkipUpdTicks;
+        internal static long DiagLogicNotZCount;
+        internal static long DiagLogicZUpdCount;
+        internal static long DiagLogicZSkipUpdCount;
 
         internal static bool EffectiveDormancyEnabled =>
             Sync.CoopSessionManager.IsInSyncedLevel
@@ -199,6 +208,15 @@ namespace TABCoopMod.Determinism
             DiagWindowZombieTotalTicks = 0;
             DiagWindowBehLodSkipped = 0;
             DiagWindowPhys1Bypassed = 0;
+            DiagLogicPrepTicks = 0;
+            DiagLogicLoopTicks = 0;
+            DiagLogicNotZTicks = 0;
+            DiagLogicFlatTicks = 0;
+            DiagLogicZUpdTicks = 0;
+            DiagLogicZSkipUpdTicks = 0;
+            DiagLogicNotZCount = 0;
+            DiagLogicZUpdCount = 0;
+            DiagLogicZSkipUpdCount = 0;
         }
 
         internal static void Invalidate()
@@ -1363,6 +1381,8 @@ namespace TABCoopMod.Determinism
         private static void UpdateEntitySlotInDeterministicLoop(DXEntity entity, int slotIdx)
         {
             if (entity == null) return;
+            bool samplePerf = DeterministicSandboxPatches.DiagPerfSamplingActive;
+            long tLoop0 = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
             if (!_fieldReadyForTick || !LockstepClock.IsDeterministicModeActive || LockstepClock.LoadingLevel)
             {
                 InvokeEntityUpdate(entity);
@@ -1372,7 +1392,15 @@ namespace TABCoopMod.Determinism
             byte kind = ClassifyZombieType(entity.GetType());
             if (kind == ZombieKind_NotZombie)
             {
+                long t0 = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
                 InvokeEntityUpdate(entity);
+                if (samplePerf)
+                {
+                    long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
+                    DiagLogicNotZTicks += t1 - t0;
+                    DiagLogicLoopTicks += t1 - tLoop0;
+                    DiagLogicNotZCount++;
+                }
                 return;
             }
 
@@ -1543,14 +1571,22 @@ namespace TABCoopMod.Determinism
                 }
             }
 
+            long tFlat0 = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
             if ((stateMask & (StateBit_UrgentActive | StateBit_Disabled)) == 0
                 && SwarmAlgorithmicOptManager.TryRunFlatZombieUpdate(entity, simTick, skipLodStep, _curTickShowFullMap, _curTickHideEnemies))
             {
+                if (samplePerf)
+                {
+                    long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
+                    DiagLogicFlatTicks += t1 - tFlat0;
+                    DiagLogicLoopTicks += t1 - tLoop0;
+                }
                 if (skipLodStep && ((simTick + entity.HashCode) & 1) == 0 && DeterministicSandboxPatches.DiagPerfSamplingActive)
                     DiagWindowBehLodSkipped++;
                 return;
             }
 
+            long tZ0 = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
             if (skipLodStep)
             {
                 _activeSequentialZombie = entity;
@@ -1558,10 +1594,24 @@ namespace TABCoopMod.Determinism
                 InvokeEntityUpdate(entity);
                 _activeSequentialSkipStep = false;
                 _activeSequentialZombie = null;
+                if (samplePerf)
+                {
+                    long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
+                    DiagLogicZSkipUpdTicks += t1 - tZ0;
+                    DiagLogicLoopTicks += t1 - tLoop0;
+                    DiagLogicZSkipUpdCount++;
+                }
             }
             else
             {
                 InvokeEntityUpdate(entity);
+                if (samplePerf)
+                {
+                    long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
+                    DiagLogicZUpdTicks += t1 - tZ0;
+                    DiagLogicLoopTicks += t1 - tLoop0;
+                    DiagLogicZUpdCount++;
+                }
             }
         }
 
