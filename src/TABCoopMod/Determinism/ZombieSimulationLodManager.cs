@@ -109,6 +109,7 @@ namespace TABCoopMod.Determinism
         // inside the sequential UpdateEntityInDeterministicLoop call (eliminates duplicate inspection)
         private static DXEntity _activeSequentialZombie;
         private static bool _activeSequentialSkipStep;
+        private static bool _activeSequentialSkipMovGate;
 
         private static int _tileDim = MaxTileDim;
         private static int _nCells;
@@ -1640,9 +1641,22 @@ namespace TABCoopMod.Determinism
             }
             else
             {
+                bool skipMovGate = zUBucket == 2
+                    && (stateMask & StateBit_Disabled) == 0
+                    && SwarmAlgorithmicOptManager.IsEntityInFarKinematicZone(tileIdx);
+                if (skipMovGate)
+                {
+                    _activeSequentialZombie = entity;
+                    _activeSequentialSkipMovGate = true;
+                }
                 if (samplePerf && zUBucket == 2) DiagMeasuringZ2M = true;
                 InvokeEntityUpdate(entity);
                 DiagMeasuringZ2M = false;
+                if (skipMovGate)
+                {
+                    _activeSequentialSkipMovGate = false;
+                    _activeSequentialZombie = null;
+                }
                 if (samplePerf)
                 {
                     long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -1722,7 +1736,7 @@ namespace TABCoopMod.Determinism
         public static bool CheckMovableFrameGate(DXEntity entity, int iteration)
         {
             if (entity == null) return false;
-            if (_activeSequentialSkipStep && ReferenceEquals(entity, _activeSequentialZombie))
+            if ((_activeSequentialSkipStep || _activeSequentialSkipMovGate) && ReferenceEquals(entity, _activeSequentialZombie))
                 return false;
             if (iteration <= 1) return true;
             var game = DXGame.Current;
@@ -1735,7 +1749,7 @@ namespace TABCoopMod.Determinism
             if (comp == null) return false;
             DXEntity entity = comp.Entity;
             if (entity == null) return false;
-            if (_activeSequentialSkipStep && ReferenceEquals(entity, _activeSequentialZombie))
+            if ((_activeSequentialSkipStep || _activeSequentialSkipMovGate) && ReferenceEquals(entity, _activeSequentialZombie))
                 return false;
             if (iteration <= 1) return true;
             var game = DXGame.Current;

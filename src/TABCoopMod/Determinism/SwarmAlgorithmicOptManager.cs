@@ -2587,6 +2587,15 @@ namespace TABCoopMod.Determinism
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static bool IsEntityInFarKinematicZone(int tileIdx)
+        {
+            return _farKinematicEngaged
+                && _fastGetKinematicInfo != null
+                && (uint)tileIdx < (uint)_farZone10Mask.Length
+                && _farZone10Mask[tileIdx] == 0;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static bool IsKinematicBodyParked(DXEntity ent)
         {
             return _kinematicCount > 0 && ent != null && _kinematicByEntity.ContainsKey(ent);
