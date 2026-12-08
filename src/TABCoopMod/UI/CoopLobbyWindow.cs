@@ -24,6 +24,7 @@ namespace TABCoopMod.UI
             public DXTextObject Background;
             public DXTextObject Swatch;
             public DXTextObject NameLabel;
+            public DXTextObject LinkLabel;
             public DXTextObject RoleBadge;
             public CompactLobbyButton SwapButton;
             public byte BoundTransportPlayerId;
@@ -717,9 +718,14 @@ namespace TABCoopMod.UI
                 var swatch = CreateSolidBox(2f * u, 2f * u, 7f * u, slotH - 4f * u, CoopLimits.GetPlayerColor(i + 1), Color.Transparent, 0f);
                 bg.AddObject(swatch);
 
-                var nameLbl = CreateTextBox(14f * u, 0f, leftW - 164f * u, slotH, 10.5f * u, FontStyle.Bold, Color.WhiteSmoke,
+                var nameLbl = CreateTextBox(14f * u, 1f * u, leftW - 164f * u, slotH * 0.54f, 10f * u, FontStyle.Bold, Color.WhiteSmoke,
                     ContentAlignment.MiddleLeft, Color.Transparent, Color.Transparent, 0f);
                 bg.AddObject(nameLbl);
+
+                var linkLbl = CreateTextBox(14f * u, slotH * 0.50f, leftW - 164f * u, slotH * 0.48f, 8.2f * u, FontStyle.Regular, Color.LightSteelBlue,
+                    ContentAlignment.MiddleLeft, Color.Transparent, Color.Transparent, 0f);
+                linkLbl.Visible = false;
+                bg.AddObject(linkLbl);
 
                 var badgeLbl = CreateTextBox(leftW - 148f * u, 0f, 74f * u, slotH, 9.8f * u, FontStyle.Bold, Color.Gray,
                     ContentAlignment.MiddleRight, Color.Transparent, Color.Transparent, 0f);
@@ -745,6 +751,7 @@ namespace TABCoopMod.UI
                     Background = bg,
                     Swatch = swatch,
                     NameLabel = nameLbl,
+                    LinkLabel = linkLbl,
                     RoleBadge = badgeLbl,
                     SwapButton = swapBtn
                 };
@@ -1270,6 +1277,7 @@ namespace TABCoopMod.UI
 
             bool isMultiFaction = CoopSessionManager.GameMode == CoopGameMode.MultiFaction;
             bool isBalanced = CoopSessionManager.BalancePreset == CoopBalancePreset.Balanced;
+            var linkSnapshots = CoopSessionManager.GetRoomPeerConnectionSnapshots();
             if (isMultiFaction)
             {
                 var fCounts = CoopSessionManager.GetFactionMemberCounts();
@@ -1294,6 +1302,7 @@ namespace TABCoopMod.UI
             bool canSwapSeat = inLobbyEditable && localSlot <= CoopSessionManager.MaxFactionSlots;
             int maxSwapSlot = CoopSessionManager.MaxFactionSlots;
 
+            var linkSnapshots = CoopSessionManager.GetRoomPeerConnectionSnapshots();
             if (isMultiFaction)
             {
                 var sortedPeers = new List<PeerInfo>(peers.Count);
@@ -1323,6 +1332,7 @@ namespace TABCoopMod.UI
                         SetDynamicText(row.NameLabel,
                             $"P{match.PlayerId} [{CoopLimits.GetFactionShortLabel(factionId)}] · {match.PlayerName}{(isMe ? " (我)" : "")}",
                             textColor: Color.WhiteSmoke);
+                        UpdateSlotLinkLabel(row.LinkLabel, match.PlayerId, linkSnapshots);
 
                         if (isSlotHost)
                             SetDynamicText(row.RoleBadge, "★ 房主", textColor: Color.Gold);
@@ -1354,6 +1364,7 @@ namespace TABCoopMod.UI
                         SetSolidBoxColors(row.Background, SlotBgEmptyColor, BorderDimColor);
                         SetSolidBoxColors(row.Swatch, Color.FromArgb(65, Color.Gray), Color.Transparent);
                         SetDynamicText(row.NameLabel, $"空位 {i + 1}（等待玩家加入，可任选阵营）", textColor: Color.DimGray);
+                        if (row.LinkLabel != null) row.LinkLabel.Visible = false;
                         SetDynamicText(row.RoleBadge, "空位", textColor: Color.DimGray);
                         if (row.SwapButton != null)
                             row.SwapButton.Visible = false;
@@ -1384,6 +1395,7 @@ namespace TABCoopMod.UI
 
                         SetDynamicText(row.NameLabel, $"P{slotFactionId} · {match.PlayerName}{(isMe ? " (我)" : "")}",
                             textColor: Color.WhiteSmoke);
+                        UpdateSlotLinkLabel(row.LinkLabel, match.PlayerId, linkSnapshots);
 
                         if (isSlotHost)
                         {
@@ -1421,6 +1433,7 @@ namespace TABCoopMod.UI
 
                         SetDynamicText(row.NameLabel, $"P{slotFactionId} · 空位（等待玩家加入）",
                             textColor: Color.DimGray);
+                        if (row.LinkLabel != null) row.LinkLabel.Visible = false;
                         SetDynamicText(row.RoleBadge, "空位", textColor: Color.DimGray);
 
                         if (row.SwapButton != null)
@@ -1972,7 +1985,7 @@ namespace TABCoopMod.UI
                 return;
             }
 
-            string roomSyncNote = snapshots.Count >= 2 ? $"{delayTicks}t ({delayMs}ms, 3人协同)" : $"{delayTicks}t ({delayMs}ms)";
+            string roomSyncNote = snapshots.Count >= 2 ? $"{delayTicks}t ({delayMs}ms, {snapshots.Count + 1}人协同)" : $"{delayTicks}t ({delayMs}ms)";
             SetDynamicText(_identityLabel,
                 $"当前玩家: {persona}  |  角色: {role}  |  全房同步缓冲: {roomSyncNote}",
                 textColor: Color.SpringGreen);
@@ -1980,28 +1993,53 @@ namespace TABCoopMod.UI
             if (_connLine1 != null)
             {
                 _connLine1.Visible = true;
-                FormatConnectionLine(_connLine1, snapshots[0], snapshots.Count);
+                SetDynamicText(_connLine1,
+                    $"链路概况: 共 {snapshots.Count} 路远端连接（各玩家通道与延迟见下方玩家槽位）",
+                    textColor: Color.LightSteelBlue);
             }
             if (_connLine2 != null)
             {
-                if (snapshots.Count >= 2)
-                {
-                    _connLine2.Visible = true;
-                    FormatConnectionLine(_connLine2, snapshots[1], snapshots.Count);
-                }
-                else
-                {
-                    _connLine2.Visible = false;
-                }
+                _connLine2.Visible = false;
             }
         }
 
-        private static void FormatConnectionLine(DXTextObject target, CoopSessionManager.RoomPeerLinkSnapshot snap, int clientCount)
+        private static void UpdateSlotLinkLabel(
+            DXTextObject target,
+            byte playerId,
+            List<CoopSessionManager.RoomPeerLinkSnapshot> snapshots)
         {
+            if (target == null) return;
+            target.Visible = true;
+
+            if (playerId == 1)
+            {
+                SetDynamicText(target, "房主节点 · 负责全局锁步与存档分发", textColor: Color.Khaki);
+                return;
+            }
+
+            CoopSessionManager.RoomPeerLinkSnapshot snap = null;
+            if (snapshots != null)
+            {
+                for (int i = 0; i < snapshots.Count; i++)
+                {
+                    if (snapshots[i] != null && snapshots[i].PlayerId == playerId)
+                    {
+                        snap = snapshots[i];
+                        break;
+                    }
+                }
+            }
+
+            if (snap == null)
+            {
+                SetDynamicText(target, "链路探测中...", textColor: Color.Silver);
+                return;
+            }
+
             string pathZh = TranslatePathSummary(snap.PathSummary);
             string delayText = snap.EstimatedActualDelayMs >= 0.0
-                ? $"推算实际延迟: ~{snap.EstimatedActualDelayMs:F0}ms (链路RTT {snap.RawRttMs:F0}ms)"
-                : "推算实际延迟: 探测中...";
+                ? $"延迟~{snap.EstimatedActualDelayMs:F0}ms (RTT {snap.RawRttMs:F0}ms)"
+                : "延迟探测中";
 
             Color color = snap.EstimatedActualDelayMs < 0.0
                 ? Color.LightSteelBlue
@@ -2015,24 +2053,43 @@ namespace TABCoopMod.UI
                 string speedStr = snap.BulkKbps >= 1024
                     ? $"{snap.BulkKbps / 1024.0:F1}MB/s"
                     : $"{snap.BulkKbps}KB/s";
-                bool splitPath = !string.IsNullOrEmpty(snap.BulkPathSummary)
-                    && !string.Equals(snap.BulkPathSummary, snap.PathSummary, StringComparison.Ordinal);
-                bulkTag = splitPath
-                    ? $"  |  存档通道: {TranslatePathSummary(snap.BulkPathSummary)} ({speedStr})"
-                    : $"  |  存档测速: {speedStr}";
+                bulkTag = $" · 存档 {speedStr}";
             }
 
-            string text = $"  P{snap.PlayerId} ({snap.PlayerName}) ↔ 房主: {pathZh}  |  {delayText}{bulkTag}";
-            SetDynamicText(target, text, textColor: color);
+            SetDynamicText(target, $"{pathZh} · {delayText}{bulkTag}", textColor: color);
+        }
+
+        private static string TranslateDirectKind(string kind)
+        {
+            switch ((kind ?? string.Empty).Trim())
+            {
+                case "PublicRelayUdp": return "FRP UDP隧道";
+                case "LanIPv4": return "局域网UDP";
+                case "VirtualLan": return "虚拟局域网UDP";
+                case "StunIPv4": return "STUN直连UDP";
+                case "PublicIPv6": return "IPv6直连UDP";
+                case "PublicIPv4": return "公网IPv4 UDP";
+                case "UpnpIPv4": return "UPnP UDP";
+                default: return kind;
+            }
         }
 
         private static string TranslatePathSummary(string raw)
         {
             if (string.IsNullOrEmpty(raw)) return "探测中";
-            if (raw == "Direct PublicRelayUdp")
-                return "UDP 隧道 (FRP/公网)";
+            int plusDirectIdx = raw.IndexOf(" + Direct ", StringComparison.Ordinal);
+            if (plusDirectIdx >= 0)
+            {
+                string directKind = raw.Substring(plusDirectIdx + " + Direct ".Length);
+                return "TCP+UDP双发 (" + TranslateDirectKind(directKind) + ")";
+            }
             if (raw.StartsWith("Direct ", StringComparison.Ordinal))
-                return "UDP直连 (" + raw.Substring("Direct ".Length) + ")";
+            {
+                string directKind = raw.Substring("Direct ".Length);
+                return directKind == "PublicRelayUdp"
+                    ? "FRP UDP隧道"
+                    : "UDP直连 (" + TranslateDirectKind(directKind) + ")";
+            }
             if (raw == "Steam Relay") return "Steam 中继 (Relay)";
             if (raw == "Steam Direct") return "Steam 直连 (P2P)";
             if (raw == "Steam Connecting") return "Steam 连接中...";
@@ -2040,7 +2097,7 @@ namespace TABCoopMod.UI
             if (raw.StartsWith("Local Loopback", StringComparison.Ordinal))
                 return raw.Replace("Local Loopback", "本地回环");
             if (raw.StartsWith("LAN TCP", StringComparison.Ordinal))
-                return raw.Replace("LAN TCP", "局域网 TCP");
+                return "仅TCP (UDP未通)";
             return raw;
         }
 
