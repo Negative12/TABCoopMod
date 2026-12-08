@@ -74,3 +74,37 @@ Worker  (SimWorker):     [ ────── logic (IA 30Hz) ──────
 - **`<= 15,000` 活跃刚体**（常规中后期及普通波次）：`logic + 0.4 × phys < 33.3 ms`，主副核完全重叠（`wait ≈ 0 ms`），可稳定跑满 **`30 TPS`**。
 - **`~21,000` 活跃刚体**（大图高密度野怪 + 多路波次）：副核单拍总工时约 `39~41 ms`，稳态约 **`21~24 TPS`**。
 - **`28,000 ~ 34,000` 活跃刚体**（VO 900% 2P/3P 终极尸潮全图总攻）：副核单拍总工时约 `60~78 ms`，稳态约 **`13~17 TPS`**。
+
+---
+
+## 4. `v0.3.0-6p` 实机联机日志与极限尸潮瓶颈重评估（2026-12-08）
+
+在实装 Stage 5 休眠分级（[`docs/23`](23_ZOMBIE_DORMANCY_AND_TIERED_SIM_LOD_PLAN.md)）、`PrecomputedPerceptionManager` 四重节拍过滤（[`docs/24`](24_HETEROGENEOUS_CPU_AUDIT_AND_SWARM_BOTTLENECK_NOTES.md)）及 `M1~M6` 极限尸潮算法替换套件（[`docs/26`](26_SWARM_ALGORITHMIC_OPT_AB_BENCHMARK.md)）后，结合真实多人 FRP 联机日志（`TABCoopMod_Logs-DELL2.zip` 内 `v0.2.22-6p`，421 个采样窗口）与 `v0.3.0` 最新 `default` 预设压测（`reports/swarm_opt_default_*.json`、`reports/swarm_opt_ab_*.json`），当前瓶颈分布更新如下：
+
+### 4.1 真实联机与 `v0.3.0 default` 实测基线
+
+- **真实多人 LAN/FRP 联机中后期（`v0.2.22-6p`，`actEnt` 均值 `5,377` / 峰值 `17,662`）**：
+  - `frame` 均值 `12.64 ms`（P95 `30.40 ms`，峰值 `83.70 ms`），`logic` 均值 `11.21 ms`（P95 `38.30 ms`），`phys` 均值 `7.05 ms`（P95 `37.70 ms`），`wait` 均值 `9.60 ms`（P95 `44.10 ms`）。
+  - Mod 联机同步自身耗时极低：`coopTick` 均值 `0.11 ms`（峰值 `0.54 ms`），`drain` 均值 `0.25 ms`（峰值 `1.79 ms`）。
+- **`v0.3.0 default` 极限终极波压测**：
+  - `6666_Backup`（成形基地，8.1k→17.1k 僵尸）：`cpuMSPT = 43.22 ms`（`logic = 34.77 ms/t`, `phys = 21.13 ms/p`, `18.59 TPS`）。
+  - `bench_900_mf3p_sep`（3P 512×512 终波，30.7k→37.1k 僵尸）：`cpuMSPT = 84.04 ms`（`logic = 61.63 ms/t`, `phys = 56.37 ms/p`, `8.96 TPS`）。
+
+### 4.2 当前瓶颈排序表（`v0.3.0 default`）
+
+| 排名 | 瓶颈模块 | 执行线程 / 对应代码 | `6666` 实测 | `mf3p` 极限实测 | 占单拍 CPU 比例 | 核心成因与边界 |
+| :---: | :--- | :--- | :---: | :---: | :---: | :--- |
+| **1** | **原版托管实体单核逻辑循环**（`DXEntity.Update` / `ZXBehaviour` / `CMovable`） | `DedicatedSimWorker` 单核<br>`LockstepClock.cs` / `SwarmAlgorithmicOptManager.cs` | `34.77 ms/t` | `61.63 ms/t` | **~68% ~ 73%** | `M3` 绕过了非 `%3` 帧标准僵尸虚方法，但 `%3==0` 帧仍需全量执行；`Zone 0` 近战交火圈（`5.6k+` 只）与非标准单位必须单核全频保序；终波全图唤醒后 `zDorm -> 0`。 |
+| **2** | **原生 Chipmunk2D 碰撞求解器**（`DXPhysicsNative.Space_Step`） | `DedicatedSimWorker` C 原生单核<br>原版 `DXPhysicsNative.dll` | 单步 `11.26 ms`<br>均摊 `~4.50 ms/t` | 单步 `32.70 ms`<br>均摊 `~13.08 ms/t` | **~11% ~ 16%** | `M6` 与 `pIter=4` 已减半，但进入防线 `<=40` 格后恢复真刚体，数千上万僵尸在墙外/隘口挤压形成超大接触约束岛，受限不可修改原版 C DLL。 |
+| **3** | **物理步后格网同步**（`physFor2`：`DXWorldGrid.UpdateCellPosition`） | `ParallelWorkers(4)` + 单核提交<br>`LockstepClock.cs` | 单步 `6.99 ms`<br>均摊 `~2.80 ms/t` | 单步 `18.10 ms`<br>均摊 `~7.24 ms/t` | **~6.5% ~ 9%** | 裸指针回读与量化（`quant=0.00ms`）已几乎零耗时，残留大头为大量移动实体跨格时单核更新 `DXWorldGrid` 单元格侵入式双链表。 |
+| **4** | **主线程帧末等待（`wait`）与 D3D9 渲染上限** | `MainThread` | `2.7~3 ms`<br>(日常 P95 `44.1 ms`) | `10.1 → 42.3 ms/f` | **帧率上限** | 副核超过 `33.3 ms` 时主线程空等；拉远全屏同屏绘制上万骨骼精灵受 D3D9 单线程 DrawCall 上限约束。 |
+| **5** | **物理步前写入（`physFor1`）与运动学排队（`M6`）** | `ParallelWorkers(4)` + `DedicatedSimWorker` | 单步 `2.29 ms` | 单步 `4.61 ms` | **~2% ~ 2.5%** | `M2` 提速 `4~6×`，仅少量带活跃 `cpArbiter` 刚体回退单核顺序写入。 |
+| **6** | **瞬时寻路 / 索敌预计算 / 帧末排空**（`path` / `precomp` / `drain`） | `DedicatedSimWorker` / `MainThread` | `path 0.26 ms`<br>`precomp 1.34 ms` | `path 0.39 ms`<br>`precomp 0.11 ms` | **~1% ~ 4%** | 稳态极低，仅第 0 帧破墙冲锋或密集交火时有瞬时毛刺。 |
+| **7** | **Mod 联机同步与网络 RTT**（`coopTick` + 传输层） | `MainThread` + 网络线程 | `0.11~0.35 ms/t` | `< 0.76 ms/t` | **< 1.5%** | 非 CPU 瓶颈；若仅走单路 TCP（FRP UDP 未通），易出现 TCP 队头阻塞长尾（`cmdMax=135ms`）。（已于 `v0.3.0-6p` 补充固定本地 UDP 端口与显式公网 FRP UDP 候选注入。） |
+
+### 4.3 后续可挖潜优化方向
+
+1. **压缩 `%3==0` 帧与 `Zone 1` 拥堵后排逻辑**：对 `%3==0` 帧的远场满血赶路僵尸裁剪无副作用组件（`CLife`、无音效组件），并对 `Zone 1`（`12~32` 格）墙外拥堵后排降频转向插值与朝向更新。
+2. **削减 `physFor2` 跨格链表写入**：在 4 核并行回读阶段先比对 `(newCellX, newCellY) == (oldCellX, oldCellY)`，仅将真正跨格的实体收集进紧凑队列交由单核更新 `DXWorldGrid`，其余直接跳过。
+3. **动态收紧 `M6` 边界与 `M5-A` 按图自适应上限**：超高压局（活跃僵尸 `>25,000`）可将 `M6` 边界从 `40` 格微缩至 `28~30` 格，并按玩家数/大图尺寸动态下调 `WaveActiveCap` 至 `18,000~20,000`（保持击杀 1:1 补怪）。
+4. **工程结构解耦**：拆分 `CoopSessionManager.cs`（`~680 KB`）、`GameBridge.cs`（`~673 KB`）、`LockstepClock.cs`（`~607 KB`）等超大单文件，降低热路径耦合度与 GC 分配压力。
