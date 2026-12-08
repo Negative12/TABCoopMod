@@ -242,6 +242,34 @@ namespace TABCoopMod.Tests
             Assert.Equal(360, mf2P.TargetNCells);
             Assert.Equal(416, mf3P.TargetNCells);
             Assert.Equal(1.0f / 3.0f, mf3PVanilla.EarlySwarmScale, precision: 5);
+
+            // Archon: Roaming Infected Weak/Medium (ShowCountdown=false, maxReps=10 or 5) and Swarm Easy (maxReps=4)
+            // must all receive EarlySwarmScale (1.10x / 1.20x), reserving LateSwarmScale (1.20x / 1.40x) for Swarm Hard & FinalSwarm.
+            Assert.Equal(1.10f, TABCoopMod.Sync.CoopBalanceManager.ResolveLevelEventScaleMultiplier(false, archon2P, isFinalSwarm: false, showCountdown: false, maxReps: 10), precision: 4);
+            Assert.Equal(1.10f, TABCoopMod.Sync.CoopBalanceManager.ResolveLevelEventScaleMultiplier(false, archon2P, isFinalSwarm: false, showCountdown: false, maxReps: 5), precision: 4);
+            Assert.Equal(1.10f, TABCoopMod.Sync.CoopBalanceManager.ResolveLevelEventScaleMultiplier(false, archon2P, isFinalSwarm: false, showCountdown: true, maxReps: 4), precision: 4);
+            Assert.Equal(1.20f, TABCoopMod.Sync.CoopBalanceManager.ResolveLevelEventScaleMultiplier(false, archon2P, isFinalSwarm: false, showCountdown: true, maxReps: 5), precision: 4);
+            Assert.Equal(1.20f, TABCoopMod.Sync.CoopBalanceManager.ResolveLevelEventScaleMultiplier(false, archon2P, isFinalSwarm: true, showCountdown: true, maxReps: 1), precision: 4);
+
+            Assert.Equal(1.20f, TABCoopMod.Sync.CoopBalanceManager.ResolveLevelEventScaleMultiplier(false, archon3P, isFinalSwarm: false, showCountdown: false, maxReps: 10), precision: 4);
+            Assert.Equal(1.20f, TABCoopMod.Sync.CoopBalanceManager.ResolveLevelEventScaleMultiplier(false, archon3P, isFinalSwarm: false, showCountdown: false, maxReps: 5), precision: 4);
+            Assert.Equal(1.20f, TABCoopMod.Sync.CoopBalanceManager.ResolveLevelEventScaleMultiplier(false, archon3P, isFinalSwarm: false, showCountdown: true, maxReps: 4), precision: 4);
+            Assert.Equal(1.40f, TABCoopMod.Sync.CoopBalanceManager.ResolveLevelEventScaleMultiplier(false, archon3P, isFinalSwarm: false, showCountdown: true, maxReps: 5), precision: 4);
+            Assert.Equal(1.40f, TABCoopMod.Sync.CoopBalanceManager.ResolveLevelEventScaleMultiplier(false, archon3P, isFinalSwarm: true, showCountdown: true, maxReps: 1), precision: 4);
+
+            // Multi-Faction contracts preserved.
+            Assert.Equal(1.36f, TABCoopMod.Sync.CoopBalanceManager.ResolveLevelEventScaleMultiplier(true, mf2P, isFinalSwarm: false, showCountdown: false, maxReps: 10), precision: 4);
+            Assert.Equal(1.74f, TABCoopMod.Sync.CoopBalanceManager.ResolveLevelEventScaleMultiplier(true, mf3P, isFinalSwarm: false, showCountdown: false, maxReps: 10), precision: 4);
+            Assert.Equal(0.58f, TABCoopMod.Sync.CoopBalanceManager.ResolveLevelEventScaleMultiplier(true, mf3P, isFinalSwarm: false, showCountdown: true, maxReps: 4), precision: 4);
+            Assert.Equal(0.82f, TABCoopMod.Sync.CoopBalanceManager.ResolveLevelEventScaleMultiplier(true, mf3P, isFinalSwarm: false, showCountdown: true, maxReps: 5), precision: 4);
+            Assert.Equal(1.0f, TABCoopMod.Sync.CoopBalanceManager.ResolveLevelEventScaleMultiplier(true, mf3PVanilla, isFinalSwarm: false, showCountdown: false, maxReps: 10), precision: 4);
+
+            // Periodic pinning applies strictly to announced countdown swarms (ShowCountdown=true), keeping
+            // Roaming Infected Weak/Medium dispersed along the full border width like vanilla.
+            Assert.False(TABCoopMod.Patches.MultiWaveSwarmContext.ShouldPinPeriodicWaveSpawn(isFinalSwarm: false, showCountdown: false, attackCC: true));
+            Assert.True(TABCoopMod.Patches.MultiWaveSwarmContext.ShouldPinPeriodicWaveSpawn(isFinalSwarm: false, showCountdown: true, attackCC: true));
+            Assert.False(TABCoopMod.Patches.MultiWaveSwarmContext.ShouldPinPeriodicWaveSpawn(isFinalSwarm: true, showCountdown: true, attackCC: true));
+            Assert.False(TABCoopMod.Patches.MultiWaveSwarmContext.ShouldPinPeriodicWaveSpawn(isFinalSwarm: false, showCountdown: true, attackCC: false));
         }
 
         [Fact]

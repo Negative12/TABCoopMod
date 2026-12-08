@@ -475,6 +475,57 @@ namespace TABCoopMod.Sync
             }
         }
 
+        internal static float ResolveLevelEventScaleMultiplier(
+            bool isMultiFaction,
+            SurvivalBalanceProfile profile,
+            bool isFinalSwarm,
+            bool showCountdown,
+            int maxReps)
+        {
+            if (isMultiFaction)
+            {
+                if (profile.Preset == CoopBalancePreset.Vanilla)
+                {
+                    if (isFinalSwarm)
+                        return 1.0f;
+                    if (showCountdown && maxReps <= 5)
+                        return 1.0f / Math.Max(2, profile.PlayerCount);
+                    return 1.0f;
+                }
+
+                if (isFinalSwarm)
+                {
+                    if (profile.Preset == CoopBalancePreset.BalancedPlus)
+                        return profile.PlayerCount >= 3 ? 2.70f : 2.10f;
+                    return profile.PlayerCount >= 3 ? 1.55f : 1.25f;
+                }
+
+                if (showCountdown && maxReps == 5)
+                {
+                    // "Swarm Hard" (Waves 5..9), gated purely by wave event structure instead of ColonyHours.
+                    return profile.PlayerCount >= 3 ? 0.82f : 0.92f;
+                }
+
+                if (!showCountdown)
+                {
+                    // Roaming harassment waves spawn from all four borders at once (vanilla
+                    // "N & S & E & W") and split toward the nearest live bases, so scale the whole
+                    // event to N player-shares of 68% (2P) / 58% (3P) each: 1.36x / 1.74x total.
+                    float perPlayer = profile.PlayerCount >= 3 ? 0.58f : 0.68f;
+                    return perPlayer * Math.Max(2, Math.Min(3, profile.PlayerCount));
+                }
+
+                // "Swarm Easy" (Waves 1..4, maxReps == 4): per-stream scale for N parallel streams.
+                return profile.PlayerCount >= 3 ? 0.58f : 0.68f;
+            }
+
+            // Archon mode original design: EarlySwarmScale (+10%/+20%) covers all non-Final early/roaming
+            // events (Roaming Weak/Medium have ShowCountdown=false with maxReps=10/5, and Swarm Easy has
+            // maxReps=4), while LateSwarmScale (+20%/+40%) applies only to Swarm Hard (maxReps=5) & FinalSwarm.
+            bool isEarlyWaveEvent = !isFinalSwarm && (!showCountdown || maxReps == 4);
+            return isEarlyWaveEvent ? profile.EarlySwarmScale : profile.LateSwarmScale;
+        }
+
         private static int ScaleLevelEvents(IList levelEvents, object randomLevelParams, SurvivalBalanceProfile profile)
         {
             if (levelEvents == null || levelEvents.Count == 0) return 0;
@@ -488,49 +539,7 @@ namespace TABCoopMod.Sync
                 if (!attackCC && !isFinalSwarm)
                     continue;
 
-                float mult;
-                if (isMulti)
-                {
-                    if (profile.Preset == CoopBalancePreset.Vanilla)
-                    {
-                        if (isFinalSwarm)
-                            mult = 1.0f;
-                        else if (showCountdown && maxReps <= 5)
-                            mult = 1.0f / Math.Max(2, profile.PlayerCount);
-                        else
-                            mult = 1.0f;
-                    }
-                    else if (isFinalSwarm)
-                    {
-                        if (profile.Preset == CoopBalancePreset.BalancedPlus)
-                            mult = profile.PlayerCount >= 3 ? 2.70f : 2.10f;
-                        else
-                            mult = profile.PlayerCount >= 3 ? 1.55f : 1.25f;
-                    }
-                    else if (showCountdown && maxReps == 5)
-                    {
-                        // "Swarm Hard" (Waves 5..9), gated purely by wave event structure instead of ColonyHours.
-                        mult = profile.PlayerCount >= 3 ? 0.82f : 0.92f;
-                    }
-                    else if (!showCountdown)
-                    {
-                        // Roaming harassment waves spawn from all four borders at once (vanilla
-                        // "N & S & E & W") and split toward the nearest live bases, so scale the whole
-                        // event to N player-shares of 68% (2P) / 58% (3P) each: 1.36x / 1.74x total.
-                        float perPlayer = profile.PlayerCount >= 3 ? 0.58f : 0.68f;
-                        mult = perPlayer * Math.Max(2, Math.Min(3, profile.PlayerCount));
-                    }
-                    else
-                    {
-                        // "Swarm Easy" (Waves 1..4, maxReps == 4): per-stream scale for N parallel streams.
-                        mult = profile.PlayerCount >= 3 ? 0.58f : 0.68f;
-                    }
-                }
-                else
-                {
-                    bool isEarlyWaveEvent = !isFinalSwarm && maxReps == 4;
-                    mult = isEarlyWaveEvent ? profile.EarlySwarmScale : profile.LateSwarmScale;
-                }
+                float mult = ResolveLevelEventScaleMultiplier(isMulti, profile, isFinalSwarm, showCountdown, maxReps);
 
                 if (Math.Abs(mult - 1.0f) > 0.0001f)
                     GameBridge.ScaleLevelEventPopulation(ev, mult, 100);

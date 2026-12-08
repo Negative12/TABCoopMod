@@ -348,8 +348,16 @@ namespace TABCoopMod.Patches
         }
 
         /// <summary>
+        /// Only countdown periodic attack waves (ShowCountdown=true, e.g. Swarm Easy/Hard) should be
+        /// pinned into compact 2x2 walkable spawn boxes; unannounced roaming harassment waves
+        /// (ShowCountdown=false, e.g. Roaming Infected Weak/Medium) keep vanilla border-wide dispersion.
+        /// </summary>
+        internal static bool ShouldPinPeriodicWaveSpawn(bool isFinalSwarm, bool showCountdown, bool attackCC) =>
+            !isFinalSwarm && showCountdown && attackCC;
+
+        /// <summary>
         /// Pins all GenerationRequests queued onto each border generator during a single non-FinalSwarm
-        /// periodic wave trigger to one shared, verified-walkable compact spawn box (2x2 scene units).
+        /// countdown periodic wave trigger to one shared, verified-walkable compact spawn box (2x2 scene units).
         /// Different waves draw fresh GenerationSeeds so the spawn point still varies wave-to-wave,
         /// while within a single wave and single direction zombies never scatter across the border
         /// or hit obstacle fallback (num7 &gt; 100 -&gt; full Entity.Area).
@@ -358,8 +366,8 @@ namespace TABCoopMod.Patches
         {
             if (levelEvent == null || beforeCounts == null || beforeCounts.Count == 0)
                 return;
-            if (!GameBridge.IsLevelEventPeriodicSwarm(levelEvent, out bool isFinalSwarm, out _, out bool attackCC, out _)
-                || isFinalSwarm || !attackCC)
+            if (!GameBridge.IsLevelEventPeriodicSwarm(levelEvent, out bool isFinalSwarm, out bool showCountdown, out bool attackCC, out _)
+                || !ShouldPinPeriodicWaveSpawn(isFinalSwarm, showCountdown, attackCC))
             {
                 return;
             }
@@ -1730,8 +1738,8 @@ namespace TABCoopMod.Patches
             bool wantArchonPlus = MultiWaveSwarmContext.IsArchonBalancedPlusActive
                 && MultiWaveSwarmContext.IsWaveEligibleForCompression(__instance, out _);
             bool wantPeriodicPin = MultiWaveSwarmContext.IsPeriodicWavePinningActive
-                && GameBridge.IsLevelEventPeriodicSwarm(__instance, out bool isFinal, out _, out bool attackCc, out _)
-                && !isFinal && attackCc;
+                && GameBridge.IsLevelEventPeriodicSwarm(__instance, out bool isFinal, out bool showCountdown, out bool attackCc, out _)
+                && MultiWaveSwarmContext.ShouldPinPeriodicWaveSpawn(isFinal, showCountdown, attackCc);
 
             if (wantArchonPlus || wantPeriodicPin)
             {
