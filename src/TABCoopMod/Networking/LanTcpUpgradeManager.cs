@@ -35,6 +35,10 @@ namespace TABCoopMod.Networking
         private const double ReverseHostConnectDelayMs = 1000.0;
         private const double DirectHoldWindowMs = 650.0;
         private const double DropReconnectCooldownMs = 4000.0;
+        private const double VirtualLanCircuitBreakProbeWindowMs = 90000.0;
+        private const double StableSessionStrikeDecayMs = 45000.0;
+        private static double VirtualLanStallDemoteMs => 950.0 * Testing.TestHarnessConfig.TimeoutScale;
+        private static double PhysicalLanStallDemoteMs => 2800.0 * Testing.TestHarnessConfig.TimeoutScale;
 
         public struct IncomingTcpPacket
         {
@@ -189,6 +193,9 @@ namespace TABCoopMod.Networking
             public long LastProbeStartTs;
             public long RetryCooldownUntilTs;
             public int ProbeInFlight;
+            public int ConsecutiveDegradations;
+            public bool VirtualLanCircuitBroken;
+            public long VirtualLanCircuitBrokenTs;
             public ActiveLanTcpSession Session;
         }
 
@@ -338,9 +345,21 @@ namespace TABCoopMod.Networking
             lock (_stateLock)
             {
                 if (!_peers.TryGetValue(peerId, out var p)) return false;
+                // Only hold DirectFastPath when a true physical LAN (LanIPv4) session is active.
+                // Never suppress DirectFastPath when LanTcp is VirtualLan so independent UDP stays hot for multipath & instant failover.
                 if (p.Session != null && !p.Session.Disposed && !p.Session.RecvFaulted && !p.Session.SendWorker.IsFaulted)
-                    return true;
-                if (p.RemoteCandidates.Count > 0 && p.FirstCandidatesRecvTs > 0)
+                    return p.Session.Kind == DirectCandidateKind.LanIPv4;
+
+                bool hasPhysicalLanCand = false;
+                for (int i = 0; i < p.RemoteCandidates.Count; i++)
+                {
+                    if (p.RemoteCandidates[i].Kind == DirectCandidateKind.LanIPv4)
+                    {
+                        hasPhysicalLanCand = true;
+                        break;
+                    }
+                }
+                if (hasPhysicalLanCand && p.FirstCandidatesRecvTs > 0)
                 {
                     double sinceRecvMs = (nowTs - p.FirstCandidatesRecvTs) * swToMs;
                     if (sinceRecvMs <= DirectHoldWindowMs)
@@ -348,6 +367,112 @@ namespace TABCoopMod.Networking
                 }
             }
             return false;
+        }
+
+        public bool TryGetPeerActiveKind(byte peerId, out DirectCandidateKind kind)
+        {
+            kind = DirectCandidateKind.LanIPv4;
+            lock (_stateLock)
+            {
+                if (_peers.TryGetValue(peerId, out var p)
+                    && p.Session != null
+                    && !p.Session.Disposed
+                    && !p.Session.RecvFaulted
+                    && !p.Session.SendWorker.IsFaulted
+                    && p.Session.TxEnabled)
+                {
+                    kind = p.Session.Kind;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        public bool IsPeerVirtualLanDegradedOrBroken(byte peerId)
+        {
+            lock (_stateLock)
+            {
+                return _peers.TryGetValue(peerId, out var p)
+                    && (p.VirtualLanCircuitBroken || p.ConsecutiveDegradations > 0);
+            }
+        }
+
+        public bool TryGetPeerDiagnosticCounters(byte peerId, out int strikes, out bool circuitBroken, out double cooldownRemainMs)
+        {
+            strikes = 0;
+            circuitBroken = false;
+            cooldownRemainMs = 0.0;
+            long nowTs = Stopwatch.GetTimestamp();
+            double swToMs = 1000.0 / Stopwatch.Frequency;
+            lock (_stateLock)
+            {
+                if (!_peers.TryGetValue(peerId, out var p)) return false;
+                strikes = p.ConsecutiveDegradations;
+                circuitBroken = p.VirtualLanCircuitBroken;
+                if (p.RetryCooldownUntilTs > nowTs)
+                    cooldownRemainMs = (p.RetryCooldownUntilTs - nowTs) * swToMs;
+                return true;
+            }
+        }
+
+        public bool DemotePeerSession(byte peerId, string reason)
+        {
+            ActiveLanTcpSession toDispose = null;
+            long nowTs = Stopwatch.GetTimestamp();
+            lock (_stateLock)
+            {
+                if (!_peers.TryGetValue(peerId, out var p) || p.Session == null)
+                    return false;
+                toDispose = p.Session;
+                p.Session = null;
+                ApplyDegradationPenaltyLocked(p, toDispose.Kind, nowTs, reason ?? "health-degraded");
+                _droppedPeersQueue.Enqueue(peerId);
+            }
+            try { toDispose?.Dispose(); } catch { }
+            return true;
+        }
+
+        private static void ApplyDegradationPenaltyLocked(PeerProbeState p, DirectCandidateKind kind, long nowTs, string reason)
+        {
+            p.ConsecutiveDegradations++;
+            double cooldownSec;
+            if (kind == DirectCandidateKind.VirtualLan)
+            {
+                if (p.ConsecutiveDegradations >= 3)
+                {
+                    p.VirtualLanCircuitBroken = true;
+                    p.VirtualLanCircuitBrokenTs = nowTs;
+                    cooldownSec = VirtualLanCircuitBreakProbeWindowMs / 1000.0;
+                    ModLogger.Warn($"[LanTcpUpgrade] VirtualLan TCP degraded/dropped for P{p.PeerId} (#{p.ConsecutiveDegradations}: {reason}); tripping VirtualLan circuit-breaker ({cooldownSec:F0}s cool-off).");
+                }
+                else
+                {
+                    cooldownSec = p.ConsecutiveDegradations == 1 ? 6.0 : 18.0;
+                    ModLogger.Warn($"[LanTcpUpgrade] VirtualLan TCP degraded/dropped for P{p.PeerId} (#{p.ConsecutiveDegradations}: {reason}); backoff cooldown {cooldownSec:F0}s.");
+                }
+            }
+            else
+            {
+                cooldownSec = p.ConsecutiveDegradations == 1 ? 4.0 : (p.ConsecutiveDegradations == 2 ? 8.0 : 16.0);
+                ModLogger.Warn($"[LanTcpUpgrade] Physical LAN TCP dropped for P{p.PeerId} (#{p.ConsecutiveDegradations}: {reason}); backoff cooldown {cooldownSec:F0}s.");
+            }
+            p.RetryCooldownUntilTs = nowTs + (long)(cooldownSec * Testing.TestHarnessConfig.TimeoutScale * Stopwatch.Frequency);
+        }
+
+        private static List<DirectEndpointCandidate> FilterEligibleProbeCandidatesLocked(PeerProbeState p, long nowTs)
+        {
+            bool suppressVirtualLan = p.VirtualLanCircuitBroken
+                && (nowTs - p.VirtualLanCircuitBrokenTs) * 1000.0 / Stopwatch.Frequency < VirtualLanCircuitBreakProbeWindowMs * Testing.TestHarnessConfig.TimeoutScale;
+            if (!suppressVirtualLan)
+                return new List<DirectEndpointCandidate>(p.RemoteCandidates);
+
+            var filtered = new List<DirectEndpointCandidate>(p.RemoteCandidates.Count);
+            for (int i = 0; i < p.RemoteCandidates.Count; i++)
+            {
+                if (p.RemoteCandidates[i].Kind != DirectCandidateKind.VirtualLan)
+                    filtered.Add(p.RemoteCandidates[i]);
+            }
+            return filtered;
         }
 
         public bool HasUnconnectedCandidatePeers()
@@ -525,12 +650,24 @@ namespace TABCoopMod.Networking
                     var s = p.Session;
                     if (s != null)
                     {
-                        if (s.Disposed || s.RecvFaulted || s.SendWorker.IsFaulted)
+                        double stallMs = s.TxEnabled ? s.SendWorker.GetCurrentStallMs(nowTs) : 0.0;
+                        double stallLimit = s.Kind == DirectCandidateKind.VirtualLan ? VirtualLanStallDemoteMs : PhysicalLanStallDemoteMs;
+                        bool stalled = stallMs >= stallLimit;
+                        if (s.Disposed || s.RecvFaulted || s.SendWorker.IsFaulted || stalled)
                         {
+                            string dropReason = stalled
+                                ? $"tx-hol-stall({stallMs:F0}ms)"
+                                : (s.RecvFaulted ? "recv-closed" : "send-faulted");
                             p.Session = null;
-                            p.RetryCooldownUntilTs = nowTs + (long)(DropReconnectCooldownMs / 1000.0 * Stopwatch.Frequency);
+                            ApplyDegradationPenaltyLocked(p, s.Kind, nowTs, dropReason);
                             try { s.Dispose(); } catch { }
                             _droppedPeersQueue.Enqueue(kv.Key);
+                        }
+                        else if (p.ConsecutiveDegradations > 0 && s.TxEnabled
+                            && (nowTs - s.ConnectedTs) * swToMs >= StableSessionStrikeDecayMs)
+                        {
+                            p.ConsecutiveDegradations = 0;
+                            p.VirtualLanCircuitBroken = false;
                         }
                         continue;
                     }
@@ -548,11 +685,15 @@ namespace TABCoopMod.Networking
                     if (sinceLastProbeMs < 3000.0)
                         continue;
 
+                    var eligible = FilterEligibleProbeCandidatesLocked(p, nowTs);
+                    if (eligible.Count == 0)
+                        continue;
+
                     p.LastProbeStartTs = nowTs;
                     p.ProbeInFlight = 1;
                     if (probesToLaunch == null)
                         probesToLaunch = new List<(byte, List<DirectEndpointCandidate>)>(2);
-                    probesToLaunch.Add((p.PeerId, new List<DirectEndpointCandidate>(p.RemoteCandidates)));
+                    probesToLaunch.Add((p.PeerId, eligible));
                 }
             }
 
@@ -625,9 +766,13 @@ namespace TABCoopMod.Networking
                     && nowTs >= peer.RetryCooldownUntilTs
                     && peer.RemoteCandidates.Count > 0)
                 {
-                    peer.LastProbeStartTs = nowTs;
-                    peer.ProbeInFlight = 1;
-                    immediateProbeList = new List<DirectEndpointCandidate>(peer.RemoteCandidates);
+                    var eligible = FilterEligibleProbeCandidatesLocked(peer, nowTs);
+                    if (eligible.Count > 0)
+                    {
+                        peer.LastProbeStartTs = nowTs;
+                        peer.ProbeInFlight = 1;
+                        immediateProbeList = eligible;
+                    }
                 }
             }
 
@@ -810,14 +955,15 @@ namespace TABCoopMod.Networking
 
                 bool clientInitiated = !initiatorIsHost;
                 string remoteLabel = FormatRemoteEndpoint(client);
-                bool accepted = TryInstallCommittedSession(
-                    resolvedPeerId,
-                    chosenKind,
-                    remoteLabel,
-                    handshakeRttMs: 0.0,
-                    clientInitiated: clientInitiated,
-                    client: client,
-                    stream: stream);
+                bool accepted = !IsInboundVirtualLanBlockedByCircuitBreaker(resolvedPeerId, chosenKind)
+                    && TryInstallCommittedSession(
+                        resolvedPeerId,
+                        chosenKind,
+                        remoteLabel,
+                        handshakeRttMs: 0.0,
+                        clientInitiated: clientInitiated,
+                        client: client,
+                        stream: stream);
 
                 byte[] commitAck = new byte[8];
                 Buffer.BlockCopy(MagicCommitAck, 0, commitAck, 0, 4);
@@ -1110,6 +1256,19 @@ namespace TABCoopMod.Networking
                 ModLogger.Info($"[LanTcpUpgrade] Probe to P{peerId} failed on all {Math.Min(12, candidates?.Count ?? 0)} candidate(s): {reasons}");
             }
             catch { }
+        }
+
+        private bool IsInboundVirtualLanBlockedByCircuitBreaker(byte peerId, DirectCandidateKind kind)
+        {
+            if (kind != DirectCandidateKind.VirtualLan) return false;
+            long nowTs = Stopwatch.GetTimestamp();
+            lock (_stateLock)
+            {
+                if (!_peers.TryGetValue(peerId, out var p) || !p.VirtualLanCircuitBroken)
+                    return false;
+                double ageMs = (nowTs - p.VirtualLanCircuitBrokenTs) * 1000.0 / Stopwatch.Frequency;
+                return ageMs < VirtualLanCircuitBreakProbeWindowMs * Testing.TestHarnessConfig.TimeoutScale;
+            }
         }
 
         private bool TryInstallCommittedSession(

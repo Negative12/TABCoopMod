@@ -276,7 +276,7 @@ namespace TABCoopMod.Determinism
                     var mGetMov = tZxEntity != null ? AccessTools.Method(tZxEntity, ObfuscatedSymbols.Method_ZXEntity_GetMovable, Type.EmptyTypes) : null;
                     var fMovTargetPos = tMov?.GetField(ObfuscatedSymbols.Field_CMovable_TargetPosition, F);
                     var fMovPendingPath = tMov?.GetField(ObfuscatedSymbols.Field_CMovable_PendingPathRequest, F);
-                    var fMovNewPath = tMov?.GetField("#=zdzxO_Le$3wwY", F);
+                    var fMovNewPath = tMov?.GetField(ObfuscatedSymbols.Field_CMovable_PendingPathResult, F);
 
                     var mPtOptHasVal = typeof(Point?).GetProperty("HasValue")?.GetGetMethod();
                     var mPfOptHasVal = typeof(PointF?).GetProperty("HasValue")?.GetGetMethod();
@@ -1034,6 +1034,7 @@ namespace TABCoopMod.Determinism
             DilateSeparableBox(_srcMask, SrcBit_Player, dim, 5, _tileFlags, TileFlag_Zone0Special);
             DilateSeparableBox(_srcMask, SrcBit_Player, dim, 8, _tileFlags, TileFlag_Zone1Crowd);
             DilateSeparableBox(_srcMask, SrcBit_Noise, dim, 9, _tileFlags, TileFlag_InNoiseField);
+            SwarmAlgorithmicOptManager.RebuildFarZone10Mask(_srcMask, SrcBit_Player, dim, _horizScratch);
 
             for (int i = 0; i < needed; i++)
             {
@@ -1225,6 +1226,7 @@ namespace TABCoopMod.Determinism
 
                 if (bodyAtRest && !dormantRefreshTick)
                 {
+                    SwarmAlgorithmicOptManager.UnparkKinematicBody(entity);
                     _curTickDormantCount++;
                     if (rawIndex >= 0)
                     {
@@ -1273,6 +1275,14 @@ namespace TABCoopMod.Determinism
                 ActiveUpdateEntityManager.DormantStreakBySlot[slotIdx] = 0;
             }
 
+            SwarmAlgorithmicOptManager.UpdateZombieKinematicEligibility(
+                entity,
+                rawIndex,
+                tileIdx,
+                flags,
+                (stateMask & (StateBit_UrgentActive | StateBit_Disabled)) != 0,
+                (stateMask & StateBit_MovableMarchFar) != 0);
+
             // Stage 5B: Precompute single-pass phase-congruent LOD decision for both CMovable & ZXBehaviour
             bool skipLodStep = false;
             if (EffectiveBehaviourLodEnabled
@@ -1287,6 +1297,14 @@ namespace TABCoopMod.Determinism
                         ? (phase % 6u) != 0u   // Zone 1 (13..32 cells): every 6 ticks (3x reduction)
                         : (phase & 7u) != 0u;  // Zone 2M (>32 cells):   every 8 ticks (4x reduction)
                 }
+            }
+
+            if ((stateMask & (StateBit_UrgentActive | StateBit_Disabled)) == 0
+                && SwarmAlgorithmicOptManager.TryRunFlatZombieUpdate(entity, simTick, skipLodStep, _curTickShowFullMap, _curTickHideEnemies))
+            {
+                if (skipLodStep && ((simTick + entity.HashCode) & 1) == 0 && DeterministicSandboxPatches.DiagPerfSamplingActive)
+                    DiagWindowBehLodSkipped++;
+                return;
             }
 
             if (skipLodStep)
@@ -1393,11 +1411,27 @@ namespace TABCoopMod.Determinism
         /// Immediately returns false when fewer than 256 zombies are dormant (e.g. Final Swarm) so
         /// DXPhysicWorld's inlined native loop runs with zero delegate overhead.
         /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static bool TryGetDormancyTableForPhys1(out int[] dormArr, out int dormStamp)
+        {
+            if (_metaValid && _fieldReadyForTick && _builtSimTick >= 0 && EffectivePhys1BypassEnabled && EffectiveDormancyEnabled && _curTickDormantCount > 0)
+            {
+                dormArr = _entityDormantSimTick;
+                dormStamp = _builtSimTick + 1;
+                return dormArr != null;
+            }
+            dormArr = null;
+            dormStamp = 0;
+            return false;
+        }
+
         internal static bool TryRunFilteredStartUpdatePhysics(int start, int end)
         {
-            if (!_metaValid || _fastStartUpdatePhysics == null || _fastGetRawIndex == null || !EffectivePhys1BypassEnabled)
+            if (!_metaValid || _fastStartUpdatePhysics == null || _fastGetRawIndex == null)
                 return false;
-            if (!_fieldReadyForTick || _builtSimTick < 0 || !EffectiveDormancyEnabled || _curTickDormantCount < 256)
+            bool wantDorm = EffectivePhys1BypassEnabled && _fieldReadyForTick && _builtSimTick >= 0 && EffectiveDormancyEnabled && _curTickDormantCount >= 256;
+            bool wantKin = SwarmAlgorithmicOptManager.IsFarKinematicEngaged || SwarmAlgorithmicOptManager.HasParkedOrPendingKinematicBodies;
+            if (!wantDorm && !wantKin)
                 return false;
             if (!LockstepClock.NativePhysicsDirectAccessor.IsEnabled)
                 return false;
@@ -1405,6 +1439,9 @@ namespace TABCoopMod.Determinism
             var bodies = DXPhysicWorld.Bodies;
             if (bodies == null || start < 0 || end < start || end > bodies.Count)
                 return false;
+
+            if (wantKin)
+                SwarmAlgorithmicOptManager.ApplyPendingKinematicTransitions();
 
             int dormStamp = _builtSimTick + 1;
             int[] dormArr = _entityDormantSimTick;
@@ -1420,8 +1457,13 @@ namespace TABCoopMod.Determinism
 
                 if (ent.PhysicalType != DXBodyType.Sensor)
                 {
+                    if (wantKin && SwarmAlgorithmicOptManager.IsKinematicBodyParked(ent))
+                    {
+                        skipped++;
+                        continue;
+                    }
                     int rawIdx = _fastGetRawIndex(ent);
-                    if ((uint)rawIdx < (uint)dormLen
+                    if (wantDorm && (uint)rawIdx < (uint)dormLen
                         && dormArr[rawIdx] == dormStamp
                         && LockstepClock.NativePhysicsDirectAccessor.IsBodyAtRestZeroVelAndForce(b.Handle))
                     {
@@ -1449,7 +1491,7 @@ namespace TABCoopMod.Determinism
         public static MethodBase TargetMethod()
         {
             Type tMov = GameBridge.TypeCMovable ?? GameBridge.GameAssembly?.GetType("ZX.Components.CMovable");
-            return tMov != null ? AccessTools.DeclaredMethod(tMov, "#=z5GPRaBw=", Type.EmptyTypes) : null;
+            return tMov != null ? AccessTools.DeclaredMethod(tMov, ObfuscatedSymbols.Method_CMovable_OnUpdate, Type.EmptyTypes) : null;
         }
 
         [HarmonyTranspiler]

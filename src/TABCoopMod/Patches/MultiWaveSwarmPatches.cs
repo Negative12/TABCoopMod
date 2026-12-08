@@ -1787,7 +1787,7 @@ namespace TABCoopMod.Patches
         {
             var type = GameBridge.GameAssembly?.GetType(ObfuscatedSymbols.Type_CUnitGenerator);
             if (type == null) return null;
-            _fieldSpawnBuffer = AccessTools.Field(type, "#=zPC3qgqTa864Y");
+            _fieldSpawnBuffer = AccessTools.Field(type, ObfuscatedSymbols.Field_CUnitGenerator_SpawnBuffer);
             _propRequests = AccessTools.Property(type, "Requests");
             return AccessTools.Method(type, ObfuscatedSymbols.Method_CUnitGenerator_Update);
         }

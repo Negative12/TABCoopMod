@@ -62,7 +62,7 @@ namespace TABCoopMod.Determinism
                 var pLastCell = AccessTools.Property(tCw, "LastCellUpdatedFog");
                 var pParams = AccessTools.Property(tCw, "Params");
                 var pRangeBonus = AccessTools.Property(tZxEnt, "RangeBonus");
-                var mExtCur = AccessTools.Method(tLevelExt, "#=zuartwoo=", Type.EmptyTypes);
+                var mExtCur = AccessTools.Method(tLevelExt, ObfuscatedSymbols.Method_GetCurrentSingleton, Type.EmptyTypes);
                 var pExtraRad = AccessTools.Property(tLevelExt, "ExtraBonusWatchRadius");
                 var mReveal = AccessTools.Method(tMapLayers, ObfuscatedSymbols.Method_MapLayers_RevealCellRadius,
                     new[] { typeof(Point), typeof(int), typeof(bool) });
@@ -1050,6 +1050,12 @@ namespace TABCoopMod.Determinism
             DXEntity owner = watcher?.Entity;
             if (owner == null) return;
 
+            if (LockstepClock.IsDeterministicModeActive
+                && SwarmAlgorithmicOptManager.TrySelectNearestOverkillLinear(entities, owner))
+            {
+                return;
+            }
+
             var comp = GetComparer();
             comp.Mode = 0;
             comp.OriginCell = owner.Cell;
@@ -1058,7 +1064,7 @@ namespace TABCoopMod.Determinism
             entities.Sort(comp);
         }
 
-        public static void SortPriorityTargets(List<DXEntity> entities, Func<DXEntity, DXEntity, int> fallbackFunc, DXComponent watcher)
+        public static void SortPriorityTargets(List<DXEntity> entities, Func<DXEntity, DXEntity, int> fallbackFunc, DXComponent watcher, bool onlyActionRange)
         {
             if (entities == null || entities.Count <= 1) return;
             EnsureMeta();
@@ -1073,6 +1079,9 @@ namespace TABCoopMod.Determinism
                 int prio = _getTargetPriority(owner);
                 if (prio == 1 || prio == 2)
                 {
+                    if (SwarmAlgorithmicOptManager.TrySelectPriorityTargetsLinear(entities, owner, prio, onlyActionRange))
+                        return;
+
                     comp.Mode = prio;
                     comp.OriginCell = owner.Cell;
                     comp.FallbackFunc = null;
@@ -1120,15 +1129,15 @@ namespace TABCoopMod.Determinism
                 if (ldftnTarget.DeclaringType == typeof(Func<DXEntity, DXEntity, int>))
                 {
                     // Stack at [i-3]: List<DXEntity>, followed by [i-3] pushing Func<DXEntity, DXEntity, int>.
-                    // Replace [i-2..i] (ldftn Invoke, newobj Comparison, callvirt Sort) with (ldarg.0, call SortPriorityTargets).
+                    // Replace [i-2..i] (ldftn Invoke, newobj Comparison, callvirt Sort) with (ldarg.0, ldarg.1, call SortPriorityTargets).
                     var ldThis = new CodeInstruction(OpCodes.Ldarg_0);
                     list[i - 2].MoveLabelsTo(ldThis);
                     list[i - 2].MoveBlocksTo(ldThis);
+                    var ldOnlyAct = new CodeInstruction(OpCodes.Ldarg_1);
                     var callSort = new CodeInstruction(OpCodes.Call, mSortPriority);
                     list[i - 2] = ldThis;
-                    list[i - 1] = callSort;
-                    list.RemoveAt(i);
-                    i--;
+                    list[i - 1] = ldOnlyAct;
+                    list[i] = callSort;
                     replaced++;
                 }
                 else

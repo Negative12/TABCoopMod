@@ -16,14 +16,13 @@ namespace TABCoopMod.UI
     public static class PerfOverlayRenderer
     {
         private const int ZOverlay = 2147483575;
-        private static readonly Color BgColor = Color.FromArgb(196, 12, 18, 24);
-        private static readonly Color BorderColor = Color.FromArgb(165, 86, 108, 124);
 
         private static DXObject _attachedParent;
         private static float _lastUnit = -1f;
         private static double _lastRefreshTicks = -1000.0;
 
-        private static DXTextObject _bgBox;
+        private static DXObject _bgBox;
+        private static DXObject _statusIcon;
         private static DXTextObject _msptText;
         private static DXTextObject _tpsText;
         private static DXTextObject _pingText;
@@ -180,11 +179,9 @@ namespace TABCoopMod.UI
         private static void ResizeBgBox(float u, bool expanded)
         {
             if (_bgBox == null) return;
-            float baseW = (108f + 154f + 138f + 14f) * u;
+            float baseW = (25f + 106f + 150f + 124f + 8f) * u;
             float extraW = expanded ? 132f * u : 0f;
-            _bgBox.State.Area = new RectangleF(10f * u, 8f * u, baseW + extraW, 24f * u);
-            if (_bgBox.Image != null) { try { _bgBox.Image.Dispose(); } catch { } _bgBox.Image = null; }
-            _bgBox.Text = expanded ? "  " : " ";
+            _bgBox.State.Area = new RectangleF(10f * u, 8f * u, baseW + extraW, 25f * u);
         }
 
         private static void BuildUi(DXObject grid, float u)
@@ -195,88 +192,58 @@ namespace TABCoopMod.UI
 
             float x = 10f * u;
             float y = 8f * u;
-            float h = 24f * u;
-            float w1 = 108f * u;
-            float w2 = 154f * u;
-            float w3 = 138f * u;
+            float h = 25f * u;
+            float w1 = 106f * u;
+            float w2 = 150f * u;
+            float w3 = 124f * u;
             float w4 = 132f * u;
-            float totalW = w1 + w2 + w3 + 14f * u;
+            float leftPad = 25f * u;
+            float totalW = leftPad + w1 + w2 + w3 + 8f * u;
             float fontSize = Math.Max(8f, 9f * u);
 
-            _bgBox = MakeTextBox(x, y, totalW, h, fontSize, FontStyle.Regular, Color.Transparent,
-                ContentAlignment.MiddleLeft, BgColor, BorderColor, 1f, ZOverlay);
-            _bgBox.Text = " ";
+            _bgBox = NativeUiToolkit.CreateCrystalBackdrop(
+                x, y, totalW, h, ZOverlay, areaInPixels: true,
+                tint: NativeUiToolkit.CrystalRowTint,
+                borderColor: NativeUiToolkit.GoldBorder,
+                borderPx: 1);
             grid.AddObject(_bgBox);
 
-            _msptText = MakeTextBox(x + 6f * u, y, w1, h, fontSize, FontStyle.Bold, Color.LightGreen,
-                ContentAlignment.MiddleLeft, Color.Transparent, Color.Transparent, 0f, ZOverlay + 1);
+            _statusIcon = NativeUiToolkit.CreateSprite(
+                x + 5f * u, y + 5f * u, 16f * u, 16f * u,
+                "Icons", "CommandDelay0", ZOverlay + 1, areaInPixels: true);
+            grid.AddObject(_statusIcon);
+
+            _msptText = NativeUiToolkit.CreateTransparentLabel(x + leftPad, y, w1, h, fontSize, FontStyle.Bold, Color.LightGreen,
+                ContentAlignment.MiddleLeft, ZOverlay + 1, areaInPixels: true);
             grid.AddObject(_msptText);
 
-            _tpsText = MakeTextBox(x + 6f * u + w1, y, w2, h, fontSize, FontStyle.Bold, Color.LightGreen,
-                ContentAlignment.MiddleLeft, Color.Transparent, Color.Transparent, 0f, ZOverlay + 1);
+            _tpsText = NativeUiToolkit.CreateTransparentLabel(x + leftPad + w1, y, w2, h, fontSize, FontStyle.Bold, Color.LightGreen,
+                ContentAlignment.MiddleLeft, ZOverlay + 1, areaInPixels: true);
             grid.AddObject(_tpsText);
 
-            _pingText = MakeTextBox(x + 6f * u + w1 + w2, y, w3, h, fontSize, FontStyle.Bold, Color.LightGreen,
-                ContentAlignment.MiddleLeft, Color.Transparent, Color.Transparent, 0f, ZOverlay + 1);
+            _pingText = NativeUiToolkit.CreateTransparentLabel(x + leftPad + w1 + w2, y, w3, h, fontSize, FontStyle.Bold, Color.LightGreen,
+                ContentAlignment.MiddleLeft, ZOverlay + 1, areaInPixels: true);
             grid.AddObject(_pingText);
 
-            _bottleneckText = MakeTextBox(x + 6f * u + w1 + w2 + w3, y, w4, h, fontSize, FontStyle.Bold, Color.Orange,
-                ContentAlignment.MiddleLeft, Color.Transparent, Color.Transparent, 0f, ZOverlay + 1);
+            _bottleneckText = NativeUiToolkit.CreateTransparentLabel(x + leftPad + w1 + w2 + w3, y, w4, h, fontSize, FontStyle.Bold, Color.Orange,
+                ContentAlignment.MiddleLeft, ZOverlay + 1, areaInPixels: true);
             _bottleneckText.Visible = false;
             grid.AddObject(_bottleneckText);
         }
 
-        private static DXTextObject MakeTextBox(float x, float y, float w, float h, float fontSize, FontStyle style,
-            Color fg, ContentAlignment align, Color bg, Color border, float borderW, int z)
-        {
-            var t = new DXTextObject
-            {
-                Z = z,
-                InheritImageAttributes = false,
-                MouseClickInteractionEnabled = false
-            };
-            t.State.AreaStyle = DXObjectState.TAreaStyle.AreaInPixels;
-            t.State.Area = new RectangleF(x, y, w, h);
-            t.TextRenderer.Font = new Font("Microsoft YaHei", fontSize, style);
-            t.TextRenderer.ColorText = fg;
-            t.TextRenderer.TextAlign = align;
-            t.TextRenderer.ColorBackground = bg;
-            t.TextRenderer.ColorAreaBorder = border;
-            t.TextRenderer.AreaBorderWidth = borderW;
-            t.TextRenderer.MakeTransparent = bg == Color.Transparent;
-            return t;
-        }
-
         private static void SetDynamicText(DXTextObject obj, string text, Color textColor)
         {
-            if (obj == null) return;
-            string desired = text ?? string.Empty;
-            bool colorChanged = obj.TextRenderer.ColorText != textColor;
-            bool textChanged = !string.Equals(obj.Text, desired, StringComparison.Ordinal);
-            if (!colorChanged && !textChanged) return;
-
-            obj.TextRenderer.ColorText = textColor;
-            if (!textChanged)
-            {
-                if (obj.Image != null) { try { obj.Image.Dispose(); } catch { } obj.Image = null; }
-                obj.Text = desired == " " ? "  " : desired + " ";
-            }
-            if (obj.Image != null) { try { obj.Image.Dispose(); } catch { } obj.Image = null; }
-            obj.Text = desired;
+            NativeUiToolkit.SetLabelText(obj, text, textColor);
         }
 
         private static void DestroyUi()
         {
-            try { _bgBox?.RemoveFromParent(); } catch { }
-            try { _msptText?.RemoveFromParent(); } catch { }
-            try { _tpsText?.RemoveFromParent(); } catch { }
-            try { _pingText?.RemoveFromParent(); } catch { }
-            try { _bottleneckText?.RemoveFromParent(); } catch { }
-            _bgBox = null;
-            _msptText = null;
-            _tpsText = null;
-            _pingText = null;
-            _bottleneckText = null;
+            NativeUiToolkit.SafeRemove(ref _statusIcon);
+            NativeUiToolkit.SafeRemove(ref _bgBox);
+            NativeUiToolkit.SafeRemove(ref _msptText);
+            NativeUiToolkit.SafeRemove(ref _tpsText);
+            NativeUiToolkit.SafeRemove(ref _pingText);
+            NativeUiToolkit.SafeRemove(ref _bottleneckText);
             _bgExpandedForBottleneck = false;
             _attachedParent = null;
         }

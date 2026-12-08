@@ -121,7 +121,8 @@ namespace TABCoopMod.Testing
                         _queue.Enqueue(pending);
                         int waitMs = (line.IndexOf("start_survival_gen", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                       line.IndexOf("capture_panorama", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                      line.IndexOf("trigger_final_swarm", StringComparison.OrdinalIgnoreCase) >= 0)
+                                      line.IndexOf("trigger_final_swarm", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                      line.IndexOf("test_vlan_multipath", StringComparison.OrdinalIgnoreCase) >= 0)
                             ? 120000
                             : 10000;
                         if (!pending.Done.Wait(waitMs))
@@ -199,6 +200,8 @@ namespace TABCoopMod.Testing
                 case "set_paused": return SetPaused(args);
                 case "set_game_speed": return SetGameSpeed(args);
                 case "request_pause": return RequestPauseTool(args);
+                case "set_resume_countdown": return SetResumeCountdownTool(args);
+                case "set_ally_alerts_muted": return SetAllyAlertsMutedTool(args);
                 case "list_mayors": return ListMayors(args);
                 case "mayor_select": return SelectMayor(args);
                 case "issue_command": return IssueRawCommand(args);
@@ -265,6 +268,27 @@ namespace TABCoopMod.Testing
                     return CoopTechDiagTool(args);
                 case "ring_bench":
                     return RingBenchTool(args);
+                case "test_vlan_multipath":
+                    return TestVlanMultipathTool();
+                case "swarm_opt_config":
+                    return SwarmOptConfigTool(args);
+                case "set_show_all_meters":
+                    return new Dictionary<string, object>
+                    {
+                        ["ok"] = GameBridge.TrySetShowAllHealthBarsForTest(GetBool(args, "show", false))
+                    };
+                case "meter_diag":
+                {
+                    ulong eid = GetULong(args, "entityId", 0);
+                    var ent = eid != 0UL ? DXGame.Current?.GetEntityByID(eid) : null;
+                    return GameBridge.InspectEntityMeterDiagnostic(ent);
+                }
+                case "tower_garrison":
+                    return ExecuteTowerGarrisonTool(args);
+                case "tower_ungarrison":
+                    return ExecuteTowerUngarrisonTool(args);
+                case "get_tower_slots":
+                    return GetTowerSlotsTool(args);
                 default: throw new InvalidOperationException($"unknown tool '{tool}'");
             }
         }
@@ -339,6 +363,14 @@ namespace TABCoopMod.Testing
                 ["cursorLocked"] = game?.CursorLocked ?? false,
                 ["gameSpeed"] = game?.GameSpeed ?? 0,
                 ["countdownActive"] = PauseSyncController.CountdownActive,
+                ["countdownSecondsRemaining"] = PauseSyncController.SecondsRemaining,
+                ["resumeCountdownEnabled"] = Sync.CoopSessionManager.ResumeCountdownEnabled,
+                ["allyAlertsMuted"] = LocalPreferencesStore.MuteAllyAlerts,
+                ["suppressedAllyAttackAlerts"] = LocalPreferencesStore.SuppressedAttackAlerts,
+                ["suppressedAllyInfectedAlerts"] = LocalPreferencesStore.SuppressedInfectedAlerts,
+                ["suppressedAllyCompletionAlerts"] = LocalPreferencesStore.SuppressedCompletionAlerts,
+                ["suppressedAllyDeathVoices"] = LocalPreferencesStore.SuppressedDeathVoices,
+                ["suppressedAllyMinimapBlinks"] = LocalPreferencesStore.SuppressedMinimapBlinks,
                 ["mayorCount"] = GameBridge.GetLevelCollectionCount("MayorStates"),
                 ["levelLoaded"] = ls != null,
                 ["endStatus"] = GameBridge.GetLevelEndStatus(),
@@ -675,7 +707,38 @@ namespace TABCoopMod.Testing
                 ["requested"] = paused,
                 ["countdownActive"] = PauseSyncController.CountdownActive,
                 ["secondsRemaining"] = PauseSyncController.SecondsRemaining,
+                ["resumeCountdownEnabled"] = Sync.CoopSessionManager.ResumeCountdownEnabled,
                 ["paused"] = DXGame.Current?.Paused ?? false
+            };
+        }
+
+        private static object SetResumeCountdownTool(Dictionary<string, object> args)
+        {
+            if (args != null && args.ContainsKey("enabled"))
+                Sync.CoopSessionManager.SetResumeCountdownEnabled(GetBool(args, "enabled", true));
+            else
+                Sync.CoopSessionManager.ToggleResumeCountdown();
+            return new Dictionary<string, object>
+            {
+                ["resumeCountdownEnabled"] = Sync.CoopSessionManager.ResumeCountdownEnabled,
+                ["countdownActive"] = PauseSyncController.CountdownActive
+            };
+        }
+
+        private static object SetAllyAlertsMutedTool(Dictionary<string, object> args)
+        {
+            if (args != null && args.ContainsKey("muted"))
+                LocalPreferencesStore.SetMuteAllyAlerts(GetBool(args, "muted", true));
+            else
+                LocalPreferencesStore.ToggleMuteAllyAlerts();
+            return new Dictionary<string, object>
+            {
+                ["allyAlertsMuted"] = LocalPreferencesStore.MuteAllyAlerts,
+                ["suppressedAllyAttackAlerts"] = LocalPreferencesStore.SuppressedAttackAlerts,
+                ["suppressedAllyInfectedAlerts"] = LocalPreferencesStore.SuppressedInfectedAlerts,
+                ["suppressedAllyCompletionAlerts"] = LocalPreferencesStore.SuppressedCompletionAlerts,
+                ["suppressedAllyDeathVoices"] = LocalPreferencesStore.SuppressedDeathVoices,
+                ["suppressedAllyMinimapBlinks"] = LocalPreferencesStore.SuppressedMinimapBlinks
             };
         }
 
@@ -864,8 +927,118 @@ namespace TABCoopMod.Testing
                     {
                         ["ok"] = true,
                         ["canSelect"] = canSel,
+                        ["canControl"] = Sync.FactionOwnershipTracker.CanPlayerControl(Patches.CommandInterceptor.LocalPlayerId, ent),
                         ["selectedCount"] = selIds.Length,
-                        ["isEntitySelected"] = selected
+                        ["isEntitySelected"] = selected,
+                        ["pendingGhosts"] = AllyOverlayRenderer.PendingBuildGhostCount
+                    };
+                }
+                case "ui_place_building":
+                {
+                    string bTypeName = GetStr(args, "buildingType") ?? "ZX.Entities.TentHouse";
+                    Type bType = GameBridge.GameAssembly?.GetType(bTypeName);
+                    ulong builderId = GetULong(args, "builderId", 0);
+                    DXEntity builder = builderId != 0UL ? DXGame.Current?.GetEntityByID(builderId) : null;
+                    if (builder == null)
+                    {
+                        builder = Sync.CoopSessionManager.IsMultiFactionActive
+                            ? Sync.FactionOwnershipTracker.GetPrimaryCommandCenterForPlayer(Patches.CommandInterceptor.LocalPlayerId)
+                            : GameBridge.GetCommandCenterEntity() as DXEntity;
+                    }
+                    float x = GetFloat(args, "x", 0f);
+                    float y = GetFloat(args, "y", 0f);
+                    float sw = GetFloat(args, "sizeW", 2f);
+                    float sh = GetFloat(args, "sizeH", 2f);
+                    object buildCmd = bType != null ? GameBridge.GetBuildCommandForType(bType) : null;
+                    if (bType == null || buildCmd == null || builder == null)
+                    {
+                        return new Dictionary<string, object>
+                        {
+                            ["ok"] = false,
+                            ["error"] = "missing buildCmd or builder"
+                        };
+                    }
+                    // Route through real Build.#=zfmgzkuw= with IsReplayingCommand == false so Patch_ZXCommand_Execute
+                    // runs the exact local player interception, ghost creation, cost pre-deduction, and NetCommand dispatch.
+                    object target = GameBridge.CreateCommandTarget(
+                        new PointF(x, y),
+                        new SizeF(sw, sh),
+                        new PointF(x - sw * 0.5f, y - sh * 0.5f),
+                        0UL);
+                    GameBridge.ExecuteCommandOnEntity(buildCmd, builder, target);
+                    return new Dictionary<string, object>
+                    {
+                        ["ok"] = true,
+                        ["pendingGhosts"] = AllyOverlayRenderer.PendingBuildGhostCount,
+                        ["tick"] = CurrentTick()
+                    };
+                }
+                case "ui_cancel_building":
+                {
+                    ulong eid = GetULong(args, "entityId", 0);
+                    DXEntity ent = eid != 0UL ? DXGame.Current?.GetEntityByID(eid) : null;
+                    Type tUndo = GameBridge.GameAssembly?.GetType(ObfuscatedSymbols.Type_UndoBuilding);
+                    object undoCmd = tUndo != null ? GameBridge.GetCommandGeneric(tUndo) : null;
+                    if (ent == null || ent.Disposed || undoCmd == null)
+                    {
+                        return new Dictionary<string, object>
+                        {
+                            ["ok"] = false,
+                            ["error"] = "entity or UndoBuilding command missing",
+                            ["pendingGhosts"] = AllyOverlayRenderer.PendingBuildGhostCount
+                        };
+                    }
+                    bool canSelect = Sync.FactionOwnershipTracker.CanLocalPlayerSelect(ent);
+                    bool canControl = Sync.FactionOwnershipTracker.CanPlayerControl(Patches.CommandInterceptor.LocalPlayerId, ent);
+                    bool canExecUndo = GameBridge.CanExecuteCommandOnEntity(undoCmd, ent);
+                    float sceneOpacity = ent.SceneObject != null ? ent.SceneObject.Opacity : -1f;
+                    bool pixelPickMatched = false;
+                    if (ent.SceneObject != null && DXScene.Current != null)
+                    {
+                        Rectangle rPx = Rectangle.Round(ent.SceneObject.PixelArea);
+                        Point centerPx = new Point(rPx.X + rPx.Width / 2, rPx.Y + rPx.Height / 2);
+                        var hits = DXScene.Current.VisibleObjectsFromPixel(centerPx);
+                        if (hits != null)
+                        {
+                            for (int i = 0; i < hits.Count; i++)
+                            {
+                                var h = hits[i];
+                                if (h == null) continue;
+                                if (ReferenceEquals(h.Entity, ent)
+                                    || ReferenceEquals(h.Tag, ent)
+                                    || (h.Parent != null && ReferenceEquals(h.Parent.Entity, ent) && h.Parent.Opacity > 0.3f))
+                                {
+                                    pixelPickMatched = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    bool dispatched = false;
+                    if (canSelect && canControl && canExecUndo)
+                    {
+                        GameBridge.SelectOnlyEntity(ent);
+                        object emptyTarget = GameBridge.CreateCommandTarget(PointF.Empty, SizeF.Empty, PointF.Empty, 0UL);
+                        GameBridge.ExecuteCommandOnEntity(undoCmd, ent, emptyTarget);
+                        dispatched = true;
+                    }
+                    return new Dictionary<string, object>
+                    {
+                        ["ok"] = dispatched,
+                        ["canSelect"] = canSelect,
+                        ["canControl"] = canControl,
+                        ["canExecUndo"] = canExecUndo,
+                        ["sceneOpacity"] = sceneOpacity,
+                        ["pixelPickMatched"] = pixelPickMatched,
+                        ["pendingGhosts"] = AllyOverlayRenderer.PendingBuildGhostCount
+                    };
+                }
+                case "pending_ghosts":
+                {
+                    return new Dictionary<string, object>
+                    {
+                        ["count"] = AllyOverlayRenderer.PendingBuildGhostCount
                     };
                 }
                 case "test_kill_entity":
@@ -2038,7 +2211,7 @@ namespace TABCoopMod.Testing
                 {
                     object lifeComp = GameBridge.TypeCLife != null ? GameBridge.FindComponent(target, GameBridge.TypeCLife) : null;
                     var fPendingDelta = lifeComp != null
-                        ? GameBridge.TypeCLife.GetField("#=zVVJ6r$Bt0NyK", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+                        ? GameBridge.TypeCLife.GetField(ObfuscatedSymbols.Field_CLife_PendingDelta, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
                         : null;
                     int pendingBefore = fPendingDelta != null ? (int)fPendingDelta.GetValue(lifeComp) : 0;
                     int before = GameBridge.GetLifeValue(target) + pendingBefore;
@@ -2157,6 +2330,44 @@ namespace TABCoopMod.Testing
             }
         }
 
+        private static object SwarmOptConfigTool(Dictionary<string, object> args)
+        {
+            string preset = GetStr(args, "preset");
+            if (!string.IsNullOrWhiteSpace(preset))
+            {
+                TestHarnessConfig.ApplyRuntimeSwarmOptPreset(preset);
+            }
+
+            bool? m1 = args != null && args.ContainsKey("m1") ? (bool?)GetBool(args, "m1", TestHarnessConfig.OptPhys1uReject) : null;
+            bool? m2 = args != null && args.ContainsKey("m2") ? (bool?)GetBool(args, "m2", TestHarnessConfig.OptPhysBridgePar) : null;
+            bool? m3 = args != null && args.ContainsKey("m3") ? (bool?)GetBool(args, "m3", TestHarnessConfig.OptFlatMarch) : null;
+            bool? m4 = args != null && args.ContainsKey("m4") ? (bool?)GetBool(args, "m4", TestHarnessConfig.OptHumanWatchPar) : null;
+            bool? m4Pre = args != null && args.ContainsKey("m4Precomp") ? (bool?)GetBool(args, "m4Precomp", TestHarnessConfig.OptHumanWatchPrecomp) : null;
+            bool? m5 = args != null && args.ContainsKey("m5") ? (bool?)GetBool(args, "m5", TestHarnessConfig.OptWaveMetering) : null;
+            bool? m5Stag = args != null && args.ContainsKey("m5RoamerStagger") ? (bool?)GetBool(args, "m5RoamerStagger", TestHarnessConfig.OptRoamerStagger) : null;
+            bool? m6 = args != null && args.ContainsKey("m6") ? (bool?)GetBool(args, "m6", TestHarnessConfig.OptFarKinematic) : null;
+            int? cap = args != null && args.ContainsKey("waveActiveCap") ? (int?)GetInt(args, "waveActiveCap", TestHarnessConfig.WaveActiveCap) : null;
+            int? farKinMin = args != null && args.ContainsKey("farKinematicMinActive") ? (int?)GetInt(args, "farKinematicMinActive", TestHarnessConfig.FarKinematicMinActive) : null;
+
+            if (m1.HasValue || m2.HasValue || m3.HasValue || m4.HasValue || m4Pre.HasValue || m5.HasValue || m5Stag.HasValue || m6.HasValue || cap.HasValue || farKinMin.HasValue)
+            {
+                TestHarnessConfig.ApplyRuntimeSwarmOptOverrides(m1, m2, m3, m4, m5, m6, cap, m4Pre, m5Stag, farKinMin);
+            }
+
+            if ((GetBool(args, "flushKinematic", false) || !Determinism.SwarmAlgorithmicOptManager.OptFarKinematicActive)
+                && !Determinism.LockstepClock.InPhysicsStep)
+            {
+                Determinism.SwarmAlgorithmicOptManager.FlushAllKinematicBodiesToPhysics();
+            }
+
+            if (GetBool(args, "resetCounters", false))
+            {
+                Determinism.SwarmAlgorithmicOptManager.ResetPerfCounters();
+            }
+
+            return Determinism.SwarmAlgorithmicOptManager.CollectDiagnostics();
+        }
+
         private static string GetStr(Dictionary<string, object> d, string key)
         {
             if (d == null || !d.TryGetValue(key, out object v) || v == null) return null;
@@ -2210,6 +2421,304 @@ namespace TABCoopMod.Testing
             }
 
             try { return new[] { Convert.ToUInt64(v, CultureInfo.InvariantCulture) }; } catch { return Array.Empty<ulong>(); }
+        }
+
+        private static object TestVlanMultipathTool()
+        {
+            var seqTx = new Networking.MultipathCmdSequencer("SelfTestTx");
+            var seqRx = new Networking.MultipathCmdSequencer("SelfTestRx");
+            var deliveredOrder = new List<int>();
+
+            void Feed(byte pathTag, byte[] env)
+            {
+                using (var ms = new MemoryStream(env, false))
+                using (var br = new BinaryReader(ms))
+                {
+                    seqRx.ReceiveEnvelope(1, pathTag, br, (_, pktType, r) =>
+                    {
+                        if (pktType == Networking.PacketType.TurnInputBroadcast)
+                            deliveredOrder.Add(r.ReadInt32());
+                    });
+                }
+            }
+
+            // 1. Out-of-order + duplicate + failover replay verification (50 commands)
+            var envs = new List<byte[]>(50);
+            for (int i = 1; i <= 50; i++)
+            {
+                byte[] inner = BitConverter.GetBytes(i);
+                envs.Add(seqTx.WrapOutbound(2, Networking.PacketType.TurnInputBroadcast, inner, out _));
+            }
+
+            // Deliver out-of-order on secondary (#3, #2, #1), then duplicates on primary (#1, #2, #3)
+            Feed(1, envs[2]);
+            Feed(1, envs[1]);
+            int countBeforeHead = deliveredOrder.Count; // Must be 0 (strict FIFO hold!)
+            Feed(1, envs[0]);
+            int countAfterHead = deliveredOrder.Count;  // Must be 3 ([1,2,3] flushed in order!)
+            Feed(0, envs[0]);
+            Feed(0, envs[1]);
+            Feed(0, envs[2]);
+
+            // Deliver #4..#35 mixed, skip #36..#40 (simulating dead TCP kernel buffer), deliver #41..#50 on secondary,
+            // then replay tail via GetRecentEnvelopesForFailover!
+            for (int i = 3; i < 35; i++)
+            {
+                Feed((byte)(i % 2), envs[i]);
+                Feed((byte)(1 - (i % 2)), envs[i]);
+            }
+            for (int i = 40; i < 50; i++)
+                Feed(1, envs[i]);
+
+            int countDuringDeadTcpGap = deliveredOrder.Count; // Must be 35 (41..50 held waiting for 36..40!)
+            var replayTail = seqTx.GetRecentEnvelopesForFailover(2);
+            for (int i = 0; i < replayTail.Count; i++)
+                Feed(2, replayTail[i]);
+
+            bool strictFifoExact = deliveredOrder.Count == 50 && countBeforeHead == 0 && countAfterHead == 3 && countDuringDeadTcpGap == 35;
+            for (int i = 0; i < deliveredOrder.Count && strictFifoExact; i++)
+            {
+                if (deliveredOrder[i] != i + 1)
+                    strictFifoExact = false;
+            }
+
+            // 2. Real OS Socket LanTcpUpgradeManager (VirtualLan) 3-strike backoff, circuit-breaker & Direct coexistence
+            const ulong hostSteam = 76561198000000001UL;
+            const ulong clientSteam = 76561198000000002UL;
+            bool holdDirectWhenVlan = true;
+            double cd1Ms = 0, cd2Ms = 0, cd3Ms = 0;
+            bool cbAfter1 = false, cbAfter2 = false, cbAfter3 = false;
+            bool reconnectedWhileCircuitBroken = false;
+
+            using (var hostLan = new Networking.LanTcpUpgradeManager(isHost: true))
+            using (var clientLan = new Networking.LanTcpUpgradeManager(isHost: false))
+            {
+                hostLan.SetLocalIdentity(1, hostSteam);
+                clientLan.SetLocalIdentity(2, clientSteam);
+                hostLan.ValidateRemotePeerFunc = (claimed, sid) => sid == clientSteam ? (byte)2 : (byte)0;
+                clientLan.ValidateRemotePeerFunc = (claimed, sid) => sid == hostSteam ? (byte)1 : (byte)0;
+                hostLan.PeerCutoverNeeded = pid => hostLan.EnableTxAfterBarrier(pid);
+                clientLan.PeerCutoverNeeded = pid => clientLan.EnableTxAfterBarrier(pid);
+
+                var hostVlanCands = new List<Networking.DirectEndpointCandidate>
+                {
+                    new Networking.DirectEndpointCandidate
+                    {
+                        Kind = Networking.DirectCandidateKind.VirtualLan,
+                        Address = IPAddress.Loopback,
+                        Port = hostLan.ListenPort
+                    }
+                };
+                var clientVlanCands = new List<Networking.DirectEndpointCandidate>
+                {
+                    new Networking.DirectEndpointCandidate
+                    {
+                        Kind = Networking.DirectCandidateKind.VirtualLan,
+                        Address = IPAddress.Loopback,
+                        Port = clientLan.ListenPort
+                    }
+                };
+
+                // Connect #1
+                clientLan.SetRemotePeerCandidates(1, hostLan.SessionToken, hostVlanCands);
+                hostLan.SetRemotePeerCandidates(2, hostLan.SessionToken, clientVlanCands);
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                while (sw.ElapsedMilliseconds < 2500 && (!hostLan.IsPeerActive(2) || !clientLan.IsPeerActive(1)))
+                {
+                    hostLan.PollHealthAndRetries();
+                    clientLan.PollHealthAndRetries();
+                    Thread.Sleep(25);
+                }
+
+                holdDirectWhenVlan = hostLan.ShouldHoldDirectCutover(2);
+
+                // Strike 1 demotion
+                hostLan.DemotePeerSession(2, "test-strike-1");
+                hostLan.TryGetPeerDiagnosticCounters(2, out _, out cbAfter1, out cd1Ms);
+
+                // Re-establish on client->host to test Strike 2 & Strike 3 escalation + inbound circuit-breaker rejection
+                clientLan.DemotePeerSession(1, "reset-client-1");
+                // Fast-forward: simulate Strike 2 & Strike 3 via inbound reconnect before Host CB trips
+                using (var rawProbe2 = new TcpClient())
+                {
+                    // Strike 2: connect inbound while CB is still false (strikes == 1)
+                    clientLan.SetRemotePeerCandidates(1, hostLan.SessionToken, hostVlanCands);
+                }
+                // Wait or directly verify DemotePeerSession escalation on a fresh session
+                using (var tcpIn2 = new TcpClient(AddressFamily.InterNetwork))
+                {
+                    tcpIn2.Connect(IPAddress.Loopback, hostLan.ListenPort);
+                    SendRawLanTcpHandshake(tcpIn2.GetStream(), hostLan.SessionToken, 2, clientSteam, Networking.DirectCandidateKind.VirtualLan);
+                    Thread.Sleep(60);
+                    hostLan.DemotePeerSession(2, "test-strike-2");
+                    hostLan.TryGetPeerDiagnosticCounters(2, out _, out cbAfter2, out cd2Ms);
+                }
+                using (var tcpIn3 = new TcpClient(AddressFamily.InterNetwork))
+                {
+                    tcpIn3.Connect(IPAddress.Loopback, hostLan.ListenPort);
+                    SendRawLanTcpHandshake(tcpIn3.GetStream(), hostLan.SessionToken, 2, clientSteam, Networking.DirectCandidateKind.VirtualLan);
+                    Thread.Sleep(60);
+                    hostLan.DemotePeerSession(2, "test-strike-3");
+                    hostLan.TryGetPeerDiagnosticCounters(2, out _, out cbAfter3, out cd3Ms);
+                }
+
+                // Attempt inbound VirtualLan commit while circuit-breaker is tripped -> MUST be rejected!
+                using (var tcpBlocked = new TcpClient(AddressFamily.InterNetwork))
+                {
+                    tcpBlocked.Connect(IPAddress.Loopback, hostLan.ListenPort);
+                    reconnectedWhileCircuitBroken = SendRawLanTcpHandshake(
+                        tcpBlocked.GetStream(),
+                        hostLan.SessionToken,
+                        2,
+                        clientSteam,
+                        Networking.DirectCandidateKind.VirtualLan);
+                }
+            }
+
+            return new Dictionary<string, object>
+            {
+                ["strictFifoExact"] = strictFifoExact,
+                ["deliveredCount"] = deliveredOrder.Count,
+                ["countBeforeHead"] = countBeforeHead,
+                ["countAfterHead"] = countAfterHead,
+                ["countDuringDeadTcpGap"] = countDuringDeadTcpGap,
+                ["holdDirectWhenVlan"] = holdDirectWhenVlan,
+                ["cd1Ms"] = Math.Round(cd1Ms, 0),
+                ["cd2Ms"] = Math.Round(cd2Ms, 0),
+                ["cd3Ms"] = Math.Round(cd3Ms, 0),
+                ["cbAfter1"] = cbAfter1,
+                ["cbAfter2"] = cbAfter2,
+                ["cbAfter3"] = cbAfter3,
+                ["reconnectedWhileCircuitBroken"] = reconnectedWhileCircuitBroken
+            };
+        }
+
+        private static bool SendRawLanTcpHandshake(
+            NetworkStream ns,
+            ulong sessionToken,
+            byte localPid,
+            ulong localSteamId,
+            Networking.DirectCandidateKind kind)
+        {
+            ns.ReadTimeout = 800;
+            ns.WriteTimeout = 800;
+            byte[] probe = new byte[26];
+            probe[0] = 0x54; probe[1] = 0x42; probe[2] = 0x4C; probe[3] = 0x50; // 'TBLP'
+            Buffer.BlockCopy(BitConverter.GetBytes(sessionToken), 0, probe, 4, 8);
+            probe[12] = localPid;
+            probe[13] = 1;
+            Buffer.BlockCopy(BitConverter.GetBytes(localSteamId), 0, probe, 14, 8);
+            probe[22] = (byte)kind;
+            probe[23] = 0; // clientInitiated
+            ns.Write(probe, 0, probe.Length);
+            ns.Flush();
+
+            byte[] ack = new byte[16];
+            int r = 0;
+            while (r < 16)
+            {
+                int n = ns.Read(ack, r, 16 - r);
+                if (n <= 0) return false;
+                r += n;
+            }
+            if (ack[13] != 1) return false;
+
+            byte[] commit = new byte[8];
+            commit[0] = 0x54; commit[1] = 0x42; commit[2] = 0x4C; commit[3] = 0x43; // 'TBLC'
+            commit[4] = (byte)kind;
+            ns.Write(commit, 0, commit.Length);
+            ns.Flush();
+
+            byte[] commitAck = new byte[8];
+            r = 0;
+            while (r < 8)
+            {
+                int n = ns.Read(commitAck, r, 8 - r);
+                if (n <= 0) return false;
+                r += n;
+            }
+            return commitAck[4] == 1;
+        }
+
+        private static object ExecuteTowerGarrisonTool(Dictionary<string, object> args)
+        {
+            bool onePerEmpty = GetBool(args, "onePerEmpty", false);
+            bool shift = GetBool(args, "shift", false);
+            float? radius = args != null && args.ContainsKey("radius") ? (float?)GetFloat(args, "radius") : null;
+            ulong[] unitIds = args != null && args.ContainsKey("unitIds") ? GetULongArray(args, "unitIds") : null;
+            ulong[] towerIds = args != null && args.ContainsKey("towerIds") ? GetULongArray(args, "towerIds") : null;
+
+            var res = TowerGarrisonManager.ExecuteAutoGarrison(onePerEmpty, shift, radius, unitIds, towerIds);
+            return new Dictionary<string, object>
+            {
+                ["handled"] = res.Handled,
+                ["mode"] = res.Mode ?? "none",
+                ["assignedOwnTowers"] = res.AssignedOwnTowers,
+                ["assignedAllyTowers"] = res.AssignedAllyTowers,
+                ["totalAssigned"] = res.TotalAssigned,
+                ["commandsDispatched"] = res.CommandsDispatched
+            };
+        }
+
+        private static object ExecuteTowerUngarrisonTool(Dictionary<string, object> args)
+        {
+            float? radius = args != null && args.ContainsKey("radius") ? (float?)GetFloat(args, "radius") : null;
+            ulong[] towerIds = args != null && args.ContainsKey("towerIds") ? GetULongArray(args, "towerIds") : null;
+            PointF? center = (args != null && args.ContainsKey("x") && args.ContainsKey("y"))
+                ? (PointF?)new PointF(GetFloat(args, "x"), GetFloat(args, "y"))
+                : null;
+
+            var res = TowerGarrisonManager.ExecuteAutoUngarrison(radius, towerIds, center);
+            return new Dictionary<string, object>
+            {
+                ["handled"] = res.Handled,
+                ["scope"] = res.Scope ?? "none",
+                ["extractedFromOwnTowers"] = res.ExtractedFromOwnTowers,
+                ["extractedFromAllyTowers"] = res.ExtractedFromAllyTowers,
+                ["totalExtracted"] = res.TotalExtracted,
+                ["commandsDispatched"] = res.CommandsDispatched
+            };
+        }
+
+        private static object GetTowerSlotsTool(Dictionary<string, object> args)
+        {
+            ulong towerId = GetULong(args, "towerId", 0);
+            if (towerId == 0UL) throw new ArgumentException("towerId is required");
+
+            var tower = DXGame.Current?.GetEntityByID(towerId);
+            if (tower == null || tower.Disposed)
+                return new Dictionary<string, object> { ["found"] = false, ["towerId"] = towerId };
+
+            if (!GameBridge.TryGetUnitsHolderInfo(tower, out _, out int totalSlots, out int usedSlots))
+                return new Dictionary<string, object> { ["found"] = true, ["isUnitsHolder"] = false, ["towerId"] = towerId };
+
+            var slots = new List<Dictionary<string, object>>(totalSlots);
+            for (int i = 0; i < totalSlots; i++)
+            {
+                DXEntity u = GameBridge.GetUnitsHolderSlotEntity(tower, i);
+                slots.Add(new Dictionary<string, object>
+                {
+                    ["slot"] = i,
+                    ["occupied"] = u != null && !u.Disposed,
+                    ["unitId"] = (u != null && !u.Disposed) ? u.ID : 0UL,
+                    ["unitType"] = (u != null && !u.Disposed) ? u.GetType().Name : string.Empty,
+                    ["unitOwner"] = (u != null && !u.Disposed && CoopSessionManager.IsMultiFactionActive)
+                        ? (int)FactionOwnershipTracker.PeekOwnerReadOnly(u)
+                        : 0
+                });
+            }
+
+            return new Dictionary<string, object>
+            {
+                ["found"] = true,
+                ["isUnitsHolder"] = true,
+                ["towerId"] = towerId,
+                ["towerType"] = tower.GetType().Name,
+                ["towerOwner"] = CoopSessionManager.IsMultiFactionActive ? (int)FactionOwnershipTracker.PeekOwnerReadOnly(tower) : 0,
+                ["totalSlots"] = totalSlots,
+                ["usedSlots"] = usedSlots,
+                ["slots"] = slots
+            };
         }
     }
 }

@@ -481,10 +481,10 @@ namespace TABCoopMod.Testing
 
             if (_typeZombieDmgEnum != null)
             {
-                var m1 = AccessTools.Method(tLife, "#=zXdArBkQ=", new[] { typeof(int), typeof(bool), _typeZombieDmgEnum });
+                var m1 = AccessTools.Method(tLife, ObfuscatedSymbols.Method_CLife_ApplyDamage, new[] { typeof(int), typeof(bool), _typeZombieDmgEnum });
                 if (m1 != null) yield return m1;
             }
-            var m2 = AccessTools.Method(tLife, "#=zi4nTn5pLODUq", new[] { typeof(int), typeof(bool) });
+            var m2 = AccessTools.Method(tLife, ObfuscatedSymbols.Method_CLife_ApplyDamage2Arg, new[] { typeof(int), typeof(bool) });
             if (m2 != null) yield return m2;
         }
 

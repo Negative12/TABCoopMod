@@ -1,4 +1,4 @@
-# package_release.ps1
+﻿# package_release.ps1
 # Builds TABCoopMod (Release) and packages a drag-and-drop archive into dist/
 # containing ONLY runtime files + a plain-text user guide (no install scripts).
 
@@ -69,7 +69,7 @@ Copy-Item $workshopLevelPath (Join-Path $stageDir "CustomLevel.TABLevel") -Force
 
 [System.IO.File]::WriteAllText((Join-Path $stageDir "steam_appid.txt"), "644930")
 
-$asmVersion = "0.2.27.0"
+$asmVersion = "0.3.0.0"
 if ($Version -match '(\d+)\.(\d+)\.(\d+)') {
     $asmVersion = "$($Matches[1]).$($Matches[2]).$($Matches[3]).0"
 }
@@ -94,8 +94,10 @@ $guideText = @"
 ====================================================================
 
 【适用版本】
-  仅支持 Steam 正版《They Are Billions》64位版 (v1.0.14.29)。
-  所有联机玩家必须安装完全相同的 Mod 版本。
+  仅支持 Steam 正版《They Are Billions》64位版 (v1.0.14.29)，同时原生兼容
+  原版客户端与 TABModLoader (v1.1.9+) 环境（两者的覆盖安装方式完全相同）。
+  所有联机玩家必须安装完全相同的 Mod 版本，且全员须同为原版或同为同一版本
+  TABModLoader（大厅会自动放行纯客户端辅助子模组，并拦截影响同步的子模组）。
 
 
 【一、安装方法（解压即用）】
@@ -146,6 +148,10 @@ $guideText = @"
      - 战术信号打点：按住 Alt + 鼠标左键 点击地面，可向队友同步发送地图信号。
      - 同步暂停：按空格或点击右上角暂停按钮可同步冻结对局（支持暂停期间微操），
        恢复时会有 3 秒顶居中倒计时提示。
+     - 原生一键上塔 / 下塔：默认按 F 键一键上塔（Ctrl+F 每座空塔仅进 1 人，
+       Shift+F 追加队列；多阵营优先进己方塔、无空位时借用附近队友空塔），
+       按 V 键或 Alt+F 一键下塔（撤回已选塔 / 鼠标悬停塔 / 40格视野内自己的驻兵，
+       可在 文档\My Games\They Are Billions\TABCoopMod_Prefs.txt 自定义键位与半径）。
 
 
 【三、卸载方法】

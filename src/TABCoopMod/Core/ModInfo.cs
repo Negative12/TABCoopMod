@@ -10,9 +10,15 @@ namespace TABCoopMod.Core
     /// </summary>
     public static class ModInfo
     {
-        public const string Version = "0.2.27-6p";
+        public const string Version = "0.3.0-6p";
         public const string Tag = "v" + Version;
-        public const string AssemblyVersion = "0.2.27.0";
+        public const string AssemblyVersion = "0.3.0.0";
+
+        /// <summary>
+        /// Dynamic network handshake tag carrying both TABCoopMod version and runtime environment
+        /// (Vanilla returns pure Version for 100% wire compatibility; TABModLoader appends "+ModLoader-vX.Y.Z").
+        /// </summary>
+        public static string HandshakeVersionTag => ModLoaderCompat.BuildHandshakeVersionTag(Version);
 
         public static string GetBuildTimestamp()
         {

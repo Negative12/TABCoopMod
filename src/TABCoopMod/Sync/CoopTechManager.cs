@@ -1103,6 +1103,47 @@ namespace TABCoopMod.Sync
             return h;
         }
 
+        public static void GetAuthorityState(out byte wonderFlags, out byte m1, out byte m2, out byte m3)
+        {
+            wonderFlags = (byte)((AcademyEverCompleted ? 1 : 0) | (SpireEverCompleted ? 2 : 0));
+            m1 = _unlockedMask[1];
+            m2 = _unlockedMask[2];
+            m3 = _unlockedMask[3];
+        }
+
+        public static ulong GetAuthorityDigestU64()
+        {
+            uint wf = (uint)((AcademyEverCompleted ? 1 : 0) | (SpireEverCompleted ? 2 : 0));
+            return (ulong)wf
+                | ((ulong)_unlockedMask[1] << 8)
+                | ((ulong)_unlockedMask[2] << 16)
+                | ((ulong)_unlockedMask[3] << 24);
+        }
+
+        public static bool ApplyAuthoritativeStateFromAsync(byte wonderFlags, byte m1, byte m2, byte m3)
+        {
+            if (!IsFeatureEnabled) return false;
+
+            bool targetAcademy = (wonderFlags & 1) != 0;
+            bool targetSpire = (wonderFlags & 2) != 0;
+            bool changed = AcademyEverCompleted != targetAcademy
+                || SpireEverCompleted != targetSpire
+                || _unlockedMask[1] != m1
+                || _unlockedMask[2] != m2
+                || _unlockedMask[3] != m3;
+            if (!changed)
+                return false;
+
+            AcademyEverCompleted = targetAcademy;
+            SpireEverCompleted = targetSpire;
+            _unlockedMask[1] = m1;
+            _unlockedMask[2] = m2;
+            _unlockedMask[3] = m3;
+            SyncUnlockedMasksFromAuthority();
+            Core.ModLogger.Info($"[AsyncTechAlign] Synced CoopTech authority from Host: Academy={AcademyEverCompleted}, Spire={SpireEverCompleted}, Masks=[P1=0x{m1:X}, P2=0x{m2:X}, P3=0x{m3:X}].");
+            return true;
+        }
+
         private static ulong Mix(ulong h, ulong v)
         {
             h ^= v;

@@ -817,6 +817,30 @@ namespace TABCoopMod.Sync
             }
         }
 
+        public static bool ApplyAsyncTechDeltaForPlayer(byte pid, int commandId, int expectedClientCount, int hostCount)
+        {
+            if (!IsInitialized || pid < 1 || pid > 3 || commandId == 0) return false;
+            EnsureSimIdleOnMainThread();
+            if (_activeLevelStateOwner == pid)
+                FlushActiveOwnerFromLevelState();
+
+            var ledger = _factions[pid];
+            if (ledger == null) return false;
+
+            int liveCount = ledger.OnlyOneExecutedCommands.TryGetValue(commandId, out int c) ? c : 0;
+            if (liveCount != expectedClientCount || liveCount == hostCount)
+                return false;
+
+            if (hostCount > 0)
+                ledger.OnlyOneExecutedCommands[commandId] = hostCount;
+            else
+                ledger.OnlyOneExecutedCommands.Remove(commandId);
+
+            if (_activeLevelStateOwner == pid)
+                GameBridge.SetLevelOnlyOneCommandsDict(ledger.OnlyOneExecutedCommands);
+            return true;
+        }
+
         public static void Execute8HourStepForPlayer(byte pid)
         {
             if (!IsInitialized || pid < 1 || pid > 3 || FactionOwnershipTracker.IsExiled(pid))

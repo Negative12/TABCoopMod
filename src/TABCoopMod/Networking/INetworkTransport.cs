@@ -49,6 +49,8 @@ namespace TABCoopMod.Networking
         HostPauseKeepalive = 0x22,
         LevelEnded = 0x23,
         SymmetricTurnInput = 0x24,
+        PauseSyncControl = 0x25,
+        TurnInputGapRequest = 0x26,
         StateChecksumReport = 0x30,
         DesyncDetectedAlert = 0x31,
         PosDriftSyncChunk = 0x32,
@@ -59,6 +61,9 @@ namespace TABCoopMod.Networking
         ZombieMidpointSync = 0x37,
         FactionUnitPosSync = 0x38,
         ClientZombieKill = 0x39,
+        L2ManualResyncAdvisory = 0x3A,
+        HostBossFastSync = 0x3B,
+        MultipathCmdEnvelope = 0x3C,
         AllyCursorAndCamera = 0x40,
         TacticalPing = 0x41,
         RttPing = 0x42,
@@ -153,6 +158,13 @@ namespace TABCoopMod.Networking
             private readonly Queue<byte[]> _bulkQueue = new Queue<byte[]>(64);
             private readonly Thread _thread;
             private readonly int _testBulkLimitBps;
+            private readonly int _testStallMs;
+            private readonly int _testStallPeriodMs;
+            private readonly int _testDropAfterMs;
+            private readonly long _workerStartTs;
+            private long _lastTestStallTs;
+            private long _activeWriteStartTs;
+            private long _oldestCmdEnqueueTs;
             private long _pendingBulkBytes;
             private volatile bool _disposed;
             private volatile bool _faulted;
@@ -160,13 +172,26 @@ namespace TABCoopMod.Networking
             public long PendingBulkBytes => Math.Max(0L, Interlocked.Read(ref _pendingBulkBytes));
             public bool IsFaulted => _faulted;
 
+            public double GetCurrentStallMs(long nowTs)
+            {
+                if (_disposed || _faulted) return 0.0;
+                double swToMs = 1000.0 / Stopwatch.Frequency;
+                long writeStart = Interlocked.Read(ref _activeWriteStartTs);
+                double writeMs = writeStart > 0 ? Math.Max(0.0, (nowTs - writeStart) * swToMs) : 0.0;
+                long cmdStart = Interlocked.Read(ref _oldestCmdEnqueueTs);
+                double cmdMs = cmdStart > 0 ? Math.Max(0.0, (nowTs - cmdStart) * swToMs) : 0.0;
+                return Math.Max(writeMs, cmdMs);
+            }
+
             public TcpPeerSendWorker(byte peerId, TcpClient client, NetworkStream stream, bool isLanMode)
             {
                 PeerId = peerId;
                 Client = client;
                 Stream = stream;
+                _workerStartTs = Stopwatch.GetTimestamp();
                 if (int.TryParse(Environment.GetEnvironmentVariable("TABCOOP_TEST_TCP_BULK_KBPS"), out int limitKbps) && limitKbps > 0)
                     _testBulkLimitBps = limitKbps * 1024;
+                ParseVlanDegradeTestConfig(isLanMode, out _testStallMs, out _testStallPeriodMs, out _testDropAfterMs);
                 try
                 {
                     Client.NoDelay = true;
@@ -194,6 +219,8 @@ namespace TABCoopMod.Networking
                     switch (channel)
                     {
                         case SendChannel.ReliableCommand:
+                            if (_cmdQueue.Count == 0)
+                                Interlocked.Exchange(ref _oldestCmdEnqueueTs, Stopwatch.GetTimestamp());
                             _cmdQueue.Enqueue(frame);
                             break;
                         case SendChannel.UnreliableSequenced:
@@ -248,7 +275,14 @@ namespace TABCoopMod.Networking
                             {
                                 frame = _cmdQueue.Dequeue();
                                 if (_cmdQueue.Count == 0)
+                                {
+                                    Interlocked.Exchange(ref _oldestCmdEnqueueTs, 0);
                                     Monitor.PulseAll(_sync);
+                                }
+                                else
+                                {
+                                    Interlocked.Exchange(ref _oldestCmdEnqueueTs, Stopwatch.GetTimestamp());
+                                }
                             }
                             else if (_unrelQueue.Count > 0)
                             {
@@ -263,6 +297,16 @@ namespace TABCoopMod.Networking
                             queuesEmptyAfter = _cmdQueue.Count == 0 && _unrelQueue.Count == 0 && _bulkQueue.Count == 0;
                         }
 
+                        if (_testDropAfterMs > 0)
+                        {
+                            double aliveMs = (Stopwatch.GetTimestamp() - _workerStartTs) * 1000.0 / Stopwatch.Frequency;
+                            if (aliveMs >= _testDropAfterMs)
+                            {
+                                _faulted = true;
+                                break;
+                            }
+                        }
+
                         if (isBulk)
                         {
                             int sliceCap = _testBulkLimitBps > 0 ? Math.Min(BulkWriteSliceBytes, 2048) : BulkWriteSliceBytes;
@@ -273,7 +317,7 @@ namespace TABCoopMod.Networking
                                 {
                                     long t0 = _testBulkLimitBps > 0 ? Stopwatch.GetTimestamp() : 0;
                                     int slice = Math.Min(sliceCap, frame.Length - offset);
-                                    Stream.Write(frame, offset, slice);
+                                    WriteSliceTracked(frame, offset, slice);
                                     offset += slice;
                                     Interlocked.Add(ref _pendingBulkBytes, -slice);
 
@@ -295,7 +339,7 @@ namespace TABCoopMod.Networking
                         }
                         else
                         {
-                            Stream.Write(frame, 0, frame.Length);
+                            WriteSliceTracked(frame, 0, frame.Length);
                         }
 
                         if (queuesEmptyAfter && !_disposed)
@@ -310,10 +354,86 @@ namespace TABCoopMod.Networking
                 finally
                 {
                     if (_disposed || _faulted)
+                    {
                         Interlocked.Exchange(ref _pendingBulkBytes, 0);
+                        Interlocked.Exchange(ref _activeWriteStartTs, 0);
+                        Interlocked.Exchange(ref _oldestCmdEnqueueTs, 0);
+                    }
                     lock (_sync)
                     {
                         Monitor.PulseAll(_sync);
+                    }
+                }
+            }
+
+            private void WriteSliceTracked(byte[] buffer, int offset, int count)
+            {
+                long startTs = Stopwatch.GetTimestamp();
+                Interlocked.Exchange(ref _activeWriteStartTs, startTs);
+                try
+                {
+                    if (_testStallMs > 0 && _testStallPeriodMs > 0 && !_disposed)
+                    {
+                        double sinceStallMs = _lastTestStallTs > 0
+                            ? (startTs - _lastTestStallTs) * 1000.0 / Stopwatch.Frequency
+                            : (_testStallPeriodMs + 1.0);
+                        double aliveMs = (startTs - _workerStartTs) * 1000.0 / Stopwatch.Frequency;
+                        if (aliveMs >= 1500.0 && sinceStallMs >= _testStallPeriodMs)
+                        {
+                            _lastTestStallTs = startTs;
+                            int remain = _testStallMs;
+                            while (remain > 0 && !_disposed)
+                            {
+                                int step = Math.Min(50, remain);
+                                Thread.Sleep(step);
+                                remain -= step;
+                            }
+                        }
+                    }
+                    if (!_disposed)
+                        Stream.Write(buffer, offset, count);
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _activeWriteStartTs, 0);
+                }
+            }
+
+            private static void ParseVlanDegradeTestConfig(bool isLanMode, out int stallMs, out int stallPeriodMs, out int dropAfterMs)
+            {
+                stallMs = 0;
+                stallPeriodMs = 0;
+                dropAfterMs = 0;
+                if (!isLanMode && !string.Equals(Environment.GetEnvironmentVariable("TABCOOP_ENABLE_LOOPBACK_MP_PROBE"), "1", StringComparison.Ordinal))
+                    return;
+
+                string raw = Environment.GetEnvironmentVariable("TABCOOP_TEST_VLAN_DEGRADE");
+                if (string.IsNullOrWhiteSpace(raw)) return;
+
+                string[] parts = raw.Split(new[] { ';', ',' }, StringSplitOptions.RemoveEmptyEntries);
+                for (int i = 0; i < parts.Length; i++)
+                {
+                    string p = parts[i].Trim();
+                    int eq = p.IndexOf('=');
+                    if (eq <= 0) continue;
+                    string k = p.Substring(0, eq).Trim();
+                    string v = p.Substring(eq + 1).Trim();
+                    if (string.Equals(k, "stall", StringComparison.OrdinalIgnoreCase))
+                    {
+                        int colon = v.IndexOf(':');
+                        if (colon > 0
+                            && int.TryParse(v.Substring(0, colon), out int sMs)
+                            && int.TryParse(v.Substring(colon + 1), out int pMs)
+                            && sMs > 0 && pMs > sMs)
+                        {
+                            stallMs = Math.Min(8000, sMs);
+                            stallPeriodMs = Math.Max(sMs + 200, pMs);
+                        }
+                    }
+                    else if (string.Equals(k, "drop", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (int.TryParse(v, out int dMs) && dMs >= 500)
+                            dropAfterMs = dMs;
                     }
                 }
             }
@@ -361,6 +481,8 @@ namespace TABCoopMod.Networking
         private NetworkStream _streamToHost;
         private TcpPeerSendWorker _hostSendWorker;
         private DirectFastPathManager _direct;
+        private readonly MultipathCmdSequencer _mpCmd = new MultipathCmdSequencer("LanSidecar");
+        private readonly HashSet<byte> _peerSupportsMultipath = new HashSet<byte>();
         private readonly ConcurrentQueue<Action> _mainThreadActions = new ConcurrentQueue<Action>();
         private readonly Dictionary<byte, TcpPeerBwState> _tcpPeerBw = new Dictionary<byte, TcpPeerBwState>();
         private readonly Dictionary<byte, bool> _pinnedSnapshotUseSidecar = new Dictionary<byte, bool>();
@@ -698,7 +820,7 @@ namespace TABCoopMod.Networking
             SendToPeer(1, SendChannel.ReliableCommand, PacketType.HandshakeRequest, w =>
             {
                 w.Write(Environment.UserName ?? "ClientPlayer");
-                w.Write(ModInfo.Version);
+                w.Write(ModInfo.HandshakeVersionTag);
                 w.Write(IsLoopbackOrPrivateLanTarget);
             });
         }
@@ -732,9 +854,9 @@ namespace TABCoopMod.Networking
         {
             if (!IsActive) return;
 
-            if (IsLanMode && _direct != null)
+            byte udpPeerId = IsHost ? targetPlayerId : (byte)1;
+            if (ShouldEnableDirectSidecar && _direct != null)
             {
-                byte udpPeerId = IsHost ? targetPlayerId : (byte)1;
                 if (channel == SendChannel.UnreliableSequenced
                     && _direct.IsPeerDirectActive(udpPeerId)
                     && _direct.TrySendPacket(udpPeerId, SendChannel.UnreliableSequenced, type, payload))
@@ -748,6 +870,37 @@ namespace TABCoopMod.Networking
                     && _direct.IsPeerDirectActive(targetPlayerId)
                     && _direct.TrySendPacket(targetPlayerId, SendChannel.ReliableOrdered, type, payload))
                 {
+                    return;
+                }
+
+                // Multipath zero-stall dual-send for small ReliableCommand packets whenever DirectUDP sidecar is live.
+                if (MultipathCmdSequencer.IsEligible(channel, type)
+                    && _peerSupportsMultipath.Contains(udpPeerId)
+                    && _direct.IsPeerDirectActive(udpPeerId))
+                {
+                    byte[] mpEnv = _mpCmd.WrapOutbound(udpPeerId, type, payload, out _);
+                    byte[] mpTcpFrame = BuildFrameFromPayload(LocalPlayerId, PacketType.MultipathCmdEnvelope, mpEnv);
+                    if (IsHost)
+                    {
+                        for (int i = 0; i < _clients.Count; i++)
+                        {
+                            if (_clients[i].PeerId == targetPlayerId)
+                            {
+                                _clients[i].Enqueue(SendChannel.ReliableCommand, mpTcpFrame);
+                                break;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        _hostSendWorker?.Enqueue(SendChannel.ReliableCommand, mpTcpFrame);
+                    }
+                    _direct.TrySendSecondaryCommandIfHealthy(
+                        udpPeerId,
+                        PacketType.MultipathCmdEnvelope,
+                        mpEnv,
+                        requireNonVirtualLan: false,
+                        maxCmdInFlight: 12);
                     return;
                 }
             }
@@ -807,8 +960,10 @@ namespace TABCoopMod.Networking
                 for (int i = 0; i < _clients.Count; i++)
                 {
                     byte pid = _clients[i].PeerId;
-                    bool canBypassTcp = IsLanMode && _direct != null && _direct.IsPeerDirectActive(pid)
-                        && (channel == SendChannel.UnreliableSequenced || type == PacketType.PosDriftSyncChunk);
+                    bool canBypassTcp = ShouldEnableDirectSidecar && _direct != null && _direct.IsPeerDirectActive(pid)
+                        && (channel == SendChannel.UnreliableSequenced
+                            || type == PacketType.PosDriftSyncChunk
+                            || (MultipathCmdSequencer.IsEligible(channel, type) && _peerSupportsMultipath.Contains(pid)));
                     if (!canBypassTcp && sharedTcpFrame == null)
                         sharedTcpFrame = BuildFrameFromPayload(LocalPlayerId, type, payload);
                     SendToPeerPayload(pid, channel, type, payload, sharedTcpFrame, forceTcpForSnapshot: false);
@@ -839,11 +994,17 @@ namespace TABCoopMod.Networking
                         using (var ms = new MemoryStream(directPkt.Payload, false))
                         using (var reader = new BinaryReader(ms))
                         {
+                            if (directPkt.Type == PacketType.MultipathCmdEnvelope)
+                            {
+                                _mpCmd.ReceiveEnvelope(directPkt.SenderId, pathTag: 1, reader, OnPacketReceived);
+                                continue;
+                            }
                             OnPacketReceived?.Invoke(directPkt.SenderId, directPkt.Type, reader);
                         }
                     }
                 }
 
+                _mpCmd.PollGapTimeouts(OnPacketReceived);
                 PumpTcpBandwidthProbes();
 
                 if (IsHost)
@@ -949,6 +1110,8 @@ namespace TABCoopMod.Networking
                             _clients.RemoveAt(i);
                             _tcpPeerBw.Remove(deadId);
                             _pinnedSnapshotUseSidecar.Remove(deadId);
+                            _peerSupportsMultipath.Remove(deadId);
+                            _mpCmd.ResetPeer(deadId, bumpTxGeneration: false);
                             _direct?.RemovePeer(deadId);
                             _peers.RemoveAll(p => p.PlayerId == deadId);
                             OnPeerDisconnected?.Invoke(deadId);
@@ -1362,9 +1525,10 @@ namespace TABCoopMod.Networking
                 string version = reader.ReadString();
                 bool clientLocalLan = reader.BaseStream.Position < reader.BaseStream.Length
                     && reader.ReadBoolean();
-                bool versionMatched = string.Equals(version, ModInfo.Version, StringComparison.Ordinal);
+                string localVerTag = ModInfo.HandshakeVersionTag;
+                bool versionMatched = string.Equals(version, localVerTag, StringComparison.Ordinal);
                 if (!versionMatched)
-                    ModLogger.Warn($"[LocalTcpLoopbackTransport] Version mismatch! Host={ModInfo.Version}, Client({clientName})={version}");
+                    ModLogger.Warn($"[LocalTcpLoopbackTransport] Version mismatch! Host={localVerTag}, Client({clientName})={version}");
                 else
                     ModLogger.Info($"[LocalTcpLoopbackTransport] Handshake from {clientName} (ver={version}, localLan={clientLocalLan}).");
                 var peer = new PeerInfo
@@ -1378,6 +1542,9 @@ namespace TABCoopMod.Networking
                 _peers.RemoveAll(p => p.PlayerId == senderId);
                 _peers.Add(peer);
                 _tcpPeerBw[senderId] = new TcpPeerBwState { ConnectedTs = Stopwatch.GetTimestamp() };
+                _mpCmd.ResetPeer(senderId, bumpTxGeneration: true);
+                if (versionMatched) _peerSupportsMultipath.Add(senderId);
+                else _peerSupportsMultipath.Remove(senderId);
 
                 SendToPeer(senderId, SendChannel.ReliableCommand, PacketType.HandshakeAccept, w =>
                 {
@@ -1389,7 +1556,7 @@ namespace TABCoopMod.Networking
                         w.Write(p.PlayerName);
                         w.Write(p.IsReady);
                     }
-                    w.Write(ModInfo.Version);
+                    w.Write(localVerTag);
                     w.Write((byte)_peers.Count);
                     foreach (var p in _peers)
                         w.Write(p.EffectiveFactionSlot);
@@ -1404,7 +1571,7 @@ namespace TABCoopMod.Networking
 
                 OnPeerConnected?.Invoke(peer);
                 if (!versionMatched)
-                    OnVersionMismatch?.Invoke(clientName, ModInfo.Version, version);
+                    OnVersionMismatch?.Invoke(clientName, localVerTag, version);
                 return;
             }
 
@@ -1437,6 +1604,11 @@ namespace TABCoopMod.Networking
                             _peers[i].FactionSlot = slot;
                     }
                 }
+                string localVerTag = ModInfo.HandshakeVersionTag;
+                bool hostVerMatched = string.Equals(hostVersion, localVerTag, StringComparison.Ordinal);
+                _mpCmd.ResetPeer(1, bumpTxGeneration: true);
+                if (hostVerMatched) _peerSupportsMultipath.Add(1);
+                else _peerSupportsMultipath.Remove(1);
                 if (_direct != null)
                 {
                     _direct.SetLocalPlayerId(LocalPlayerId);
@@ -1445,15 +1617,20 @@ namespace TABCoopMod.Networking
                 }
                 ModLogger.Info($"[LocalTcpLoopbackTransport] HandshakeAccepted! LocalPlayerId={LocalPlayerId}, Peers={_peers.Count}, HostVer={hostVersion}");
                 OnPeerConnected?.Invoke(_peers.Find(p => p.PlayerId == LocalPlayerId));
-                if (!string.Equals(hostVersion, ModInfo.Version, StringComparison.Ordinal))
+                if (!hostVerMatched)
                 {
                     string hostName = _peers.Find(p => p.PlayerId == 1)?.PlayerName ?? "Host";
-                    ModLogger.Warn($"[LocalTcpLoopbackTransport] Version mismatch! Client={ModInfo.Version}, Host({hostName})={hostVersion}");
-                    OnVersionMismatch?.Invoke(hostName, ModInfo.Version, hostVersion);
+                    ModLogger.Warn($"[LocalTcpLoopbackTransport] Version mismatch! Client={localVerTag}, Host({hostName})={hostVersion}");
+                    OnVersionMismatch?.Invoke(hostName, localVerTag, hostVersion);
                 }
                 return;
             }
 
+            if (pktType == PacketType.MultipathCmdEnvelope)
+            {
+                _mpCmd.ReceiveEnvelope(senderId, pathTag: 0, reader, OnPacketReceived);
+                return;
+            }
             if (pktType == PacketType.DirectEndpointExchange)
             {
                 HandleDirectEndpointExchangeOverTcp(senderId, reader);
@@ -1698,7 +1875,10 @@ namespace TABCoopMod.Networking
                 using (var ms = new MemoryStream(payload, false))
                 using (var innerReader = new BinaryReader(ms))
                 {
-                    OnPacketReceived?.Invoke(senderId, innerType, innerReader);
+                    if (innerType == PacketType.MultipathCmdEnvelope)
+                        _mpCmd.ReceiveEnvelope(senderId, pathTag: 1, innerReader, OnPacketReceived);
+                    else
+                        OnPacketReceived?.Invoke(senderId, innerType, innerReader);
                 }
             }
         }
@@ -1726,8 +1906,9 @@ namespace TABCoopMod.Networking
                 if (sinceConnectMs < 900.0) continue;
 
                 double sinceLastProbeMs = st.LastProbeSentTs > 0 ? (nowTs - st.LastProbeSentTs) * swToMs : double.MaxValue;
-                bool inActiveMatch = Sync.CoopSessionManager.IsInSyncedLevel;
-                bool needsWarmup = !st.WarmupDone && sinceLastProbeMs >= 4000.0;
+                bool inActiveMatch = Sync.CoopSessionManager.IsInSyncedLevel
+                    || Sync.CoopSessionManager.IsSnapshotReloadOrBarrierInProgress;
+                bool needsWarmup = !inActiveMatch && !st.WarmupDone && sinceLastProbeMs >= 4000.0;
                 bool needsBurst = !inActiveMatch && st.WarmupDone && st.MeasuredBulkKbps == 0 && sinceLastProbeMs >= 6000.0;
                 bool needsRefresh = !inActiveMatch && st.MeasuredBulkKbps > 0 && sinceLastProbeMs >= 90000.0;
                 if (!needsWarmup && !needsBurst && !needsRefresh) continue;
@@ -1918,6 +2099,8 @@ namespace TABCoopMod.Networking
         {
             IsActive = false;
             DisposeDirectSidecar();
+            _mpCmd.ClearAll();
+            _peerSupportsMultipath.Clear();
             _tcpPeerBw.Clear();
             _pinnedSnapshotUseSidecar.Clear();
             try { _listener?.Stop(); } catch { }

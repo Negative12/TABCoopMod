@@ -470,6 +470,24 @@ namespace TABCoopMod.Determinism
                 // masquerade as structural reservation divergence.
                 reservationChecksum ^= unchecked((long)mfResvHash);
             }
+            else
+            {
+                var techs = GameBridge.GetLevelOnlyOneCommandsDict();
+                if (techs != null && techs.Count > 0)
+                {
+                    ulong techMix = 0UL;
+                    foreach (var kv in techs)
+                    {
+                        if (kv.Value <= 0) continue;
+                        ulong pair = ((ulong)(uint)kv.Key * 0x9E3779B97F4A7C15UL) ^ ((ulong)(uint)kv.Value * 0xBF58476D1CE4E5B9UL);
+                        pair ^= pair >> 30;
+                        techMix = unchecked(techMix + pair);
+                    }
+                    reservationChecksum ^= unchecked((long)techMix);
+                }
+                if (TABCoopMod.Sync.CoopTechManager.IsFeatureEnabled)
+                    reservationChecksum ^= unchecked((long)TABCoopMod.Sync.CoopTechManager.GetAuthorityDigestU64());
+            }
             digest.ReservationChecksum = reservationChecksum;
             digest.EntityCount = acc.EntityCount;
             digest.NonZombieEntityCount = acc.NonZombieEntityCount;

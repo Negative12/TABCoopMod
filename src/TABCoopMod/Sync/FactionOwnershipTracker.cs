@@ -365,6 +365,159 @@ namespace TABCoopMod.Sync
             return newlyAssigned;
         }
 
+        private static int _totalHealedUnowned;
+        public static int TotalHealedUnownedEntities => _totalHealedUnowned;
+        public static double LastAuditMaxMs;
+        private static int _lastSlowAuditLogTick = int.MinValue / 2;
+
+        // Per-Type verdict cache: the audit walks every live entity (zombies, scenery, projectiles included),
+        // so the common case must be a single dictionary hit with no reflection or team lookup.
+        private static readonly Dictionary<Type, bool> _healableTypeCache = new Dictionary<Type, bool>();
+
+        private static bool IsHealableOwnerlessType(DXEntity ent)
+        {
+            Type t = ent.GetType();
+            lock (_healableTypeCache)
+            {
+                if (_healableTypeCache.TryGetValue(t, out bool cached))
+                    return cached;
+            }
+            bool result;
+            if (t == typeof(DXEntity) || GameBridge.IsColonistType(t) || GameBridge.IsZombieType(t))
+                result = false;
+            else
+                result = GameBridge.IsStructureType(t)
+                    || (GameBridge.TypeBuilding != null && GameBridge.TypeBuilding.IsAssignableFrom(t))
+                    || GameBridge.IsUnitEntity(ent);
+            lock (_healableTypeCache)
+                _healableTypeCache[t] = result;
+            return result;
+        }
+
+        /// <summary>
+        /// Deterministic self-heal for a live, registered player structure/unit that has no entry in
+        /// _entityOwners (a lost entry makes CanPlayerControl reject repair/demolish/train/select for
+        /// everyone and CNeutralJoinable never re-claims player entities). Prefers the exact builder recorded
+        /// in the per-instance owner table, then falls back to the nearest alive tracked CommandCenter
+        /// (ties broken by lowest player id). Returns the assigned owner, or 0 if nothing could be assigned.
+        /// </summary>
+        public static byte TryHealUnownedEntity(DXEntity ent, List<(DXEntity Cc, byte PlayerId)> ccOwners = null)
+        {
+            if (ent == null || ent.Disposed || ent.ID == 0UL || (ent.ID & 0x8000000000000000UL) != 0)
+                return 0;
+            if (ent.CellX < 0 || ent.CellY < 0) return 0;
+            if (!IsHealableOwnerlessType(ent) || !GameBridge.IsPlayerEntity(ent)) return 0;
+            // CommandCenter ownership is authoritative from init / pending slots / exile handover only;
+            // a destroyed CC is deliberately removed from the table and must never be resurrected here.
+            if (GameBridge.IsCommandCenter(ent) || (!GameBridge.IsEntityAlive(ent) && !GameBridge.IsBuildingBeingBuilt(ent))) return 0;
+
+            byte owner;
+            lock (_sync)
+            {
+                if (_entityOwners.TryGetValue(ent.ID, out byte existing) && existing >= 1 && existing <= 3)
+                    return 0;
+                owner = _pendingInstanceOwners.TryGetValue(ent, out var box) ? box.Owner : (byte)0;
+            }
+
+            if (owner < 1 || owner > 3)
+            {
+                owner = 0;
+                if (ccOwners == null)
+                {
+                    ccOwners = new List<(DXEntity Cc, byte PlayerId)>(4);
+                    var ccs = GameBridge.GetAllCommandCenters(aliveOnly: true);
+                    lock (_sync)
+                    {
+                        for (int i = 0; i < ccs.Count; i++)
+                        {
+                            if (_entityOwners.TryGetValue(ccs[i].ID, out byte pid) && pid >= 1 && pid <= 3)
+                                ccOwners.Add((ccs[i], pid));
+                        }
+                    }
+                }
+                long bestDistSq = long.MaxValue;
+                for (int i = 0; i < ccOwners.Count; i++)
+                {
+                    var entry = ccOwners[i];
+                    long dx = ent.CellX - entry.Cc.CellX;
+                    long dy = ent.CellY - entry.Cc.CellY;
+                    long distSq = dx * dx + dy * dy;
+                    if (distSq < bestDistSq || (distSq == bestDistSq && entry.PlayerId < owner))
+                    {
+                        bestDistSq = distSq;
+                        owner = entry.PlayerId;
+                    }
+                }
+            }
+
+            if (owner < 1 || owner > 3) return 0;
+            lock (_sync)
+            {
+                if (_entityOwners.ContainsKey(ent.ID)) return 0;
+                _entityOwners[ent.ID] = owner;
+            }
+            _totalHealedUnowned++;
+            GameBridge.RefreshEntityFactionColor(ent, GetPlayerColor(owner));
+            GameBridge.EnsureCanonicalCommandableCacheForType(ent.GetType());
+            return owner;
+        }
+
+        /// <summary>
+        /// Periodic lockstep audit (called from the simulation tick on every peer at the same tick):
+        /// heals every player structure/unit that lost its owner entry, so the state stays identical and
+        /// StateHasher's ownership digest remains aligned.
+        /// </summary>
+        public static int AuditAndHealUnownedEntities(int tick)
+        {
+            if (!IsInitialized || !CoopSessionManager.IsMultiFactionActive || TABCoopMod.Determinism.LockstepClock.LoadingLevel)
+                return 0;
+            var game = DXGame.Current;
+            var entities = GameBridge.GetEntitiesList(game);
+            if (entities == null || entities.Count == 0) return 0;
+
+            var ccs = GameBridge.GetAllCommandCenters(aliveOnly: true);
+            if (ccs.Count == 0) return 0;
+            var ccOwners = new List<(DXEntity Cc, byte PlayerId)>(ccs.Count);
+            lock (_sync)
+            {
+                for (int i = 0; i < ccs.Count; i++)
+                {
+                    if (_entityOwners.TryGetValue(ccs[i].ID, out byte pid) && pid >= 1 && pid <= 3)
+                        ccOwners.Add((ccs[i], pid));
+                }
+            }
+            if (ccOwners.Count == 0) return 0;
+
+            long auditStart = System.Diagnostics.Stopwatch.GetTimestamp();
+            int healed = 0;
+            for (int i = 0; i < entities.Count; i++)
+            {
+                var ent = entities[i];
+                if (ent == null || ent.Disposed || ent.ID == 0UL) continue;
+                byte assigned = TryHealUnownedEntity(ent, ccOwners);
+                if (assigned == 0) continue;
+                healed++;
+                if (healed <= 8)
+                    ModLogger.Warn($"[FactionOwnership] Audit healed ownerless {ent.GetType().Name} (ID={ent.ID}) at ({ent.CellX},{ent.CellY}) -> P{assigned} @tick {tick}.");
+            }
+
+            double auditMs = (System.Diagnostics.Stopwatch.GetTimestamp() - auditStart) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+            if (auditMs > LastAuditMaxMs) LastAuditMaxMs = auditMs;
+            if (auditMs >= 3.0 && tick - _lastSlowAuditLogTick >= 900)
+            {
+                _lastSlowAuditLogTick = tick;
+                ModLogger.Warn($"[FactionOwnership] Ownership audit took {auditMs:F2}ms over {entities.Count} entities @tick {tick} (peak {LastAuditMaxMs:F2}ms).");
+            }
+            if (healed > 0)
+            {
+                ModLogger.Warn($"[FactionOwnership] Audit @tick {tick}: restored owner for {healed} ownerless player entity/entities (lifetime total {_totalHealedUnowned}).");
+                if (FactionContextManager.IsInitialized)
+                    FactionContextManager.RecalculateAllFactions();
+                GameBridge.InvalidateCommandCenterCache();
+            }
+            return healed;
+        }
+
         public static void Reset(bool preservePendingGeneration = false)
         {
             lock (_sync)
@@ -377,6 +530,8 @@ namespace TABCoopMod.Sync
                 _subSwarmEventTargets.Clear();
                 _zombieSwarmTargets.Clear();
                 _slotBindings.Clear();
+                _totalHealedUnowned = 0;
+                lock (_loggedOwnerlessRejections) _loggedOwnerlessRejections.Clear();
                 _pendingInstanceOwners = new System.Runtime.CompilerServices.ConditionalWeakTable<DXEntity, OwnerBox>();
                 ActivePlayerCount = 0;
                 IsInitialized = false;
@@ -532,6 +687,21 @@ namespace TABCoopMod.Sync
             {
                 return _pendingInstanceOwners.TryGetValue(entity, out var box) ? box.Owner : (byte)0;
             }
+        }
+
+        /// <summary>
+        /// Strictly read-only owner lookup for local UI/audio/minimap filters.
+        /// Never writes to _entityOwners so local-only toggles cannot diverge ownership hashes across peers.
+        /// </summary>
+        public static byte PeekOwnerReadOnly(DXEntity entity)
+        {
+            if (entity == null) return 0;
+            byte owner = GetOwner(entity.ID);
+            if (owner != 0) return owner;
+            owner = GetBoundInstanceOwner(entity);
+            if (owner != 0) return owner;
+            owner = Patches.FactionSpawnContext.ActiveSpawningOwner;
+            return (owner >= 1 && owner <= 3) ? owner : (byte)0;
         }
 
         /// <summary>
@@ -707,7 +877,24 @@ namespace TABCoopMod.Sync
                 return false;
 
             byte owner = GetOwner(entity.ID);
+            if (owner == 0)
+                NoteOwnerlessControlRejection(entity, playerId);
             return owner == playerId;
+        }
+
+        private static readonly HashSet<ulong> _loggedOwnerlessRejections = new HashSet<ulong>();
+
+        private static void NoteOwnerlessControlRejection(DXEntity entity, byte playerId)
+        {
+            if ((entity.ID & 0x8000000000000000UL) != 0) return;
+            bool first;
+            lock (_loggedOwnerlessRejections)
+            {
+                if (_loggedOwnerlessRejections.Count >= 128) return;
+                first = _loggedOwnerlessRejections.Add(entity.ID);
+            }
+            if (first)
+                ModLogger.Warn($"[FactionOwnership] Control rejected for P{playerId}: {entity.GetType().Name} (ID={entity.ID}) at ({entity.CellX},{entity.CellY}) has NO owner entry (audit will restore within ~1s).");
         }
 
         public static bool CanLocalPlayerSelect(DXEntity entity)

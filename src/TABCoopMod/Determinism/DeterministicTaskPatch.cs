@@ -287,11 +287,15 @@ namespace TABCoopMod.Determinism
                     return false;
                 }
 
-                // Physics Loop 1 (StartUpdatePhysics) invokes cpBodyActivate on Chipmunk2D cpSpace via
-                // Body_SetMass/Velocity/Force/Position; execute sequentially on the physics thread while
-                // bypassing verified resting dormant zombies so island wakeups stay strictly deterministic.
-                if (!ZombieSimulationLodManager.TryRunFilteredStartUpdatePhysics(__0, __1))
+                // Physics Loop 1 (StartUpdatePhysics):
+                // - When Module M2 (OptPhysBridgePar) is enabled, runs Two-Phase Fork-Join steering across ParallelWorkers
+                //   using direct cpBody pointers for awake bodies and sequential Phase 1B commit for sleeping islands.
+                // - Otherwise runs sequentially on the physics thread while bypassing resting dormant zombies.
+                if (!SwarmAlgorithmicOptManager.TryRunParallelStartUpdatePhysics(__0, __1)
+                    && !ZombieSimulationLodManager.TryRunFilteredStartUpdatePhysics(__0, __1))
+                {
                     __2(__0, __1);
+                }
 
                 if (samplePerf)
                 {

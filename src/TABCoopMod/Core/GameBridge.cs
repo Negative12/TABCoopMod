@@ -69,6 +69,14 @@ namespace TABCoopMod.Core
         private static Type _typeExtractFromSlot;
         private static Type _typeContractMercenary;
         public static Type TypeTheInn { get; private set; }
+        public static Type TypeCUnitsHolder { get; private set; }
+        private static PropertyInfo _propUnitsHolderSlots;
+        private static PropertyInfo _propUnitsHolderTotalSlots;
+        private static PropertyInfo _propUnitsHolderSlotsUsed;
+        private static PropertyInfo _propDefCanEnterInBuildings;
+        private static PropertyInfo _propSelectableEnabled;
+        private static FieldInfo _fieldLevelSysMouseCell;
+        private static FieldInfo _fieldLevelSysMouseWorldPos;
         private static PropertyInfo _propBonusCmdNSlot;
         private static PropertyInfo _propBonusCmdTemplate;
         private static PropertyInfo _propBonusCmdEntity;
@@ -163,6 +171,7 @@ namespace TABCoopMod.Core
         private static MethodInfo _methodStructureUpdateEnabled;
         private static MethodInfo _methodLevelStateRecordEntityCreated;
         private static MethodInfo _methodLevelSysRefreshCmdPanel;
+        private static MethodInfo _methodLevelSysMarkSelectionChanged;
         private static PropertyInfo _propEntityTeam;
         private static PropertyInfo _propEntityRelation;
         private static PropertyInfo _propMovableTargetPosProp;
@@ -173,6 +182,13 @@ namespace TABCoopMod.Core
         private static FieldInfo _fieldMovableDirectPathFlag;
         private static PropertyInfo _propMovableMinDist;
         private static PropertyInfo _propMovableNTries;
+        private static PropertyInfo _propMovableTimeTargetPos;
+        private static FieldInfo _fieldMovableStuckTs5s;
+        private static FieldInfo _fieldMovableStuckTs2s;
+        private static FieldInfo _fieldMovableStuckTs1s;
+        private static FieldInfo _fieldMovableStuckPos5s;
+        private static FieldInfo _fieldMovableStuckPos2s;
+        private static FieldInfo _fieldMovableStuckPos1s;
         private static readonly List<DXEntity> _asyncSnapOverlapScratch = new List<DXEntity>(16);
         private static PropertyInfo _propRandomParamsNCells;
         private static PropertyInfo _propRandomParamsFactorDuration;
@@ -233,6 +249,15 @@ namespace TABCoopMod.Core
         public static Type TypeCEnergyTransferer { get; private set; }
         public static Type TypeCNeutralJoinable { get; private set; }
         public static Type TypeCLife { get; private set; }
+        public static Type TypeOEntityMeter { get; private set; }
+        internal static MethodInfo MethodCLifeUpdateSceneObjParallel { get; private set; }
+        internal static MethodInfo MethodCLifeIsShowAllMeters { get; private set; }
+        internal static MethodInfo MethodCLifeSetShowAllMeters { get; private set; }
+        internal static FieldInfo FieldCLifeEntityMeter { get; private set; }
+        internal static FieldInfo FieldOEntityMeterEntity { get; private set; }
+        internal static MethodInfo MethodOEntityMeterOnRender { get; private set; }
+        internal static FieldInfo FieldLevelSysMouseEntity { get; private set; }
+        internal static MethodInfo MethodLevelSysGetCurrent => _mLevelSysCurrent;
         public static Type TypeTrain { get; private set; }
         public static Type TypeUpgrade { get; private set; }
         private static FieldInfo _fieldLevelStateCachedCC;
@@ -429,6 +454,7 @@ namespace TABCoopMod.Core
         private static PropertyInfo _pDefVenomDamageFactor;
         private static PropertyInfo _pDefArmor;
         private static PropertyInfo _pDefDeffensesLife;
+        private static PropertyInfo _pDefHeight;
         private static Func<object, float> _fastMovableDefaultSpeedRatio;
         private static Func<DXEntity, int, bool> _fastZombieAddWaitMs;
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<object, int> _cmdAttackCycleMsCache =
@@ -810,6 +836,9 @@ namespace TABCoopMod.Core
                 _methodLevelSysRefreshCmdPanel = TypeZXSystemGameLevel != null
                     ? AccessTools.Method(TypeZXSystemGameLevel, ObfuscatedSymbols.Method_LevelSys_RefreshCmdPanel, Type.EmptyTypes)
                     : null;
+                _methodLevelSysMarkSelectionChanged = TypeZXSystemGameLevel != null
+                    ? AccessTools.Method(TypeZXSystemGameLevel, ObfuscatedSymbols.Method_LevelSys_MarkSelectionChanged, Type.EmptyTypes)
+                    : null;
                 _propEntityTeam = TypeZXEntity?.GetProperty("Team", BindingFlags.Public | BindingFlags.Instance);
                 _propEntityRelation = TypeZXEntity?.GetProperty("Relation", BindingFlags.Public | BindingFlags.Instance);
                 if (TypeCMovable != null)
@@ -823,6 +852,13 @@ namespace TABCoopMod.Core
                     _fieldMovableTargetPos = TypeCMovable.GetField(ObfuscatedSymbols.Field_CMovable_TargetPosition, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
                     _propMovableMinDist = TypeCMovable.GetProperty("MinDistanceWithTarget", BindingFlags.Public | BindingFlags.Instance);
                     _propMovableNTries = TypeCMovable.GetProperty("NTriesToImproveMinDistanceWithTarget", BindingFlags.Public | BindingFlags.Instance);
+                    _propMovableTimeTargetPos = TypeCMovable.GetProperty("TimeTargetPositionChanged", BindingFlags.Public | BindingFlags.Instance);
+                    _fieldMovableStuckTs5s = TypeCMovable.GetField(ObfuscatedSymbols.Field_CMovable_StuckTimestamp5s, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    _fieldMovableStuckTs2s = TypeCMovable.GetField(ObfuscatedSymbols.Field_CMovable_StuckTimestamp2s, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    _fieldMovableStuckTs1s = TypeCMovable.GetField(ObfuscatedSymbols.Field_CMovable_StuckTimestamp1s, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    _fieldMovableStuckPos5s = TypeCMovable.GetField(ObfuscatedSymbols.Field_CMovable_StuckPos5s, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    _fieldMovableStuckPos2s = TypeCMovable.GetField(ObfuscatedSymbols.Field_CMovable_StuckPos2s, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    _fieldMovableStuckPos1s = TypeCMovable.GetField(ObfuscatedSymbols.Field_CMovable_StuckPos1s, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
                 }
 
                 if (_typeZXRandomLevelParams != null)
@@ -853,7 +889,7 @@ namespace TABCoopMod.Core
                     _propLevelExtMapDrawer = AccessTools.Property(_typeZXLevelExtension, "MapDrawer");
                     _propLevelExtLevelEvents = AccessTools.Property(_typeZXLevelExtension, "LevelEvents");
                     _propLevelExtHideEnemies = AccessTools.Property(_typeZXLevelExtension, "HideEnemiesIfNotWatched");
-                    _methodLevelExtGetCurrent = AccessTools.Method(_typeZXLevelExtension, "#=zuartwoo=", Type.EmptyTypes);
+                    _methodLevelExtGetCurrent = AccessTools.Method(_typeZXLevelExtension, ObfuscatedSymbols.Method_GetCurrentSingleton, Type.EmptyTypes);
                 }
                 if (_typeZXMapDrawer != null)
                 {
@@ -981,6 +1017,22 @@ namespace TABCoopMod.Core
                     : null;
                 TypeCNeutralJoinable = GameAssembly.GetType(ObfuscatedSymbols.Type_CNeutralJoinable);
                 TypeCLife = GameAssembly.GetType(ObfuscatedSymbols.Type_CLife);
+                TypeOEntityMeter = GameAssembly.GetType(ObfuscatedSymbols.Type_OEntityMeter);
+                MethodCLifeUpdateSceneObjParallel = TypeCLife != null
+                    ? AccessTools.Method(TypeCLife, ObfuscatedSymbols.Method_CLife_UpdateSceneObjectParallel, Type.EmptyTypes)
+                    : null;
+                MethodCLifeIsShowAllMeters = TypeCLife != null
+                    ? AccessTools.Method(TypeCLife, ObfuscatedSymbols.Method_CLife_IsShowAllMeters, Type.EmptyTypes)
+                    : null;
+                MethodCLifeSetShowAllMeters = TypeCLife != null
+                    ? AccessTools.Method(TypeCLife, ObfuscatedSymbols.Method_CLife_SetShowAllMeters, new[] { typeof(bool) })
+                    : null;
+                FieldCLifeEntityMeter = TypeCLife?.GetField(ObfuscatedSymbols.Field_CLife_EntityMeter, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                FieldOEntityMeterEntity = TypeOEntityMeter?.GetField(ObfuscatedSymbols.Field_OEntityMeter_Entity, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                MethodOEntityMeterOnRender = TypeOEntityMeter != null
+                    ? AccessTools.Method(TypeOEntityMeter, "OnRender", Type.EmptyTypes)
+                    : null;
+                FieldLevelSysMouseEntity = TypeZXSystemGameLevel?.GetField(ObfuscatedSymbols.Field_LevelSys_MouseEntity, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
                 var damageEnumType = GameAssembly.GetType(ObfuscatedSymbols.Type_ZXDamageType);
                 _methodCLifeApplyDamage = (TypeCLife != null && damageEnumType != null)
                     ? AccessTools.Method(TypeCLife, ObfuscatedSymbols.Method_CLife_ApplyDamage, new[] { typeof(int), typeof(bool), damageEnumType })
@@ -1056,11 +1108,11 @@ namespace TABCoopMod.Core
                 if (lsType != null)
                 {
                     BindingFlags bfInst = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
-                    _fLsWood = lsType.GetField("#=z7B6S4Sy2cfMB", bfInst);
-                    _fLsStone = lsType.GetField("#=zmeRyIHKzw5Wa", bfInst);
-                    _fLsIron = lsType.GetField("#=z4eMPvDrfJ8a8", bfInst);
-                    _fLsOil = lsType.GetField("#=zblsCLsuBmakA", bfInst);
-                    _fLsGold = lsType.GetField("#=zzOFOrHo=", bfInst);
+                    _fLsWood = lsType.GetField(ObfuscatedSymbols.Field_LevelState_Wood, bfInst);
+                    _fLsStone = lsType.GetField(ObfuscatedSymbols.Field_LevelState_Stone, bfInst);
+                    _fLsIron = lsType.GetField(ObfuscatedSymbols.Field_LevelState_Iron, bfInst);
+                    _fLsOil = lsType.GetField(ObfuscatedSymbols.Field_LevelState_Oil, bfInst);
+                    _fLsGold = lsType.GetField(ObfuscatedSymbols.Field_LevelState_Gold, bfInst);
                     _fLsStorage = lsType.GetField(ObfuscatedSymbols.Field_LevelState_ResourceStorage, bfInst);
                     _fLsFoodSup = lsType.GetField(ObfuscatedSymbols.Field_LevelState_FoodSupply, bfInst);
                     _fLsWorkSup = lsType.GetField(ObfuscatedSymbols.Field_LevelState_WorkersSupply, bfInst);
@@ -1193,14 +1245,31 @@ namespace TABCoopMod.Core
                     _pDefCanBeRepaired = dpType.GetProperty("CanBeRepaired", BindingFlags.Public | BindingFlags.Instance);
                     _pDefBuildingTimeFactor = dpType.GetProperty("BuildingTimeFactor", BindingFlags.Public | BindingFlags.Instance);
                     _pDefLife = dpType.GetProperty("Life", BindingFlags.Public | BindingFlags.Instance);
+                    _propDefCanEnterInBuildings = dpType.GetProperty("CanEnterInBuildings", BindingFlags.Public | BindingFlags.Instance);
+                }
+                TypeCUnitsHolder = GameAssembly.GetType(ObfuscatedSymbols.Type_CUnitsHolder);
+                if (TypeCUnitsHolder != null)
+                {
+                    _propUnitsHolderSlots = TypeCUnitsHolder.GetProperty("Slots", BindingFlags.Public | BindingFlags.Instance);
+                    _propUnitsHolderTotalSlots = TypeCUnitsHolder.GetProperty("NTotalSlots", BindingFlags.Public | BindingFlags.Instance);
+                    _propUnitsHolderSlotsUsed = TypeCUnitsHolder.GetProperty("NSlotsUsed", BindingFlags.Public | BindingFlags.Instance);
+                }
+                _propSelectableEnabled = typeof(CSelectable).GetProperty("Enabled", BindingFlags.Public | BindingFlags.Instance);
+                if (TypeZXSystemGameLevel != null)
+                {
+                    const BindingFlags bfLevel = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+                    _fieldLevelSysMouseCell = TypeZXSystemGameLevel.GetField(ObfuscatedSymbols.Field_LevelSys_MouseWorldCell, bfLevel);
+                    _fieldLevelSysMouseWorldPos = TypeZXSystemGameLevel.GetField(ObfuscatedSymbols.Field_LevelSys_MouseWorldPos, bfLevel);
                 }
                 TypeCInfected = GameAssembly.GetType(ObfuscatedSymbols.Type_CInfected);
                 _propCInfectedZombiesRaised = TypeCInfected != null
                     ? AccessTools.Property(TypeCInfected, "ZombiesRaised")
                     : null;
                 TypeRepair = GameAssembly.GetType(ObfuscatedSymbols.Type_Repair);
-                MethodDXComponentSetEntityDetachLambda = AccessTools.Method(typeof(DXComponent), "<set_Entity>b__40_0", Type.EmptyTypes);
-                MethodDXComponentSetEntityAttachLambda = AccessTools.Method(typeof(DXComponent), "<set_Entity>b__40_1", Type.EmptyTypes);
+                MethodDXComponentSetEntityDetachLambda = AccessTools.Method(typeof(DXComponent), "<set_Entity>b__40_0", Type.EmptyTypes)
+                    ?? AccessTools.Method(typeof(DXComponent), "<set_Entity>b__39_0", Type.EmptyTypes);
+                MethodDXComponentSetEntityAttachLambda = AccessTools.Method(typeof(DXComponent), "<set_Entity>b__40_1", Type.EmptyTypes)
+                    ?? AccessTools.Method(typeof(DXComponent), "<set_Entity>b__39_1", Type.EmptyTypes);
                 FieldDXComponentEntity = AccessTools.Field(typeof(DXComponent), "_Entity");
                 MethodDXGameRemoveComponentFromList = AccessTools.Method(typeof(DXGame), "RemoveComponentFromList", new[] { typeof(DXComponent) });
                 var tCmdComp = GameAssembly.GetType("ZX.Components.CCommandable");
@@ -1216,7 +1285,7 @@ namespace TABCoopMod.Core
                     var cmdDpType = _mCmdGetDefaultParams?.ReturnType;
                     if (cmdDpType != null)
                         _pCmdDefBuildingRequisite = cmdDpType.GetProperty("BuildingRequisite", BindingFlags.Public | BindingFlags.Instance);
-                    _fCmdErrorMsg = TypeZXCommand.GetField("#=z4gwFgFCco_Z9", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    _fCmdErrorMsg = TypeZXCommand.GetField(ObfuscatedSymbols.Field_ZXCommand_ErrorMsg, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
                 }
                 if (TypeBuilding != null)
                 {
@@ -1333,6 +1402,13 @@ namespace TABCoopMod.Core
                 Check(_methodLevelStateGetSelectionGroups, "ZXLevelState.GetSelectionGroups");
                 Check(_typeKeyboardBindingsManager, $"Type KeyboardBindingsManager ({ObfuscatedSymbols.Type_KeyboardBindingsManager})");
                 Check(_methodKeyboardIsKeyForCommand, "KeyboardBindingsManager.IsKeyForCommand");
+                Check(TypeCUnitsHolder, "Type ZX.Components.CUnitsHolder");
+                Check(_propUnitsHolderSlots, "CUnitsHolder.Slots");
+                Check(_propUnitsHolderTotalSlots, "CUnitsHolder.NTotalSlots");
+                Check(_propUnitsHolderSlotsUsed, "CUnitsHolder.NSlotsUsed");
+                Check(_propDefCanEnterInBuildings, "ZXEntityDefaultParams.CanEnterInBuildings");
+                Check(_fieldLevelSysMouseCell, "ZXSystemGameLevel.MouseWorldCell");
+                Check(_fieldLevelSysMouseWorldPos, "ZXSystemGameLevel.MouseWorldPos");
                 Check(_fieldLevelSysBuildAreaCursor, "ZXSystemGameLevel.BuildAreaCursor");
                 Check(_typeOCellAreaCursor, "Type ZX.GUI.OCellAreaCursor");
                 Check(_fieldCursorLastEnergyCell, "OCellAreaCursor.LastEnergyCell");
@@ -1348,6 +1424,7 @@ namespace TABCoopMod.Core
                 Check(_methodStructureUpdateEnabled, "Structure.UpdateEnabled");
                 Check(_methodLevelStateRecordEntityCreated, "ZXLevelState.RecordEntityCreated");
                 Check(_methodLevelSysRefreshCmdPanel, "ZXSystemGameLevel.RefreshCmdPanel");
+                Check(_methodLevelSysMarkSelectionChanged, "ZXSystemGameLevel.MarkSelectionChanged");
                 Check(_propEntityTeam, "ZXEntity.Team");
                 Check(_propEntityRelation, "ZXEntity.Relation");
                 Check(_propMovableTargetPosProp, "CMovable.TargetPosition");
@@ -1359,6 +1436,13 @@ namespace TABCoopMod.Core
                 Check(_fieldMovableTargetPos, "CMovable.TargetPosition field");
                 Check(_propMovableMinDist, "CMovable.MinDistanceWithTarget");
                 Check(_propMovableNTries, "CMovable.NTriesToImproveMinDistanceWithTarget");
+                Check(_propMovableTimeTargetPos, "CMovable.TimeTargetPositionChanged");
+                Check(_fieldMovableStuckTs5s, "CMovable.StuckTimestamp5s");
+                Check(_fieldMovableStuckTs2s, "CMovable.StuckTimestamp2s");
+                Check(_fieldMovableStuckTs1s, "CMovable.StuckTimestamp1s");
+                Check(_fieldMovableStuckPos5s, "CMovable.StuckPos5s");
+                Check(_fieldMovableStuckPos2s, "CMovable.StuckPos2s");
+                Check(_fieldMovableStuckPos1s, "CMovable.StuckPos1s");
                 Check(_typeZXSystemMapLayers, "Type ZXSystemMapLayers");
                 Check(_fieldMapLayersCurrent, "ZXSystemMapLayers.Current");
                 Check(_fieldMapLayersEnergyGrid, "ZXSystemMapLayers.EnergyGrid");
@@ -1382,6 +1466,14 @@ namespace TABCoopMod.Core
                 Check(_typeZXComboBox, "Type ZX.GUI.ZXComboBox");
                 Check(TypeCNeutralJoinable, "Type CNeutralJoinable");
                 Check(TypeCLife, "Type CLife");
+                Check(TypeOEntityMeter, "Type ZX.GUI.OEntityMeter");
+                Check(MethodCLifeUpdateSceneObjParallel, "CLife.UpdateSceneObjectParallel");
+                Check(MethodCLifeIsShowAllMeters, "CLife.IsShowAllMeters");
+                Check(MethodCLifeSetShowAllMeters, "CLife.SetShowAllMeters");
+                Check(FieldCLifeEntityMeter, "CLife.EntityMeter");
+                Check(FieldOEntityMeterEntity, "OEntityMeter.Entity");
+                Check(MethodOEntityMeterOnRender, "OEntityMeter.OnRender");
+                Check(FieldLevelSysMouseEntity, "ZXSystemGameLevel.MouseEntity");
                 Check(TypeTrain, "Type ZX.Commands.Train");
                 Check(TypeUpgrade, "Type ZX.Commands.Upgrade");
                 Check(_fieldLevelStateCachedCC, "ZXLevelState.CachedCC");
@@ -1575,6 +1667,7 @@ namespace TABCoopMod.Core
                     _pDefVenomDamageFactor = entDefType.GetProperty("VenomDamageFactor", bfInst3);
                     _pDefArmor = entDefType.GetProperty("Armor", bfInst3);
                     _pDefDeffensesLife = entDefType.GetProperty("DeffensesLife", bfInst3);
+                    _pDefHeight = entDefType.GetProperty("Height", bfInst3);
                 }
 
                 Check(TypeSoldiersCenter, "Type ZX.Entities.SoldiersCenter");
@@ -1606,6 +1699,51 @@ namespace TABCoopMod.Core
                 Check(_pDefVenomDamageFactor, "ZXEntityDefaultParams.VenomDamageFactor");
                 Check(_pDefArmor, "ZXEntityDefaultParams.Armor");
                 Check(_pDefDeffensesLife, "ZXEntityDefaultParams.DeffensesLife");
+
+                // 16. Multi-Faction Ally Alert & Minimap Blink Isolation Bindings
+                Type tBuilderSysCheck = GameAssembly.GetType(ObfuscatedSymbols.Type_ZXSystemBuilder);
+                Type tMapLayersCheck = GameAssembly.GetType(ObfuscatedSymbols.Type_ZXSystemMapLayers);
+                Check(tBuilderSysCheck != null && TypeZXEntity != null
+                    ? AccessTools.Method(tBuilderSysCheck, ObfuscatedSymbols.Method_SystemBuilder_NotifyEntityAttacked, new[] { TypeZXEntity })
+                    : null, "ZXSystemBuilder.NotifyEntityAttacked");
+                Check(tBuilderSysCheck != null && TypeZXEntity != null
+                    ? AccessTools.Method(tBuilderSysCheck, ObfuscatedSymbols.Method_SystemBuilder_NotifyBuildingInfected, new[] { TypeZXEntity })
+                    : null, "ZXSystemBuilder.NotifyBuildingInfected");
+                Check(tMapLayersCheck != null
+                    ? AccessTools.Method(tMapLayersCheck, ObfuscatedSymbols.Method_MapLayers_PaintEntityMinimap, new[] { typeof(Rectangle), typeof(Color) })
+                    : null, "ZXSystemMapLayers.PaintEntityMinimap(Rectangle,Color)");
+                Check(tMapLayersCheck != null
+                    ? AccessTools.Method(tMapLayersCheck, ObfuscatedSymbols.Method_MapLayers_PaintEntityMinimap, new[] { typeof(Point), typeof(Color) })
+                    : null, "ZXSystemMapLayers.PaintEntityMinimap(Point,Color)");
+
+                // 17. Late-Game Swarm Algorithmic Optimization Suite Bindings (Section 28)
+                Type tMovSwarmCheck = GameAssembly.GetType("ZX.Components.CMovable");
+                Type tSpriteCheck = GameAssembly.GetType("ZX.Components.CSprite");
+                Type tSpriteAnimCheck = GameAssembly.GetType("ZX.Components.SpriteAnimation");
+                Type tUnitGenCheck = GameAssembly.GetType(ObfuscatedSymbols.Type_CUnitGenerator);
+                Type tLevelEventCheck = GameAssembly.GetType(ObfuscatedSymbols.Type_ZXLevelEvent);
+                BindingFlags bfSwarm = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+                Check(tMovSwarmCheck != null ? AccessTools.Method(tMovSwarmCheck, ObfuscatedSymbols.Method_CMovable_OnUpdate, Type.EmptyTypes) : null, "CMovable.OnUpdate");
+                Check(tMovSwarmCheck != null ? AccessTools.Method(tMovSwarmCheck, ObfuscatedSymbols.Method_CMovable_StartUpdatePhysics, Type.EmptyTypes) : null, "CMovable.StartUpdatePhysics");
+                Check(tMovSwarmCheck != null ? AccessTools.Method(tMovSwarmCheck, ObfuscatedSymbols.Method_CMovable_StepAngle, Type.EmptyTypes) : null, "CMovable.StepAngle");
+                Check(tMovSwarmCheck != null ? AccessTools.Method(tMovSwarmCheck, ObfuscatedSymbols.Method_CMovable_CheckDiagCorner, Type.EmptyTypes) : null, "CMovable.CheckDiagCorner");
+                Check(tMovSwarmCheck != null ? AccessTools.Method(tMovSwarmCheck, ObfuscatedSymbols.Method_CMovable_GetCellPoint, new[] { typeof(Point) }) : null, "CMovable.GetCellPoint");
+                Check(tMovSwarmCheck?.GetField(ObfuscatedSymbols.Field_CMovable_PathList, bfSwarm), "CMovable._path");
+                Check(tMovSwarmCheck?.GetField(ObfuscatedSymbols.Field_CMovable_BellFactor, bfSwarm), "CMovable._bellFactor");
+                Check(tMovSwarmCheck?.GetField(ObfuscatedSymbols.Field_CMovable_MovementMode, bfSwarm), "CMovable._mode");
+                Check(tMovSwarmCheck?.GetField(ObfuscatedSymbols.Field_CMovable_AppliedMass, bfSwarm), "CMovable._appliedMass");
+                Check(tMovSwarmCheck?.GetField(ObfuscatedSymbols.Field_CMovable_BaseMass, bfSwarm), "CMovable._baseMass");
+                Check(tMovSwarmCheck?.GetField(ObfuscatedSymbols.Field_CMovable_PopWaypointNextTick, bfSwarm), "CMovable._popWaypointNextTick");
+                Check(tMovSwarmCheck?.GetField(ObfuscatedSymbols.Field_CMovable_Enable, bfSwarm), "CMovable._enable");
+                Check(tMovSwarmCheck?.GetField(ObfuscatedSymbols.Field_CMovable_FastCornerGuard, bfSwarm), "CMovable._fastCornerGuard");
+                Check(tMovSwarmCheck?.GetField(ObfuscatedSymbols.Field_CMovable_CurrentSpeed, bfSwarm), "CMovable._currentSpeed");
+                Check(TypeZXEntity != null ? AccessTools.Method(TypeZXEntity, ObfuscatedSymbols.Method_ZXEntity_GetSprite, Type.EmptyTypes) : null, "ZXEntity.GetSprite");
+                Check(TypeZXEntity != null ? AccessTools.Method(TypeZXEntity, ObfuscatedSymbols.Method_ZXEntity_CanAttackTarget, new[] { typeof(DXEntity) }) : null, "ZXEntity.CanAttackTarget");
+                Check(tSpriteCheck?.GetField(ObfuscatedSymbols.Field_CSprite_CurrentAnim, bfSwarm), "CSprite._currentAnim");
+                Check(tSpriteCheck?.GetField(ObfuscatedSymbols.Field_CSprite_AnimProgress, bfSwarm), "CSprite._animProgress");
+                Check(tSpriteAnimCheck != null ? AccessTools.Method(tSpriteAnimCheck, ObfuscatedSymbols.Method_SpriteAnim_GetProgress, new[] { typeof(int) }) : null, "SpriteAnimation.GetProgress");
+                Check(tUnitGenCheck != null ? AccessTools.Method(tUnitGenCheck, ObfuscatedSymbols.Method_CUnitGenerator_OnUpdate, Type.EmptyTypes) : null, "CUnitGenerator.OnUpdate");
+                Check(tLevelEventCheck != null ? AccessTools.Method(tLevelEventCheck, ObfuscatedSymbols.Method_ZXLevelEvent_Trigger, Type.EmptyTypes) : null, "ZXLevelEvent.Trigger");
 
                 if (missingCount == 0)
                 {
@@ -1931,6 +2069,7 @@ namespace TABCoopMod.Core
 
         public static void WriteSaveFile(string fullFilePath)
         {
+            Determinism.SwarmAlgorithmicOptManager.FlushAllKinematicBodiesToPhysics();
             var game = _mZXGameCurrent.Invoke(null, null);
             var ls = CurrentLevelState;
             if (ls != null)
@@ -1973,6 +2112,7 @@ namespace TABCoopMod.Core
                 };
 
                 ModLogger.InfoImmediate($"[GameBridge] Triggering vanilla SaveGameFlow('{chosenName}') and exiting to MainMenu...");
+                Determinism.SwarmAlgorithmicOptManager.FlushAllKinematicBodiesToPhysics();
                 _methodSaveGameFlow.Invoke(game, new object[] { chosenName, onComplete, false, true });
                 return true;
             }
@@ -2592,7 +2732,7 @@ namespace TABCoopMod.Core
                     }
 
                     Type lsRetType = _mLevelStateCurrent.ReturnType;
-                    var mEnergyFree = lsRetType != null ? AccessTools.Method(lsRetType, "#=zkqSYgCu1efoDkViT0w==", Type.EmptyTypes) : null;
+                    var mEnergyFree = lsRetType != null ? AccessTools.Method(lsRetType, ObfuscatedSymbols.Method_ZXLevelState_AvailEnergy, Type.EmptyTypes) : null;
                     if (mEnergyFree != null && mEnergyFree.ReturnType == typeof(int))
                     {
                         var dmEf = new DynamicMethod("TABCoop_FastGetEnergyFree", typeof(int),
@@ -2865,7 +3005,7 @@ namespace TABCoopMod.Core
             return _fieldSelectedList?.GetValue(null);
         }
 
-        private static IEnumerable EnumerateSelectedComponents()
+        internal static IEnumerable EnumerateSelectedComponents()
         {
             object setObj = _fieldSelectedList?.GetValue(null);
             if (setObj == null) return Array.Empty<object>();
@@ -3382,7 +3522,7 @@ namespace TABCoopMod.Core
         {
             if (TypeZXSystemGameLevel == null) return;
             if (_fLevelSysHudRoot == null)
-                _fLevelSysHudRoot = AccessTools.Field(TypeZXSystemGameLevel, "#=zNjT9FdpMLDa2");
+                _fLevelSysHudRoot = AccessTools.Field(TypeZXSystemGameLevel, ObfuscatedSymbols.Field_LevelSys_HudRoot);
             if (_fLevelSysIntroCinematic == null)
                 _fLevelSysIntroCinematic = AccessTools.Field(TypeZXSystemGameLevel, ObfuscatedSymbols.Field_LevelSys_CameraIntroAnim);
             if (_fLevelSysScreenAnim == null)
@@ -3461,11 +3601,11 @@ namespace TABCoopMod.Core
             try
             {
                 var levelSys = LevelSystemInstance;
-                var fHud = TypeZXSystemGameLevel != null ? AccessTools.Field(TypeZXSystemGameLevel, "#=zNjT9FdpMLDa2") : null;
+                var fHud = TypeZXSystemGameLevel != null ? AccessTools.Field(TypeZXSystemGameLevel, ObfuscatedSymbols.Field_LevelSys_HudRoot) : null;
                 var fIntro = TypeZXSystemGameLevel != null ? AccessTools.Field(TypeZXSystemGameLevel, ObfuscatedSymbols.Field_LevelSys_CameraIntroAnim) : null;
-                var fIntroTime = TypeZXSystemGameLevel != null ? AccessTools.Field(TypeZXSystemGameLevel, "#=zIOUagVzqxvgnQeV3rA==") : null;
-                var fIntroBlur = TypeZXSystemGameLevel != null ? AccessTools.Field(TypeZXSystemGameLevel, "#=z40N_lqqB8daJ") : null;
-                var fIsLoadSave = TypeZXGame != null ? AccessTools.Field(TypeZXGame, "#=zAVyuAmKGGVLXLOjjSQ==") : null;
+                var fIntroTime = TypeZXSystemGameLevel != null ? AccessTools.Field(TypeZXSystemGameLevel, ObfuscatedSymbols.Field_LevelSys_IntroStartTime) : null;
+                var fIntroBlur = TypeZXSystemGameLevel != null ? AccessTools.Field(TypeZXSystemGameLevel, ObfuscatedSymbols.Field_LevelSys_ScreenAnim) : null;
+                var fIsLoadSave = TypeZXGame != null ? AccessTools.Field(TypeZXGame, ObfuscatedSymbols.Field_ZXGame_LoadingSaveGame) : null;
 
                 var hudObj = levelSys != null && fHud != null ? fHud.GetValue(levelSys) as DXObject : null;
                 bool introFlag = fIntro?.GetValue(null) is bool b && b;
@@ -3695,7 +3835,7 @@ namespace TABCoopMod.Core
 
                 if (TypeCMovable != null)
                 {
-                    var fCellSize = TypeCMovable.GetField("#=zaEz384L8BdkBD$9eFb9jRg5sK8kR", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance);
+                    var fCellSize = TypeCMovable.GetField(ObfuscatedSymbols.Field_CMovable_CellFootprintSize, BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance);
                     if (fCellSize != null && fCellSize.FieldType == typeof(int))
                     {
                         var dmCs = new DynamicMethod(
@@ -4007,7 +4147,7 @@ namespace TABCoopMod.Core
                     if (movable != null)
                     {
                         if (_fieldMovableTargetPos == null)
-                            _fieldMovableTargetPos = movable.GetType().GetField("#=zx1L3mWRqDcT7", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                            _fieldMovableTargetPos = movable.GetType().GetField(ObfuscatedSymbols.Field_CMovable_TargetPosition, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
                         if (_fieldMovableTargetPos != null && _fieldMovableTargetPos.GetValue(movable) != null)
                             return true;
                         if (_fieldMovablePendingPath != null && _fieldMovablePendingPath.GetValue(movable) != null)
@@ -4063,19 +4203,19 @@ namespace TABCoopMod.Core
         {
             if (entity == null)
             {
-                dampingFactor = 0.65f;
-                return 1.0f;
+                dampingFactor = 0.80f;
+                return 0.15f;
             }
 
             if (IsPlayerEntity(entity))
             {
                 if (IsEntityActivelyMoving(entity))
                 {
-                    dampingFactor = 0.60f;
-                    return 1.80f;
+                    dampingFactor = 0.65f;
+                    return 1.20f;
                 }
-                dampingFactor = 0.75f;
-                return 0.50f;
+                dampingFactor = 0.85f;
+                return 0.15f;
             }
 
             if (IsZombieType(entity.GetType()))
@@ -4083,15 +4223,15 @@ namespace TABCoopMod.Core
                 GetZombieAggroSignature(entity, out bool isAlerted);
                 if (isAlerted)
                 {
-                    dampingFactor = 0.70f;
-                    return IsEntityActivelyMoving(entity) ? 0.85f : 0.55f;
+                    dampingFactor = 0.85f;
+                    return 0.08f;
                 }
-                dampingFactor = 0.60f;
-                return 1.25f;
+                dampingFactor = 0.85f;
+                return 0.12f;
             }
 
-            dampingFactor = 0.65f;
-            return 1.00f;
+            dampingFactor = 0.80f;
+            return 0.25f;
         }
 
         public static object GetCommandableObject(object entity)
@@ -4538,14 +4678,31 @@ namespace TABCoopMod.Core
             if (!isSlotSensitive)
                 return GetCommandById(commandId);
 
-            if (string.Equals(typeOrSlotTag, "ZX.Commands.ExtractFromUnitHolderSlot", StringComparison.Ordinal))
+            if (string.Equals(typeOrSlotTag, "ZX.Commands.ExtractFromUnitHolderSlot", StringComparison.Ordinal)
+                || typeOrSlotTag.StartsWith("ZX.Commands.ExtractFromUnitHolderSlot|", StringComparison.Ordinal))
             {
+                int effectiveSlot = slotIndex;
+                int sep = typeOrSlotTag.IndexOf('|');
+                if (sep >= 0 && sep + 1 < typeOrSlotTag.Length
+                    && ulong.TryParse(typeOrSlotTag.Substring(sep + 1), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out ulong expectedUnitId)
+                    && expectedUnitId != 0UL)
+                {
+                    DXEntity curAtSlot = GetUnitsHolderSlotEntity(executor as DXEntity, effectiveSlot);
+                    if (curAtSlot == null || curAtSlot.Disposed || curAtSlot.ID != expectedUnitId)
+                    {
+                        if (TryFindUnitSlotInHolder(executor as DXEntity, expectedUnitId, out int foundSlot, out _))
+                            effectiveSlot = foundSlot;
+                        else
+                            return null;
+                    }
+                }
+
                 IList avail = GetAvailableCommandsForExecutor(executor);
                 if (avail != null)
                 {
                     foreach (object c in avail)
                     {
-                        if (TryGetExtractSlotInfo(c, out int s) && s == slotIndex)
+                        if (TryGetExtractSlotInfo(c, out int s) && s == effectiveSlot)
                             return c;
                     }
                 }
@@ -4555,7 +4712,7 @@ namespace TABCoopMod.Core
                 {
                     foreach (object c in allCmds)
                     {
-                        if (TryGetExtractSlotInfo(c, out int s) && s == slotIndex)
+                        if (TryGetExtractSlotInfo(c, out int s) && s == effectiveSlot)
                             return c;
                     }
                 }
@@ -4866,9 +5023,9 @@ namespace TABCoopMod.Core
             if (_typeZXCommandTargetRef == null) return false;
 
             if (_methodTrainReserve == null && TypeTrain != null)
-                _methodTrainReserve = AccessTools.Method(TypeTrain, "#=zEjiaQKLJuj2V5aXjiw==", Type.EmptyTypes);
+                _methodTrainReserve = AccessTools.Method(TypeTrain, ObfuscatedSymbols.Method_Train_ReserveUpkeep, Type.EmptyTypes);
             if (_methodTrainUnreserve == null && TypeTrain != null)
-                _methodTrainUnreserve = AccessTools.Method(TypeTrain, "#=z6YYk1ExkWvhWXnV3NQ==", Type.EmptyTypes);
+                _methodTrainUnreserve = AccessTools.Method(TypeTrain, ObfuscatedSymbols.Method_Train_ReleaseUpkeep, Type.EmptyTypes);
 
             bool pushedContext = false;
             if (Sync.CoopSessionManager.IsMultiFactionActive && Sync.FactionContextManager.IsInitialized)
@@ -5142,6 +5299,10 @@ namespace TABCoopMod.Core
             Determinism.LockstepClock.EnterVisualVfxContext();
             try
             {
+                // Async structure alignment destroys duplicate client-only buildings that do not exist
+                // on Host. Clear OnlyOnceCommandsExecuted before RemoveFromScene() so vanilla
+                // Building.OnSceneRemoved() never revokes researched technologies from the faction ledger.
+                ClearBuildingOnlyOnceCommandsExecuted(entity);
                 entity.RemoveFromScene();
                 entity.Dispose();
                 return true;
@@ -5423,11 +5584,13 @@ namespace TABCoopMod.Core
             if (entity == null || entity.Disposed) return;
             try
             {
+                bool hasActiveTarget = false;
                 if (_mGetEntityMovable != null && _mGetEntityMovable.DeclaringType.IsInstanceOfType(entity))
                 {
                     object movable = _mGetEntityMovable.Invoke(entity, null);
                     if (movable != null)
                     {
+                        hasActiveTarget = _fieldMovableTargetPos != null && ((PointF?)_fieldMovableTargetPos.GetValue(movable)).HasValue;
                         (_propMovablePath?.GetValue(movable) as IList)?.Clear();
                         _fieldMovablePendingPathResult?.SetValue(movable, null);
                         _fieldMovablePendingPath?.SetValue(movable, null);
@@ -5435,10 +5598,27 @@ namespace TABCoopMod.Core
                         _fieldMovableLastEvaluatedTarget?.SetValue(movable, new PointF(float.NaN, float.NaN));
                         _propMovableMinDist?.SetValue(movable, float.MaxValue, null);
                         _propMovableNTries?.SetValue(movable, 10, null);
+
+                        if (hasActiveTarget)
+                        {
+                            // Refresh CMovable's 1s/2s/5s stuck-abort baseline at the post-snap position so
+                            // clearing Path or snapping sideways never falsely trips Travel -> Stop.
+                            int nowGameTime = DXGame.Current?.GameTimeInt ?? 0;
+                            PointF curPos = entity.Position;
+                            _propMovableTimeTargetPos?.SetValue(movable, nowGameTime, null);
+                            _fieldMovableStuckTs5s?.SetValue(movable, nowGameTime);
+                            _fieldMovableStuckTs2s?.SetValue(movable, nowGameTime);
+                            _fieldMovableStuckTs1s?.SetValue(movable, nowGameTime);
+                            _fieldMovableStuckPos5s?.SetValue(movable, curPos);
+                            _fieldMovableStuckPos2s?.SetValue(movable, curPos);
+                            _fieldMovableStuckPos1s?.SetValue(movable, curPos);
+                        }
                     }
                 }
 
-                if (zeroVelocity)
+                // Never wipe physics velocity on an actively moving unit; doing so stalls its stride
+                // right before CMovable evaluates displacement progress.
+                if (zeroVelocity && !hasActiveTarget)
                 {
                     var body = entity.Body;
                     if (body != null && body.Handle != IntPtr.Zero)
@@ -6065,7 +6245,7 @@ namespace TABCoopMod.Core
                 _btnSteamOBarProp = AccessTools.Property(_typeZXButtonSteam, "OBar");
                 _btnSteamKeysProp = AccessTools.Property(_typeZXButtonSteam, "Keys");
                 _btnSteamSmallFontProp = AccessTools.Property(_typeZXButtonSteam, "UseSmallFontStyle");
-                _btnSteamLabelField = AccessTools.Field(_typeZXButtonSteam, "#=zMUT$V2s=");
+                _btnSteamLabelField = AccessTools.Field(_typeZXButtonSteam, ObfuscatedSymbols.Field_ZXButtonSteam_Label);
                 foreach (var c in _typeZXButtonSteam.GetConstructors(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance))
                 {
                     var ps = c.GetParameters();
@@ -6546,7 +6726,7 @@ namespace TABCoopMod.Core
 
                 Type zxEntity = TypeZXEntity;
                 if (zxEntity != null)
-                    _mIsOppositeNature = AccessTools.Method(zxEntity, "#=zyqIcAEeeAjQu", new[] { zxEntity });
+                    _mIsOppositeNature = AccessTools.Method(zxEntity, ObfuscatedSymbols.Method_ZXEntity_IsOppositeNature, new[] { zxEntity });
 
                 Type tCapsule = GameAssembly?.GetType("ZX.Entities.InfectedCapsule");
                 if (tCapsule != null)
@@ -6555,21 +6735,21 @@ namespace TABCoopMod.Core
                 Type tCmdable = TypeCCommandable;
                 if (tCmdable != null)
                 {
-                    _fCmdableCurCmd = tCmdable.GetField("#=z8dbvOmM=", F);
-                    _fCmdableCurTarget = tCmdable.GetField("#=zyCiF7Lo=", F);
+                    _fCmdableCurCmd = tCmdable.GetField(ObfuscatedSymbols.Field_CCommandable_Command, F);
+                    _fCmdableCurTarget = tCmdable.GetField(ObfuscatedSymbols.Field_CCommandable_Target, F);
                 }
 
                 Type tCBehav = _mGetEntityBehaviour?.ReturnType ?? GameAssembly?.GetType("ZX.Components.CBehaviour");
                 if (tCBehav != null)
                 {
-                    _mBehavSetResetState = AccessTools.Method(tCBehav, "#=zhPQK_m4yjl9wB_DGFw==", new[] { typeof(bool) });
-                    _mBehavSetResetMem = AccessTools.Method(tCBehav, "#=zXeRMQqKCGSFidmsp4w==", new[] { typeof(bool) });
-                    _mBehavTick = AccessTools.Method(tCBehav, "#=z5GPRaBw=", Type.EmptyTypes);
+                    _mBehavSetResetState = AccessTools.Method(tCBehav, ObfuscatedSymbols.Method_CBehaviour_SetPerformFullReset, new[] { typeof(bool) });
+                    _mBehavSetResetMem = AccessTools.Method(tCBehav, ObfuscatedSymbols.Method_CBehaviour_SetPerformResetMem, new[] { typeof(bool) });
+                    _mBehavTick = AccessTools.Method(tCBehav, ObfuscatedSymbols.Method_CBehaviour_OnUpdate, Type.EmptyTypes);
                 }
 
                 Type tCMov = TypeCMovable;
                 if (tCMov != null)
-                    _mMovableTick = AccessTools.Method(tCMov, "#=z5GPRaBw=", Type.EmptyTypes);
+                    _mMovableTick = AccessTools.Method(tCMov, ObfuscatedSymbols.Method_CMovable_OnUpdate, Type.EmptyTypes);
             }
             catch (Exception ex)
             {
@@ -6770,11 +6950,12 @@ namespace TABCoopMod.Core
 
         /// <summary>
         /// In async-alignment multiplayer sessions, an 8h market/colonist tick or micro-combat bounty
-        /// can leave one peer 1..80 Gold or 1..20 Wood/Stone/Iron/Oil behind at the exact command tick.
+        /// can leave one peer behind at the exact command tick (up to 500G / 150W/S/I/O within
+        /// async_align's smallInFlightStockOnly tolerance, or 80G / 20W/S / 15I/O for routine orders).
         /// When a command's tech/building prerequisites and Energy/Food/Workers supplies are satisfied
-        /// and only a small raw stock shortfall blocks CanExecuteCommandOnEntity, bridges that exact
-        /// shortfall (with a revert callback if a downstream placement check fails) so the building or
-        /// unit order executes on both peers instead of causing permanent structural divergence;
+        /// and only a raw stock shortfall blocks CanExecuteCommandOnEntity, bridges that exact
+        /// shortfall (with a revert callback if a downstream placement check fails) so research,
+        /// building, or unit orders execute symmetrically instead of causing tech/structural divergence;
         /// AsyncEconAlign reconciles the remaining stock delta within 2 seconds.
         /// </summary>
         public static bool TryBridgeSmallStockShortfallForReplay(
@@ -6823,7 +7004,14 @@ namespace TABCoopMod.Core
 
                 if (needGold + needWood + needStone + needIron + needOil <= 0)
                     return false;
-                if (needGold > 80 || needWood > 20 || needStone > 20 || needIron > 15 || needOil > 15)
+
+                bool isTechnology = TypeTechnology != null && TypeTechnology.IsInstanceOfType(command);
+                int maxGoldBridge = isTechnology ? 500 : 80;
+                int maxWoodBridge = isTechnology ? 150 : 20;
+                int maxStoneBridge = isTechnology ? 150 : 20;
+                int maxIronBridge = isTechnology ? 150 : 15;
+                int maxOilBridge = isTechnology ? 150 : 15;
+                if (needGold > maxGoldBridge || needWood > maxWoodBridge || needStone > maxStoneBridge || needIron > maxIronBridge || needOil > maxOilBridge)
                     return false;
 
                 if (needGold > 0) AddLevelResourceDelta("Gold", needGold);
@@ -8145,7 +8333,9 @@ namespace TABCoopMod.Core
                     var prop = sel.GetType().GetProperty("Selected", BindingFlags.Public | BindingFlags.Instance);
                     prop?.SetValue(sel, true);
                 }
-                _methodLevelSysRefreshCmdPanel?.Invoke(LevelSystemInstance, null);
+                object levelSys = LevelSystemInstance;
+                _methodLevelSysMarkSelectionChanged?.Invoke(levelSys, null);
+                _methodLevelSysRefreshCmdPanel?.Invoke(levelSys, null);
             }
             catch { }
         }
@@ -8155,7 +8345,9 @@ namespace TABCoopMod.Core
             try
             {
                 _mUnselectAll?.Invoke(null, null);
-                _methodLevelSysRefreshCmdPanel?.Invoke(LevelSystemInstance, null);
+                object levelSys = LevelSystemInstance;
+                _methodLevelSysMarkSelectionChanged?.Invoke(levelSys, null);
+                _methodLevelSysRefreshCmdPanel?.Invoke(levelSys, null);
             }
             catch { }
         }
@@ -9277,7 +9469,7 @@ namespace TABCoopMod.Core
             if (!_enhancerCacheFieldChecked)
             {
                 _enhancerCacheFieldChecked = true;
-                _fieldBuildingEnhancerCacheIter = TypeBuilding.GetField("#=zlFi$Ybidu8UdzEFiptU0xNuJEJ7o",
+                _fieldBuildingEnhancerCacheIter = TypeBuilding.GetField(ObfuscatedSymbols.Field_Building_EnhancerCacheIter,
                     BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
             }
             if (_fieldBuildingEnhancerCacheIter != null && TypeBuilding.IsInstanceOfType(building))
@@ -9291,7 +9483,7 @@ namespace TABCoopMod.Core
             if (!_enhancerCacheFieldChecked)
             {
                 _enhancerCacheFieldChecked = true;
-                _fieldBuildingEnhancerCacheIter = TypeBuilding.GetField("#=zlFi$Ybidu8UdzEFiptU0xNuJEJ7o",
+                _fieldBuildingEnhancerCacheIter = TypeBuilding.GetField(ObfuscatedSymbols.Field_Building_EnhancerCacheIter,
                     BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
             }
             if (_fieldBuildingEnhancerCacheIter == null) return;
@@ -9818,6 +10010,19 @@ namespace TABCoopMod.Core
             return list != null && list.Count > 0;
         }
 
+        public static void ClearBuildingOnlyOnceCommandsExecuted(object building)
+        {
+            if (building == null || _pBldgOnlyOnceCmdsExecuted == null) return;
+            try
+            {
+                if (_pBldgOnlyOnceCmdsExecuted.GetValue(building) is System.Collections.IList list)
+                    list.Clear();
+                else
+                    _pBldgOnlyOnceCmdsExecuted.SetValue(building, null);
+            }
+            catch { }
+        }
+
         public static void RefreshEntityFactionColor(DXEntity entity, Color c)
         {
             if (entity == null || _fEntityCachedColor == null || _fEntityBaseColor == null) return;
@@ -9827,6 +10032,97 @@ namespace TABCoopMod.Core
                 _fEntityCachedColor.SetValue(entity, (Color?)c);
             }
             catch { }
+        }
+
+        private static bool _triedCompileWorldGridFastGetter;
+        private static Func<List<DXEntity>[,]> _fastGetWorldGridEntitiesAtCell;
+
+        internal static List<DXEntity>[,] GetWorldGridEntitiesAtCellFast()
+        {
+            if (!_triedCompileWorldGridFastGetter)
+            {
+                _triedCompileWorldGridFastGetter = true;
+                try
+                {
+                    FieldInfo fi = _fieldWorldGridEntitiesAtCell ?? AccessTools.Field(typeof(DXWorldGrid), "_EntitiesAtCell");
+                    if (fi != null && fi.IsStatic && fi.FieldType == typeof(List<DXEntity>[,]))
+                    {
+                        var dm = new System.Reflection.Emit.DynamicMethod(
+                            "TABCoop_FastGetWorldGridCells",
+                            typeof(List<DXEntity>[,]),
+                            Type.EmptyTypes,
+                            typeof(GameBridge).Module,
+                            skipVisibility: true);
+                        var il = dm.GetILGenerator();
+                        il.Emit(System.Reflection.Emit.OpCodes.Ldsfld, fi);
+                        il.Emit(System.Reflection.Emit.OpCodes.Ret);
+                        _fastGetWorldGridEntitiesAtCell = (Func<List<DXEntity>[,]>)dm.CreateDelegate(typeof(Func<List<DXEntity>[,]>));
+                    }
+                }
+                catch { }
+            }
+            if (_fastGetWorldGridEntitiesAtCell != null)
+                return _fastGetWorldGridEntitiesAtCell();
+            return _fieldWorldGridEntitiesAtCell?.GetValue(null) as List<DXEntity>[,];
+        }
+
+        private static byte InspectCellForAllyMinimapOwner(List<DXEntity>[,] grid, int n0, int n1, int x, int y, byte localPlayerId, out bool hasLocalOwner)
+        {
+            hasLocalOwner = false;
+            if ((uint)x >= (uint)n0 || (uint)y >= (uint)n1) return 0;
+            List<DXEntity> list = grid[x, y];
+            if (list == null || list.Count == 0) return 0;
+            byte allyOwner = 0;
+            for (int i = 0, count = list.Count; i < count; i++)
+            {
+                DXEntity ent;
+                try { ent = list[i]; } catch { break; }
+                if (ent != null && !ent.Disposed && IsPlayerEntity(ent))
+                {
+                    byte owner = Sync.FactionOwnershipTracker.PeekOwnerReadOnly(ent);
+                    if (owner == localPlayerId)
+                    {
+                        hasLocalOwner = true;
+                        return 0;
+                    }
+                    if (allyOwner == 0 && owner >= 1 && owner <= 3)
+                        allyOwner = owner;
+                }
+            }
+            return allyOwner;
+        }
+
+        public static bool TryResolveAllySteadyMinimapColor(int cellX, int cellY, Rectangle? area, byte localPlayerId, out Color steadyColor)
+        {
+            steadyColor = default;
+            var grid = GetWorldGridEntitiesAtCellFast();
+            if (grid == null) return false;
+            int n0 = grid.GetLength(0);
+            int n1 = grid.GetLength(1);
+            byte allyOwner = InspectCellForAllyMinimapOwner(grid, n0, n1, cellX, cellY, localPlayerId, out bool hasLocalOwner);
+            if (hasLocalOwner) return false;
+            if (allyOwner == 0 && area.HasValue)
+            {
+                Rectangle r = area.Value;
+                int maxX = Math.Min(n0, r.Right);
+                int maxY = Math.Min(n1, r.Bottom);
+                for (int x = Math.Max(0, r.Left); x < maxX; x++)
+                {
+                    for (int y = Math.Max(0, r.Top); y < maxY; y++)
+                    {
+                        if (x == cellX && y == cellY) continue;
+                        byte o2 = InspectCellForAllyMinimapOwner(grid, n0, n1, x, y, localPlayerId, out hasLocalOwner);
+                        if (hasLocalOwner) return false;
+                        if (allyOwner == 0 && o2 != 0) allyOwner = o2;
+                    }
+                }
+            }
+            if (allyOwner >= 1 && allyOwner <= 3)
+            {
+                steadyColor = Sync.FactionOwnershipTracker.GetPlayerColor(allyOwner);
+                return true;
+            }
+            return false;
         }
 
         public static Type FindEntityTypeByName(string fullName)
@@ -10026,6 +10322,219 @@ namespace TABCoopMod.Core
             return _tCInsideBuilding != null && HasComponent(ent, _tCInsideBuilding);
         }
 
+        public static bool CanUnitEnterBuilding(DXEntity ent)
+        {
+            if (ent == null || ent.Disposed || !IsUnitEntity(ent) || !IsPlayerEntity(ent))
+                return false;
+            if (HasInsideBuildingComponent(ent))
+                return false;
+            if (_typeCBuildable != null && HasComponent(ent, _typeCBuildable))
+                return false;
+            if (_methodEntityGetDefaultParams == null || _propDefCanEnterInBuildings == null)
+                return false;
+            try
+            {
+                object dp = _methodEntityGetDefaultParams.Invoke(ent, null);
+                return dp != null && Convert.ToBoolean(_propDefCanEnterInBuildings.GetValue(dp));
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static bool IsEntitySelectableEnabled(DXEntity ent)
+        {
+            if (ent == null || ent.Disposed || _mGetEntitySel == null)
+                return false;
+            if (TypeZXEntity != null && !TypeZXEntity.IsInstanceOfType(ent))
+                return false;
+            try
+            {
+                object sel = _mGetEntitySel.Invoke(ent, null);
+                if (sel == null) return false;
+                return _propSelectableEnabled == null || Convert.ToBoolean(_propSelectableEnabled.GetValue(sel));
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static bool TryGetUnitsHolderInfo(DXEntity ent, out DXComponent holderComp, out int totalSlots, out int usedSlots)
+        {
+            holderComp = null;
+            totalSlots = 0;
+            usedSlots = 0;
+            if (ent == null || ent.Disposed || TypeCUnitsHolder == null || !IsPlayerEntity(ent))
+                return false;
+            if (_typeCBuildable != null && HasComponent(ent, _typeCBuildable))
+                return false;
+            if (!IsEntityEnabled(ent))
+                return false;
+
+            holderComp = FindComponent(ent, TypeCUnitsHolder);
+            if (holderComp == null)
+                return false;
+
+            try
+            {
+                totalSlots = _propUnitsHolderTotalSlots != null ? Convert.ToInt32(_propUnitsHolderTotalSlots.GetValue(holderComp)) : 0;
+                usedSlots = _propUnitsHolderSlotsUsed != null ? Convert.ToInt32(_propUnitsHolderSlotsUsed.GetValue(holderComp)) : 0;
+                return totalSlots > 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static DXEntity GetUnitsHolderSlotEntity(DXEntity holderEntity, int slotIndex)
+        {
+            if (holderEntity == null || holderEntity.Disposed || slotIndex < 0 || TypeCUnitsHolder == null || _propUnitsHolderSlots == null)
+                return null;
+            DXComponent holderComp = FindComponent(holderEntity, TypeCUnitsHolder);
+            if (holderComp == null)
+                return null;
+            try
+            {
+                var slots = _propUnitsHolderSlots.GetValue(holderComp) as DXEntityRef[];
+                if (slots == null || slotIndex >= slots.Length)
+                    return null;
+                return slots[slotIndex].Entity;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        public static bool TryFindUnitSlotInHolder(DXEntity holderEntity, ulong unitId, out int slotIndex, out DXEntity unitEntity)
+        {
+            slotIndex = -1;
+            unitEntity = null;
+            if (holderEntity == null || holderEntity.Disposed || unitId == 0UL || TypeCUnitsHolder == null || _propUnitsHolderSlots == null)
+                return false;
+            DXComponent holderComp = FindComponent(holderEntity, TypeCUnitsHolder);
+            if (holderComp == null)
+                return false;
+            try
+            {
+                int total = _propUnitsHolderTotalSlots != null ? Convert.ToInt32(_propUnitsHolderTotalSlots.GetValue(holderComp)) : 4;
+                var slots = _propUnitsHolderSlots.GetValue(holderComp) as DXEntityRef[];
+                if (slots == null) return false;
+                int limit = Math.Min(total, slots.Length);
+                for (int i = 0; i < limit; i++)
+                {
+                    DXEntity u = slots[i].Entity;
+                    if (u != null && !u.Disposed && u.ID == unitId)
+                    {
+                        slotIndex = i;
+                        unitEntity = u;
+                        return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        public static object GetExtractFromSlotCommand(int slotIndex)
+        {
+            if (slotIndex < 0) return null;
+            object game = ZXGameInstance;
+            var allCmds = game != null ? _fieldZXGameAllCommands?.GetValue(game) as IList : null;
+            if (allCmds != null)
+            {
+                foreach (object c in allCmds)
+                {
+                    if (TryGetExtractSlotInfo(c, out int s) && s == slotIndex)
+                        return c;
+                }
+            }
+            return null;
+        }
+
+        public static bool TryGetCurrentTravelTargetEntityId(DXEntity unit, out ulong targetEntityId)
+        {
+            targetEntityId = 0UL;
+            if (unit == null || unit.Disposed) return false;
+            EnsureInteractionMeta();
+            if (_fCmdableCurTarget == null) return false;
+            try
+            {
+                object cmdable = GetCommandableObject(unit);
+                if (cmdable == null) return false;
+                object curCmd = GetCurrentCommandObject(cmdable);
+                if (curCmd == null || !string.Equals(curCmd.GetType().FullName, "ZX.Commands.Travel", StringComparison.Ordinal))
+                    return false;
+                object targetObj = _fCmdableCurTarget.GetValue(cmdable);
+                if (targetObj == null) return false;
+                UnpackCommandTarget(targetObj, out targetEntityId, out _, out _, out _);
+                return targetEntityId != 0UL;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static bool TryGetMouseWorldPosition(out PointF worldPos, out Point worldCell)
+        {
+            worldPos = PointF.Empty;
+            worldCell = Point.Empty;
+            object levelSys = LevelSystemInstance;
+            if (levelSys == null || _fieldLevelSysMouseWorldPos == null || _fieldLevelSysMouseCell == null)
+                return false;
+            try
+            {
+                worldPos = (PointF)_fieldLevelSysMouseWorldPos.GetValue(levelSys);
+                worldCell = (Point)_fieldLevelSysMouseCell.GetValue(levelSys);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static DXEntity FindHoveredUnitsHolderEntity()
+        {
+            DXEntity direct = GetMouseEntityOnLevelSys();
+            if (direct != null && !direct.Disposed && TryGetUnitsHolderInfo(direct, out _, out _, out _))
+                return direct;
+
+            var game = DXGame.Current;
+            if (game == null || TypeCUnitsHolder == null || !TryGetMouseWorldPosition(out PointF mouseWorldPos, out Point mouseCell))
+                return null;
+
+            DXEntity best = null;
+            float bestDistSq = float.MaxValue;
+            foreach (var comp in game.ComponentsOfType(TypeCUnitsHolder))
+            {
+                var ent = comp?.Entity;
+                if (ent == null || ent.Disposed || !TryGetUnitsHolderInfo(ent, out _, out _, out _))
+                    continue;
+
+                bool containsCell = ent.CellArea.Contains(mouseCell);
+                float dx = ent.Position.X - mouseWorldPos.X;
+                float dy = ent.Position.Y - mouseWorldPos.Y;
+                float distSq = dx * dx + dy * dy;
+                if (!containsCell && distSq > 1.8f)
+                    continue;
+
+                if (containsCell)
+                    distSq -= 10f; // Prefer exact CellArea hit
+
+                if (distSq < bestDistSq || (Math.Abs(distSq - bestDistSq) < 1e-4f && best != null && ent.ID < best.ID))
+                {
+                    bestDistSq = distSq;
+                    best = ent;
+                }
+            }
+            return best;
+        }
+
         public static DXEntity TryGetDwellingPreUpgradeTemplateEntity(DXEntity ent)
         {
             if (ent == null) return null;
@@ -10079,7 +10588,7 @@ namespace TABCoopMod.Core
         public static bool GetLevelStateNeedsRecalculate()
         {
             if (_mLsGetNeedsRecalc == null && LevelStateType != null)
-                _mLsGetNeedsRecalc = AccessTools.Method(LevelStateType, "#=zv7139RDgRLf_PO97vA==", Type.EmptyTypes);
+                _mLsGetNeedsRecalc = AccessTools.Method(LevelStateType, ObfuscatedSymbols.Method_LevelState_GetEnableRecalc, Type.EmptyTypes);
             try { return _mLsGetNeedsRecalc != null && (bool)_mLsGetNeedsRecalc.Invoke(null, null); }
             catch { return false; }
         }
@@ -10087,7 +10596,7 @@ namespace TABCoopMod.Core
         public static void SetLevelStateNeedsRecalculate(bool dirty)
         {
             if (_mLsSetNeedsRecalc == null && LevelStateType != null)
-                _mLsSetNeedsRecalc = AccessTools.Method(LevelStateType, "#=zHvnkp4e5mPxDjXPACA==", new[] { typeof(bool) });
+                _mLsSetNeedsRecalc = AccessTools.Method(LevelStateType, ObfuscatedSymbols.Method_LevelState_SetEnableRecalc, new[] { typeof(bool) });
             try { _mLsSetNeedsRecalc?.Invoke(null, new object[] { dirty }); } catch { }
         }
 
@@ -11414,6 +11923,108 @@ namespace TABCoopMod.Core
             object watcher = GetWatcherObject(entity);
             if (watcher != null)
                 res["watcherTargetId"] = GetWatcherTargetEntity(watcher)?.ID ?? 0UL;
+
+            return res;
+        }
+
+        internal static volatile bool ForceShowAllMetersForTest;
+
+        public static bool TrySetShowAllHealthBarsForTest(bool show)
+        {
+            ForceShowAllMetersForTest = show;
+            if (MethodCLifeSetShowAllMeters == null) return false;
+            try
+            {
+                MethodCLifeSetShowAllMeters.Invoke(null, new object[] { show });
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static Dictionary<string, object> InspectEntityMeterDiagnostic(DXEntity entity)
+        {
+            var res = new Dictionary<string, object>();
+            if (entity == null || entity.Disposed)
+            {
+                res["ok"] = false;
+                return res;
+            }
+
+            res["ok"] = true;
+            res["id"] = entity.ID;
+            res["detActive"] = Determinism.LockstepClock.IsDeterministicModeActive;
+            res["simTick"] = DXGame.Current?.IAIterationInt ?? 0;
+            res["physUpdates"] = (long)DXPhysicWorld.NUpdates;
+            res["renderIter"] = DXScene.Current?.Render_Iteration ?? 0;
+            res["frameAlpha"] = Determinism.RenderVisualInterpolationPatch.CurrentFrameAlpha;
+            res["entPosX"] = entity.Position.X;
+            res["entPosY"] = entity.Position.Y;
+
+            var body = entity.Body;
+            res["hasBody"] = body != null;
+            if (body != null)
+            {
+                res["bodyLastX"] = body.LastPositionComputed.X;
+                res["bodyLastY"] = body.LastPositionComputed.Y;
+                res["bodyCurX"] = body.PositionComputed.X;
+                res["bodyCurY"] = body.PositionComputed.Y;
+            }
+
+            object life = TypeCLife != null ? FindComponent(entity, TypeCLife) : null;
+            DXObject meter = (life != null && FieldCLifeEntityMeter != null)
+                ? FieldCLifeEntityMeter.GetValue(life) as DXObject
+                : null;
+            res["hasLife"] = life != null;
+            res["hasMeter"] = meter != null;
+            res["showAllMeters"] = MethodCLifeIsShowAllMeters != null && (bool)MethodCLifeIsShowAllMeters.Invoke(null, null);
+
+            float entHeight = 0f;
+            if (_methodEntityGetDefaultParams != null && _pDefHeight != null)
+            {
+                try
+                {
+                    object defP = _methodEntityGetDefaultParams.Invoke(entity, null);
+                    if (defP != null)
+                        entHeight = Convert.ToSingle(_pDefHeight.GetValue(defP));
+                }
+                catch { }
+            }
+            res["entityHeight"] = entHeight;
+
+            if (meter != null)
+            {
+                res["meterInScene"] = meter.Scene != null;
+                res["meterVisible"] = meter.Visible;
+                res["meterCenterX"] = meter.Center.X;
+                res["meterCenterY"] = meter.Center.Y;
+                PointF cachedWorld = Determinism.RenderVisualInterpolationPatch.GetMeterWorldPosition(entity, meter);
+                res["meterWorldX"] = cachedWorld.X;
+                res["meterWorldY"] = cachedWorld.Y;
+            }
+
+            var gridObj = DXIsometricGridObject.Current;
+            if (gridObj != null)
+            {
+                PointF discObj = DXWorldGrid.ScenePointFromWorldPoint(entity.Position);
+                discObj.Y -= entHeight;
+                PointF discPx = gridObj.ObjectPointToPixelPoint(discObj, usePreComputedMatrix: true);
+                res["discretePixelX"] = discPx.X;
+                res["discretePixelY"] = discPx.Y;
+
+                float alpha = Determinism.RenderVisualInterpolationPatch.CurrentFrameAlpha;
+                if (alpha >= 0f && Determinism.RenderVisualInterpolationPatch.TryGetInterpPair(entity, out PointF lp, out PointF cp))
+                {
+                    PointF ip = lp == cp ? cp : new PointF(lp.X + (cp.X - lp.X) * alpha, lp.Y + (cp.Y - lp.Y) * alpha);
+                    PointF interpObj = DXWorldGrid.ScenePointFromWorldPoint(ip);
+                    interpObj.Y -= entHeight;
+                    PointF interpPx = gridObj.ObjectPointToPixelPoint(interpObj, usePreComputedMatrix: true);
+                    res["interpPixelX"] = interpPx.X;
+                    res["interpPixelY"] = interpPx.Y;
+                }
+            }
 
             return res;
         }

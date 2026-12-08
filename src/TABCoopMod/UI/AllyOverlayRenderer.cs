@@ -66,6 +66,15 @@ namespace TABCoopMod.UI
         private static double _lastRingUpdateMs = -1000.0;
         private static DXObject _ringParent;
 
+        public static int PendingBuildGhostCount
+        {
+            get
+            {
+                lock (_ghostsSync)
+                    return _pendingBuildGhosts.Count;
+            }
+        }
+
         public static void SetPendingBuildGhost(long ghostId, Rectangle footprint, byte playerId)
         {
             if (ghostId <= 0 || footprint.Width <= 0 || footprint.Height <= 0) return;
@@ -89,6 +98,7 @@ namespace TABCoopMod.UI
                         Z = 150,
                         InheritImageAttributes = false,
                         MouseClickInteractionEnabled = false,
+                        PixelVisibilityMode = DXObject.TPixelVisibilityMode.Invisible,
                         Border = new DXShaderEffect_Border(
                             color,
                             3,

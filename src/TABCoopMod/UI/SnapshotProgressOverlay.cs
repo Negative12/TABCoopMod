@@ -19,25 +19,18 @@ namespace TABCoopMod.UI
         private static DXObject _attachedParent;
         private static float _lastUnit = -1f;
         private static double _lastRefreshTicks = -1000.0;
-        private static float _lastBarWidth = -1f;
 
-        private static DXTextObject _panelBg;
+        private static DXObject _innerCrystal;
+        private static DXObject _panelBg;
         private static DXTextObject _titleText;
-        private static DXTextObject _barTrack;
-        private static DXTextObject _barFill;
+        private static NativeUiToolkit.NativeProgressBar _progressBar;
         private static DXTextObject _detailText;
-
-        private static float _barLeftPx;
-        private static float _barTopPx;
-        private static float _barMaxWidthPx;
-        private static float _barHeightPx;
 
         public static void Reset()
         {
             Destroy();
             _lastUnit = -1f;
             _lastRefreshTicks = -1000.0;
-            _lastBarWidth = -1f;
         }
 
         public static void Tick()
@@ -88,34 +81,9 @@ namespace TABCoopMod.UI
                     Build(grid, u);
                 }
 
-                SetDynamicText(_titleText, snapUi.Title, Color.Cyan);
-                SetDynamicText(_detailText, snapUi.Detail, Color.FromArgb(255, 224, 240, 255));
-
-                float p = Math.Max(0f, Math.Min(1f, snapUi.Progress01));
-                if (_barFill != null)
-                {
-                    if (p <= 0.005f)
-                    {
-                        _barFill.Visible = false;
-                        _lastBarWidth = 0f;
-                    }
-                    else
-                    {
-                        float fillW = Math.Max(4f * u, _barMaxWidthPx * p);
-                        _barFill.Visible = true;
-                        if (Math.Abs(fillW - _lastBarWidth) >= 1.0f)
-                        {
-                            _lastBarWidth = fillW;
-                            _barFill.State.Area = new RectangleF(_barLeftPx, _barTopPx, fillW, _barHeightPx);
-                            if (_barFill.Image != null)
-                            {
-                                try { _barFill.Image.Dispose(); } catch { }
-                                _barFill.Image = null;
-                            }
-                            _barFill.Text = _barFill.Text == " " ? "  " : " ";
-                        }
-                    }
-                }
+                NativeUiToolkit.SetLabelText(_titleText, snapUi.Title, NativeUiToolkit.GoldText);
+                NativeUiToolkit.SetLabelText(_detailText, snapUi.Detail, NativeUiToolkit.IvoryText);
+                _progressBar?.SetProgress(snapUi.Progress01, 4f * u);
             }
             catch (Exception ex)
             {
@@ -131,126 +99,61 @@ namespace TABCoopMod.UI
         {
             _attachedParent = grid;
             _lastUnit = u;
-            _lastBarWidth = -1f;
 
             float sw = DXScene.ScreenArea.Width > 0 ? DXScene.ScreenArea.Width : 1920f;
-            float w = 540f * u;
-            float h = 64f * u;
+            float w = 490f * u;
+            float h = 118f * u;
             float x = Math.Max(12f * u, (sw - w) * 0.5f);
             float y = 46f * u;
 
-            _panelBg = MakeBox(
+            _innerCrystal = NativeUiToolkit.CreateCrystalBackdrop(
+                x + 26f * u, y + 14f * u, w - 54f * u, h - 28f * u,
+                ZBase, areaInPixels: true,
+                tint: NativeUiToolkit.CrystalPanelTint,
+                borderColor: null, borderPx: 0);
+            grid.AddObject(_innerCrystal);
+
+            _panelBg = NativeUiToolkit.CreateSprite(
                 x, y, w, h,
-                9f * u, FontStyle.Regular,
-                Color.Transparent, ContentAlignment.MiddleCenter,
-                Color.FromArgb(230, 12, 22, 34), Color.DeepSkyBlue, 1.8f, ZBase);
-            _panelBg.Text = " ";
+                "Interface", "WindowSmall",
+                ZBase + 1, areaInPixels: true,
+                fallbackBg: Color.Transparent,
+                fallbackBorder: NativeUiToolkit.GoldBorder,
+                fallbackBorderPx: 2);
             grid.AddObject(_panelBg);
 
-            _titleText = MakeBox(
-                x + 12f * u, y + 4f * u, w - 24f * u, 20f * u,
+            _titleText = NativeUiToolkit.CreateTransparentLabel(
+                x + 38f * u, y + 20f * u, w - 76f * u, 22f * u,
                 Math.Max(9f, 9.8f * u), FontStyle.Bold,
-                Color.Cyan, ContentAlignment.MiddleCenter,
-                Color.Transparent, Color.Transparent, 0f, ZBase + 1);
+                NativeUiToolkit.GoldText, ContentAlignment.MiddleCenter,
+                ZBase + 2, areaInPixels: true);
             grid.AddObject(_titleText);
 
-            _barLeftPx = x + 18f * u;
-            _barTopPx = y + 27f * u;
-            _barMaxWidthPx = w - 36f * u;
-            _barHeightPx = 10f * u;
+            float barW = 340f * u;
+            float barH = 34f * u;
+            _progressBar = NativeUiToolkit.CreateProgressBar(
+                x + (w - barW) * 0.5f, y + 43f * u, barW, barH,
+                ZBase + 2, areaInPixels: true);
+            grid.AddObject(_progressBar.Frame);
+            grid.AddObject(_progressBar.Fill);
 
-            _barTrack = MakeBox(
-                _barLeftPx, _barTopPx, _barMaxWidthPx, _barHeightPx,
-                6f * u, FontStyle.Regular,
-                Color.Transparent, ContentAlignment.MiddleLeft,
-                Color.FromArgb(220, 26, 40, 56), Color.FromArgb(165, 72, 108, 138), 1f, ZBase + 1);
-            _barTrack.Text = " ";
-            grid.AddObject(_barTrack);
-
-            _barFill = MakeBox(
-                _barLeftPx, _barTopPx, 4f * u, _barHeightPx,
-                6f * u, FontStyle.Regular,
-                Color.Transparent, ContentAlignment.MiddleLeft,
-                Color.FromArgb(235, 38, 196, 136), Color.SpringGreen, 0f, ZBase + 2);
-            _barFill.Text = " ";
-            _barFill.Visible = false;
-            grid.AddObject(_barFill);
-
-            _detailText = MakeBox(
-                x + 10f * u, y + 40f * u, w - 20f * u, 20f * u,
+            _detailText = NativeUiToolkit.CreateTransparentLabel(
+                x + 38f * u, y + 77f * u, w - 76f * u, 20f * u,
                 Math.Max(8f, 8.8f * u), FontStyle.Bold,
-                Color.FromArgb(255, 224, 240, 255), ContentAlignment.MiddleCenter,
-                Color.Transparent, Color.Transparent, 0f, ZBase + 1);
+                NativeUiToolkit.IvoryText, ContentAlignment.MiddleCenter,
+                ZBase + 2, areaInPixels: true);
             grid.AddObject(_detailText);
-        }
-
-        private static DXTextObject MakeBox(
-            float x, float y, float w, float h,
-            float fontSize, FontStyle style,
-            Color fg, ContentAlignment align,
-            Color bg, Color border, float borderW, int z)
-        {
-            var t = new DXTextObject
-            {
-                Z = z,
-                InheritImageAttributes = false,
-                MouseClickInteractionEnabled = false
-            };
-            t.State.AreaStyle = DXObjectState.TAreaStyle.AreaInPixels;
-            t.State.Area = new RectangleF(x, y, w, h);
-            t.TextRenderer.Font = new Font("Microsoft YaHei", fontSize, style);
-            t.TextRenderer.ColorText = fg;
-            t.TextRenderer.TextAlign = align;
-            t.TextRenderer.ColorBackground = bg;
-            t.TextRenderer.ColorAreaBorder = border;
-            t.TextRenderer.AreaBorderWidth = borderW;
-            t.TextRenderer.MakeTransparent = bg == Color.Transparent;
-            return t;
-        }
-
-        private static void SetDynamicText(DXTextObject obj, string text, Color color)
-        {
-            if (obj == null) return;
-            string desired = text ?? string.Empty;
-            bool colorChanged = obj.TextRenderer.ColorText.ToArgb() != color.ToArgb();
-            if (!colorChanged && string.Equals(obj.Text, desired, StringComparison.Ordinal))
-                return;
-            obj.TextRenderer.ColorText = color;
-            if (colorChanged && obj.Image != null)
-            {
-                try { obj.Image.Dispose(); } catch { }
-                obj.Image = null;
-                obj.Text = string.Empty;
-            }
-            obj.Text = desired;
         }
 
         private static void Destroy()
         {
-            SafeRemove(ref _detailText);
-            SafeRemove(ref _barFill);
-            SafeRemove(ref _barTrack);
-            SafeRemove(ref _titleText);
-            SafeRemove(ref _panelBg);
+            NativeUiToolkit.SafeRemove(ref _detailText);
+            _progressBar?.DisposeAndClear();
+            _progressBar = null;
+            NativeUiToolkit.SafeRemove(ref _titleText);
+            NativeUiToolkit.SafeRemove(ref _panelBg);
+            NativeUiToolkit.SafeRemove(ref _innerCrystal);
             _attachedParent = null;
-        }
-
-        private static void SafeRemove(ref DXTextObject obj)
-        {
-            if (obj == null) return;
-            try
-            {
-                obj.Visible = false;
-                if (obj.Image != null)
-                {
-                    try { obj.Image.Dispose(); } catch { }
-                    obj.Image = null;
-                }
-                obj.RemoveFromParent();
-                obj.Dispose();
-            }
-            catch { }
-            obj = null;
         }
     }
 }

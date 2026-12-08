@@ -1,0 +1,3095 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Reflection;
+using System.Reflection.Emit;
+using System.Runtime.CompilerServices;
+using System.Threading;
+using System.Threading.Tasks;
+using DXVision;
+using HarmonyLib;
+using TABCoopMod.Core;
+using TABCoopMod.Testing;
+
+namespace TABCoopMod.Determinism
+{
+    /// <summary>
+    /// Modular, independently toggleable late-game swarm algorithmic replacement suite:
+    ///   - Tier 1 (100% Mathematically / Bit-Exact Lossless):
+    ///       M1 (in Physics1uGrid): Eroded solid-core Fast-Reject bitmap for blocked IsFreePhysicPath(1u) rays.
+    ///       M2: Two-Phase parallel physFor1 steering (0 P/Invoke) + awake-arbiter lock-free physFor2 direct write.
+    ///       M3: Flat compiled CMovable header update bypassing virtual Update + 4 multicast delegates on non-%3 ticks.
+    ///       M4: O(K) single-pass exact Top-2 target selection (replacing O(K log K) Sort) + parallel player perception.
+    ///   - Tier 2 (Gameplay-Equivalent Native Space_Step Crowd Load Reduction, SessionStart-synced):
+    ///       M5: CUnitGenerator active-zombie reservoir metering + radial distance-staggered FinalSwarm roamer wakeup.
+    ///       M6: Far-field (>40 cells) cellular soft-density (<=3/cell) kinematic march with Chokepoint Metering.
+    /// </summary>
+    internal static class SwarmAlgorithmicOptManager
+    {
+        private const int MaxWorkers = 8;
+        private const int MaxCellCrowdDensity = 3;
+
+        // =====================================================================
+        // Module Toggles
+        // =====================================================================
+
+        internal static bool OptPhys1uRejectActive
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => TestHarnessConfig.OptPhys1uReject;
+        }
+
+        internal static bool OptPhysBridgeParActive
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => TestHarnessConfig.OptPhysBridgePar;
+        }
+
+        internal static bool OptFlatMarchActive
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => TestHarnessConfig.OptFlatMarch;
+        }
+
+        internal static bool OptHumanWatchParActive
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => TestHarnessConfig.OptHumanWatchPar;
+        }
+
+        internal static bool OptHumanWatchPrecompActive
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => TestHarnessConfig.OptHumanWatchPrecomp;
+        }
+
+        internal static bool OptWaveMeteringActive
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => Sync.CoopSessionManager.IsInSyncedLevel
+                ? Sync.CoopSessionManager.SyncedOptWaveMetering
+                : TestHarnessConfig.OptWaveMetering;
+        }
+
+        internal static bool OptRoamerStaggerActive
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => Sync.CoopSessionManager.IsInSyncedLevel
+                ? Sync.CoopSessionManager.SyncedOptRoamerStagger
+                : TestHarnessConfig.OptRoamerStagger;
+        }
+
+        internal static bool OptFarKinematicActive
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => Sync.CoopSessionManager.IsInSyncedLevel
+                ? Sync.CoopSessionManager.SyncedOptFarKinematic
+                : TestHarnessConfig.OptFarKinematic;
+        }
+
+        internal static int EffectiveWaveActiveCap
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => Sync.CoopSessionManager.IsInSyncedLevel
+                ? Sync.CoopSessionManager.SyncedWaveActiveCap
+                : TestHarnessConfig.WaveActiveCap;
+        }
+
+        internal static int EffectiveFarKinematicMinActive
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => Sync.CoopSessionManager.IsInSyncedLevel
+                ? Sync.CoopSessionManager.SyncedFarKinematicMinActive
+                : TestHarnessConfig.FarKinematicMinActive;
+        }
+
+        internal static bool IsFarKinematicEngaged
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => OptFarKinematicActive && _farKinematicEngaged;
+        }
+
+        internal static bool HasParkedOrPendingKinematicBodies
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => _kinematicCount > 0 || _pendingKinematicOpCount > 0;
+        }
+
+        // =====================================================================
+        // Window Telemetry Counters (sampled into [Perf] log)
+        // =====================================================================
+
+        internal static long DiagPhys1ParFast;
+        internal static long DiagPhys1ParFallback;
+        internal static long DiagPhys2ArbDirect;
+        internal static long DiagFlatMarchHits;
+        internal static long DiagLinearTopSelectHits;
+        internal static long DiagHumanPrecompBuilt;
+        internal static long DiagHumanPrecompHits;
+        internal static long DiagWaveMeterDeferred;
+        internal static long DiagRoamerStaggerPending;
+        internal static long DiagFarKinematicActiveSum;
+        internal static long DiagFarKinematicQueuedSteps;
+
+        internal static void ResetPerfCounters()
+        {
+            DiagPhys1ParFast = 0;
+            DiagPhys1ParFallback = 0;
+            DiagPhys2ArbDirect = 0;
+            DiagFlatMarchHits = 0;
+            DiagLinearTopSelectHits = 0;
+            DiagHumanPrecompBuilt = 0;
+            DiagHumanPrecompHits = 0;
+            DiagWaveMeterDeferred = 0;
+            DiagFarKinematicActiveSum = 0;
+            DiagFarKinematicQueuedSteps = 0;
+        }
+
+        internal static string FormatPerfSummary(int tickCount, int physCount)
+        {
+            int tc = Math.Max(1, tickCount);
+            int pc = Math.Max(1, physCount);
+            long p1Fast = DiagPhys1ParFast / pc;
+            long p1Fb = DiagPhys1ParFallback / pc;
+            long p2Arb = DiagPhys2ArbDirect / pc;
+            long flatHit = DiagFlatMarchHits / tc;
+            long topSel = DiagLinearTopSelectHits / tc;
+            long hPreBuilt = DiagHumanPrecompBuilt / tc;
+            long hPreHit = DiagHumanPrecompHits / tc;
+            long kinAvg = DiagFarKinematicActiveSum / tc;
+            long kinQ = DiagFarKinematicQueuedSteps / pc;
+            return $"| opt[p1Par={p1Fast}/{p1Fast + p1Fb} p2Arb={p2Arb} flat={flatHit}/t topSel={topSel}/t hPre={hPreHit}/{hPreBuilt}/t wHold={DiagWaveMeterDeferred}(pend={DiagRoamerStaggerPending}) fKin={kinAvg}(q={kinQ})]";
+        }
+
+        // =====================================================================
+        // Reflected & DynamicMethod Metadata
+        // =====================================================================
+
+        private delegate bool TryEvalParallelSteerDel(
+            DXEntity ent,
+            int simTimeInt,
+            out PointF targetDest,
+            out float stepSpeed,
+            out bool isNoOp,
+            out object spriteToSync,
+            out float syncedSpriteProg);
+
+        private delegate bool TryFlatZombieStepDel(DXEntity ent);
+
+        private delegate bool GetPlayerWatcherCfgDel(
+            DXEntity ent,
+            out object watcher,
+            out uint targetMask,
+            out int targetPrio,
+            out float watchRange,
+            out float actionRange,
+            out float minDist,
+            out uint opaqueMask,
+            out bool canAvoidOverkill);
+
+        private static readonly object _metaLock = new object();
+        private static volatile bool _metaInit;
+        private static volatile bool _metaValid;
+
+        private static Type _tZXEntity;
+        private static Type _tZombie;
+        private static Type _tGiant;
+        private static Type _tMutant;
+        private static Type _tHuman;
+        private static Type _tStructure;
+        private static Type _tCUnitGenerator;
+
+        private static MethodInfo _mBaseOnStartPhys;
+        private static MethodInfo _mCMovableStartPhys;
+        private static MethodInfo _mZombieOnUpdate;
+
+        private static Func<DXEntity, int> _fastGetRawIndex;
+        private static Func<DXEntity, PointF> _fastGetRawPos;
+        private static Action<DXEntity, PointF> _fastSetRawPos;
+        private static Func<DXEntity, PointF> _fastGetRawLastPos;
+        private static Action<DXEntity, PointF> _fastSetRawLastPos;
+        private static Func<DXEntity, Point> _fastGetRawCell;
+        private static Func<DXEntity, Delegate> _fastGetEvtStartPhys;
+        private static Func<MulticastDelegate, object> _fastGetInvocationList;
+        private static Action<DXEntity> _fastStartUpdatePhysics;
+        private static TryEvalParallelSteerDel _fastEvalParallelSteer;
+        private static Action<object, float> _fastSetSpriteProg;
+        private static Action<DXEntity, bool> _fastSetMovPopFlag;
+        private static TryFlatZombieStepDel _fastFlatZombieStep;
+
+        // M4 delegates
+        private static Func<DXEntity, int> _fastGetPower;
+        private static Func<DXEntity, int> _fastGetLifeVal;
+        private static Func<DXEntity, bool> _fastIsAlive;
+        private static Func<DXEntity, bool> _fastIsAboutToDie;
+        private static Func<DXEntity, DXEntity, bool> _fastCanAttackTarget;
+        private static GetPlayerWatcherCfgDel _fastGetPlayerWatcherCfg;
+        private static Func<object, DXEntity> _fastGetCompEntity;
+        private static Func<object, uint> _fastGetWatcherMask;
+        private static Func<object, DXEntity> _fastGetWatcherTarget;
+        private static Action<object, DXEntity> _fastSetWatcherTarget;
+        private static Func<object, bool> _fastGetWatcherWasAtk;
+        private static Action<object, bool> _fastSetWatcherWasAtk;
+        private static Func<DXEntity, double, bool> _fastIsBehaviourWaiting;
+
+        // M5 delegates
+        private static Type _tUnitGenEntity;
+        private static PropertyInfo _pGenRequests;
+        private static PropertyInfo _pReqAttackCC;
+        private static PropertyInfo _pReqCount;
+        private static PropertyInfo _pUnitAttackCC;
+        private static PropertyInfo _pEvtAllInfectedToCC;
+
+        // M6 kinematic helpers
+        private delegate bool TryGetKinematicStepInfoDel(
+            DXEntity ent,
+            out PointF nextDest,
+            out float speed,
+            out uint pathBlockMask,
+            out bool hasWaypoints);
+        private static TryGetKinematicStepInfoDel _fastGetKinematicInfo;
+
+        private static readonly object _typeCacheLock = new object();
+        private static volatile Dictionary<RuntimeTypeHandle, byte> _stdPhys1TypeCache =
+            new Dictionary<RuntimeTypeHandle, byte>(64);
+        private static volatile Dictionary<RuntimeTypeHandle, byte> _stdZombieUpdateTypeCache =
+            new Dictionary<RuntimeTypeHandle, byte>(32);
+
+        private static List<int>[] _phys1FallbackQueues;
+        private static long[] _phys1FastCounts;
+        private static long[] _phys1SkipCounts;
+
+        internal static void EnsureInitialized() => EnsureMeta();
+
+        private static void EnsureMeta()
+        {
+            if (_metaInit) return;
+            lock (_metaLock)
+            {
+                if (_metaInit) return;
+                try
+                {
+                    var asm = GameBridge.GameAssembly;
+                    if (asm == null)
+                    {
+                        _metaInit = true;
+                        return;
+                    }
+
+                    const BindingFlags F = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+                    _tZXEntity = GameBridge.TypeZXEntity ?? asm.GetType("ZX.Entities.ZXEntity");
+                    Type tUnit = asm.GetType("ZX.Entities.Unit");
+                    _tZombie = asm.GetType(ObfuscatedSymbols.Type_Zombie);
+                    _tGiant = GameBridge.TypeZombieGiant ?? asm.GetType(ObfuscatedSymbols.Type_ZombieGiant);
+                    _tMutant = asm.GetType(ObfuscatedSymbols.Type_ZombieMutant);
+                    _tHuman = asm.GetType("ZX.Entities.Human");
+                    _tStructure = GameBridge.TypeStructure ?? asm.GetType("ZX.Entities.Structure");
+                    _tCUnitGenerator = asm.GetType(ObfuscatedSymbols.Type_CUnitGenerator);
+                    _tUnitGenEntity = asm.GetType("ZX.Entities.UnitGenerator");
+                    Type tMov = GameBridge.TypeCMovable ?? asm.GetType("ZX.Components.CMovable");
+                    Type tSprite = asm.GetType("ZX.Components.CSprite");
+                    Type tSpriteAnim = asm.GetType("ZX.Components.SpriteAnimation");
+                    Type tLife = GameBridge.TypeCLife ?? asm.GetType(ObfuscatedSymbols.Type_CLife);
+                    Type tWatcher = asm.GetType(ObfuscatedSymbols.Type_CEntityWatcher);
+                    Type tCmd = asm.GetType("ZX.Commands.ZXCommand");
+                    Type tEvent = asm.GetType(ObfuscatedSymbols.Type_ZXLevelEvent);
+
+                    _mBaseOnStartPhys = typeof(DXEntity).GetMethod("OnStartUpdatePhysics", F | BindingFlags.DeclaredOnly);
+                    _mCMovableStartPhys = tMov != null ? AccessTools.Method(tMov, ObfuscatedSymbols.Method_CMovable_StartUpdatePhysics, Type.EmptyTypes) : null;
+                    _mZombieOnUpdate = _tZombie?.GetMethod("OnUpdate", F | BindingFlags.DeclaredOnly);
+
+                    var fRawIdx = typeof(DXEntity).GetField("_Index", F);
+                    var fRawPos = typeof(DXEntity).GetField("_Position", F);
+                    var fRawLastPos = typeof(DXEntity).GetField("_LastPosition", F);
+                    var fRawCell = typeof(DXEntity).GetField("_Cell", F);
+                    var fRawH = typeof(DXEntity).GetField("_H", F);
+                    var pLastH = typeof(DXEntity).GetProperty("LastH", F);
+                    var mStartPhys = typeof(DXEntity).GetMethod("StartUpdatePhysics", F);
+
+                    FieldInfo fEvtStartPhys = null;
+                    foreach (var fi in typeof(DXEntity).GetFields(F))
+                    {
+                        if (fi.FieldType == typeof(Action) && fi.Name.IndexOf("EventOnStartUpdatePhysics", StringComparison.Ordinal) >= 0)
+                        {
+                            fEvtStartPhys = fi;
+                            break;
+                        }
+                    }
+                    var fInvList = typeof(MulticastDelegate).GetField("_invocationList", F);
+
+                    var mGetMov = _tZXEntity != null ? AccessTools.Method(_tZXEntity, ObfuscatedSymbols.Method_ZXEntity_GetMovable, Type.EmptyTypes) : null;
+                    var mGetSprite = _tZXEntity != null ? AccessTools.Method(_tZXEntity, ObfuscatedSymbols.Method_ZXEntity_GetSprite, Type.EmptyTypes) : null;
+                    var mGetLife = _tZXEntity != null ? AccessTools.Method(_tZXEntity, ObfuscatedSymbols.Method_ZXEntity_GetLife, Type.EmptyTypes) : null;
+                    var mGetDefParams = _tZXEntity != null ? AccessTools.Method(_tZXEntity, ObfuscatedSymbols.Method_ZXEntity_GetDefaultParams, Type.EmptyTypes) : null;
+                    var mGetParams = _tZXEntity != null ? AccessTools.Method(_tZXEntity, ObfuscatedSymbols.Method_ZXEntity_GetParams, Type.EmptyTypes) : null;
+                    var mCanAtkTarget = _tZXEntity != null ? AccessTools.Method(_tZXEntity, ObfuscatedSymbols.Method_ZXEntity_CanAttackTarget, new[] { typeof(DXEntity) }) : null;
+                    var mGetPathBlockMask = typeof(DXEntity).GetProperty("PathfindingBlockMask", F)?.GetGetMethod(true);
+
+                    var fMovEnable = tMov?.GetField(ObfuscatedSymbols.Field_CMovable_Enable, F);
+                    var fMovTargetPos = tMov?.GetField(ObfuscatedSymbols.Field_CMovable_TargetPosition, F);
+                    var fMovPath = tMov?.GetField(ObfuscatedSymbols.Field_CMovable_PathList, F);
+                    var fMovAppliedMass = tMov?.GetField(ObfuscatedSymbols.Field_CMovable_AppliedMass, F);
+                    var fMovBaseMass = tMov?.GetField(ObfuscatedSymbols.Field_CMovable_BaseMass, F);
+                    var fMovCornerGuard = tMov?.GetField(ObfuscatedSymbols.Field_CMovable_FastCornerGuard, F);
+                    var fMovMode = tMov?.GetField(ObfuscatedSymbols.Field_CMovable_MovementMode, F);
+                    var fMovSpeed = tMov?.GetField(ObfuscatedSymbols.Field_CMovable_CurrentSpeed, F);
+                    var fMovBell = tMov?.GetField(ObfuscatedSymbols.Field_CMovable_BellFactor, F);
+                    var fMovPopFlag = tMov?.GetField(ObfuscatedSymbols.Field_CMovable_PopWaypointNextTick, F);
+                    var mMovCheckCorner = tMov != null ? AccessTools.Method(tMov, ObfuscatedSymbols.Method_CMovable_CheckDiagCorner, Type.EmptyTypes) : null;
+                    var mMovGetCellPt = tMov != null ? AccessTools.Method(tMov, ObfuscatedSymbols.Method_CMovable_GetCellPoint, new[] { typeof(Point) }) : null;
+                    var mMovComputeSpd = tMov != null ? AccessTools.Method(tMov, ObfuscatedSymbols.Method_CMovable_ComputeSpeed, Type.EmptyTypes) : null;
+                    var mMovStepAngle = tMov != null ? AccessTools.Method(tMov, ObfuscatedSymbols.Method_CMovable_StepAngle, Type.EmptyTypes) : null;
+                    var mMovJumpDest = tMov?.GetProperty("JumpDestiny", F)?.GetGetMethod(true);
+                    var mMovIsJumping = tMov?.GetProperty("IsJumping", F)?.GetGetMethod(true);
+
+                    var fSprCurAnim = tSprite?.GetField(ObfuscatedSymbols.Field_CSprite_CurrentAnim, F);
+                    var fSprAnimProg = tSprite?.GetField(ObfuscatedSymbols.Field_CSprite_AnimProgress, F);
+                    var mSprTimeStart = tSprite?.GetProperty("TimeAnimationStart", F)?.GetGetMethod(true);
+                    var mAnimGetProg = tSpriteAnim != null ? AccessTools.Method(tSpriteAnim, ObfuscatedSymbols.Method_SpriteAnim_GetProgress, new[] { typeof(int) }) : null;
+
+                    _pGenRequests = _tCUnitGenerator?.GetProperty("Requests", F);
+                    Type tGenReq = _tCUnitGenerator?.GetNestedType("GenerationRequest", BindingFlags.Public | BindingFlags.NonPublic);
+                    _pReqAttackCC = tGenReq?.GetProperty("AttackCommandCenter", F);
+                    _pReqCount = tGenReq?.GetProperty("Count", F);
+                    _pUnitAttackCC = tUnit?.GetProperty("AttackCommandCenter", F);
+                    _pEvtAllInfectedToCC = tEvent?.GetProperty("AllInfectedToCommandCenter", F);
+
+                    if (_tZXEntity == null || _tZombie == null || tMov == null || tSprite == null || tSpriteAnim == null ||
+                        tLife == null || tWatcher == null || fRawIdx == null || fRawPos == null || fRawLastPos == null ||
+                        fRawCell == null || fRawH == null || pLastH == null || mStartPhys == null || fEvtStartPhys == null ||
+                        fInvList == null || mGetMov == null || mGetSprite == null || mGetLife == null ||
+                        fMovEnable == null || fMovTargetPos == null || fMovPath == null || fMovAppliedMass == null ||
+                        fMovBaseMass == null || fMovCornerGuard == null || fMovMode == null || fMovSpeed == null ||
+                        fMovBell == null || fMovPopFlag == null || mMovCheckCorner == null || mMovGetCellPt == null ||
+                        mMovComputeSpd == null || mMovStepAngle == null || mMovJumpDest == null || mMovIsJumping == null ||
+                        fSprCurAnim == null || fSprAnimProg == null || mSprTimeStart == null || mAnimGetProg == null)
+                    {
+                        ModLogger.Warn("[SwarmOpt] Missing reflected member(s); advanced swarm modules disabled.");
+                        _metaInit = true;
+                        return;
+                    }
+
+                    var mod = typeof(SwarmAlgorithmicOptManager).Module;
+
+                    // 1. Raw DXEntity field accessors
+                    _fastGetRawIndex = CompileFieldGetter<DXEntity, int>("TABCoop_SOpt_Idx", fRawIdx, mod);
+                    _fastGetRawPos = CompileFieldGetter<DXEntity, PointF>("TABCoop_SOpt_Pos", fRawPos, mod);
+                    _fastSetRawPos = CompileFieldSetter<DXEntity, PointF>("TABCoop_SOpt_SetPos", fRawPos, mod);
+                    _fastGetRawLastPos = CompileFieldGetter<DXEntity, PointF>("TABCoop_SOpt_LPos", fRawLastPos, mod);
+                    _fastSetRawLastPos = CompileFieldSetter<DXEntity, PointF>("TABCoop_SOpt_SetLPos", fRawLastPos, mod);
+                    _fastGetRawCell = CompileFieldGetter<DXEntity, Point>("TABCoop_SOpt_Cell", fRawCell, mod);
+                    _fastGetEvtStartPhys = CompileFieldGetter<DXEntity, Delegate>("TABCoop_SOpt_EvtPhys", fEvtStartPhys, mod);
+                    _fastGetInvocationList = CompileFieldGetter<MulticastDelegate, object>("TABCoop_SOpt_InvList", fInvList, mod);
+
+                    {
+                        var dm = new DynamicMethod("TABCoop_SOpt_StartPhys", typeof(void), new[] { typeof(DXEntity) }, mod, true);
+                        var il = dm.GetILGenerator();
+                        il.Emit(OpCodes.Ldarg_0);
+                        il.Emit(OpCodes.Call, mStartPhys);
+                        il.Emit(OpCodes.Ret);
+                        _fastStartUpdatePhysics = (Action<DXEntity>)dm.CreateDelegate(typeof(Action<DXEntity>));
+                    }
+
+                    // 2. Setter for CSprite._animProgress and CMovable._popWaypointNextTick
+                    {
+                        var dm = new DynamicMethod("TABCoop_SOpt_SetSprProg", typeof(void), new[] { typeof(object), typeof(float) }, mod, true);
+                        var il = dm.GetILGenerator();
+                        il.Emit(OpCodes.Ldarg_0);
+                        il.Emit(OpCodes.Castclass, tSprite);
+                        il.Emit(OpCodes.Ldarg_1);
+                        il.Emit(OpCodes.Stfld, fSprAnimProg);
+                        il.Emit(OpCodes.Ret);
+                        _fastSetSpriteProg = (Action<object, float>)dm.CreateDelegate(typeof(Action<object, float>));
+                    }
+                    {
+                        var dm = new DynamicMethod("TABCoop_SOpt_SetPopFlag", typeof(void), new[] { typeof(DXEntity), typeof(bool) }, mod, true);
+                        var il = dm.GetILGenerator();
+                        var lblEnd = il.DefineLabel();
+                        il.Emit(OpCodes.Ldarg_0);
+                        il.Emit(OpCodes.Isinst, _tZXEntity);
+                        il.Emit(OpCodes.Dup);
+                        il.Emit(OpCodes.Brfalse_S, lblEnd);
+                        il.Emit(OpCodes.Callvirt, mGetMov);
+                        il.Emit(OpCodes.Dup);
+                        il.Emit(OpCodes.Brfalse_S, lblEnd);
+                        il.Emit(OpCodes.Ldarg_1);
+                        il.Emit(OpCodes.Stfld, fMovPopFlag);
+                        il.Emit(OpCodes.Ret);
+                        il.MarkLabel(lblEnd);
+                        il.Emit(OpCodes.Pop);
+                        il.Emit(OpCodes.Ret);
+                        _fastSetMovPopFlag = (Action<DXEntity, bool>)dm.CreateDelegate(typeof(Action<DXEntity, bool>));
+                    }
+
+                    // 3. Module M2: Zero-mutation read-only evaluator for Parallel physFor1 steering
+                    _fastEvalParallelSteer = CompileParallelSteerEvaluator(
+                        mod, _tZXEntity, _tZombie, tMov, tSprite, fRawPos, mGetMov, mGetSprite,
+                        fMovEnable, fMovTargetPos, fMovPath, fMovAppliedMass, fMovBaseMass,
+                        fMovCornerGuard, fMovMode, fMovSpeed, fMovBell,
+                        mMovCheckCorner, mMovGetCellPt, mMovJumpDest,
+                        fSprCurAnim, mSprTimeStart, mAnimGetProg);
+
+                    // 4. Module M3: Flat Zombie CMovable header step (pops waypoint + computes terrain speed + steps 18 deg angle)
+                    _fastFlatZombieStep = CompileFlatZombieStep(
+                        mod, _tZXEntity, tMov, fRawH, pLastH.GetGetMethod(true),
+                        mGetMov, fMovEnable, fMovPopFlag, fMovPath, fMovSpeed,
+                        mMovIsJumping, mMovComputeSpd, mMovStepAngle);
+
+                    // 5. Module M4: Fast accessors for O(K) exact Top-2 target selection & Player parallel perception
+                    CompileM4Delegates(mod, tLife, tWatcher, tCmd, mGetLife, mGetDefParams, mGetParams, mCanAtkTarget);
+
+                    // 6. Module M6: Fast kinematic step reader
+                    if (mGetPathBlockMask != null)
+                    {
+                        _fastGetKinematicInfo = CompileKinematicInfoReader(
+                            mod, _tZXEntity, tMov, mGetMov, mGetPathBlockMask,
+                            fMovEnable, fMovTargetPos, fMovPath, fMovSpeed, mMovIsJumping, mMovGetCellPt);
+                    }
+
+                    _phys1FallbackQueues = new List<int>[MaxWorkers];
+                    for (int w = 0; w < MaxWorkers; w++)
+                        _phys1FallbackQueues[w] = new List<int>(256);
+                    _phys1FastCounts = new long[MaxWorkers];
+                    _phys1SkipCounts = new long[MaxWorkers];
+
+                    _metaValid = _fastEvalParallelSteer != null && _fastFlatZombieStep != null;
+                    ModLogger.Info($"[Perf] Compiled SwarmAlgorithmicOptManager zero-reflection delegates (valid={_metaValid}, m4={_fastGetPower != null}, m6={_fastGetKinematicInfo != null}).");
+                }
+                catch (Exception ex)
+                {
+                    _metaValid = false;
+                    ModLogger.Warn($"[SwarmOpt] EnsureMeta failed (falling back cleanly): {ex.Message}");
+                }
+                finally
+                {
+                    _metaInit = true;
+                }
+            }
+        }
+
+        private static Func<TObj, TVal> CompileFieldGetter<TObj, TVal>(string name, FieldInfo fi, Module mod)
+        {
+            var dm = new DynamicMethod(name, typeof(TVal), new[] { typeof(TObj) }, mod, true);
+            var il = dm.GetILGenerator();
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldfld, fi);
+            il.Emit(OpCodes.Ret);
+            return (Func<TObj, TVal>)dm.CreateDelegate(typeof(Func<TObj, TVal>));
+        }
+
+        private static Action<TObj, TVal> CompileFieldSetter<TObj, TVal>(string name, FieldInfo fi, Module mod)
+        {
+            var dm = new DynamicMethod(name, typeof(void), new[] { typeof(TObj), typeof(TVal) }, mod, true);
+            var il = dm.GetILGenerator();
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldarg_1);
+            il.Emit(OpCodes.Stfld, fi);
+            il.Emit(OpCodes.Ret);
+            return (Action<TObj, TVal>)dm.CreateDelegate(typeof(Action<TObj, TVal>));
+        }
+
+        private static TryEvalParallelSteerDel CompileParallelSteerEvaluator(
+            Module mod, Type tZxEnt, Type tZombie, Type tMov, Type tSprite,
+            FieldInfo fRawPos, MethodInfo mGetMov, MethodInfo mGetSprite,
+            FieldInfo fMovEnable, FieldInfo fMovTargetPos, FieldInfo fMovPath,
+            FieldInfo fMovAppliedMass, FieldInfo fMovBaseMass, FieldInfo fMovCornerGuard,
+            FieldInfo fMovMode, FieldInfo fMovSpeed, FieldInfo fMovBell,
+            MethodInfo mMovCheckCorner, MethodInfo mMovGetCellPt, MethodInfo mMovJumpDest,
+            FieldInfo fSprCurAnim, MethodInfo mSprTimeStart, MethodInfo mAnimGetProg)
+        {
+            var dm = new DynamicMethod(
+                "TABCoop_SOpt_EvalParSteer",
+                typeof(bool),
+                new[]
+                {
+                    typeof(DXEntity),
+                    typeof(int),
+                    typeof(PointF).MakeByRefType(),
+                    typeof(float).MakeByRefType(),
+                    typeof(bool).MakeByRefType(),
+                    typeof(object).MakeByRefType(),
+                    typeof(float).MakeByRefType()
+                },
+                mod,
+                skipVisibility: true);
+
+            var il = dm.GetILGenerator();
+            var locZx = il.DeclareLocal(tZxEnt);
+            var locMov = il.DeclareLocal(tMov);
+            var locSpr = il.DeclareLocal(tSprite);
+            var locDest = il.DeclareLocal(typeof(PointF));
+            var locPos = il.DeclareLocal(typeof(PointF));
+            var locJumpOpt = il.DeclareLocal(typeof(PointF?));
+            var locPath = il.DeclareLocal(typeof(List<Point>));
+            var locNum = il.DeclareLocal(typeof(float));
+            var locBell = il.DeclareLocal(typeof(float));
+            var locProg = il.DeclareLocal(typeof(float));
+            var locNum2 = il.DeclareLocal(typeof(float));
+
+            var mPfOptHasVal = typeof(PointF?).GetProperty("HasValue").GetGetMethod();
+            var mPfOptVal = typeof(PointF?).GetProperty("Value").GetGetMethod();
+            var mListCount = typeof(List<Point>).GetProperty("Count").GetGetMethod();
+            var mListGetItem = typeof(List<Point>).GetMethod("get_Item", new[] { typeof(int) });
+            var mPfEq = typeof(PointF).GetMethod("op_Equality", new[] { typeof(PointF), typeof(PointF) });
+            var mMathMax = typeof(Math).GetMethod("Max", new[] { typeof(float), typeof(float) });
+
+            var lblRetFalse = il.DefineLabel();
+            var lblRetNoOp = il.DefineLabel();
+            var lblRetIdleZombieNoOp = il.DefineLabel();
+            var lblHasTarget = il.DefineLabel();
+            var lblCornerPassed = il.DefineLabel();
+            var lblNotJump = il.DefineLabel();
+            var lblUseTargetPos = il.DefineLabel();
+            var lblHaveDest = il.DefineLabel();
+            var lblNoBell = il.DefineLabel();
+            var lblProgFirstHalf = il.DefineLabel();
+            var lblProgScaled = il.DefineLabel();
+            var lblHaveNum2 = il.DefineLabel();
+
+            // Zero out-params upfront
+            il.Emit(OpCodes.Ldarg_2);
+            il.Emit(OpCodes.Initobj, typeof(PointF));
+            il.Emit(OpCodes.Ldarg_3);
+            il.Emit(OpCodes.Ldc_R4, 0f);
+            il.Emit(OpCodes.Stind_R4);
+            il.Emit(OpCodes.Ldarg_S, (byte)4);
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Stind_I1);
+            il.Emit(OpCodes.Ldarg_S, (byte)5);
+            il.Emit(OpCodes.Ldnull);
+            il.Emit(OpCodes.Stind_Ref);
+            il.Emit(OpCodes.Ldarg_S, (byte)6);
+            il.Emit(OpCodes.Ldc_R4, 0f);
+            il.Emit(OpCodes.Stind_R4);
+
+            // zx = ent as ZXEntity; if (zx == null) return false;
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Isinst, tZxEnt);
+            il.Emit(OpCodes.Stloc, locZx);
+            il.Emit(OpCodes.Ldloc, locZx);
+            il.Emit(OpCodes.Brfalse, lblRetFalse);
+
+            // mov = zx.GetMovable(); if (mov == null) return false;
+            il.Emit(OpCodes.Ldloc, locZx);
+            il.Emit(OpCodes.Callvirt, mGetMov);
+            il.Emit(OpCodes.Stloc, locMov);
+            il.Emit(OpCodes.Ldloc, locMov);
+            il.Emit(OpCodes.Brfalse, lblRetFalse);
+
+            // if (mov._appliedMass != mov._baseMass) return false; (defer mass change to sequential Phase 1B)
+            il.Emit(OpCodes.Ldloc, locMov);
+            il.Emit(OpCodes.Ldfld, fMovAppliedMass);
+            il.Emit(OpCodes.Ldloc, locMov);
+            il.Emit(OpCodes.Ldfld, fMovBaseMass);
+            il.Emit(OpCodes.Bne_Un, lblRetFalse);
+
+            // if (!mov._enable) -> vanilla only checks _appliedMass != _baseMass, so 100% No-Op!
+            il.Emit(OpCodes.Ldloc, locMov);
+            il.Emit(OpCodes.Ldfld, fMovEnable);
+            il.Emit(OpCodes.Brfalse, lblRetNoOp);
+
+            // if (!mov._targetPos.HasValue): for Zombie (no CCommandable), No-Op whenever PhysicVelocity.LengthSquared() < 0.01f
+            il.Emit(OpCodes.Ldloc, locMov);
+            il.Emit(OpCodes.Ldflda, fMovTargetPos);
+            il.Emit(OpCodes.Call, mPfOptHasVal);
+            il.Emit(OpCodes.Brtrue_S, lblHasTarget);
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Isinst, tZombie);
+            il.Emit(OpCodes.Brtrue, lblRetIdleZombieNoOp);
+            il.Emit(OpCodes.Br, lblRetFalse);
+            il.MarkLabel(lblHasTarget);
+
+            // if (mov._fastCornerGuard && !mov.CheckDiagCorner()) goto lblRetNoOp;
+            il.Emit(OpCodes.Ldloc, locMov);
+            il.Emit(OpCodes.Ldfld, fMovCornerGuard);
+            il.Emit(OpCodes.Brfalse_S, lblCornerPassed);
+            il.Emit(OpCodes.Ldloc, locMov);
+            il.Emit(OpCodes.Call, mMovCheckCorner);
+            il.Emit(OpCodes.Brfalse, lblRetNoOp);
+            il.MarkLabel(lblCornerPassed);
+
+            // Resolve dest: Jump (3) -> JumpDestiny.Value; Path.Count > 0 -> GetCellPoint(Path[0]); else TargetPosition.Value
+            il.Emit(OpCodes.Ldloc, locMov);
+            il.Emit(OpCodes.Ldfld, fMovMode);
+            il.Emit(OpCodes.Ldc_I4_3); // TMovementMode.Jump == 3
+            il.Emit(OpCodes.Bne_Un_S, lblNotJump);
+
+            il.Emit(OpCodes.Ldloc, locMov);
+            il.Emit(OpCodes.Call, mMovJumpDest);
+            il.Emit(OpCodes.Stloc, locJumpOpt);
+            il.Emit(OpCodes.Ldloca, locJumpOpt);
+            il.Emit(OpCodes.Call, mPfOptHasVal);
+            il.Emit(OpCodes.Brfalse, lblRetFalse);
+            il.Emit(OpCodes.Ldloca, locJumpOpt);
+            il.Emit(OpCodes.Call, mPfOptVal);
+            il.Emit(OpCodes.Stloc, locDest);
+            il.Emit(OpCodes.Br_S, lblHaveDest);
+
+            il.MarkLabel(lblNotJump);
+            il.Emit(OpCodes.Ldloc, locMov);
+            il.Emit(OpCodes.Ldfld, fMovPath);
+            il.Emit(OpCodes.Stloc, locPath);
+            il.Emit(OpCodes.Ldloc, locPath);
+            il.Emit(OpCodes.Brfalse_S, lblUseTargetPos);
+            il.Emit(OpCodes.Ldloc, locPath);
+            il.Emit(OpCodes.Callvirt, mListCount);
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Ble_S, lblUseTargetPos);
+
+            il.Emit(OpCodes.Ldloc, locMov);
+            il.Emit(OpCodes.Ldloc, locPath);
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Callvirt, mListGetItem);
+            il.Emit(OpCodes.Call, mMovGetCellPt);
+            il.Emit(OpCodes.Stloc, locDest);
+            il.Emit(OpCodes.Br_S, lblHaveDest);
+
+            il.MarkLabel(lblUseTargetPos);
+            il.Emit(OpCodes.Ldloc, locMov);
+            il.Emit(OpCodes.Ldflda, fMovTargetPos);
+            il.Emit(OpCodes.Call, mPfOptVal);
+            il.Emit(OpCodes.Stloc, locDest);
+
+            il.MarkLabel(lblHaveDest);
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldfld, fRawPos);
+            il.Emit(OpCodes.Stloc, locPos);
+
+            // if (dest == ent._Position) goto lblRetNoOp;
+            il.Emit(OpCodes.Ldloc, locDest);
+            il.Emit(OpCodes.Ldloc, locPos);
+            il.Emit(OpCodes.Call, mPfEq);
+            il.Emit(OpCodes.Brtrue, lblRetNoOp);
+
+            // num = mov._currentSpeed; bell = mov._bellFactor;
+            il.Emit(OpCodes.Ldloc, locMov);
+            il.Emit(OpCodes.Ldfld, fMovSpeed);
+            il.Emit(OpCodes.Stloc, locNum);
+
+            il.Emit(OpCodes.Ldloc, locMov);
+            il.Emit(OpCodes.Ldfld, fMovBell);
+            il.Emit(OpCodes.Stloc, locBell);
+
+            il.Emit(OpCodes.Ldloc, locBell);
+            il.Emit(OpCodes.Ldc_R4, 0f);
+            il.Emit(OpCodes.Ble_Un, lblNoBell);
+
+            // spr = zx.GetSprite(); if (spr == null) return false;
+            il.Emit(OpCodes.Ldloc, locZx);
+            il.Emit(OpCodes.Callvirt, mGetSprite);
+            il.Emit(OpCodes.Stloc, locSpr);
+            il.Emit(OpCodes.Ldloc, locSpr);
+            il.Emit(OpCodes.Brfalse, lblRetFalse);
+
+            // prog = spr._curAnim.GetProgress(simTimeInt - spr.TimeAnimationStart);
+            il.Emit(OpCodes.Ldloc, locSpr);
+            il.Emit(OpCodes.Ldflda, fSprCurAnim);
+            il.Emit(OpCodes.Ldarg_1);
+            il.Emit(OpCodes.Ldloc, locSpr);
+            il.Emit(OpCodes.Callvirt, mSprTimeStart);
+            il.Emit(OpCodes.Sub);
+            il.Emit(OpCodes.Call, mAnimGetProg);
+            il.Emit(OpCodes.Stloc, locProg);
+
+            // Record sprite + synced prog for deferred commit after CanDirectWriteAwakeForce check
+            il.Emit(OpCodes.Ldarg_S, (byte)5);
+            il.Emit(OpCodes.Ldloc, locSpr);
+            il.Emit(OpCodes.Stind_Ref);
+            il.Emit(OpCodes.Ldarg_S, (byte)6);
+            il.Emit(OpCodes.Ldloc, locProg);
+            il.Emit(OpCodes.Stind_R4);
+
+            // Exact vanilla bell formula:
+            // prog = (!(prog <= bell)) ? ((1f - prog) / (1f - bell)) : (prog / bell);
+            il.Emit(OpCodes.Ldloc, locProg);
+            il.Emit(OpCodes.Ldloc, locBell);
+            il.Emit(OpCodes.Ble_S, lblProgFirstHalf);
+
+            il.Emit(OpCodes.Ldc_R4, 1f);
+            il.Emit(OpCodes.Ldloc, locProg);
+            il.Emit(OpCodes.Sub);
+            il.Emit(OpCodes.Ldc_R4, 1f);
+            il.Emit(OpCodes.Ldloc, locBell);
+            il.Emit(OpCodes.Sub);
+            il.Emit(OpCodes.Div);
+            il.Emit(OpCodes.Stloc, locProg);
+            il.Emit(OpCodes.Br_S, lblProgScaled);
+
+            il.MarkLabel(lblProgFirstHalf);
+            il.Emit(OpCodes.Ldloc, locProg);
+            il.Emit(OpCodes.Ldloc, locBell);
+            il.Emit(OpCodes.Div);
+            il.Emit(OpCodes.Stloc, locProg);
+
+            il.MarkLabel(lblProgScaled);
+            // Exact vanilla IL_0089..IL_0093 associativity: num2 *= num2 * 2.5f * num => prog * ((prog * 2.5f) * num)
+            il.Emit(OpCodes.Ldloc, locProg);
+            il.Emit(OpCodes.Ldloc, locProg);
+            il.Emit(OpCodes.Ldc_R4, 2.5f);
+            il.Emit(OpCodes.Mul);
+            il.Emit(OpCodes.Ldloc, locNum);
+            il.Emit(OpCodes.Mul);
+            il.Emit(OpCodes.Mul);
+            il.Emit(OpCodes.Stloc, locProg);
+
+            il.Emit(OpCodes.Ldloc, locNum);
+            il.Emit(OpCodes.Ldc_R4, 2f);
+            il.Emit(OpCodes.Div);
+            il.Emit(OpCodes.Ldloc, locProg);
+            il.Emit(OpCodes.Call, mMathMax);
+            il.Emit(OpCodes.Stloc, locNum2);
+            il.Emit(OpCodes.Br_S, lblHaveNum2);
+
+            il.MarkLabel(lblNoBell);
+            il.Emit(OpCodes.Ldloc, locNum);
+            il.Emit(OpCodes.Stloc, locNum2);
+
+            il.MarkLabel(lblHaveNum2);
+            il.Emit(OpCodes.Ldloc, locNum2);
+            il.Emit(OpCodes.Ldc_R4, 1.3f);
+            il.Emit(OpCodes.Mul);
+            il.Emit(OpCodes.Stloc, locNum2);
+
+            il.Emit(OpCodes.Ldarg_2);
+            il.Emit(OpCodes.Ldloc, locDest);
+            il.Emit(OpCodes.Stobj, typeof(PointF));
+            il.Emit(OpCodes.Ldarg_3);
+            il.Emit(OpCodes.Ldloc, locNum2);
+            il.Emit(OpCodes.Stind_R4);
+            il.Emit(OpCodes.Ldc_I4_1);
+            il.Emit(OpCodes.Ret);
+
+            il.MarkLabel(lblRetIdleZombieNoOp);
+            // Signal stepSpeed = -1f alongside isNoOp = true so caller verifies ReadVel(h).LengthSquared() < 0.01f
+            il.Emit(OpCodes.Ldarg_3);
+            il.Emit(OpCodes.Ldc_R4, -1f);
+            il.Emit(OpCodes.Stind_R4);
+
+            il.MarkLabel(lblRetNoOp);
+            il.Emit(OpCodes.Ldarg_S, (byte)4);
+            il.Emit(OpCodes.Ldc_I4_1);
+            il.Emit(OpCodes.Stind_I1);
+            il.Emit(OpCodes.Ldc_I4_1);
+            il.Emit(OpCodes.Ret);
+
+            il.MarkLabel(lblRetFalse);
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Ret);
+
+            return (TryEvalParallelSteerDel)dm.CreateDelegate(typeof(TryEvalParallelSteerDel));
+        }
+
+        private static TryFlatZombieStepDel CompileFlatZombieStep(
+            Module mod, Type tZxEnt, Type tMov,
+            FieldInfo fRawH, MethodInfo mGetLastH,
+            MethodInfo mGetMov, FieldInfo fMovEnable, FieldInfo fMovPopFlag, FieldInfo fMovPath, FieldInfo fMovSpeed,
+            MethodInfo mMovIsJumping, MethodInfo mMovComputeSpd, MethodInfo mMovStepAngle)
+        {
+            var dm = new DynamicMethod("TABCoop_SOpt_FlatZombieStep", typeof(bool), new[] { typeof(DXEntity) }, mod, true);
+            var il = dm.GetILGenerator();
+
+            var locZx = il.DeclareLocal(tZxEnt);
+            var locMov = il.DeclareLocal(tMov);
+            var locPath = il.DeclareLocal(typeof(List<Point>));
+
+            var mListCount = typeof(List<Point>).GetProperty("Count").GetGetMethod();
+            var mListRemoveAt = typeof(List<Point>).GetMethod("RemoveAt", new[] { typeof(int) });
+
+            var lblFalse = il.DefineLabel();
+            var lblAfterPop = il.DefineLabel();
+            var lblTrueNoMov = il.DefineLabel();
+
+            // Require _H == 0f && LastH == 0f
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldfld, fRawH);
+            il.Emit(OpCodes.Ldc_R4, 0f);
+            il.Emit(OpCodes.Bne_Un, lblFalse);
+
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Call, mGetLastH);
+            il.Emit(OpCodes.Ldc_R4, 0f);
+            il.Emit(OpCodes.Bne_Un, lblFalse);
+
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Isinst, tZxEnt);
+            il.Emit(OpCodes.Stloc, locZx);
+            il.Emit(OpCodes.Ldloc, locZx);
+            il.Emit(OpCodes.Brfalse, lblFalse);
+
+            il.Emit(OpCodes.Ldloc, locZx);
+            il.Emit(OpCodes.Callvirt, mGetMov);
+            il.Emit(OpCodes.Stloc, locMov);
+            il.Emit(OpCodes.Ldloc, locMov);
+            il.Emit(OpCodes.Brfalse, lblFalse);
+
+            // Do not bypass jumping Harpy height curve
+            il.Emit(OpCodes.Ldloc, locMov);
+            il.Emit(OpCodes.Call, mMovIsJumping);
+            il.Emit(OpCodes.Brtrue, lblFalse);
+
+            il.Emit(OpCodes.Ldloc, locMov);
+            il.Emit(OpCodes.Ldfld, fMovEnable);
+            il.Emit(OpCodes.Brfalse_S, lblTrueNoMov);
+
+            // if (mov._popWaypointNextTick) { if (mov._path.Count > 0) mov._path.RemoveAt(0); mov._popWaypointNextTick = false; }
+            il.Emit(OpCodes.Ldloc, locMov);
+            il.Emit(OpCodes.Ldfld, fMovPopFlag);
+            il.Emit(OpCodes.Brfalse_S, lblAfterPop);
+
+            il.Emit(OpCodes.Ldloc, locMov);
+            il.Emit(OpCodes.Ldfld, fMovPath);
+            il.Emit(OpCodes.Stloc, locPath);
+            var lblClearPop = il.DefineLabel();
+            il.Emit(OpCodes.Ldloc, locPath);
+            il.Emit(OpCodes.Brfalse_S, lblClearPop);
+            il.Emit(OpCodes.Ldloc, locPath);
+            il.Emit(OpCodes.Callvirt, mListCount);
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Ble_S, lblClearPop);
+            il.Emit(OpCodes.Ldloc, locPath);
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Callvirt, mListRemoveAt);
+
+            il.MarkLabel(lblClearPop);
+            il.Emit(OpCodes.Ldloc, locMov);
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Stfld, fMovPopFlag);
+
+            // mov._currentSpeed = mov.ComputeSpeed(); mov.StepAngle();
+            il.MarkLabel(lblAfterPop);
+            il.Emit(OpCodes.Ldloc, locMov);
+            il.Emit(OpCodes.Ldloc, locMov);
+            il.Emit(OpCodes.Call, mMovComputeSpd);
+            il.Emit(OpCodes.Stfld, fMovSpeed);
+
+            il.Emit(OpCodes.Ldloc, locMov);
+            il.Emit(OpCodes.Call, mMovStepAngle);
+
+            il.MarkLabel(lblTrueNoMov);
+            il.Emit(OpCodes.Ldc_I4_1);
+            il.Emit(OpCodes.Ret);
+
+            il.MarkLabel(lblFalse);
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Ret);
+
+            return (TryFlatZombieStepDel)dm.CreateDelegate(typeof(TryFlatZombieStepDel));
+        }
+
+        private static void CompileM4Delegates(
+            Module mod, Type tLife, Type tWatcher, Type tCmd,
+            MethodInfo mGetLife, MethodInfo mGetDefParams, MethodInfo mGetParams, MethodInfo mCanAtkTarget)
+        {
+            const BindingFlags F = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+            var mGetPower = mGetDefParams?.ReturnType?.GetProperty("Power", F)?.GetGetMethod(true);
+            var mGetLifeVal = tLife?.GetProperty("Life", F)?.GetGetMethod(true);
+            var mIsAlive = tLife?.GetProperty("IsAlive", F)?.GetGetMethod(true);
+            var mIsAboutToDie = tLife?.GetProperty("IsAboutToDie", F)?.GetGetMethod(true);
+
+            var mGetWatcher = _tZXEntity != null ? AccessTools.Method(_tZXEntity, ObfuscatedSymbols.Method_ZXEntity_GetWatcher, Type.EmptyTypes) : null;
+            var fTargetMask = tWatcher?.GetField(ObfuscatedSymbols.Field_CEntityWatcher_TargetMask, F);
+            var fTargetEnt = tWatcher?.GetField(ObfuscatedSymbols.Field_CEntityWatcher_TargetEntity, F);
+            var pWasAtk = tWatcher?.GetProperty("WasAttacked", F);
+            var mCompEnt = typeof(DXComponent).GetProperty("Entity", F)?.GetGetMethod(true);
+
+            var tParams = mGetParams?.ReturnType;
+            var mWatchRange = tParams?.GetProperty("WatchRange", F)?.GetGetMethod(true);
+            var mCanAvoid = tParams?.GetProperty("CanAvoidOverkill", F)?.GetGetMethod(true);
+            var mPriority = _tZXEntity?.GetProperty("TargetPriority", F)?.GetGetMethod(true);
+            var mAtkCmd = _tZXEntity?.GetProperty("CurrentAttackCommand", F)?.GetGetMethod(true);
+            var mRangeBonus = _tZXEntity?.GetProperty("RangeBonus", F)?.GetGetMethod(true);
+
+            var mCmdParams = tCmd != null ? AccessTools.Method(tCmd, ObfuscatedSymbols.Method_ZXEntity_GetDefaultParams, Type.EmptyTypes) : null;
+            var tCmdP = mCmdParams?.ReturnType;
+            var mActRange = tCmdP?.GetProperty("ActionRange", F)?.GetGetMethod(true);
+            var mMinDist = tCmdP?.GetProperty("MinTargetDistance", F)?.GetGetMethod(true);
+            var mThruWalls = tCmdP?.GetProperty("UsabeThroughWalls", F)?.GetGetMethod(true);
+
+            var mGetBehComp = _tZXEntity != null ? AccessTools.Method(_tZXEntity, ObfuscatedSymbols.Method_ZXEntity_GetBehaviour, Type.EmptyTypes) : null;
+            var mBehNeedReset = mGetBehComp?.ReturnType != null ? AccessTools.Method(mGetBehComp.ReturnType, ObfuscatedSymbols.Method_CBehaviour_GetPerformFullReset, Type.EmptyTypes) : null;
+            var mGetBeh = mGetBehComp?.ReturnType?.GetProperty("Behaviour", F)?.GetGetMethod(true);
+            var mGetData = mGetBeh?.ReturnType?.GetProperty("Data", F)?.GetGetMethod(true);
+            var mWaitDur = typeof(DXBehaviourData).GetProperty("WaitDuration", F)?.GetGetMethod(true);
+            var mWaitStart = typeof(DXBehaviourData).GetProperty("WaitStart", F)?.GetGetMethod(true);
+            var mGetCurFixed = typeof(DXBehaviourData).GetProperty("CurrentFixedNode", F)?.GetGetMethod(true);
+            var mNodeName = mGetCurFixed?.ReturnType?.GetProperty("Name", F)?.GetGetMethod(true);
+
+            if (mGetDefParams != null && mGetPower != null)
+            {
+                var dm = new DynamicMethod("TABCoop_SOpt_Power", typeof(int), new[] { typeof(DXEntity) }, mod, true);
+                var il = dm.GetILGenerator();
+                var lblZ = il.DefineLabel();
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Isinst, _tZXEntity);
+                il.Emit(OpCodes.Dup);
+                il.Emit(OpCodes.Brfalse_S, lblZ);
+                il.Emit(OpCodes.Callvirt, mGetDefParams);
+                il.Emit(OpCodes.Dup);
+                il.Emit(OpCodes.Brfalse_S, lblZ);
+                il.Emit(OpCodes.Callvirt, mGetPower);
+                il.Emit(OpCodes.Ret);
+                il.MarkLabel(lblZ);
+                il.Emit(OpCodes.Pop);
+                il.Emit(OpCodes.Ldc_I4_0);
+                il.Emit(OpCodes.Ret);
+                _fastGetPower = (Func<DXEntity, int>)dm.CreateDelegate(typeof(Func<DXEntity, int>));
+            }
+
+            if (mGetLife != null && mGetLifeVal != null)
+            {
+                var dm = new DynamicMethod("TABCoop_SOpt_LifeVal", typeof(int), new[] { typeof(DXEntity) }, mod, true);
+                var il = dm.GetILGenerator();
+                var lblZ = il.DefineLabel();
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Isinst, _tZXEntity);
+                il.Emit(OpCodes.Dup);
+                il.Emit(OpCodes.Brfalse_S, lblZ);
+                il.Emit(OpCodes.Callvirt, mGetLife);
+                il.Emit(OpCodes.Dup);
+                il.Emit(OpCodes.Brfalse_S, lblZ);
+                il.Emit(OpCodes.Callvirt, mGetLifeVal);
+                il.Emit(OpCodes.Ret);
+                il.MarkLabel(lblZ);
+                il.Emit(OpCodes.Pop);
+                il.Emit(OpCodes.Ldc_I4_0);
+                il.Emit(OpCodes.Ret);
+                _fastGetLifeVal = (Func<DXEntity, int>)dm.CreateDelegate(typeof(Func<DXEntity, int>));
+            }
+
+            if (mGetLife != null && mIsAlive != null)
+            {
+                var dm = new DynamicMethod("TABCoop_SOpt_Alive", typeof(bool), new[] { typeof(DXEntity) }, mod, true);
+                var il = dm.GetILGenerator();
+                var lblZ = il.DefineLabel();
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Isinst, _tZXEntity);
+                il.Emit(OpCodes.Dup);
+                il.Emit(OpCodes.Brfalse_S, lblZ);
+                il.Emit(OpCodes.Callvirt, mGetLife);
+                il.Emit(OpCodes.Dup);
+                il.Emit(OpCodes.Brfalse_S, lblZ);
+                il.Emit(OpCodes.Callvirt, mIsAlive);
+                il.Emit(OpCodes.Ret);
+                il.MarkLabel(lblZ);
+                il.Emit(OpCodes.Pop);
+                il.Emit(OpCodes.Ldc_I4_0);
+                il.Emit(OpCodes.Ret);
+                _fastIsAlive = (Func<DXEntity, bool>)dm.CreateDelegate(typeof(Func<DXEntity, bool>));
+            }
+
+            if (mGetLife != null && mIsAboutToDie != null)
+            {
+                var dm = new DynamicMethod("TABCoop_SOpt_AboutDie", typeof(bool), new[] { typeof(DXEntity) }, mod, true);
+                var il = dm.GetILGenerator();
+                var lblZ = il.DefineLabel();
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Isinst, _tZXEntity);
+                il.Emit(OpCodes.Dup);
+                il.Emit(OpCodes.Brfalse_S, lblZ);
+                il.Emit(OpCodes.Callvirt, mGetLife);
+                il.Emit(OpCodes.Dup);
+                il.Emit(OpCodes.Brfalse_S, lblZ);
+                il.Emit(OpCodes.Callvirt, mIsAboutToDie);
+                il.Emit(OpCodes.Ret);
+                il.MarkLabel(lblZ);
+                il.Emit(OpCodes.Pop);
+                il.Emit(OpCodes.Ldc_I4_0);
+                il.Emit(OpCodes.Ret);
+                _fastIsAboutToDie = (Func<DXEntity, bool>)dm.CreateDelegate(typeof(Func<DXEntity, bool>));
+            }
+
+            if (mCanAtkTarget != null)
+            {
+                var dm = new DynamicMethod("TABCoop_SOpt_CanAtk", typeof(bool), new[] { typeof(DXEntity), typeof(DXEntity) }, mod, true);
+                var il = dm.GetILGenerator();
+                var lblF = il.DefineLabel();
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Isinst, _tZXEntity);
+                il.Emit(OpCodes.Dup);
+                il.Emit(OpCodes.Brfalse_S, lblF);
+                il.Emit(OpCodes.Ldarg_1);
+                il.Emit(OpCodes.Callvirt, mCanAtkTarget);
+                il.Emit(OpCodes.Ret);
+                il.MarkLabel(lblF);
+                il.Emit(OpCodes.Pop);
+                il.Emit(OpCodes.Ldc_I4_0);
+                il.Emit(OpCodes.Ret);
+                _fastCanAttackTarget = (Func<DXEntity, DXEntity, bool>)dm.CreateDelegate(typeof(Func<DXEntity, DXEntity, bool>));
+            }
+
+            if (mCompEnt != null && fTargetMask != null && fTargetEnt != null && pWasAtk != null &&
+                mGetWatcher != null && mWatchRange != null && mCanAvoid != null && mPriority != null &&
+                mAtkCmd != null && mRangeBonus != null && mCmdParams != null && mActRange != null &&
+                mMinDist != null && mThruWalls != null)
+            {
+                {
+                    var dm = new DynamicMethod("TABCoop_SOpt_CompEnt", typeof(DXEntity), new[] { typeof(object) }, mod, true);
+                    var il = dm.GetILGenerator();
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Castclass, typeof(DXComponent));
+                    il.Emit(OpCodes.Callvirt, mCompEnt);
+                    il.Emit(OpCodes.Ret);
+                    _fastGetCompEntity = (Func<object, DXEntity>)dm.CreateDelegate(typeof(Func<object, DXEntity>));
+                }
+                {
+                    var dm = new DynamicMethod("TABCoop_SOpt_WMask", typeof(uint), new[] { typeof(object) }, mod, true);
+                    var il = dm.GetILGenerator();
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Castclass, tWatcher);
+                    il.Emit(OpCodes.Ldfld, fTargetMask);
+                    il.Emit(OpCodes.Ret);
+                    _fastGetWatcherMask = (Func<object, uint>)dm.CreateDelegate(typeof(Func<object, uint>));
+                }
+                {
+                    var dm = new DynamicMethod("TABCoop_SOpt_WTgt", typeof(DXEntity), new[] { typeof(object) }, mod, true);
+                    var il = dm.GetILGenerator();
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Castclass, tWatcher);
+                    il.Emit(OpCodes.Ldfld, fTargetEnt);
+                    il.Emit(OpCodes.Ret);
+                    _fastGetWatcherTarget = (Func<object, DXEntity>)dm.CreateDelegate(typeof(Func<object, DXEntity>));
+                }
+                {
+                    var dm = new DynamicMethod("TABCoop_SOpt_SetWTgt", typeof(void), new[] { typeof(object), typeof(DXEntity) }, mod, true);
+                    var il = dm.GetILGenerator();
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Castclass, tWatcher);
+                    il.Emit(OpCodes.Ldarg_1);
+                    il.Emit(OpCodes.Isinst, _tZXEntity);
+                    il.Emit(OpCodes.Stfld, fTargetEnt);
+                    il.Emit(OpCodes.Ret);
+                    _fastSetWatcherTarget = (Action<object, DXEntity>)dm.CreateDelegate(typeof(Action<object, DXEntity>));
+                }
+                {
+                    var dm = new DynamicMethod("TABCoop_SOpt_GetWasAtk", typeof(bool), new[] { typeof(object) }, mod, true);
+                    var il = dm.GetILGenerator();
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Castclass, tWatcher);
+                    il.Emit(OpCodes.Callvirt, pWasAtk.GetGetMethod(true));
+                    il.Emit(OpCodes.Ret);
+                    _fastGetWatcherWasAtk = (Func<object, bool>)dm.CreateDelegate(typeof(Func<object, bool>));
+
+                    var dm2 = new DynamicMethod("TABCoop_SOpt_SetWasAtk", typeof(void), new[] { typeof(object), typeof(bool) }, mod, true);
+                    var il2 = dm2.GetILGenerator();
+                    il2.Emit(OpCodes.Ldarg_0);
+                    il2.Emit(OpCodes.Castclass, tWatcher);
+                    il2.Emit(OpCodes.Ldarg_1);
+                    il2.Emit(OpCodes.Callvirt, pWasAtk.GetSetMethod(true));
+                    il2.Emit(OpCodes.Ret);
+                    _fastSetWatcherWasAtk = (Action<object, bool>)dm2.CreateDelegate(typeof(Action<object, bool>));
+                }
+
+                // GetPlayerWatcherCfgDel
+                {
+                    var dm = new DynamicMethod("TABCoop_SOpt_PlayerWCfg", typeof(bool),
+                        new[]
+                        {
+                            typeof(DXEntity),
+                            typeof(object).MakeByRefType(),
+                            typeof(uint).MakeByRefType(),
+                            typeof(int).MakeByRefType(),
+                            typeof(float).MakeByRefType(),
+                            typeof(float).MakeByRefType(),
+                            typeof(float).MakeByRefType(),
+                            typeof(uint).MakeByRefType(),
+                            typeof(bool).MakeByRefType()
+                        }, mod, true);
+                    var il = dm.GetILGenerator();
+                    var locZx = il.DeclareLocal(_tZXEntity);
+                    var locW = il.DeclareLocal(tWatcher);
+                    var locP = il.DeclareLocal(tParams);
+                    var locCmd = il.DeclareLocal(tCmd);
+                    var locCmdP = il.DeclareLocal(tCmdP);
+                    var locBonus = il.DeclareLocal(typeof(int));
+                    var locWr = il.DeclareLocal(typeof(float));
+                    var locAr = il.DeclareLocal(typeof(float));
+
+                    var lblFalse = il.DefineLabel();
+                    var lblNoCmd = il.DefineLabel();
+                    var lblThruOk = il.DefineLabel();
+
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Isinst, _tZXEntity);
+                    il.Emit(OpCodes.Stloc, locZx);
+                    il.Emit(OpCodes.Ldloc, locZx);
+                    il.Emit(OpCodes.Brfalse, lblFalse);
+
+                    il.Emit(OpCodes.Ldloc, locZx);
+                    il.Emit(OpCodes.Callvirt, mGetWatcher);
+                    il.Emit(OpCodes.Stloc, locW);
+                    il.Emit(OpCodes.Ldloc, locW);
+                    il.Emit(OpCodes.Brfalse, lblFalse);
+
+                    il.Emit(OpCodes.Ldloc, locZx);
+                    il.Emit(OpCodes.Callvirt, mGetParams);
+                    il.Emit(OpCodes.Stloc, locP);
+                    il.Emit(OpCodes.Ldloc, locP);
+                    il.Emit(OpCodes.Brfalse, lblFalse);
+
+                    il.Emit(OpCodes.Ldarg_1);
+                    il.Emit(OpCodes.Ldloc, locW);
+                    il.Emit(OpCodes.Stind_Ref);
+
+                    il.Emit(OpCodes.Ldarg_2);
+                    il.Emit(OpCodes.Ldloc, locW);
+                    il.Emit(OpCodes.Ldfld, fTargetMask);
+                    il.Emit(OpCodes.Stind_I4);
+
+                    il.Emit(OpCodes.Ldarg_3);
+                    il.Emit(OpCodes.Ldloc, locZx);
+                    il.Emit(OpCodes.Callvirt, mPriority);
+                    il.Emit(OpCodes.Stind_I4);
+
+                    il.Emit(OpCodes.Ldloc, locZx);
+                    il.Emit(OpCodes.Callvirt, mRangeBonus);
+                    il.Emit(OpCodes.Stloc, locBonus);
+
+                    il.Emit(OpCodes.Ldloc, locP);
+                    il.Emit(OpCodes.Callvirt, mWatchRange);
+                    il.Emit(OpCodes.Conv_R4);
+                    il.Emit(OpCodes.Ldloc, locBonus);
+                    il.Emit(OpCodes.Conv_R4);
+                    il.Emit(OpCodes.Add);
+                    il.Emit(OpCodes.Stloc, locWr);
+
+                    il.Emit(OpCodes.Ldarg_S, (byte)4);
+                    il.Emit(OpCodes.Ldloc, locWr);
+                    il.Emit(OpCodes.Stind_R4);
+
+                    // Defaults: actionRange = 0f, minDist = 0f, opaqueMask = 2u
+                    il.Emit(OpCodes.Ldarg_S, (byte)5);
+                    il.Emit(OpCodes.Ldc_R4, 0f);
+                    il.Emit(OpCodes.Stind_R4);
+                    il.Emit(OpCodes.Ldarg_S, (byte)6);
+                    il.Emit(OpCodes.Ldc_R4, 0f);
+                    il.Emit(OpCodes.Stind_R4);
+                    il.Emit(OpCodes.Ldarg_S, (byte)7);
+                    il.Emit(OpCodes.Ldc_I4_2);
+                    il.Emit(OpCodes.Stind_I4);
+
+                    il.Emit(OpCodes.Ldloc, locZx);
+                    il.Emit(OpCodes.Callvirt, mAtkCmd);
+                    il.Emit(OpCodes.Stloc, locCmd);
+                    il.Emit(OpCodes.Ldloc, locCmd);
+                    il.Emit(OpCodes.Brfalse_S, lblNoCmd);
+
+                    il.Emit(OpCodes.Ldloc, locCmd);
+                    il.Emit(OpCodes.Callvirt, mCmdParams);
+                    il.Emit(OpCodes.Stloc, locCmdP);
+                    il.Emit(OpCodes.Ldloc, locCmdP);
+                    il.Emit(OpCodes.Brfalse_S, lblNoCmd);
+
+                    var mMathMin = typeof(Math).GetMethod("Min", new[] { typeof(float), typeof(float) });
+                    il.Emit(OpCodes.Ldloc, locWr);
+                    il.Emit(OpCodes.Ldloc, locCmdP);
+                    il.Emit(OpCodes.Callvirt, mActRange);
+                    il.Emit(OpCodes.Ldloc, locBonus);
+                    il.Emit(OpCodes.Conv_R4);
+                    il.Emit(OpCodes.Add);
+                    il.Emit(OpCodes.Call, mMathMin);
+                    il.Emit(OpCodes.Stloc, locAr);
+
+                    il.Emit(OpCodes.Ldarg_S, (byte)5);
+                    il.Emit(OpCodes.Ldloc, locAr);
+                    il.Emit(OpCodes.Stind_R4);
+
+                    il.Emit(OpCodes.Ldarg_S, (byte)6);
+                    il.Emit(OpCodes.Ldloc, locCmdP);
+                    il.Emit(OpCodes.Callvirt, mMinDist);
+                    il.Emit(OpCodes.Stind_R4);
+
+                    il.Emit(OpCodes.Ldloc, locCmdP);
+                    il.Emit(OpCodes.Callvirt, mThruWalls);
+                    il.Emit(OpCodes.Brtrue_S, lblThruOk);
+                    il.Emit(OpCodes.Ldarg_S, (byte)7);
+                    il.Emit(OpCodes.Ldc_I4, 6146);
+                    il.Emit(OpCodes.Stind_I4);
+                    il.MarkLabel(lblThruOk);
+
+                    il.MarkLabel(lblNoCmd);
+                    il.Emit(OpCodes.Ldarg_S, (byte)8);
+                    il.Emit(OpCodes.Ldloc, locP);
+                    il.Emit(OpCodes.Callvirt, mCanAvoid);
+                    il.Emit(OpCodes.Stind_I1);
+
+                    il.Emit(OpCodes.Ldc_I4_1);
+                    il.Emit(OpCodes.Ret);
+
+                    il.MarkLabel(lblFalse);
+                    il.Emit(OpCodes.Ldarg_1); il.Emit(OpCodes.Ldnull); il.Emit(OpCodes.Stind_Ref);
+                    il.Emit(OpCodes.Ldarg_2); il.Emit(OpCodes.Ldc_I4_0); il.Emit(OpCodes.Stind_I4);
+                    il.Emit(OpCodes.Ldarg_3); il.Emit(OpCodes.Ldc_I4_0); il.Emit(OpCodes.Stind_I4);
+                    il.Emit(OpCodes.Ldarg_S, (byte)4); il.Emit(OpCodes.Ldc_R4, 0f); il.Emit(OpCodes.Stind_R4);
+                    il.Emit(OpCodes.Ldarg_S, (byte)5); il.Emit(OpCodes.Ldc_R4, 0f); il.Emit(OpCodes.Stind_R4);
+                    il.Emit(OpCodes.Ldarg_S, (byte)6); il.Emit(OpCodes.Ldc_R4, 0f); il.Emit(OpCodes.Stind_R4);
+                    il.Emit(OpCodes.Ldarg_S, (byte)7); il.Emit(OpCodes.Ldc_I4_0); il.Emit(OpCodes.Stind_I4);
+                    il.Emit(OpCodes.Ldarg_S, (byte)8); il.Emit(OpCodes.Ldc_I4_0); il.Emit(OpCodes.Stind_I1);
+                    il.Emit(OpCodes.Ldc_I4_0);
+                    il.Emit(OpCodes.Ret);
+
+                    _fastGetPlayerWatcherCfg = (GetPlayerWatcherCfgDel)dm.CreateDelegate(typeof(GetPlayerWatcherCfgDel));
+                }
+            }
+
+            if (mGetBehComp != null && mGetBeh != null && mGetData != null &&
+                mWaitDur != null && mWaitStart != null && mGetCurFixed != null && mNodeName != null)
+            {
+                var mOptHasVal = typeof(double?).GetProperty("HasValue")?.GetGetMethod();
+                var mOptGetVal = typeof(double?).GetProperty("Value")?.GetGetMethod();
+                var mStrEq = typeof(string).GetMethod("Equals", new[] { typeof(string), typeof(string), typeof(StringComparison) });
+                if (mOptHasVal != null && mOptGetVal != null && mStrEq != null)
+                {
+                    var dm = new DynamicMethod("TABCoop_SOpt_IsWait", typeof(bool),
+                        new[] { typeof(DXEntity), typeof(double) }, mod, true);
+                    var il = dm.GetILGenerator();
+                    var locComp = il.DeclareLocal(mGetBehComp.ReturnType);
+                    var locData = il.DeclareLocal(typeof(DXBehaviourData));
+                    var locNode = il.DeclareLocal(mGetCurFixed.ReturnType);
+                    var locWs = il.DeclareLocal(typeof(double?));
+                    var locDur = il.DeclareLocal(typeof(int));
+                    var lblPopF = il.DefineLabel();
+                    var lblF = il.DefineLabel();
+
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Isinst, _tZXEntity);
+                    il.Emit(OpCodes.Dup);
+                    il.Emit(OpCodes.Brfalse, lblPopF);
+                    il.Emit(OpCodes.Callvirt, mGetBehComp);
+                    il.Emit(OpCodes.Stloc, locComp);
+                    il.Emit(OpCodes.Ldloc, locComp);
+                    il.Emit(OpCodes.Brfalse, lblF);
+                    if (mBehNeedReset != null)
+                    {
+                        il.Emit(OpCodes.Ldloc, locComp);
+                        il.Emit(OpCodes.Callvirt, mBehNeedReset);
+                        il.Emit(OpCodes.Brtrue, lblF);
+                    }
+                    il.Emit(OpCodes.Ldloc, locComp);
+                    il.Emit(OpCodes.Callvirt, mGetBeh);
+                    il.Emit(OpCodes.Dup);
+                    il.Emit(OpCodes.Brfalse, lblPopF);
+                    il.Emit(OpCodes.Callvirt, mGetData);
+                    il.Emit(OpCodes.Isinst, typeof(DXBehaviourData));
+                    il.Emit(OpCodes.Stloc, locData);
+                    il.Emit(OpCodes.Ldloc, locData);
+                    il.Emit(OpCodes.Brfalse_S, lblF);
+
+                    il.Emit(OpCodes.Ldloc, locData);
+                    il.Emit(OpCodes.Callvirt, mWaitDur);
+                    il.Emit(OpCodes.Stloc, locDur);
+                    il.Emit(OpCodes.Ldloc, locDur);
+                    il.Emit(OpCodes.Ldc_I4_0);
+                    il.Emit(OpCodes.Ble_S, lblF);
+
+                    il.Emit(OpCodes.Ldloc, locData);
+                    il.Emit(OpCodes.Callvirt, mGetCurFixed);
+                    il.Emit(OpCodes.Stloc, locNode);
+                    il.Emit(OpCodes.Ldloc, locNode);
+                    il.Emit(OpCodes.Brfalse_S, lblF);
+
+                    il.Emit(OpCodes.Ldloc, locData);
+                    il.Emit(OpCodes.Callvirt, mWaitStart);
+                    il.Emit(OpCodes.Stloc, locWs);
+                    il.Emit(OpCodes.Ldloca, locWs);
+                    il.Emit(OpCodes.Call, mOptHasVal);
+                    il.Emit(OpCodes.Brfalse_S, lblF);
+
+                    il.Emit(OpCodes.Ldarg_1);
+                    il.Emit(OpCodes.Ldloca, locWs);
+                    il.Emit(OpCodes.Call, mOptGetVal);
+                    il.Emit(OpCodes.Ldloc, locDur);
+                    il.Emit(OpCodes.Conv_R8);
+                    il.Emit(OpCodes.Add);
+                    il.Emit(OpCodes.Bge_Un_S, lblF);
+
+                    il.Emit(OpCodes.Ldloc, locNode);
+                    il.Emit(OpCodes.Callvirt, mNodeName);
+                    il.Emit(OpCodes.Ldstr, "Wait");
+                    il.Emit(OpCodes.Ldc_I4, (int)StringComparison.Ordinal);
+                    il.Emit(OpCodes.Call, mStrEq);
+                    il.Emit(OpCodes.Ret);
+
+                    il.MarkLabel(lblPopF);
+                    il.Emit(OpCodes.Pop);
+                    il.MarkLabel(lblF);
+                    il.Emit(OpCodes.Ldc_I4_0);
+                    il.Emit(OpCodes.Ret);
+                    _fastIsBehaviourWaiting = (Func<DXEntity, double, bool>)dm.CreateDelegate(typeof(Func<DXEntity, double, bool>));
+                }
+            }
+        }
+
+        private static TryGetKinematicStepInfoDel CompileKinematicInfoReader(
+            Module mod, Type tZxEnt, Type tMov, MethodInfo mGetMov, MethodInfo mGetPathBlockMask,
+            FieldInfo fMovEnable, FieldInfo fMovTargetPos, FieldInfo fMovPath, FieldInfo fMovSpeed,
+            MethodInfo mMovIsJumping, MethodInfo mMovGetCellPt)
+        {
+            var dm = new DynamicMethod("TABCoop_SOpt_KinInfo", typeof(bool),
+                new[]
+                {
+                    typeof(DXEntity),
+                    typeof(PointF).MakeByRefType(),
+                    typeof(float).MakeByRefType(),
+                    typeof(uint).MakeByRefType(),
+                    typeof(bool).MakeByRefType()
+                }, mod, true);
+            var il = dm.GetILGenerator();
+            var locZx = il.DeclareLocal(tZxEnt);
+            var locMov = il.DeclareLocal(tMov);
+            var locPath = il.DeclareLocal(typeof(List<Point>));
+
+            var mPfOptHasVal = typeof(PointF?).GetProperty("HasValue").GetGetMethod();
+            var mPfOptVal = typeof(PointF?).GetProperty("Value").GetGetMethod();
+            var mListCount = typeof(List<Point>).GetProperty("Count").GetGetMethod();
+            var mListGetItem = typeof(List<Point>).GetMethod("get_Item", new[] { typeof(int) });
+
+            var lblF = il.DefineLabel();
+            var lblNoPath = il.DefineLabel();
+            var lblHaveDest = il.DefineLabel();
+
+            il.Emit(OpCodes.Ldarg_1); il.Emit(OpCodes.Initobj, typeof(PointF));
+            il.Emit(OpCodes.Ldarg_2); il.Emit(OpCodes.Ldc_R4, 0f); il.Emit(OpCodes.Stind_R4);
+            il.Emit(OpCodes.Ldarg_3); il.Emit(OpCodes.Ldc_I4_0); il.Emit(OpCodes.Stind_I4);
+            il.Emit(OpCodes.Ldarg_S, (byte)4); il.Emit(OpCodes.Ldc_I4_0); il.Emit(OpCodes.Stind_I1);
+
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Isinst, tZxEnt);
+            il.Emit(OpCodes.Stloc, locZx);
+            il.Emit(OpCodes.Ldloc, locZx);
+            il.Emit(OpCodes.Brfalse, lblF);
+
+            il.Emit(OpCodes.Ldloc, locZx);
+            il.Emit(OpCodes.Callvirt, mGetMov);
+            il.Emit(OpCodes.Stloc, locMov);
+            il.Emit(OpCodes.Ldloc, locMov);
+            il.Emit(OpCodes.Brfalse, lblF);
+
+            il.Emit(OpCodes.Ldloc, locMov);
+            il.Emit(OpCodes.Ldfld, fMovEnable);
+            il.Emit(OpCodes.Brfalse, lblF);
+
+            il.Emit(OpCodes.Ldloc, locMov);
+            il.Emit(OpCodes.Call, mMovIsJumping);
+            il.Emit(OpCodes.Brtrue, lblF);
+
+            il.Emit(OpCodes.Ldloc, locMov);
+            il.Emit(OpCodes.Ldflda, fMovTargetPos);
+            il.Emit(OpCodes.Call, mPfOptHasVal);
+            il.Emit(OpCodes.Brfalse, lblF);
+
+            il.Emit(OpCodes.Ldloc, locMov);
+            il.Emit(OpCodes.Ldfld, fMovPath);
+            il.Emit(OpCodes.Stloc, locPath);
+            il.Emit(OpCodes.Ldloc, locPath);
+            il.Emit(OpCodes.Brfalse_S, lblNoPath);
+            il.Emit(OpCodes.Ldloc, locPath);
+            il.Emit(OpCodes.Callvirt, mListCount);
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Ble_S, lblNoPath);
+
+            il.Emit(OpCodes.Ldarg_1);
+            il.Emit(OpCodes.Ldloc, locMov);
+            il.Emit(OpCodes.Ldloc, locPath);
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Callvirt, mListGetItem);
+            il.Emit(OpCodes.Call, mMovGetCellPt);
+            il.Emit(OpCodes.Stobj, typeof(PointF));
+            il.Emit(OpCodes.Ldarg_S, (byte)4);
+            il.Emit(OpCodes.Ldc_I4_1);
+            il.Emit(OpCodes.Stind_I1);
+            il.Emit(OpCodes.Br_S, lblHaveDest);
+
+            il.MarkLabel(lblNoPath);
+            il.Emit(OpCodes.Ldarg_1);
+            il.Emit(OpCodes.Ldloc, locMov);
+            il.Emit(OpCodes.Ldflda, fMovTargetPos);
+            il.Emit(OpCodes.Call, mPfOptVal);
+            il.Emit(OpCodes.Stobj, typeof(PointF));
+
+            il.MarkLabel(lblHaveDest);
+            il.Emit(OpCodes.Ldarg_2);
+            il.Emit(OpCodes.Ldloc, locMov);
+            il.Emit(OpCodes.Ldfld, fMovSpeed);
+            il.Emit(OpCodes.Stind_R4);
+
+            il.Emit(OpCodes.Ldarg_3);
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Callvirt, mGetPathBlockMask);
+            il.Emit(OpCodes.Stind_I4);
+
+            il.Emit(OpCodes.Ldc_I4_1);
+            il.Emit(OpCodes.Ret);
+
+            il.MarkLabel(lblF);
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Ret);
+
+            return (TryGetKinematicStepInfoDel)dm.CreateDelegate(typeof(TryGetKinematicStepInfoDel));
+        }
+
+        // =====================================================================
+        // Module M2-HalfA: Two-Phase Parallel physFor1 (StartUpdatePhysics)
+        // =====================================================================
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static bool IsStandardPhys1Type(Type t)
+        {
+            RuntimeTypeHandle h = t.TypeHandle;
+            if (_stdPhys1TypeCache.TryGetValue(h, out byte v))
+                return v == 1;
+            return ClassifyStandardPhys1TypeSlow(t, h) == 1;
+        }
+
+        private static byte ClassifyStandardPhys1TypeSlow(Type t, RuntimeTypeHandle h)
+        {
+            lock (_typeCacheLock)
+            {
+                if (_stdPhys1TypeCache.TryGetValue(h, out byte v))
+                    return v;
+
+                byte res = 2;
+                var m = t.GetMethod("OnStartUpdatePhysics", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                if (m != null && m.DeclaringType == typeof(DXEntity) && _tZXEntity != null && _tZXEntity.IsAssignableFrom(t))
+                    res = 1;
+
+                var copy = new Dictionary<RuntimeTypeHandle, byte>(_stdPhys1TypeCache) { [h] = res };
+                _stdPhys1TypeCache = copy;
+                return res;
+            }
+        }
+
+        internal static bool TryRunParallelStartUpdatePhysics(int start, int end)
+        {
+            if (!OptPhysBridgeParActive) return false;
+            EnsureMeta();
+            if (!_metaValid || !LockstepClock.NativePhysicsDirectAccessor.IsEnabled)
+                return false;
+
+            var bodies = DXPhysicWorld.Bodies;
+            if (bodies == null || start < 0 || end < start || end > bodies.Count)
+                return false;
+
+            ApplyPendingKinematicTransitions();
+
+            int total = end - start;
+            if (total < 512)
+                return false;
+
+            int workerCount = Math.Min(MaxWorkers, Math.Max(1, TestHarnessConfig.ParallelWorkers));
+            if (workerCount <= 1)
+                return false;
+
+            var game = DXGame.Current;
+            int simTimeInt = DXGame.LastGameTimeIAUpdate > 0.0
+                ? (int)DXGame.LastGameTimeIAUpdate
+                : (game?.GameTimeInt ?? 0);
+
+            bool hasDorm = ZombieSimulationLodManager.TryGetDormancyTableForPhys1(out int[] dormArr, out int dormStamp);
+            bool samplePerf = DeterministicSandboxPatches.DiagPerfSamplingActive;
+
+            Parallel.For(0, workerCount, w =>
+            {
+                int wStart = start + (int)(((long)total * w) / workerCount);
+                int wEnd = start + (int)(((long)total * (w + 1)) / workerCount);
+                RunParallelPhys1Worker(w, bodies, wStart, wEnd, simTimeInt, hasDorm, dormArr, dormStamp);
+            });
+
+            // Phase 1B: Drain all sleeping-island / non-standard / braking bodies strictly in ascending index order.
+            long totalFast = 0;
+            long totalFallback = 0;
+            long totalSkip = 0;
+            for (int w = 0; w < workerCount; w++)
+            {
+                totalFast += _phys1FastCounts[w];
+                totalSkip += _phys1SkipCounts[w];
+                var fb = _phys1FallbackQueues[w];
+                int fbCount = fb.Count;
+                totalFallback += fbCount;
+                for (int k = 0; k < fbCount; k++)
+                {
+                    DXPhysicBody b = bodies[fb[k]];
+                    DXEntity ent = b?.GameEntity;
+                    if (ent != null)
+                        _fastStartUpdatePhysics(ent);
+                }
+                fb.Clear();
+            }
+
+            if (samplePerf)
+            {
+                DiagPhys1ParFast += totalFast;
+                DiagPhys1ParFallback += totalFallback;
+                if (totalSkip > 0)
+                    ZombieSimulationLodManager.DiagWindowPhys1Bypassed += totalSkip;
+            }
+            return true;
+        }
+
+        private static void RunParallelPhys1Worker(
+            int workerIdx,
+            List<DXPhysicBody> bodies,
+            int sliceStart,
+            int sliceEnd,
+            int simTimeInt,
+            bool hasDorm,
+            int[] dormArr,
+            int dormStamp)
+        {
+            var fb = _phys1FallbackQueues[workerIdx];
+            fb.Clear();
+            long fastCount = 0;
+            long skipCount = 0;
+            int dormLen = dormArr != null ? dormArr.Length : 0;
+            bool kinActive = _kinematicCount > 0;
+
+            for (int i = sliceStart; i < sliceEnd; i++)
+            {
+                DXPhysicBody b = bodies[i];
+                if (b == null) continue;
+                DXEntity ent = b.GameEntity;
+                if (ent == null) continue;
+
+                IntPtr h = b.Handle;
+                if (h == IntPtr.Zero || ent.PhysicalType != DXBodyType.Dynamic)
+                {
+                    if (ent.PhysicalType == DXBodyType.Sensor || _fastGetEvtStartPhys(ent) != null || !IsStandardPhys1Type(ent.GetType()))
+                        fb.Add(i);
+                    continue;
+                }
+
+                int rawIdx = _fastGetRawIndex(ent);
+                if (kinActive && IsKinematicBodyParked(ent))
+                {
+                    skipCount++;
+                    continue;
+                }
+
+                if (hasDorm && (uint)rawIdx < (uint)dormLen
+                    && dormArr[rawIdx] == dormStamp
+                    && LockstepClock.NativePhysicsDirectAccessor.IsBodyAtRestZeroVelAndForce(h))
+                {
+                    skipCount++;
+                    continue;
+                }
+
+                Delegate evt = _fastGetEvtStartPhys(ent);
+                if (evt == null)
+                {
+                    if (!IsStandardPhys1Type(ent.GetType()))
+                        fb.Add(i);
+                    continue;
+                }
+
+                if (!IsStandardPhys1Type(ent.GetType())
+                    || (evt is MulticastDelegate md && _fastGetInvocationList(md) != null)
+                    || !ReferenceEquals(evt.Method, _mCMovableStartPhys))
+                {
+                    fb.Add(i);
+                    continue;
+                }
+
+                if (!_fastEvalParallelSteer(
+                        ent,
+                        simTimeInt,
+                        out PointF targetDest,
+                        out float stepSpeed,
+                        out bool isNoOp,
+                        out object spriteToSync,
+                        out float syncedProg))
+                {
+                    fb.Add(i);
+                    continue;
+                }
+
+                if (isNoOp)
+                {
+                    if (stepSpeed < 0f && LockstepClock.NativePhysicsDirectAccessor.ReadVel(h).LengthSquared() >= 0.01f)
+                    {
+                        fb.Add(i);
+                        continue;
+                    }
+                    fastCount++;
+                    continue;
+                }
+
+                if (!LockstepClock.NativePhysicsDirectAccessor.CanDirectWriteAwakeForce(h))
+                {
+                    fb.Add(i);
+                    continue;
+                }
+
+                if (spriteToSync != null)
+                    _fastSetSpriteProg(spriteToSync, syncedProg);
+
+                PointF entPos = _fastGetRawPos(ent);
+                PointF diff = targetDest.Minus(entPos);
+                PointF vel = LockstepClock.NativePhysicsDirectAccessor.ReadVel(h);
+                float mass = LockstepClock.NativePhysicsDirectAccessor.ReadMass(h);
+                PointF curForce = LockstepClock.NativePhysicsDirectAccessor.ReadForce(h);
+
+                bool popNext = (double)diff.LengthSquared() <= (double)(stepSpeed * stepSpeed) / 144.0;
+                PointF newForce;
+                if (popNext)
+                {
+                    _fastSetMovPopFlag(ent, true);
+                    newForce = diff.Minus(vel).Multiply(mass / (1f / 12f)).Add(curForce);
+                }
+                else
+                {
+                    newForce = diff.Normalize().Multiply(stepSpeed).Minus(vel).Multiply(mass / (1f / 12f)).Add(curForce);
+                }
+
+                LockstepClock.NativePhysicsDirectAccessor.WriteAwakeForceDirect(h, newForce);
+                fastCount++;
+            }
+
+            _phys1FastCounts[workerIdx] = fastCount;
+            _phys1SkipCounts[workerIdx] = skipCount;
+        }
+
+        // =====================================================================
+        // Module M3: Flat Component-Bypassed Zombie Update on Non-%3 Ticks
+        // =====================================================================
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static bool IsStandardZombieUpdateType(Type t)
+        {
+            RuntimeTypeHandle h = t.TypeHandle;
+            if (_stdZombieUpdateTypeCache.TryGetValue(h, out byte v))
+                return v == 1;
+            return ClassifyStandardZombieUpdateTypeSlow(t, h) == 1;
+        }
+
+        private static byte ClassifyStandardZombieUpdateTypeSlow(Type t, RuntimeTypeHandle h)
+        {
+            lock (_typeCacheLock)
+            {
+                if (_stdZombieUpdateTypeCache.TryGetValue(h, out byte v))
+                    return v;
+
+                byte res = 2;
+                var m = t.GetMethod("OnUpdate", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                if (m != null && _mZombieOnUpdate != null && m.DeclaringType == _tZombie)
+                    res = 1;
+
+                var copy = new Dictionary<RuntimeTypeHandle, byte>(_stdZombieUpdateTypeCache) { [h] = res };
+                _stdZombieUpdateTypeCache = copy;
+                return res;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static bool TryRunFlatZombieUpdate(
+            DXEntity entity,
+            int simTick,
+            bool skipLodStep,
+            bool showFullMap,
+            bool hideEnemies)
+        {
+            if (!OptFlatMarchActive || entity == null)
+                return false;
+            if (!_metaInit) EnsureMeta();
+            if (_fastFlatZombieStep == null)
+                return false;
+
+            int signedSum = simTick + entity.HashCode;
+            // 3 divides 3 (ZXEntity minimap), 15 (CLife terrain/regen), and 30 (Zombie.OnUpdate).
+            if ((signedSum % 3) == 0)
+                return false;
+
+            // Even ticks (%2 == 0) execute CBehaviour & CMovable gate unless skipLodStep, and CInvisibleWhenNotWatched unless showFullMap || !hideEnemies.
+            if ((signedSum % 2) == 0 && (!skipLodStep || (!showFullMap && hideEnemies)))
+                return false;
+
+            if (!IsStandardZombieUpdateType(entity.GetType()))
+                return false;
+
+            if (!_fastFlatZombieStep(entity))
+                return false;
+
+            if (DeterministicSandboxPatches.DiagPerfSamplingActive)
+                DiagFlatMarchHits++;
+            return true;
+        }
+
+        // =====================================================================
+        // Module M4: O(K) Exact Top-2 Target Selection + Player Parallel Perception
+        // =====================================================================
+
+        internal static bool TrySelectNearestOverkillLinear(List<DXEntity> entities, DXEntity owner)
+        {
+            if (!OptHumanWatchParActive || entities == null || entities.Count < 6 || owner == null)
+                return false;
+            EnsureMeta();
+            if (_fastIsAboutToDie == null || _fastGetRawCell == null)
+                return false;
+
+            Point origin = _fastGetRawCell(owner);
+            int count = entities.Count;
+            int bestIdx = -1;
+            int bestDist = int.MaxValue;
+            ulong bestId = ulong.MaxValue;
+
+            for (int i = 0; i < count; i++)
+            {
+                DXEntity cand = entities[i];
+                if (cand == null || _fastIsAboutToDie(cand))
+                    continue;
+                int d = _fastGetRawCell(cand).DistanceFast(origin);
+                ulong cid = cand.ID;
+                if (bestIdx < 0 || d < bestDist || (d == bestDist && cid < bestId))
+                {
+                    bestIdx = i;
+                    bestDist = d;
+                    bestId = cid;
+                }
+            }
+
+            if (bestIdx > 0)
+            {
+                DXEntity tmp = entities[0];
+                entities[0] = entities[bestIdx];
+                entities[bestIdx] = tmp;
+            }
+
+            if (DeterministicSandboxPatches.DiagPerfSamplingActive)
+                DiagLinearTopSelectHits++;
+            return true;
+        }
+
+        internal static bool TrySelectPriorityTargetsLinear(
+            List<DXEntity> entities,
+            DXEntity owner,
+            int prioMode,
+            bool onlyActionRange)
+        {
+            if (!OptHumanWatchParActive || entities == null || entities.Count < 6 || owner == null)
+                return false;
+            if (prioMode != 1 && prioMode != 2)
+                return false;
+            EnsureMeta();
+            if (_fastGetPower == null || _fastGetLifeVal == null || _fastIsAboutToDie == null ||
+                _fastCanAttackTarget == null || _fastGetPlayerWatcherCfg == null || _fastGetRawCell == null)
+                return false;
+
+            if (!_fastGetPlayerWatcherCfg(owner, out _, out _, out _, out _, out float actionRange, out _, out _, out bool canAvoidOverkill))
+                return false;
+
+            Point originCell = _fastGetRawCell(owner);
+            PointF ownerPos = _fastGetRawPos(owner);
+            int count = entities.Count;
+
+            int bestAnyIdx = -1;
+            int bestAnyPrimary = 0;
+            int bestAnyDist = int.MaxValue;
+            ulong bestAnyId = ulong.MaxValue;
+
+            int bestLiveIdx = -1;
+            int bestLivePrimary = 0;
+            int bestLiveDist = int.MaxValue;
+            ulong bestLiveId = ulong.MaxValue;
+
+            for (int i = 0; i < count; i++)
+            {
+                DXEntity cand = entities[i];
+                if (cand == null) continue;
+
+                bool passes = onlyActionRange
+                    ? _fastCanAttackTarget(owner, cand)
+                    : _fastGetRawPos(cand).InRange(ownerPos, actionRange);
+                if (!passes)
+                    continue;
+
+                // Primary metric minimized: Mode 1 (Strongest) => -Power; Mode 2 (Weakest) => +Life
+                int primary = prioMode == 1 ? -_fastGetPower(cand) : _fastGetLifeVal(cand);
+                int dist = _fastGetRawCell(cand).DistanceFast(originCell);
+                ulong cid = cand.ID;
+
+                if (IsBetterRank(bestAnyIdx < 0, primary, dist, cid, bestAnyPrimary, bestAnyDist, bestAnyId))
+                {
+                    bestAnyIdx = i;
+                    bestAnyPrimary = primary;
+                    bestAnyDist = dist;
+                    bestAnyId = cid;
+                }
+
+                if (canAvoidOverkill && !_fastIsAboutToDie(cand))
+                {
+                    if (IsBetterRank(bestLiveIdx < 0, primary, dist, cid, bestLivePrimary, bestLiveDist, bestLiveId))
+                    {
+                        bestLiveIdx = i;
+                        bestLivePrimary = primary;
+                        bestLiveDist = dist;
+                        bestLiveId = cid;
+                    }
+                }
+            }
+
+            if (onlyActionRange)
+            {
+                if (bestAnyIdx >= 0)
+                {
+                    DXEntity bestAnyEnt = entities[bestAnyIdx];
+                    DXEntity bestLiveEnt = bestLiveIdx >= 0 ? entities[bestLiveIdx] : null;
+                    if (bestAnyIdx != 0)
+                    {
+                        DXEntity tmp = entities[0];
+                        entities[0] = bestAnyEnt;
+                        entities[bestAnyIdx] = tmp;
+                    }
+                    if (bestLiveEnt != null && !ReferenceEquals(bestLiveEnt, bestAnyEnt) && entities.Count > 1)
+                    {
+                        int curLiveIdx = ReferenceEquals(entities[bestAnyIdx], bestLiveEnt) ? bestAnyIdx : bestLiveIdx;
+                        if (curLiveIdx > 1)
+                        {
+                            DXEntity tmp2 = entities[1];
+                            entities[1] = entities[curLiveIdx];
+                            entities[curLiveIdx] = tmp2;
+                        }
+                    }
+                }
+            }
+            else if (canAvoidOverkill)
+            {
+                if (bestLiveIdx > 0)
+                {
+                    DXEntity tmp = entities[0];
+                    entities[0] = entities[bestLiveIdx];
+                    entities[bestLiveIdx] = tmp;
+                }
+            }
+            else
+            {
+                if (bestAnyIdx > 0)
+                {
+                    DXEntity tmp = entities[0];
+                    entities[0] = entities[bestAnyIdx];
+                    entities[bestAnyIdx] = tmp;
+                }
+            }
+
+            if (DeterministicSandboxPatches.DiagPerfSamplingActive)
+                DiagLinearTopSelectHits++;
+            return true;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static bool IsBetterRank(
+            bool first, int pA, int dA, ulong idA, int pB, int dB, ulong idB)
+        {
+            if (first) return true;
+            int diff = (pA - pB) * 10000 + (dA - dB);
+            if (diff != 0) return diff < 0;
+            return idA < idB;
+        }
+
+        // Phase 0 Parallel Precomputation for Armed Player Units & Defensive Structures (Nearest priority)
+        private struct PlayerWatchPrecomp
+        {
+            public int SimTick;
+            public object Watcher;
+            public DXEntity SnapPrevTarget;
+            public PointF SnapPos;
+            public Point SnapCell;
+            public uint SnapMask;
+            public float WatchRange;
+            public float ActionRange;
+            public float MinDist;
+            public uint OpaqueMask;
+            public bool CanAvoidOverkill;
+            public bool EarlyNullFalse;
+            public bool EarlyNullTrue;
+            public DXEntity TargetFalse;
+            public DXEntity TargetTrue;
+        }
+
+        private static readonly List<DXEntity> _playerCandidates = new List<DXEntity>(1024);
+        private static PlayerWatchPrecomp[] _playerPrecomp = new PlayerWatchPrecomp[1024];
+        private static readonly Dictionary<object, int> _playerPrecompSlotByWatcher = new Dictionary<object, int>(1024);
+        private static int _playerPrecompTick = -1;
+        private static DXLevel _playerPrecompLevel;
+        private static volatile bool _playerWatchWindowActive;
+        private static int _midTickEnemySpawnDirtyCount;
+        private static Point[] _midTickEnemyDirtyCells = new Point[32];
+
+        internal static void NotifyEnemyAddedMidTick(DXEntity ent)
+        {
+            if (!_playerWatchWindowActive || ent == null || _tZombie == null || !_tZombie.IsInstanceOfType(ent))
+                return;
+            int idx = _midTickEnemySpawnDirtyCount;
+            if (idx < _midTickEnemyDirtyCells.Length)
+                _midTickEnemyDirtyCells[idx] = _fastGetRawCell != null ? _fastGetRawCell(ent) : ent.Cell;
+            _midTickEnemySpawnDirtyCount = idx + 1;
+        }
+
+        internal static void EndPlayerWatchWindow()
+        {
+            _playerWatchWindowActive = false;
+        }
+
+        internal static void PrecomputePlayerWatchersForTick(DXGame game)
+        {
+            _playerWatchWindowActive = false;
+            _midTickEnemySpawnDirtyCount = 0;
+            if (!OptHumanWatchParActive || !OptHumanWatchPrecompActive || TestHarnessConfig.DisablePerceptionPrecompute || game == null || LockstepClock.LoadingLevel)
+            {
+                _playerPrecompTick = -1;
+                return;
+            }
+
+            int workers = Math.Min(MaxWorkers, TestHarnessConfig.ParallelWorkers);
+            if (workers <= 1)
+            {
+                _playerPrecompTick = -1;
+                return;
+            }
+
+            EnsureMeta();
+            if (_fastGetPlayerWatcherCfg == null || _fastIsAlive == null || _fastIsAboutToDie == null)
+            {
+                _playerPrecompTick = -1;
+                return;
+            }
+
+            var level = DXLevel.Current;
+            if (level == null)
+            {
+                _playerPrecompTick = -1;
+                return;
+            }
+
+            int simTick = game.IAIterationInt;
+            double gameTime = game.GameTime;
+            _playerCandidates.Clear();
+            _playerPrecompSlotByWatcher.Clear();
+
+            if (_tHuman != null && game.EntitiesOfType(_tHuman) is HashSet<DXEntity> humans)
+            {
+                foreach (DXEntity h in humans)
+                {
+                    if (h == null || h.Disposed || ((simTick + h.HashCode) & 1) != 0)
+                        continue;
+                    if (_fastIsBehaviourWaiting != null && _fastIsBehaviourWaiting(h, gameTime))
+                        continue;
+                    _playerCandidates.Add(h);
+                }
+            }
+            if (_tStructure != null && game.EntitiesOfType(_tStructure) is HashSet<DXEntity> structs)
+            {
+                foreach (DXEntity s in structs)
+                {
+                    if (s == null || s.Disposed || ((simTick + s.HashCode) & 1) != 0)
+                        continue;
+                    if (_fastGetPlayerWatcherCfg(s, out object w, out uint mask, out _, out _, out _, out _, out _, out _)
+                        && w != null && mask != 0u)
+                    {
+                        if (_fastIsBehaviourWaiting != null && _fastIsBehaviourWaiting(s, gameTime))
+                            continue;
+                        _playerCandidates.Add(s);
+                    }
+                }
+            }
+
+            int candCount = _playerCandidates.Count;
+            if (candCount < 24)
+            {
+                _playerPrecompTick = -1;
+                return;
+            }
+
+            if (_playerPrecomp.Length < candCount)
+                _playerPrecomp = new PlayerWatchPrecomp[Math.Max(candCount, _playerPrecomp.Length * 2)];
+
+            long built = 0;
+            bool samplePerf = DeterministicSandboxPatches.DiagPerfSamplingActive;
+            long t0 = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
+
+            Parallel.For(0, workers, w =>
+            {
+                int start = (int)(((long)candCount * w) / workers);
+                int end = (int)(((long)candCount * (w + 1)) / workers);
+                long localBuilt = 0;
+                for (int i = start; i < end; i++)
+                {
+                    if (TryBuildSinglePlayerPrecomp(_playerCandidates[i], i, simTick))
+                        localBuilt++;
+                }
+                if (localBuilt > 0)
+                    Interlocked.Add(ref built, localBuilt);
+            });
+
+            for (int i = 0; i < candCount; i++)
+            {
+                if (_playerPrecomp[i].SimTick == simTick && _playerPrecomp[i].Watcher != null)
+                    _playerPrecompSlotByWatcher[_playerPrecomp[i].Watcher] = i;
+            }
+
+            _playerPrecompTick = simTick;
+            _playerPrecompLevel = level;
+            _playerWatchWindowActive = built > 0;
+
+            if (samplePerf)
+            {
+                DiagHumanPrecompBuilt += built;
+                DeterministicSandboxPatches.DiagTickPrecompTicks += System.Diagnostics.Stopwatch.GetTimestamp() - t0;
+            }
+        }
+
+        private static bool TryBuildSinglePlayerPrecomp(DXEntity e, int slot, int simTick)
+        {
+            if (e == null || e.Disposed || !_fastIsAlive(e))
+                return false;
+            if (!_fastGetPlayerWatcherCfg(
+                    e,
+                    out object watcher,
+                    out uint mask,
+                    out int prio,
+                    out float watchRange,
+                    out float actionRange,
+                    out float minDist,
+                    out uint opaqueMask,
+                    out bool canAvoidOverkill))
+                return false;
+
+            if (watcher == null || mask == 0u || prio != 0 || canAvoidOverkill || _fastGetWatcherWasAtk(watcher))
+                return false;
+
+            DXEntity snapPrev = _fastGetWatcherTarget(watcher);
+            PointF pos = _fastGetRawPos(e);
+            Point cell = _fastGetRawCell(e);
+
+            if (!TrySelectNearestPlayerTargetReadOnly(pos, watchRange, mask, opaqueMask, minDist, out DXEntity candFalse))
+                return false;
+            DXEntity candTrue;
+            if (actionRange > 0f && actionRange < watchRange && candFalse != null)
+            {
+                if (!TrySelectNearestPlayerTargetReadOnly(pos, actionRange, mask, opaqueMask, minDist, out candTrue))
+                    return false;
+            }
+            else if (actionRange == 0f)
+            {
+                candTrue = null;
+            }
+            else
+            {
+                candTrue = candFalse;
+            }
+
+            _playerPrecomp[slot] = new PlayerWatchPrecomp
+            {
+                SimTick = simTick,
+                Watcher = watcher,
+                SnapPrevTarget = snapPrev,
+                SnapPos = pos,
+                SnapCell = cell,
+                SnapMask = mask,
+                WatchRange = watchRange,
+                ActionRange = actionRange,
+                MinDist = minDist,
+                OpaqueMask = opaqueMask,
+                CanAvoidOverkill = false,
+                EarlyNullFalse = false,
+                EarlyNullTrue = false,
+                TargetFalse = candFalse,
+                TargetTrue = candTrue
+            };
+            return true;
+        }
+
+        private static bool TrySelectNearestPlayerTargetReadOnly(
+            PointF pos, float range, uint mask, uint opaqueMask, float minDist, out DXEntity nearest)
+        {
+            nearest = null;
+            if (range <= 0f) return true;
+            nearest = minDist > 0f
+                ? DXWorldGrid.GetNearestVisibleEntityAtPoint(pos, range, mask, opaqueMask, minDist)
+                : DXWorldGrid.GetNearestVisibleEntityAtPoint(pos, range, mask, opaqueMask);
+
+            if (nearest != null)
+            {
+                var so = nearest.SceneObject;
+                if (nearest.Disposed || so == null || so.Scene == null || !_fastIsAlive(nearest))
+                    return false; // Fall back to live CEntityWatcher instead of caching render-dependent Scene state
+            }
+            return true;
+        }
+
+        internal static bool TryApplyPlayerPrecomputed(object watcher, bool onlyActionRange)
+        {
+            if (!_playerWatchWindowActive || !OptHumanWatchParActive || watcher == null)
+                return false;
+            var game = DXGame.Current;
+            var level = DXLevel.Current;
+            if (game == null || level == null || _playerPrecompTick != game.IAIterationInt || !ReferenceEquals(_playerPrecompLevel, level))
+                return false;
+
+            if (!_playerPrecompSlotByWatcher.TryGetValue(watcher, out int slot))
+                return false;
+
+            ref PlayerWatchPrecomp entry = ref _playerPrecomp[slot];
+            if (entry.SimTick != game.IAIterationInt || !ReferenceEquals(entry.Watcher, watcher))
+                return false;
+
+            DXEntity owner = _fastGetCompEntity(watcher);
+            if (owner == null || owner.Disposed || _fastGetWatcherWasAtk(watcher))
+                return false;
+
+            if (!_fastGetPlayerWatcherCfg(owner, out _, out uint curMask, out int curPrio, out float curWr, out float curAr, out float curMin, out uint curOpaque, out bool curAvoid))
+                return false;
+
+            if (curPrio != 0 || curMask != entry.SnapMask || curWr != entry.WatchRange || curAr != entry.ActionRange ||
+                curMin != entry.MinDist || curOpaque != entry.OpaqueMask || curAvoid != entry.CanAvoidOverkill)
+                return false;
+
+            if (!ReferenceEquals(_fastGetWatcherTarget(watcher), entry.SnapPrevTarget))
+                return false;
+
+            PointF curPos = _fastGetRawPos(owner);
+            Point curCell = _fastGetRawCell(owner);
+            if (curPos != entry.SnapPos || curCell != entry.SnapCell)
+                return false;
+
+            // Check mid-tick newly added enemies within watchRange
+            int dirtyCount = _midTickEnemySpawnDirtyCount;
+            if (dirtyCount > 0)
+            {
+                if (dirtyCount > _midTickEnemyDirtyCells.Length)
+                    return false;
+                int rPad = (int)Math.Ceiling(entry.WatchRange) + 3;
+                for (int i = 0; i < dirtyCount; i++)
+                {
+                    Point dc = _midTickEnemyDirtyCells[i];
+                    if (Math.Abs(dc.X - curCell.X) <= rPad && Math.Abs(dc.Y - curCell.Y) <= rPad)
+                        return false;
+                }
+            }
+
+            bool earlyNull = onlyActionRange ? entry.EarlyNullTrue : entry.EarlyNullFalse;
+            if (earlyNull)
+            {
+                _fastSetWatcherTarget(watcher, null);
+                if (DeterministicSandboxPatches.DiagPerfSamplingActive)
+                    DiagHumanPrecompHits++;
+                return true;
+            }
+
+            DXEntity target = onlyActionRange ? entry.TargetTrue : entry.TargetFalse;
+            if (target != null)
+            {
+                var so = target.SceneObject;
+                if (target.Disposed || so == null || so.Scene == null || !_fastIsAlive(target))
+                    return false;
+                if (entry.CanAvoidOverkill && _fastIsAboutToDie(target))
+                    return false;
+            }
+
+            _fastSetWatcherTarget(watcher, target);
+            _fastSetWatcherWasAtk(watcher, false);
+            if (DeterministicSandboxPatches.DiagPerfSamplingActive)
+                DiagHumanPrecompHits++;
+            return true;
+        }
+
+        // =====================================================================
+        // Module M5: Wave Spawner Reservoir Metering + Radial Staggered Mobilization
+        // =====================================================================
+
+        private struct DeferredRoamerMobilization : IComparable<DeferredRoamerMobilization>
+        {
+            public int DueTick;
+            public int HardDeadlineTick;
+            public ulong EntityId;
+
+            public int CompareTo(DeferredRoamerMobilization other)
+            {
+                int c = DueTick.CompareTo(other.DueTick);
+                return c != 0 ? c : EntityId.CompareTo(other.EntityId);
+            }
+        }
+
+        private static readonly List<DeferredRoamerMobilization> _deferredMobilizations = new List<DeferredRoamerMobilization>(4096);
+        private static int _deferredMobHead;
+
+        internal static bool ShouldDeferUnitGeneratorSpawn(object unitGen)
+        {
+            if (!OptWaveMeteringActive || !LockstepClock.IsDeterministicModeActive || LockstepClock.LoadingLevel || unitGen == null)
+                return false;
+            EnsureMeta();
+            if (_pGenRequests == null || _pReqAttackCC == null)
+                return false;
+
+            int activeZombies = ZombieSimulationLodManager.LastTickTotalZombieCount - ZombieSimulationLodManager.LastTickDormantZombieCount;
+            if (activeZombies < EffectiveWaveActiveCap)
+                return false;
+
+            if (!(_pGenRequests.GetValue(unitGen, null) is IList reqs) || reqs.Count == 0)
+                return false;
+
+            bool hasAttackWave = false;
+            for (int i = 0; i < reqs.Count; i++)
+            {
+                object r = reqs[i];
+                if (r != null && (bool)_pReqAttackCC.GetValue(r, null))
+                {
+                    hasAttackWave = true;
+                    break;
+                }
+            }
+            if (!hasAttackWave)
+                return false;
+
+            if (DeterministicSandboxPatches.DiagPerfSamplingActive)
+                DiagWaveMeterDeferred++;
+            return true;
+        }
+
+        internal static HashSet<ulong> CapturePreEventAttackCcZombies(object levelEvent)
+        {
+            if (!OptRoamerStaggerActive || !LockstepClock.IsDeterministicModeActive || LockstepClock.LoadingLevel || levelEvent == null)
+                return null;
+            EnsureMeta();
+            if (_pEvtAllInfectedToCC == null || _pUnitAttackCC == null || _tZombie == null)
+                return null;
+            if (!(bool)_pEvtAllInfectedToCC.GetValue(levelEvent, null))
+                return null;
+
+            var game = DXGame.Current;
+            if (!(game?.EntitiesOfType(_tZombie) is HashSet<DXEntity> zombies) || zombies.Count == 0)
+                return null;
+
+            // In graded adaptive mode (EffectiveFarKinematicMinActive > 0), only stagger large-map Final Swarms (>= 8,000 synced zombies).
+            if (EffectiveFarKinematicMinActive > 0)
+            {
+                int syncedTotal = ZombieSimulationLodManager.LastTickTotalZombieCount;
+                if (syncedTotal <= 0)
+                {
+                    foreach (DXEntity z in zombies)
+                    {
+                        if (z != null && !z.Disposed && (z.ID & 0x8000000000000000UL) == 0UL)
+                            syncedTotal++;
+                    }
+                }
+                if (syncedTotal < 8000)
+                    return null;
+            }
+
+            var preSet = new HashSet<ulong>();
+            foreach (DXEntity z in zombies)
+            {
+                if (z != null && !z.Disposed && (z.ID & 0x8000000000000000UL) == 0UL && (bool)_pUnitAttackCC.GetValue(z, null))
+                    preSet.Add(z.ID);
+            }
+            return preSet;
+        }
+
+        internal static void ApplyRadialStaggerAfterAllInfectedEvent(object levelEvent, HashSet<ulong> preAttackCcIds)
+        {
+            if (preAttackCcIds == null || !OptRoamerStaggerActive || !LockstepClock.IsDeterministicModeActive || LockstepClock.LoadingLevel)
+                return;
+            var game = DXGame.Current;
+            if (game == null || !(game.EntitiesOfType(_tZombie) is HashSet<DXEntity> zombies))
+                return;
+
+            var ccCells = new List<Point>(4);
+            foreach (DXEntity cc in GameBridge.GetAllCommandCenters())
+            {
+                if (cc != null && !cc.Disposed && !GameBridge.IsBuildingInfected(cc))
+                    ccCells.Add(cc.Cell);
+            }
+            if (ccCells.Count == 0)
+            {
+                var mainCc = GameBridge.GetCommandCenterEntity();
+                if (mainCc != null) ccCells.Add(mainCc.Cell);
+            }
+            if (ccCells.Count == 0)
+                return;
+
+            int curTick = game.IAIterationInt;
+            int hardDeadline = curTick + 1800; // 60s absolute guarantee that 100% of map zombies mobilize
+            var newlyStaggered = new List<DeferredRoamerMobilization>(4096);
+
+            foreach (DXEntity z in zombies)
+            {
+                if (z == null || z.Disposed || (z.ID & 0x8000000000000000UL) != 0UL || preAttackCcIds.Contains(z.ID))
+                    continue;
+                Type zt = z.GetType();
+                if ((_tGiant != null && _tGiant.IsAssignableFrom(zt)) || (_tMutant != null && _tMutant.IsAssignableFrom(zt)))
+                    continue;
+                if (!(bool)_pUnitAttackCC.GetValue(z, null))
+                    continue;
+
+                Point c = _fastGetRawCell != null ? _fastGetRawCell(z) : z.Cell;
+                int minCheb = int.MaxValue;
+                for (int i = 0; i < ccCells.Count; i++)
+                {
+                    int dx = Math.Abs(c.X - ccCells[i].X);
+                    int dy = Math.Abs(c.Y - ccCells[i].Y);
+                    int cheb = dx > dy ? dx : dy;
+                    if (cheb < minCheb) minCheb = cheb;
+                }
+
+                // Keep inner/mid ring (<= 52 cells) immediate; stagger outer ring radially
+                if (minCheb <= 52)
+                    continue;
+
+                _pUnitAttackCC.SetValue(z, false, null);
+                int delayTicks = Math.Min(900, (minCheb - 52) * 5 + (int)(z.ID & 31UL));
+                newlyStaggered.Add(new DeferredRoamerMobilization
+                {
+                    DueTick = curTick + delayTicks,
+                    HardDeadlineTick = hardDeadline,
+                    EntityId = z.ID
+                });
+            }
+
+            if (newlyStaggered.Count > 0)
+            {
+                if (_deferredMobHead > 0 && _deferredMobHead < _deferredMobilizations.Count)
+                    _deferredMobilizations.RemoveRange(0, _deferredMobHead);
+                else if (_deferredMobHead >= _deferredMobilizations.Count)
+                    _deferredMobilizations.Clear();
+                _deferredMobHead = 0;
+
+                _deferredMobilizations.AddRange(newlyStaggered);
+                _deferredMobilizations.Sort();
+                DiagRoamerStaggerPending = _deferredMobilizations.Count;
+                ModLogger.Info($"[SwarmOpt-M5] Staggered {newlyStaggered.Count} outer-ring FinalSwarm roamers (>52 cells) across 0..30s (cap={EffectiveWaveActiveCap}).");
+            }
+        }
+
+        internal static void PumpDeferredMobilizations(DXGame game)
+        {
+            int total = _deferredMobilizations.Count;
+            if (_deferredMobHead >= total)
+            {
+                if (total > 0)
+                {
+                    _deferredMobilizations.Clear();
+                    _deferredMobHead = 0;
+                }
+                DiagRoamerStaggerPending = 0;
+                return;
+            }
+
+            if (game == null || LockstepClock.LoadingLevel || _pUnitAttackCC == null)
+                return;
+
+            int curTick = game.IAIterationInt;
+            int activeZombies = ZombieSimulationLodManager.LastTickTotalZombieCount - ZombieSimulationLodManager.LastTickDormantZombieCount;
+            int cap = EffectiveWaveActiveCap;
+            int budget = OptWaveMeteringActive
+                ? (activeZombies < cap ? Math.Min(256, cap - activeZombies + 32) : 0)
+                : int.MaxValue;
+
+            while (_deferredMobHead < total)
+            {
+                var item = _deferredMobilizations[_deferredMobHead];
+                if ((OptRoamerStaggerActive || OptWaveMeteringActive) && curTick < item.DueTick)
+                    break;
+                if (budget <= 0 && curTick < item.HardDeadlineTick)
+                    break;
+
+                _deferredMobHead++;
+                DXEntity z = game.GetEntityByID(item.EntityId);
+                if (z != null && !z.Disposed && _tZombie != null && _tZombie.IsInstanceOfType(z))
+                {
+                    _pUnitAttackCC.SetValue(z, true, null);
+                    if (budget > 0 && budget < int.MaxValue)
+                        budget--;
+                }
+            }
+
+            DiagRoamerStaggerPending = Math.Max(0, total - _deferredMobHead);
+            if (_deferredMobHead >= total)
+            {
+                _deferredMobilizations.Clear();
+                _deferredMobHead = 0;
+            }
+        }
+
+        // =====================================================================
+        // Module M6: Far-Field (>40 cells) Cellular Soft-Density Kinematic March
+        // =====================================================================
+
+        private struct ParkedKinematicBody
+        {
+            public DXEntity Entity;
+            public DXPhysicBody Body;
+            public uint OrigCollisionMask;
+        }
+
+        private struct PendingKinematicOp
+        {
+            public DXEntity Entity;
+            public bool ShouldPark;
+        }
+
+        private static readonly object _kinematicStagingLock = new object();
+        private static readonly Dictionary<DXEntity, bool> _stagedKinematicDesired =
+            new Dictionary<DXEntity, bool>(4096);
+        private static readonly List<PendingKinematicOp> _pendingKinematicOps =
+            new List<PendingKinematicOp>(1024);
+        private static volatile int _pendingKinematicOpCount;
+
+        private static readonly Dictionary<DXEntity, ParkedKinematicBody> _kinematicByEntity =
+            new Dictionary<DXEntity, ParkedKinematicBody>(4096);
+        private static readonly List<DXEntity> _kinematicOrdered = new List<DXEntity>(4096);
+        private static volatile int _kinematicCount;
+        private static bool _kinematicOrderDirty;
+        private static volatile bool _farKinematicEngaged;
+        private static byte[] _crowdCellCount = Array.Empty<byte>();
+        private static byte[] _farZone10Mask = new byte[128 * 128]; // 1 when Chebyshev <= 10 tiles (40 cells) from player
+
+        internal static void RebuildFarZone10Mask(byte[] playerSrcMask, byte playerBit, int tileDim, byte[] horizScratch)
+        {
+            if (!OptFarKinematicActive)
+            {
+                _farKinematicEngaged = false;
+                return;
+            }
+
+            int minActive = EffectiveFarKinematicMinActive;
+            if (minActive <= 0)
+            {
+                _farKinematicEngaged = true;
+            }
+            else
+            {
+                int totalZ = ZombieSimulationLodManager.LastTickTotalZombieCount;
+                int activeZ = Math.Max(0, totalZ - ZombieSimulationLodManager.LastTickDormantZombieCount);
+                int exitActive = (minActive * 4) / 5; // 20% hysteresis band (e.g. 10,000 enter -> 8,000 exit)
+                if (!_farKinematicEngaged)
+                {
+                    if (activeZ >= minActive)
+                    {
+                        _farKinematicEngaged = true;
+                        ModLogger.Info($"[SwarmOpt-M6] Far-field kinematic march ENGAGED at tick={DXGame.Current?.IAIterationInt ?? 0} (activeZombies={activeZ} >= {minActive}).");
+                    }
+                }
+                else if (totalZ > 0 && activeZ < exitActive)
+                {
+                    _farKinematicEngaged = false;
+                    ModLogger.Info($"[SwarmOpt-M6] Far-field kinematic march DISENGAGED at tick={DXGame.Current?.IAIterationInt ?? 0} (activeZombies={activeZ} < {exitActive}); flushing parked bodies on physics step.");
+                }
+            }
+
+            if (!_farKinematicEngaged)
+                return;
+
+            int needed = tileDim * tileDim;
+            if (_farZone10Mask.Length < needed)
+                _farZone10Mask = new byte[needed];
+            else
+                Array.Clear(_farZone10Mask, 0, needed);
+
+            // Separable 1D dilation radius = 10 tiles (40..43 cells)
+            const int radius = 10;
+            for (int y = 0; y < tileDim; y++)
+            {
+                int row = y * tileDim;
+                int rem = -1;
+                for (int x = 0; x < tileDim; x++)
+                {
+                    if ((playerSrcMask[row + x] & playerBit) != 0) rem = radius;
+                    if (rem >= 0) { horizScratch[row + x] = 1; rem--; }
+                    else horizScratch[row + x] = 0;
+                }
+                rem = -1;
+                for (int x = tileDim - 1; x >= 0; x--)
+                {
+                    if ((playerSrcMask[row + x] & playerBit) != 0) rem = radius;
+                    if (rem >= 0) { horizScratch[row + x] = 1; rem--; }
+                }
+            }
+            for (int x = 0; x < tileDim; x++)
+            {
+                int rem = -1;
+                for (int y = 0; y < tileDim; y++)
+                {
+                    int idx = y * tileDim + x;
+                    if (horizScratch[idx] != 0) rem = radius;
+                    if (rem >= 0) { _farZone10Mask[idx] = 1; rem--; }
+                }
+                rem = -1;
+                for (int y = tileDim - 1; y >= 0; y--)
+                {
+                    int idx = y * tileDim + x;
+                    if (horizScratch[idx] != 0) rem = radius;
+                    if (rem >= 0) { _farZone10Mask[idx] = 1; rem--; }
+                }
+            }
+
+            if (DeterministicSandboxPatches.DiagPerfSamplingActive)
+                DiagFarKinematicActiveSum += _kinematicCount;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static bool IsKinematicBodyParked(DXEntity ent)
+        {
+            return _kinematicCount > 0 && ent != null && _kinematicByEntity.ContainsKey(ent);
+        }
+
+        internal static void UpdateZombieKinematicEligibility(
+            DXEntity entity,
+            int rawIndex,
+            int tileIdx,
+            byte tileFlags,
+            bool urgentOrDisabled,
+            bool movableMarchFar)
+        {
+            if (entity == null) return;
+            if (!IsFarKinematicEngaged || _fastGetKinematicInfo == null)
+            {
+                if (_kinematicCount > 0 || _pendingKinematicOpCount > 0)
+                    UnparkKinematicBody(entity);
+                return;
+            }
+
+            // Hysteresis: enter at >40 cells (_farZone10Mask == 0), exit as soon as <=35 cells (Zone0 | Zone1 != 0)
+            const byte NearPlayerBits = 0x01 | 0x02 | 0x04; // Zone0Inner | Zone0Special | Zone1Crowd
+            bool nearPlayerExit = tileIdx < 0 || (tileFlags & NearPlayerBits) != 0;
+            bool shouldPark;
+            if (urgentOrDisabled || !movableMarchFar || nearPlayerExit || entity.Disposed)
+            {
+                shouldPark = false;
+            }
+            else if ((uint)tileIdx < (uint)_farZone10Mask.Length && _farZone10Mask[tileIdx] == 0)
+            {
+                var body = entity.Body;
+                shouldPark = body != null && body.Handle != IntPtr.Zero && entity.PhysicalType == DXBodyType.Dynamic;
+            }
+            else
+            {
+                return; // Inside hysteresis band (35..40 cells): keep current state
+            }
+
+            lock (_kinematicStagingLock)
+            {
+                if (_stagedKinematicDesired.TryGetValue(entity, out bool curDesired) && curDesired == shouldPark)
+                    return;
+                if (!shouldPark && !_stagedKinematicDesired.ContainsKey(entity))
+                    return;
+                _stagedKinematicDesired[entity] = shouldPark;
+                _pendingKinematicOps.Add(new PendingKinematicOp { Entity = entity, ShouldPark = shouldPark });
+                _pendingKinematicOpCount = _pendingKinematicOps.Count;
+            }
+        }
+
+        internal static void UnparkKinematicBody(DXEntity entity)
+        {
+            if (entity == null) return;
+            if (_kinematicCount == 0 && _pendingKinematicOpCount == 0) return;
+            lock (_kinematicStagingLock)
+            {
+                if (!_stagedKinematicDesired.TryGetValue(entity, out bool curDesired) || !curDesired)
+                    return;
+                _stagedKinematicDesired[entity] = false;
+                _pendingKinematicOps.Add(new PendingKinematicOp { Entity = entity, ShouldPark = false });
+                _pendingKinematicOpCount = _pendingKinematicOps.Count;
+            }
+        }
+
+        internal static void ApplyPendingKinematicTransitions()
+        {
+            if (!IsFarKinematicEngaged)
+            {
+                if (_kinematicCount > 0 || _pendingKinematicOpCount > 0)
+                    FlushAllKinematicBodiesToPhysics();
+                return;
+            }
+            if (_pendingKinematicOpCount == 0)
+                return;
+
+            lock (_kinematicStagingLock)
+            {
+                for (int i = 0; i < _pendingKinematicOps.Count; i++)
+                {
+                    var op = _pendingKinematicOps[i];
+                    DXEntity ent = op.Entity;
+                    if (ent == null) continue;
+                    if (op.ShouldPark && !ent.Disposed)
+                    {
+                        if (_stagedKinematicDesired.TryGetValue(ent, out bool want) && want)
+                            ParkKinematicBodyOnPhysicsThread(ent);
+                    }
+                    else
+                    {
+                        UnparkKinematicBodyOnPhysicsThread(ent);
+                        _stagedKinematicDesired.Remove(ent);
+                    }
+                }
+                _pendingKinematicOps.Clear();
+                _pendingKinematicOpCount = 0;
+            }
+        }
+
+        private static void ParkKinematicBodyOnPhysicsThread(DXEntity entity)
+        {
+            if (_kinematicByEntity.ContainsKey(entity))
+                return;
+            var body = entity.Body;
+            if (body == null || body.Handle == IntPtr.Zero || entity.PhysicalType != DXBodyType.Dynamic)
+                return;
+            if (System.Runtime.InteropServices.Marshal.ReadIntPtr(body.Handle, 0x88) == IntPtr.Zero)
+                return;
+
+            uint col = body.CollisionMask;
+            // Keep CategoryMask intact so spatial queries (Space_BBQuery / Space_RayCast) stay 100% consistent!
+            body.CollisionMask = 0u;
+            body.PhysicVelocity = PointF.Empty;
+            body.PhysicForce = PointF.Empty;
+            body.Velocity = PointF.Empty;
+
+            _kinematicByEntity[entity] = new ParkedKinematicBody
+            {
+                Entity = entity,
+                Body = body,
+                OrigCollisionMask = col != 0u ? col : entity.BodyCollisionMask
+            };
+            _kinematicOrdered.Add(entity);
+            _kinematicOrderDirty = true;
+            _kinematicCount = _kinematicByEntity.Count;
+        }
+
+        private static void UnparkKinematicBodyOnPhysicsThread(DXEntity entity)
+        {
+            if (entity == null || _kinematicCount == 0) return;
+            if (!_kinematicByEntity.TryGetValue(entity, out var parked))
+                return;
+
+            _kinematicByEntity.Remove(entity);
+            _kinematicCount = _kinematicByEntity.Count;
+
+            var b = parked.Body;
+            if (b != null && b.Handle != IntPtr.Zero && !entity.Disposed)
+            {
+                PointF curPos = _fastGetRawPos != null ? _fastGetRawPos(entity) : entity.Position;
+                PointF lastPos = _fastGetRawLastPos != null ? _fastGetRawLastPos(entity) : entity.LastPosition;
+                b.PhysicPosition = curPos;
+                b.PhysicVelocity = PointF.Empty;
+                b.PhysicForce = PointF.Empty;
+                b.PositionComputed = curPos;
+                b.LastPositionComputed = lastPos;
+                if (System.Runtime.InteropServices.Marshal.ReadIntPtr(b.Handle, 0x88) != IntPtr.Zero)
+                {
+                    b.CollisionMask = parked.OrigCollisionMask;
+                }
+            }
+        }
+
+        internal static void FlushAllKinematicBodiesToPhysics()
+        {
+            lock (_kinematicStagingLock)
+            {
+                _pendingKinematicOps.Clear();
+                _pendingKinematicOpCount = 0;
+                _stagedKinematicDesired.Clear();
+            }
+            if (_kinematicCount == 0) return;
+            for (int i = 0; i < _kinematicOrdered.Count; i++)
+            {
+                DXEntity e = _kinematicOrdered[i];
+                if (e != null)
+                    UnparkKinematicBodyOnPhysicsThread(e);
+            }
+            _kinematicByEntity.Clear();
+            _kinematicOrdered.Clear();
+            _kinematicCount = 0;
+            _kinematicOrderDirty = false;
+            _farKinematicEngaged = false;
+        }
+
+        internal static void AdvanceKinematicCrowdPostPhysicsStep()
+        {
+            if (_kinematicCount == 0 || !IsFarKinematicEngaged || _fastGetKinematicInfo == null)
+                return;
+
+            if (_kinematicOrderDirty)
+            {
+                _kinematicOrdered.Sort((a, b) =>
+                {
+                    ulong idA = a != null ? a.ID : ulong.MaxValue;
+                    ulong idB = b != null ? b.ID : ulong.MaxValue;
+                    return idA.CompareTo(idB);
+                });
+                _kinematicOrderDirty = false;
+            }
+
+            int nCells = DXWorldGrid.NCells;
+            if (nCells <= 1) return;
+
+            var grid = GameBridge.GetWorldGridEntitiesAtCellFast();
+            if (grid == null) return;
+            int g0 = grid.GetLength(0);
+            int g1 = grid.GetLength(1);
+
+            int posScaleInt = LockstepClock.EffectivePhysicsPosQuantScale;
+            double scale = posScaleInt > 0 ? posScaleInt : 1024.0;
+            double invScale = 1.0 / scale;
+            long queuedSteps = 0;
+
+            int writeIdx = 0;
+            for (int i = 0; i < _kinematicOrdered.Count; i++)
+            {
+                DXEntity ent = _kinematicOrdered[i];
+                if (ent == null || ent.Disposed || !_kinematicByEntity.TryGetValue(ent, out var parked))
+                    continue;
+
+                _kinematicOrdered[writeIdx++] = ent;
+                if (!_fastGetKinematicInfo(ent, out PointF dest, out float speed, out uint pathMask, out bool hasWaypoints))
+                {
+                    UnparkKinematicBodyOnPhysicsThread(ent);
+                    lock (_kinematicStagingLock) { _stagedKinematicDesired.Remove(ent); }
+                    writeIdx--;
+                    continue;
+                }
+
+                PointF curPos = _fastGetRawPos(ent);
+                Point curCell = _fastGetRawCell(ent);
+                float dx = dest.X - curPos.X;
+                float dy = dest.Y - curPos.Y;
+                float distSq = dx * dx + dy * dy;
+                float stepDist = Math.Max(0.02f, speed * (1f / 12f));
+
+                if (distSq <= stepDist * stepDist * 1.25f)
+                {
+                    if (hasWaypoints)
+                        _fastSetMovPopFlag(ent, true);
+                }
+
+                if (distSq <= 1e-6f)
+                {
+                    parked.Body.LastPositionComputed = curPos;
+                    parked.Body.PositionComputed = curPos;
+                    _fastSetRawLastPos(ent, curPos);
+                    continue;
+                }
+
+                float dist = (float)Math.Sqrt(distSq);
+                float invDist = 1f / dist;
+                float dirX = dx * invDist;
+                float dirY = dy * invDist;
+
+                // Subtle deterministic lane offset (-0.26, 0, +0.26) perpendicular to march direction for natural horde width
+                int lane = (ent.HashCode & 3);
+                float laneShift = lane == 1 ? 0.26f : (lane == 2 ? -0.26f : 0f);
+                float candX = dist <= stepDist ? dest.X : (curPos.X + dirX * stepDist - dirY * laneShift * 0.15f);
+                float candY = dist <= stepDist ? dest.Y : (curPos.Y + dirY * stepDist + dirX * laneShift * 0.15f);
+
+                int nextCellX = (int)candX;
+                int nextCellY = (int)candY;
+                bool accepted = false;
+
+                if ((uint)nextCellX < (uint)g0 && (uint)nextCellY < (uint)g1)
+                {
+                    if (nextCellX == curCell.X && nextCellY == curCell.Y)
+                    {
+                        accepted = true;
+                    }
+                    else
+                    {
+                        var dstList = grid[nextCellX, nextCellY];
+                        int dstCnt = dstList != null ? dstList.Count : 0;
+                        if (dstCnt < MaxCellCrowdDensity
+                            && DXWorldGrid.IsCellAvailable(new Point(nextCellX, nextCellY), pathMask))
+                        {
+                            accepted = true;
+                        }
+                        else
+                        {
+                            // Chokepoint lateral flanking: try cardinal step along X or Y if open & below density cap
+                            int sx = nextCellX > curCell.X ? 1 : (nextCellX < curCell.X ? -1 : (dx >= 0f ? 1 : -1));
+                            int sy = nextCellY > curCell.Y ? 1 : (nextCellY < curCell.Y ? -1 : (dy >= 0f ? 1 : -1));
+                            bool tryXFirst = (ent.HashCode & 1) == 0;
+                            for (int attempt = 0; attempt < 2 && !accepted; attempt++)
+                            {
+                                bool doX = (attempt == 0) ? tryXFirst : !tryXFirst;
+                                int fx = doX ? (curCell.X + sx) : curCell.X;
+                                int fy = doX ? curCell.Y : (curCell.Y + sy);
+                                if ((uint)fx >= (uint)g0 || (uint)fy >= (uint)g1) continue;
+                                var fList = grid[fx, fy];
+                                int fCnt = fList != null ? fList.Count : 0;
+                                if (fCnt < MaxCellCrowdDensity
+                                    && DXWorldGrid.IsCellAvailable(new Point(fx, fy), pathMask))
+                                {
+                                    float fTargetX = fx + 0.5f + laneShift * 0.5f;
+                                    float fTargetY = fy + 0.5f - laneShift * 0.5f;
+                                    float fdx = fTargetX - curPos.X;
+                                    float fdy = fTargetY - curPos.Y;
+                                    float fLen = (float)Math.Sqrt(fdx * fdx + fdy * fdy);
+                                    if (fLen > 1e-4f)
+                                    {
+                                        float s = Math.Min(stepDist, fLen) / fLen;
+                                        candX = curPos.X + fdx * s;
+                                        candY = curPos.Y + fdy * s;
+                                        nextCellX = (int)candX;
+                                        nextCellY = (int)candY;
+                                        accepted = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (!accepted)
+                {
+                    // Canyon saturated at MaxCellCrowdDensity: queue smoothly in place (preserves Chokepoint Metering!)
+                    queuedSteps++;
+                    parked.Body.LastPositionComputed = curPos;
+                    parked.Body.PositionComputed = curPos;
+                    _fastSetRawLastPos(ent, curPos);
+                    continue;
+                }
+
+                float qx = (float)(Math.Round(candX * scale) * invScale);
+                float qy = (float)(Math.Round(candY * scale) * invScale);
+                if (qx < 0f) qx = 0f; else if (qx >= nCells) qx = nCells - (float)invScale;
+                if (qy < 0f) qy = 0f; else if (qy >= nCells) qy = nCells - (float)invScale;
+                PointF finalPos = new PointF(qx, qy);
+                int finalCx = (int)qx;
+                int finalCy = (int)qy;
+
+                parked.Body.LastPositionComputed = parked.Body.PositionComputed;
+                parked.Body.PositionComputed = finalPos;
+                _fastSetRawLastPos(ent, curPos);
+                if (finalCx != curCell.X || finalCy != curCell.Y)
+                    ent.Position = finalPos; // Updates DXWorldGrid._EntitiesAtCell
+                else
+                    _fastSetRawPos(ent, finalPos);
+            }
+
+            if (writeIdx < _kinematicOrdered.Count)
+                _kinematicOrdered.RemoveRange(writeIdx, _kinematicOrdered.Count - writeIdx);
+
+            if (DeterministicSandboxPatches.DiagPerfSamplingActive)
+                DiagFarKinematicQueuedSteps += queuedSteps;
+        }
+
+        internal static void Invalidate()
+        {
+            _playerWatchWindowActive = false;
+            _playerPrecompTick = -1;
+            _playerPrecompLevel = null;
+            _playerCandidates.Clear();
+            _playerPrecompSlotByWatcher.Clear();
+            _midTickEnemySpawnDirtyCount = 0;
+
+            _deferredMobilizations.Clear();
+            _deferredMobHead = 0;
+            DiagRoamerStaggerPending = 0;
+
+            lock (_kinematicStagingLock)
+            {
+                _pendingKinematicOps.Clear();
+                _pendingKinematicOpCount = 0;
+                _stagedKinematicDesired.Clear();
+            }
+            _kinematicByEntity.Clear();
+            _kinematicOrdered.Clear();
+            _kinematicCount = 0;
+            _kinematicOrderDirty = false;
+            _farKinematicEngaged = false;
+        }
+
+        internal static Dictionary<string, object> CollectDiagnostics()
+        {
+            EnsureMeta();
+            var game = DXGame.Current;
+            int pendingGenZombies = 0;
+            int activeGenRequests = 0;
+            if (game != null && _tUnitGenEntity != null && _tCUnitGenerator != null && _pGenRequests != null && _pReqCount != null)
+            {
+                if (game.EntitiesOfType(_tUnitGenEntity) is HashSet<DXEntity> gens)
+                {
+                    foreach (DXEntity ge in gens)
+                    {
+                        if (ge == null || ge.Disposed || ge.Components == null) continue;
+                        for (int ci = 0; ci < ge.Components.Count; ci++)
+                        {
+                            var comp = ge.Components[ci];
+                            if (comp == null || !_tCUnitGenerator.IsInstanceOfType(comp)) continue;
+                            if (_pGenRequests.GetValue(comp, null) is IList reqs)
+                            {
+                                for (int ri = 0; ri < reqs.Count; ri++)
+                                {
+                                    object r = reqs[ri];
+                                    if (r == null) continue;
+                                    int cnt = Convert.ToInt32(_pReqCount.GetValue(r, null));
+                                    if (cnt > 0)
+                                    {
+                                        pendingGenZombies += cnt;
+                                        activeGenRequests++;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            int zombiesNearCc35 = 0;
+            int zombiesNearCc60 = 0;
+            long totalZombieHp = 0;
+            int liveZombiesCounted = 0;
+            if (game != null && _tZombie != null && game.EntitiesOfType(_tZombie) is HashSet<DXEntity> allZombies)
+            {
+                var ccCells = new List<Point>(4);
+                foreach (DXEntity cc in GameBridge.GetAllCommandCenters())
+                {
+                    if (cc != null && !cc.Disposed) ccCells.Add(cc.Cell);
+                }
+                if (ccCells.Count == 0)
+                {
+                    var mcc = GameBridge.GetCommandCenterEntity();
+                    if (mcc != null) ccCells.Add(mcc.Cell);
+                }
+
+                foreach (DXEntity z in allZombies)
+                {
+                    if (z == null || z.Disposed) continue;
+                    liveZombiesCounted++;
+                    if (_fastGetLifeVal != null)
+                        totalZombieHp += Math.Max(0, _fastGetLifeVal(z));
+                    if (ccCells.Count > 0)
+                    {
+                        Point c = _fastGetRawCell != null ? _fastGetRawCell(z) : z.Cell;
+                        int minCheb = int.MaxValue;
+                        for (int i = 0; i < ccCells.Count; i++)
+                        {
+                            int dx = Math.Abs(c.X - ccCells[i].X);
+                            int dy = Math.Abs(c.Y - ccCells[i].Y);
+                            int d = dx > dy ? dx : dy;
+                            if (d < minCheb) minCheb = d;
+                        }
+                        if (minCheb <= 35) zombiesNearCc35++;
+                        if (minCheb <= 60) zombiesNearCc60++;
+                    }
+                }
+            }
+
+            int lodTotal = ZombieSimulationLodManager.LastTickTotalZombieCount;
+            int lodDormant = ZombieSimulationLodManager.LastTickDormantZombieCount;
+            DeterministicSandboxPatches.GetPerfMetrics(out double mspt, out double tps);
+
+            return new Dictionary<string, object>
+            {
+                ["preset"] = TestHarnessConfig.SwarmOptPreset,
+                ["metaValid"] = _metaValid,
+                ["m1Phys1uReject"] = OptPhys1uRejectActive,
+                ["m2PhysBridgePar"] = OptPhysBridgeParActive,
+                ["m3FlatMarch"] = OptFlatMarchActive,
+                ["m4HumanWatchPar"] = OptHumanWatchParActive,
+                ["m4HumanWatchPrecomp"] = OptHumanWatchPrecompActive,
+                ["m5WaveMetering"] = OptWaveMeteringActive,
+                ["m5RoamerStagger"] = OptRoamerStaggerActive,
+                ["m6FarKinematic"] = OptFarKinematicActive,
+                ["waveActiveCap"] = EffectiveWaveActiveCap,
+                ["farKinematicMinActive"] = EffectiveFarKinematicMinActive,
+                ["farKinematicEngaged"] = IsFarKinematicEngaged,
+                ["parallelWorkers"] = TestHarnessConfig.ParallelWorkers,
+                ["tick"] = game?.IAIterationInt ?? 0,
+                ["mspt"] = Math.Round(mspt, 2),
+                ["tps"] = Math.Round(tps, 2),
+                ["liveZombies"] = liveZombiesCounted,
+                ["totalZombieHp"] = totalZombieHp,
+                ["lodTotalZombies"] = lodTotal,
+                ["lodDormantZombies"] = lodDormant,
+                ["lodActiveZombies"] = Math.Max(0, lodTotal - lodDormant),
+                ["parkedKinematicZombies"] = _kinematicCount,
+                ["staggeredRoamersPending"] = DiagRoamerStaggerPending,
+                ["pendingGeneratorWaveZombies"] = pendingGenZombies,
+                ["activeGeneratorRequests"] = activeGenRequests,
+                ["zombiesNearCc35"] = zombiesNearCc35,
+                ["zombiesNearCc60"] = zombiesNearCc60,
+                ["infectedKilled"] = GameBridge.GetLevelInt("NZombiesDead"),
+                ["colonistsDead"] = GameBridge.GetLevelInt("NColonistsDead") + GameBridge.GetLevelInt("NColonistsInfected"),
+                ["unitsDead"] = GameBridge.GetLevelInt("NSoldiersDead"),
+                ["structuresLost"] = GameBridge.GetLevelInt("StructuresLost"),
+                ["diagPhys1ParFast"] = DiagPhys1ParFast,
+                ["diagPhys1ParFallback"] = DiagPhys1ParFallback,
+                ["diagPhys2ArbDirect"] = DiagPhys2ArbDirect,
+                ["diagFlatMarchHits"] = DiagFlatMarchHits,
+                ["diagLinearTopSelectHits"] = DiagLinearTopSelectHits,
+                ["diagHumanPrecompBuilt"] = DiagHumanPrecompBuilt,
+                ["diagHumanPrecompHits"] = DiagHumanPrecompHits,
+                ["diagWaveMeterDeferred"] = DiagWaveMeterDeferred,
+                ["diagFarKinematicQueuedSteps"] = DiagFarKinematicQueuedSteps
+            };
+        }
+    }
+
+    /// <summary>
+    /// Module M5-A: Holds CUnitGenerator wave spawns in-place on the generator when active awake zombie
+    /// count reaches EffectiveWaveActiveCap, resuming 1-for-1 as front-line zombies die.
+    /// Runs at Priority.First before ScopedEntityAndComponentRngPatch / ScopedSpawnerGuidIsolationPatch.
+    /// </summary>
+    [HarmonyPatch]
+    public static class SwarmWaveGeneratorMeterPatch
+    {
+        public static MethodBase TargetMethod()
+        {
+            Type tGen = GameBridge.GameAssembly?.GetType(ObfuscatedSymbols.Type_CUnitGenerator);
+            return tGen != null ? AccessTools.Method(tGen, ObfuscatedSymbols.Method_CUnitGenerator_OnUpdate, Type.EmptyTypes) : null;
+        }
+
+        [HarmonyPrefix]
+        [HarmonyPriority(Priority.First)]
+        public static bool Prefix(object __instance)
+        {
+            return !SwarmAlgorithmicOptManager.ShouldDeferUnitGeneratorSpawn(__instance);
+        }
+    }
+
+    /// <summary>
+    /// Module M5-B: Radially staggers outer-ring (>52 cells) map-roamer mobilization when a FinalSwarm
+    /// ZXLevelEvent with AllInfectedToCommandCenter triggers, preventing 25k+ dormant outer roamers
+    /// from jamming outer mountain passes on frame 0 while inner/mid roamers &amp; Bosses charge immediately.
+    /// </summary>
+    [HarmonyPatch]
+    public static class FinalSwarmRoamerStaggerPatch
+    {
+        public static MethodBase TargetMethod()
+        {
+            Type tEvt = GameBridge.GameAssembly?.GetType(ObfuscatedSymbols.Type_ZXLevelEvent);
+            return tEvt != null ? AccessTools.Method(tEvt, ObfuscatedSymbols.Method_ZXLevelEvent_Trigger, Type.EmptyTypes) : null;
+        }
+
+        [HarmonyPrefix]
+        public static void Prefix(object __instance, out HashSet<ulong> __state)
+        {
+            __state = SwarmAlgorithmicOptManager.CapturePreEventAttackCcZombies(__instance);
+        }
+
+        [HarmonyPostfix]
+        public static void Postfix(object __instance, HashSet<ulong> __state)
+        {
+            if (__state != null)
+                SwarmAlgorithmicOptManager.ApplyRadialStaggerAfterAllInfectedEvent(__instance, __state);
+        }
+    }
+
+    /// <summary>
+    /// Module M6 Safety Hook: Immediately unparks any far-field kinematic zombie upon taking damage
+    /// so knockback/death/aggro physics are 100% vanilla.
+    /// </summary>
+    [HarmonyPatch]
+    public static class KinematicZombieDamageUnparkPatch
+    {
+        public static MethodBase TargetMethod()
+        {
+            Type tLife = GameBridge.TypeCLife ?? GameBridge.GameAssembly?.GetType(ObfuscatedSymbols.Type_CLife);
+            Type tDmg = GameBridge.GameAssembly?.GetType(ObfuscatedSymbols.Type_ZXDamageType);
+            if (tLife == null || tDmg == null) return null;
+            return AccessTools.Method(tLife, ObfuscatedSymbols.Method_CLife_ApplyDamage, new[] { typeof(int), typeof(bool), tDmg });
+        }
+
+        [HarmonyPrefix]
+        public static void Prefix(DXComponent __instance)
+        {
+            if (__instance?.Entity != null)
+                SwarmAlgorithmicOptManager.UnparkKinematicBody(__instance.Entity);
+        }
+    }
+}

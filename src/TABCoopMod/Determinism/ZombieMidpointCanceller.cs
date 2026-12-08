@@ -50,17 +50,27 @@ namespace TABCoopMod.Determinism
         // Keep every datagram safely under DirectFastPath's 1150B unreliable UDP MTU threshold.
         private const int MaxPacketPayloadBytes = 1050;
         private const int MaxPacketsPerPhysicsStep = 8;
+        private const int MaxExactCollidedBodiesPerStep = 192;
+        private const int MaxWorkerCollidedCapture = 256;
+        private const ushort CollidedExactBatchFlag = 0x8000;
         private const int MaxRingSlots = 16;
         private const int MaxDelayedPhysicsSteps = 10; // ~833ms at 12Hz
         private const float PhysicsStepDtSec = 1.0f / 12.0f;
         private const double LogSummaryIntervalMs = 30000.0;
 
-        private const int MaxWorkers = 4;
+        private const int MaxWorkers = 8;
 
         private struct HostHitEntry
         {
             public ulong EntityId;
             public byte MaskAndLsb; // low 4 bits = axisMask (X,Y,Vx,Vy), high 4 bits = hostLsb (X,Y,Vx,Vy)
+        }
+
+        private struct HostCollidedPosEntry
+        {
+            public ulong EntityId;
+            public uint QuantizedX;
+            public uint QuantizedY;
         }
 
         private struct ClientSampleEntry
@@ -82,12 +92,16 @@ namespace TABCoopMod.Determinism
             public int Generation;
             public int SimTick;
             public int ScaleInt;
+            public bool IsCollidedExact;
             public HostHitEntry[] Entries;
+            public HostCollidedPosEntry[] CollidedEntries;
         }
 
         private static readonly List<HostHitEntry>[] _workerHostHits = CreateHostWorkerLists();
+        private static readonly List<HostCollidedPosEntry>[] _workerHostCollided = CreateHostCollidedLists();
         private static readonly List<ClientSampleEntry>[] _workerClientSamples = CreateClientWorkerLists();
         private static readonly List<HostHitEntry> _mergedHostHits = new List<HostHitEntry>(1024);
+        private static readonly List<HostCollidedPosEntry> _mergedHostCollided = new List<HostCollidedPosEntry>(256);
 
         private static readonly ConcurrentQueue<(int Generation, byte[] Payload)> _hostOutgoingQueue =
             new ConcurrentQueue<(int, byte[])>();
@@ -112,12 +126,21 @@ namespace TABCoopMod.Determinism
         private static int _statClientEarlyApplied;
         private static int _statClientDelayedApplied;
         private static int _statClientStaleDropped;
+        private static int _statClientCollidedPreAligned;
 
         private static List<HostHitEntry>[] CreateHostWorkerLists()
         {
             var arr = new List<HostHitEntry>[MaxWorkers];
             for (int i = 0; i < MaxWorkers; i++)
                 arr[i] = new List<HostHitEntry>(256);
+            return arr;
+        }
+
+        private static List<HostCollidedPosEntry>[] CreateHostCollidedLists()
+        {
+            var arr = new List<HostCollidedPosEntry>[MaxWorkers];
+            for (int i = 0; i < MaxWorkers; i++)
+                arr[i] = new List<HostCollidedPosEntry>(64);
             return arr;
         }
 
@@ -144,9 +167,11 @@ namespace TABCoopMod.Determinism
             for (int i = 0; i < MaxWorkers; i++)
             {
                 _workerHostHits[i].Clear();
+                _workerHostCollided[i].Clear();
                 _workerClientSamples[i].Clear();
             }
             _mergedHostHits.Clear();
+            _mergedHostCollided.Clear();
             while (_hostOutgoingQueue.TryDequeue(out _)) { }
             while (_clientIncomingQueue.TryDequeue(out _)) { }
             for (int i = 0; i < MaxRingSlots; i++)
@@ -166,6 +191,7 @@ namespace TABCoopMod.Determinism
             _statClientEarlyApplied = 0;
             _statClientDelayedApplied = 0;
             _statClientStaleDropped = 0;
+            _statClientCollidedPreAligned = 0;
             _lastStatsLogMs = -100000.0;
         }
 
@@ -190,7 +216,10 @@ namespace TABCoopMod.Determinism
                 if (transport.ConnectedPeers == null || transport.ConnectedPeers.Count <= 1)
                     return ModeOff;
                 for (int w = 0; w < wc; w++)
+                {
                     _workerHostHits[w].Clear();
+                    _workerHostCollided[w].Clear();
+                }
                 return ModeHostCollect;
             }
             else
@@ -228,16 +257,39 @@ namespace TABCoopMod.Determinism
             DXEntity ent,
             PointF rawPhysPos,
             PointF rawPhysVel,
+            PointF quantizedPos,
+            bool hasActiveArbiter,
             bool posValid,
             bool velValid,
             double posScale,
             double velScale)
         {
-            if (mode == ModeOff || !IsEligibleUnitFast(ent))
+            if (mode == ModeOff || (uint)workerIdx >= MaxWorkers || !IsEligibleUnitFast(ent))
                 return;
 
             if (mode == ModeHostCollect)
             {
+                if (hasActiveArbiter && posValid && posScale > 0.0 && posScale <= 2048.0)
+                {
+                    var colList = _workerHostCollided[workerIdx];
+                    if (colList.Count <= MaxWorkerCollidedCapture
+                        && quantizedPos.X >= 0f && quantizedPos.Y >= 0f
+                        && quantizedPos.X < 512f && quantizedPos.Y < 512f)
+                    {
+                        uint qx = (uint)Math.Round((double)quantizedPos.X * posScale);
+                        uint qy = (uint)Math.Round((double)quantizedPos.Y * posScale);
+                        if (qx <= 0xFFFFFu && qy <= 0xFFFFFu)
+                        {
+                            colList.Add(new HostCollidedPosEntry
+                            {
+                                EntityId = ent.ID,
+                                QuantizedX = qx,
+                                QuantizedY = qy
+                            });
+                        }
+                    }
+                }
+
                 byte axisMask = 0;
                 byte lsbMask = 0;
                 if (posValid && posScale > 0.0)
@@ -339,6 +391,8 @@ namespace TABCoopMod.Determinism
         {
             int wc = workerCount < 1 ? 1 : (workerCount > MaxWorkers ? MaxWorkers : workerCount);
             _mergedHostHits.Clear();
+            _mergedHostCollided.Clear();
+            bool collidedOverflow = false;
             for (int w = 0; w < wc; w++)
             {
                 var list = _workerHostHits[w];
@@ -347,8 +401,20 @@ namespace TABCoopMod.Determinism
                     _mergedHostHits.AddRange(list);
                     list.Clear();
                 }
+                var col = _workerHostCollided[w];
+                if (col.Count > 0)
+                {
+                    if (!collidedOverflow && (_mergedHostCollided.Count + col.Count) <= MaxExactCollidedBodiesPerStep)
+                        _mergedHostCollided.AddRange(col);
+                    else
+                        collidedOverflow = true;
+                    col.Clear();
+                }
             }
-            if (_mergedHostHits.Count == 0)
+            if (collidedOverflow)
+                _mergedHostCollided.Clear();
+
+            if (_mergedHostHits.Count == 0 && _mergedHostCollided.Count == 0)
                 return;
 
             if (_mergedHostHits.Count > 1)
@@ -365,7 +431,7 @@ namespace TABCoopMod.Determinism
                 using (var bw = new BinaryWriter(ms))
                 {
                     bw.Write(simTick);
-                    bw.Write((ushort)scaleInt);
+                    bw.Write((ushort)(scaleInt & 0x7FFF));
                     long countPos = ms.Position;
                     bw.Write((ushort)0); // placeholder for entryCount
 
@@ -395,7 +461,7 @@ namespace TABCoopMod.Determinism
                     payload[countPos + 1] = (byte)((written >> 8) & 0xFF);
 
                     // Bound queue depth so a paused/stalled main thread never accumulates old datagrams.
-                    if (_hostOutgoingQueue.Count >= 32)
+                    if (_hostOutgoingQueue.Count >= 48)
                         _hostOutgoingQueue.TryDequeue(out _);
                     _hostOutgoingQueue.Enqueue((gen, payload));
 
@@ -404,6 +470,59 @@ namespace TABCoopMod.Determinism
                     _statHostHitsSent += written;
                     _statHostBytesSent += payload.Length;
                 }
+            }
+
+            // Emit small-batch collided body exact quantized positions (<= 192 bodies, 5B packed XY)
+            // so pipelined Clients overwrite CP_HASH_PAIR pointer-order divergence BEFORE UpdateGameLogic runs.
+            if (_mergedHostCollided.Count > 0 && scaleInt > 0 && scaleInt <= 2048)
+            {
+                if (_mergedHostCollided.Count > 1)
+                    _mergedHostCollided.Sort((a, b) => a.EntityId.CompareTo(b.EntityId));
+
+                int cIdx = 0;
+                int cTotal = _mergedHostCollided.Count;
+                int cPkts = 0;
+                while (cIdx < cTotal && cPkts < 2)
+                {
+                    using (var ms = new MemoryStream(Math.Min(MaxPacketPayloadBytes, 16 + (cTotal - cIdx) * 8)))
+                    using (var bw = new BinaryWriter(ms))
+                    {
+                        bw.Write(simTick);
+                        bw.Write((ushort)((scaleInt & 0x7FFF) | CollidedExactBatchFlag));
+                        long countPos = ms.Position;
+                        bw.Write((ushort)0);
+
+                        ulong prevId = 0UL;
+                        int written = 0;
+                        while (cIdx < cTotal && written < 65535)
+                        {
+                            var c = _mergedHostCollided[cIdx];
+                            if (written > 0 && ms.Position + 15 > MaxPacketPayloadBytes)
+                                break;
+                            ulong delta = c.EntityId >= prevId ? (c.EntityId - prevId) : 0UL;
+                            NetCommand.WriteVarUInt64(bw, delta);
+                            ulong packed40 = ((ulong)(c.QuantizedX & 0xFFFFFu)) | (((ulong)(c.QuantizedY & 0xFFFFFu)) << 20);
+                            bw.Write((uint)(packed40 & 0xFFFFFFFFUL));
+                            bw.Write((byte)((packed40 >> 32) & 0xFFUL));
+                            prevId = c.EntityId;
+                            written++;
+                            cIdx++;
+                        }
+                        if (written == 0) break;
+
+                        bw.Flush();
+                        byte[] payload = ms.ToArray();
+                        payload[countPos] = (byte)(written & 0xFF);
+                        payload[countPos + 1] = (byte)((written >> 8) & 0xFF);
+                        if (_hostOutgoingQueue.Count >= 48)
+                            _hostOutgoingQueue.TryDequeue(out _);
+                        _hostOutgoingQueue.Enqueue((gen, payload));
+                        cPkts++;
+                        _statHostPacketsSent++;
+                        _statHostBytesSent += payload.Length;
+                    }
+                }
+                _mergedHostCollided.Clear();
             }
 
             MaybeLogHostStats();
@@ -437,10 +556,49 @@ namespace TABCoopMod.Determinism
                 return;
 
             int simTick = r.ReadInt32();
-            int scaleInt = r.ReadUInt16();
+            ushort rawScaleField = r.ReadUInt16();
+            bool isCollidedExact = (rawScaleField & CollidedExactBatchFlag) != 0;
+            int scaleInt = rawScaleField & 0x7FFF;
             int count = r.ReadUInt16();
             if (count <= 0 || count > 2048 || scaleInt <= 0)
                 return;
+
+            if (isCollidedExact)
+            {
+                var colEntries = new HostCollidedPosEntry[count];
+                ulong cPrevId = 0UL;
+                int cActual = 0;
+                for (int i = 0; i < count; i++)
+                {
+                    if (r.BaseStream.Position >= r.BaseStream.Length) break;
+                    ulong id = cPrevId + NetCommand.ReadVarUInt64(r);
+                    if (r.BaseStream.Position + 5 > r.BaseStream.Length) break;
+                    uint lo32 = r.ReadUInt32();
+                    byte hi8 = r.ReadByte();
+                    ulong packed40 = lo32 | ((ulong)hi8 << 32);
+                    cPrevId = id;
+                    colEntries[cActual++] = new HostCollidedPosEntry
+                    {
+                        EntityId = id,
+                        QuantizedX = (uint)(packed40 & 0xFFFFFUL),
+                        QuantizedY = (uint)((packed40 >> 20) & 0xFFFFFUL)
+                    };
+                }
+                if (cActual == 0) return;
+                if (cActual < count)
+                    Array.Resize(ref colEntries, cActual);
+                if (_clientIncomingQueue.Count >= 64)
+                    _clientIncomingQueue.TryDequeue(out _);
+                _clientIncomingQueue.Enqueue(new IncomingMidpointBatch
+                {
+                    Generation = _generation,
+                    SimTick = simTick,
+                    ScaleInt = scaleInt,
+                    IsCollidedExact = true,
+                    CollidedEntries = colEntries
+                });
+                return;
+            }
 
             var entries = new HostHitEntry[count];
             ulong prevId = 0UL;
@@ -523,12 +681,16 @@ namespace TABCoopMod.Determinism
             // 2. Drain newly received packets.
             while (_clientIncomingQueue.TryDequeue(out var batch))
             {
-                if (batch.Generation != curGen || batch.ScaleInt != scaleInt || batch.Entries == null)
+                if (batch.Generation != curGen || batch.ScaleInt != scaleInt)
+                    continue;
+                if (!batch.IsCollidedExact && batch.Entries == null)
+                    continue;
+                if (batch.IsCollidedExact && batch.CollidedEntries == null)
                     continue;
 
                 if (batch.SimTick > simTick)
                 {
-                    if (batch.SimTick - simTick <= 40 && _clientEarlyBatches.Count < 12)
+                    if (batch.SimTick - simTick <= 40 && _clientEarlyBatches.Count < 24)
                         _clientEarlyBatches.Add(batch);
                     continue;
                 }
@@ -568,6 +730,58 @@ namespace TABCoopMod.Determinism
             if (elapsedSteps < 0 || elapsedSteps > MaxDelayedPhysicsSteps)
             {
                 _statClientStaleDropped++;
+                return;
+            }
+
+            if (batch.IsCollidedExact)
+            {
+                // Pre-logic collided body exact sync only applies at elapsedSteps == 0 (before UpdateGameLogic
+                // consumes ent.Position at this exact tick) so a delayed packet never rewinds moving units.
+                if (elapsedSteps != 0 || scaleInt <= 0)
+                    return;
+
+                float invScale = 1.0f / scaleInt;
+                float maxC = nCells > 1 ? nCells - invScale : float.MaxValue;
+                var colArr = batch.CollidedEntries;
+                int colApplied = 0;
+                for (int i = 0; i < colArr.Length; i++)
+                {
+                    var ce = colArr[i];
+                    DXEntity ent = game.GetEntityByID(ce.EntityId);
+                    if (ent == null || ent.Disposed || ent.PhysicalType != DXBodyType.Dynamic || !IsEligibleUnitFast(ent))
+                        continue;
+                    if (CoopSessionManager.IsLocallyControlledPlayerUnitForPreSync(ent))
+                        continue;
+                    DXPhysicBody body = ent.Body;
+                    if (body == null || body.Handle == IntPtr.Zero)
+                        continue;
+
+                    float hx = (float)((double)ce.QuantizedX * invScale);
+                    float hy = (float)((double)ce.QuantizedY * invScale);
+                    if (nCells > 1)
+                    {
+                        if (hx < 0.5f) hx = 0.5f;
+                        else if (hx > maxC) hx = maxC;
+                        if (hy < 0.5f) hy = 0.5f;
+                        else if (hy > maxC) hy = maxC;
+                    }
+                    PointF curP = ent.Position;
+                    float dx = hx - curP.X;
+                    float dy = hy - curP.Y;
+                    if (dx == 0f && dy == 0f)
+                        continue;
+                    float distSq = dx * dx + dy * dy;
+                    if (distSq > 0.16f) // > 0.40 cells is prior macro drift, handled smoothly by AsyncPosAlign
+                        continue;
+
+                    var targetP = new PointF(hx, hy);
+                    body.PhysicPosition = targetP;
+                    body.PositionComputed = targetP;
+                    ent.Position = targetP;
+                    colApplied++;
+                }
+                if (colApplied > 0)
+                    _statClientCollidedPreAligned += colApplied;
                 return;
             }
 
@@ -740,11 +954,11 @@ namespace TABCoopMod.Determinism
             if (_lastStatsLogMs >= 0 && now >= _lastStatsLogMs && (now - _lastStatsLogMs) < LogSummaryIntervalMs)
                 return;
             _lastStatsLogMs = now;
-            if (_statClientFlipsCancelled > 0 || (ModLogger.IsVerbose && _statClientStaleDropped > 0))
+            if (_statClientFlipsCancelled > 0 || _statClientCollidedPreAligned > 0 || (ModLogger.IsVerbose && _statClientStaleDropped > 0))
             {
                 ModLogger.Info(
                     $"[ZombieMidpoint] Client 30s summary: cancelled={_statClientFlipsCancelled} " +
-                    $"(pos={_statClientPosFlips}, vel={_statClientVelFlips}, exact={_statClientEarlyApplied}, delayed={_statClientDelayedApplied}, stale={_statClientStaleDropped})");
+                    $"(pos={_statClientPosFlips}, vel={_statClientVelFlips}, exact={_statClientEarlyApplied}, delayed={_statClientDelayedApplied}, colPre={_statClientCollidedPreAligned}, stale={_statClientStaleDropped})");
             }
             _statClientFlipsCancelled = 0;
             _statClientPosFlips = 0;
@@ -752,6 +966,7 @@ namespace TABCoopMod.Determinism
             _statClientEarlyApplied = 0;
             _statClientDelayedApplied = 0;
             _statClientStaleDropped = 0;
+            _statClientCollidedPreAligned = 0;
         }
     }
 }

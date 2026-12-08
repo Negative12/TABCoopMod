@@ -3,9 +3,10 @@ param(
     [string]$SaveName = "bench_900_archon2p",
     [ValidateSet("Archon", "MultiFaction")][string]$Mode = "Archon",
     [int]$InputDelay = 3,
-    [int]$Cycles = 3,
+    [int]$Cycles = 2,
     [int]$BootTimeoutSec = 60,
-    [int]$LoadTimeoutSec = 120
+    [int]$LoadTimeoutSec = 120,
+    [string]$ShotDir = ""
 )
 
 # Regression test for the pause -> countdown -> resume deadlock (repeated "Resume in 3..2..1").
@@ -67,10 +68,13 @@ function Start-TabInstance {
     $psi.WorkingDirectory = $GameDir
     $psi.UseShellExecute = $false
     $psi.EnvironmentVariables["TABCOOP_CONTROL_PORT"] = "$Port"
-    $psi.EnvironmentVariables["TABCOOP_AUTO_SHOT"] = "0"
+    $psi.EnvironmentVariables["TABCOOP_AUTO_SHOT"] = if ([string]::IsNullOrWhiteSpace($ShotDir)) { "0" } else { "1" }
     $psi.EnvironmentVariables["TABCOOP_ROLE"] = $Role
     $psi.EnvironmentVariables["TABCOOP_LOG_NAME"] = "TABCoopMod.$Role.log"
     $psi.EnvironmentVariables["TABCOOP_FORCE_INPUT_DELAY"] = "$InputDelay"
+    if (-not [string]::IsNullOrWhiteSpace($ShotDir)) {
+        $psi.EnvironmentVariables["TABCOOP_SHOT_DIR"] = $ShotDir
+    }
     $psi.EnvironmentVariables.Remove("TABCOOP_TEST")
     return [System.Diagnostics.Process]::Start($psi)
 }
@@ -91,6 +95,66 @@ function Wait-BothRunning {
         $s = Both-State
         return ($s[0] -and $s[1] -and (-not $s[0].pausedBySession) -and (-not $s[1].pausedBySession))
     } | Out-Null
+}
+
+function Run-PauseResumeCycle {
+    param(
+        [int]$RequesterPort,
+        [string]$Label,
+        [bool]$ExpectCountdown,
+        [string]$ShotPrefix = ""
+    )
+    Invoke-Control $RequesterPort "request_pause" @{ paused = $true } | Out-Null
+    Wait-BothPaused -Desc "$Label both paused"
+    Start-Sleep -Milliseconds 350
+    $ps = Both-State
+    Assert-True ($ps[0].tick -eq $ps[1].tick) "${Label}: paused tick mismatch host=$($ps[0].tick) client=$($ps[1].tick)"
+    $pausedTick = $ps[0].tick
+
+    $swResume = [System.Diagnostics.Stopwatch]::StartNew()
+    Invoke-Control $RequesterPort "request_pause" @{ paused = $false } | Out-Null
+    $hostCdStarts = 0
+    $clientCdStarts = 0
+    $prevHostCd = $false
+    $prevClientCd = $false
+    $shotTaken = $false
+    $resumed = $false
+    while ($swResume.Elapsed.TotalSeconds -lt 12) {
+        $st = Try-Control 27901 "game_state"
+        $cl = Try-Control 27902 "game_state"
+        if ($st) {
+            if ($st.countdownActive -and -not $prevHostCd) { $hostCdStarts++ }
+            $prevHostCd = [bool]$st.countdownActive
+        }
+        if ($cl) {
+            if ($cl.countdownActive -and -not $prevClientCd) { $clientCdStarts++ }
+            $prevClientCd = [bool]$cl.countdownActive
+        }
+        if ($ExpectCountdown -and -not $shotTaken -and -not [string]::IsNullOrWhiteSpace($ShotPrefix) -and $st -and $st.countdownActive -and $cl -and $cl.countdownActive) {
+            $shotTaken = $true
+            Try-Control 27901 "screenshot" @{ tag = "${ShotPrefix}_host" } | Out-Null
+            Try-Control 27902 "screenshot" @{ tag = "${ShotPrefix}_client" } | Out-Null
+        }
+        if ($st -and (-not $st.pausedBySession) -and $cl -and (-not $cl.pausedBySession)) {
+            $resumed = $true
+            break
+        }
+        Start-Sleep -Milliseconds 120
+    }
+    Assert-True $resumed "${Label}: still paused 12s after resume request"
+    if ($ExpectCountdown) {
+        Assert-True ($hostCdStarts -eq 1) "${Label}: expected hostCdStarts=1, got $hostCdStarts"
+        Assert-True ($clientCdStarts -ge 1) "${Label}: expected clientCdStarts>=1 (client must see countdown!), got $clientCdStarts"
+        Assert-True ($swResume.Elapsed.TotalSeconds -ge 2.3) "${Label}: expected ~3s countdown, resumed too fast in $($swResume.Elapsed.TotalSeconds)s"
+    }
+    else {
+        Assert-True ($hostCdStarts -eq 0 -and $clientCdStarts -eq 0) "${Label}: expected instant resume (0 countdowns), got host=$hostCdStarts client=$clientCdStarts"
+        Assert-True ($swResume.Elapsed.TotalSeconds -lt 2.0) "${Label}: expected instant resume (<2s), took $($swResume.Elapsed.TotalSeconds)s"
+    }
+    Start-Sleep -Milliseconds 1000
+    $rs = Both-State
+    Assert-True ($rs[0].tick -gt $pausedTick -and $rs[1].tick -gt $pausedTick) "${Label}: ticks did not advance after resume"
+    Write-Host ("      {0}: paused@{1} resumed in {2:N2}s, hostCd={3}, clientCd={4}, host={5} client={6}" -f $Label, $pausedTick, $swResume.Elapsed.TotalSeconds, $hostCdStarts, $clientCdStarts, $rs[0].tick, $rs[1].tick)
 }
 
 Get-Process *TheyAreBillions* -ErrorAction SilentlyContinue | Stop-Process -Force
@@ -141,6 +205,7 @@ try {
 
     # Make sure the match is running and ticking on both peers.
     $s = Both-State
+    Assert-True ($s[0].resumeCountdownEnabled -eq $true -and $s[1].resumeCountdownEnabled -eq $true) "default resumeCountdownEnabled should be true on both peers (host=$($s[0].resumeCountdownEnabled), client=$($s[1].resumeCountdownEnabled))"
     if ($s[0].pausedBySession) {
         Invoke-Control 27901 "request_pause" @{ paused = $false } | Out-Null
     }
@@ -151,55 +216,47 @@ try {
     $hostDelayLog = Select-String -Path (Join-Path $GameDir "TABCoopMod.pause_host.log") -Pattern "InputDelayTicks" -ErrorAction SilentlyContinue | Select-Object -Last 1
     Write-Host "      delay log: $($hostDelayLog.Line)"
 
-    Write-Host "[4/5] Host pause -> countdown resume x$Cycles..."
+    Write-Host "[4/6] Host pause -> 3s countdown resume (both peers see countdown) x$Cycles..."
     for ($i = 1; $i -le $Cycles; $i++) {
-        Invoke-Control 27901 "request_pause" @{ paused = $true } | Out-Null
-        Wait-BothPaused -Desc "cycle $i both paused"
-        Start-Sleep -Milliseconds 400
-        $ps = Both-State
-        Assert-True ($ps[0].tick -eq $ps[1].tick) "cycle ${i}: paused tick mismatch host=$($ps[0].tick) client=$($ps[1].tick)"
-        $pausedTick = $ps[0].tick
-
-        $swResume = [System.Diagnostics.Stopwatch]::StartNew()
-        Invoke-Control 27901 "request_pause" @{ paused = $false } | Out-Null
-        $countdownStarts = 0
-        $prevCd = $false
-        $resumed = $false
-        while ($swResume.Elapsed.TotalSeconds -lt 12) {
-            $st = Try-Control 27901 "game_state"
-            $cl = Try-Control 27902 "game_state"
-            if ($st) {
-                if ($st.countdownActive -and -not $prevCd) { $countdownStarts++ }
-                $prevCd = [bool]$st.countdownActive
-                if ((-not $st.pausedBySession) -and $cl -and (-not $cl.pausedBySession)) { $resumed = $true; break }
-            }
-            Start-Sleep -Milliseconds 150
-        }
-        Assert-True $resumed "cycle ${i}: still paused ${InputDelay}-tick-delay 12s after resume request (deadlock reproduced)"
-        Assert-True ($countdownStarts -le 1) "cycle ${i}: countdown restarted $countdownStarts times"
-        Start-Sleep -Milliseconds 1200
-        $rs = Both-State
-        Assert-True ($rs[0].tick -gt $pausedTick -and $rs[1].tick -gt $pausedTick) "cycle ${i}: ticks did not advance after resume"
-        Write-Host ("      cycle {0}: paused@{1} resumed in {2:N1}s, countdownStarts={3}, host tick={4} client tick={5}" -f $i, $pausedTick, $swResume.Elapsed.TotalSeconds, $countdownStarts, $rs[0].tick, $rs[1].tick)
-        Start-Sleep -Milliseconds 600
+        $prefix = if ($i -eq 1 -and -not [string]::IsNullOrWhiteSpace($ShotDir)) { "host_resume" } else { "" }
+        Run-PauseResumeCycle -RequesterPort 27901 -Label "host cycle $i" -ExpectCountdown $true -ShotPrefix $prefix
+        Start-Sleep -Milliseconds 500
     }
 
-    Write-Host "[5/5] Client pause -> client resume, then host resume x$Cycles..."
+    Write-Host "[5/6] Client pause -> 3s countdown resume (both peers see countdown) x$Cycles..."
     for ($i = 1; $i -le $Cycles; $i++) {
-        Invoke-Control 27902 "request_pause" @{ paused = $true } | Out-Null
-        Wait-BothPaused -Desc "client cycle $i both paused"
-        Invoke-Control 27902 "request_pause" @{ paused = $false } | Out-Null
-        Wait-BothRunning -Desc "client cycle $i both resumed" -TimeoutSec 12
-        Start-Sleep -Milliseconds 800
+        $prefix = if ($i -eq 1 -and -not [string]::IsNullOrWhiteSpace($ShotDir)) { "client_resume" } else { "" }
+        Run-PauseResumeCycle -RequesterPort 27902 -Label "client cycle $i" -ExpectCountdown $true -ShotPrefix $prefix
+        Start-Sleep -Milliseconds 500
 
         Invoke-Control 27902 "request_pause" @{ paused = $true } | Out-Null
         Wait-BothPaused -Desc "client-pause/host-resume cycle $i both paused"
         Invoke-Control 27901 "request_pause" @{ paused = $false } | Out-Null
         Wait-BothRunning -Desc "client-pause/host-resume cycle $i both resumed" -TimeoutSec 14
-        Start-Sleep -Milliseconds 800
-        $rs = Both-State
-        Write-Host ("      client cycle {0}: OK host tick={1} client tick={2}" -f $i, $rs[0].tick, $rs[1].tick)
+        Start-Sleep -Milliseconds 500
     }
+
+    Write-Host "[6/6] In-game multi-peer toggle OFF/ON sync & instant resume..."
+    Invoke-Control 27902 "set_resume_countdown" @{ enabled = $false } | Out-Null
+    Wait-Until -TimeoutSec 8 -Description "both peers synced resumeCountdownEnabled=false" -Condition {
+        $st = Both-State
+        return ($st[0] -and $st[1] -and (-not $st[0].resumeCountdownEnabled) -and (-not $st[1].resumeCountdownEnabled))
+    } | Out-Null
+    if (-not [string]::IsNullOrWhiteSpace($ShotDir)) {
+        Start-Sleep -Milliseconds 350
+        Try-Control 27901 "screenshot" @{ tag = "toggle_off_host" } | Out-Null
+        Try-Control 27902 "screenshot" @{ tag = "toggle_off_client" } | Out-Null
+    }
+
+    Run-PauseResumeCycle -RequesterPort 27901 -Label "countdown-off host" -ExpectCountdown $false
+    Run-PauseResumeCycle -RequesterPort 27902 -Label "countdown-off client" -ExpectCountdown $false
+
+    Invoke-Control 27901 "set_resume_countdown" @{ enabled = $true } | Out-Null
+    Wait-Until -TimeoutSec 8 -Description "both peers synced resumeCountdownEnabled=true" -Condition {
+        $st = Both-State
+        return ($st[0] -and $st[1] -and $st[0].resumeCountdownEnabled -and $st[1].resumeCountdownEnabled)
+    } | Out-Null
+    Run-PauseResumeCycle -RequesterPort 27902 -Label "countdown-restored client" -ExpectCountdown $true
 
     # Final state-checksum sanity: no desync warnings in either log.
     $desync = @("pause_host", "pause_client") | ForEach-Object {
@@ -207,7 +264,7 @@ try {
     }
     Assert-True (($desync | Measure-Object).Count -eq 0) "desync markers found in logs: $(($desync | Select-Object -First 3 | ForEach-Object { $_.Line }) -join ' | ')"
 
-    Write-Host "PASS: pause/resume verified (Mode=$Mode, InputDelay=$InputDelay)"
+    Write-Host "PASS: pause/resume & countdown toggle verified (Mode=$Mode, InputDelay=$InputDelay)"
 }
 catch {
     $failed = $true

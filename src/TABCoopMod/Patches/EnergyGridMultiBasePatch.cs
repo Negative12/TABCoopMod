@@ -32,6 +32,8 @@ namespace TABCoopMod.Patches
         [HarmonyPrefix]
         public static bool Prefix(object __instance)
         {
+            if (ModLoaderCompat.IsModLoaderRuntime)
+                return true;
             if (!CoopSessionManager.IsMultiFactionActive
                 && !(FactionOwnershipTracker.IsModCreatedLevel && FactionOwnershipTracker.IsInitialized))
                 return true;
@@ -238,6 +240,8 @@ namespace TABCoopMod.Patches
         [HarmonyPrefix]
         public static bool Prefix()
         {
+            if (ModLoaderCompat.IsModLoaderRuntime)
+                return true;
             if (!CoopSessionManager.IsMultiFactionActive
                 && !(FactionOwnershipTracker.IsModCreatedLevel && FactionOwnershipTracker.IsInitialized))
                 return true;
@@ -337,6 +341,8 @@ namespace TABCoopMod.Patches
         [HarmonyPrefix]
         public static bool Prefix(object __instance)
         {
+            if (ModLoaderCompat.IsModLoaderRuntime)
+                return true;
             if (!CoopSessionManager.IsMultiFactionActive
                 && !(FactionOwnershipTracker.IsModCreatedLevel && FactionOwnershipTracker.IsInitialized))
                 return true;
@@ -449,6 +455,8 @@ namespace TABCoopMod.Patches
         [HarmonyPrefix]
         public static bool Prefix(object __instance, object __0, Point __1, int __2, int __3, bool __4)
         {
+            if (ModLoaderCompat.IsModLoaderRuntime)
+                return true;
             if (!CoopSessionManager.IsMultiFactionActive
                 && !(FactionOwnershipTracker.IsModCreatedLevel && FactionOwnershipTracker.IsInitialized))
                 return true;
@@ -522,6 +530,60 @@ namespace TABCoopMod.Patches
             }
 
             return false;
+        }
+    }
+
+    /// <summary>
+    /// TABModLoader v1.1.7+ rewrote CEnergyTransferer.RecomputeWorldEnergy to use a deterministic
+    /// reference-free flood fill across all CommandCenter entities, except it seeds
+    /// SysMiniMapUpdater.RebuildReachability(List&lt;Point&gt;) only from local CurrentCommandCenter.
+    /// Applied conditionally only on TABModLoader runtime so Vanilla patch discovery stays untouched.
+    /// </summary>
+    public static class ModLoaderMultiBaseEnergyPatch
+    {
+        public static void ApplyIfModLoader(Harmony harmony)
+        {
+            if (!ModLoaderCompat.IsModLoaderRuntime || harmony == null)
+                return;
+
+            try
+            {
+                Type t = GameBridge.GameAssembly?.GetType(ObfuscatedSymbols.Type_ZXSystemMapLayers);
+                MethodInfo target = t != null
+                    ? AccessTools.Method(t, "RebuildReachability", new[] { typeof(List<Point>) })
+                    : null;
+                if (target == null)
+                {
+                    ModLogger.Warn("[ModLoaderCompat] SysMiniMapUpdater.RebuildReachability(List<Point>) not found; multi-base reachability hook skipped.");
+                    return;
+                }
+
+                MethodInfo prefix = AccessTools.Method(typeof(ModLoaderMultiBaseEnergyPatch), nameof(RebuildReachabilityPrefix));
+                harmony.Patch(target, prefix: new HarmonyMethod(prefix));
+                ModLogger.Info("[ModLoaderCompat] Patched SysMiniMapUpdater.RebuildReachability for Multi-Faction multi-CC reachability.");
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[ModLoaderCompat] Failed patching RebuildReachability: {ex.Message}");
+            }
+        }
+
+        public static void RebuildReachabilityPrefix(List<Point> __0)
+        {
+            if (__0 == null)
+                return;
+            if (!CoopSessionManager.IsMultiFactionActive
+                && !(FactionOwnershipTracker.IsModCreatedLevel && FactionOwnershipTracker.IsInitialized))
+                return;
+
+            var ccs = GameBridge.GetEnergyAnchorCommandCenters();
+            __0.Clear();
+            for (int i = 0; i < ccs.Count; i++)
+            {
+                var cc = ccs[i];
+                if (cc != null && !cc.Disposed)
+                    __0.Add(cc.Cell);
+            }
         }
     }
 }

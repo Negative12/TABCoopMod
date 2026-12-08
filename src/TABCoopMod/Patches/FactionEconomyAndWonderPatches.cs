@@ -37,7 +37,7 @@ namespace TABCoopMod.Patches
         public static MethodBase TargetMethod()
         {
             Type t = GameBridge.LevelStateType ?? GameBridge.GameAssembly?.GetType("ZX.ZXLevelState");
-            return t != null ? AccessTools.Method(t, "#=zv7139RDgRLf_PO97vA==", Type.EmptyTypes) : null;
+            return t != null ? AccessTools.Method(t, ObfuscatedSymbols.Method_LevelState_GetEnableRecalc, Type.EmptyTypes) : null;
         }
 
         [HarmonyPrefix]
@@ -478,7 +478,7 @@ namespace TABCoopMod.Patches
                 try
                 {
                     Type t = GameBridge.TypeCCommandable;
-                    var fActive = t?.GetField("#=zu9BgZBFyR1Zo", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    var fActive = t?.GetField(ObfuscatedSymbols.Field_CCommandable_ShouldUpdateCmd, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
                     if (t != null && fActive != null && fActive.FieldType == typeof(bool))
                     {
                         var dm = new System.Reflection.Emit.DynamicMethod(
@@ -517,7 +517,7 @@ namespace TABCoopMod.Patches
             var mCancelAt = AccessTools.Method(t, ObfuscatedSymbols.Method_CCommandable_CancelQueueAt, new[] { typeof(int) });
             if (mCancelAt != null) yield return mCancelAt;
 
-            var mUpdate = AccessTools.Method(t, "#=zzHXxhbjNa0Zf", Type.EmptyTypes);
+            var mUpdate = AccessTools.Method(t, ObfuscatedSymbols.Method_CLife_Update, Type.EmptyTypes);
             _mUpdateTick = mUpdate;
             if (mUpdate != null) yield return mUpdate;
         }
@@ -584,10 +584,10 @@ namespace TABCoopMod.Patches
                 var mRef = AccessTools.Method(t, ObfuscatedSymbols.Method_ZXCommand_CancelRefund, new[] { GameBridge.TypeZXEntity });
                 if (mRef != null && mRef.DeclaringType == t) yield return mRef;
 
-                var mQueued = AccessTools.Method(t, "#=z2HSlEXo=", new[] { GameBridge.TypeZXEntity });
+                var mQueued = AccessTools.Method(t, ObfuscatedSymbols.Method_ZXCommand_OnEnqueue, new[] { GameBridge.TypeZXEntity });
                 if (mQueued != null && mQueued.DeclaringType == t) yield return mQueued;
 
-                var mUnqueued = AccessTools.Method(t, "#=zpp4L3hE=", new[] { GameBridge.TypeZXEntity });
+                var mUnqueued = AccessTools.Method(t, ObfuscatedSymbols.Method_ZXCommand_OnDequeue, new[] { GameBridge.TypeZXEntity });
                 if (mUnqueued != null && mUnqueued.DeclaringType == t) yield return mUnqueued;
             }
 
@@ -704,12 +704,12 @@ namespace TABCoopMod.Patches
                 if (mCmdExec != null)
                     _callZXCmdCanExecute = CompileNonVirtualTwoArgBool(mCmdExec, tCmd, tEnt, "TABCoop_CallZXCmdCanExecute");
 
-                var mProd = AccessTools.DeclaredMethod(tCmd, "#=z$HW1u2avGI2so0TLg6a61YZoudmtV6$W8A==", new[] { tEnt });
+                var mProd = AccessTools.DeclaredMethod(tCmd, ObfuscatedSymbols.Method_ZXCommand_CheckPerTickProd, new[] { tEnt });
                 if (mProd != null)
                     _callCheckPerTickProd = CompileNonVirtualTwoArgBool(mProd, tCmd, tEnt, "TABCoop_CallCheckPerTickProd");
 
-                _mErrAllBuilt = AccessTools.DeclaredMethod(tCmd, "#=zQOgERcimkg66hyHMjQ==", Type.EmptyTypes);
-                _mErrMinColonists = AccessTools.DeclaredMethod(tCmd, "#=zDQX8VmKT1e9ju0gYxgEDh81ZJmej", Type.EmptyTypes);
+                _mErrAllBuilt = AccessTools.DeclaredMethod(tCmd, ObfuscatedSymbols.Method_ZXCommand_MaxInstancesMsg, Type.EmptyTypes);
+                _mErrMinColonists = AccessTools.DeclaredMethod(tCmd, ObfuscatedSymbols.Method_ZXCommand_MinColonistsMsg, Type.EmptyTypes);
                 _mErrNotEnoughRes = AccessTools.DeclaredMethod(tCmd, ObfuscatedSymbols.Method_ZXCommand_NotEnoughResourcesMsg, Type.EmptyTypes);
             }
             catch (Exception ex)
@@ -1762,7 +1762,8 @@ namespace TABCoopMod.Patches
     /// <summary>
     /// Isolates ZXSystemBuilder.#=zIwycfxEZxdY3 (unit/building completion HUD & audio notifications,
     /// including the throwaway `new TheGreatTelescope()` dummy entity allocated when Silent Beholder
-    /// completes on CommandCenter) inside VisualVfxContext so UI allocations never shift _syncedEntityIdCounter.
+    /// completes on CommandCenter) inside VisualVfxContext so UI allocations never shift _syncedEntityIdCounter,
+    /// and suppresses ordinary teammate building/unit completion toasts when MuteAllyAlerts is enabled.
     /// </summary>
     [HarmonyPatch]
     public static class Patch_SystemBuilder_NotifyEntityComplete_VfxIsolation
@@ -1779,10 +1780,22 @@ namespace TABCoopMod.Patches
         }
 
         [HarmonyPrefix]
-        public static void Prefix(out bool __state)
+        public static bool Prefix(object __0, ref bool __result, out bool __state)
         {
+            if (__0 is DXEntity ent
+                && !GameBridge.IsCommandCenter(ent)
+                && !WonderCrowdfundManager.TryClassifyEntityType(ent.GetType(), out _)
+                && LocalPreferencesStore.ShouldMuteAllyEntity(ent, keepCommandCenter: true))
+            {
+                LocalPreferencesStore.RecordSuppressedCompletionAlert();
+                __state = false;
+                __result = false;
+                return false;
+            }
+
             LockstepClock.EnterVisualVfxContext();
             __state = true;
+            return true;
         }
 
         [HarmonyFinalizer]
@@ -1790,6 +1803,147 @@ namespace TABCoopMod.Patches
         {
             if (__state)
                 LockstepClock.ExitVisualVfxContext();
+        }
+    }
+
+    /// <summary>
+    /// Isolates Multi-Faction under-attack alerts (UnitsAttacked / ColonyAttacked / WallsAttacked)
+    /// and ordinary building infection alerts (BuildingsInfected, preserving CommandCenter infection
+    /// warnings for the whole team) when local MuteAllyAlerts is enabled, while wrapping allowed
+    /// executions in VisualVfxContext so local alert allocations never touch synced GUID/RNG streams.
+    /// </summary>
+    [HarmonyPatch]
+    public static class Patch_SystemBuilder_IsolateAllyAttackAndInfectionAlerts
+    {
+        public static IEnumerable<MethodBase> TargetMethods()
+        {
+            Type tBuilderSys = GameBridge.GameAssembly?.GetType(ObfuscatedSymbols.Type_ZXSystemBuilder);
+            if (tBuilderSys == null || GameBridge.TypeZXEntity == null)
+                yield break;
+
+            var mAttacked = AccessTools.Method(
+                tBuilderSys,
+                ObfuscatedSymbols.Method_SystemBuilder_NotifyEntityAttacked,
+                new[] { GameBridge.TypeZXEntity });
+            if (mAttacked != null) yield return mAttacked;
+
+            var mInfected = AccessTools.Method(
+                tBuilderSys,
+                ObfuscatedSymbols.Method_SystemBuilder_NotifyBuildingInfected,
+                new[] { GameBridge.TypeZXEntity });
+            if (mInfected != null) yield return mInfected;
+        }
+
+        [HarmonyPrefix]
+        public static bool Prefix(MethodBase __originalMethod, object __0, ref bool __result, out bool __state)
+        {
+            if (__0 is DXEntity ent)
+            {
+                bool isInfection = string.Equals(
+                    __originalMethod?.Name,
+                    ObfuscatedSymbols.Method_SystemBuilder_NotifyBuildingInfected,
+                    StringComparison.Ordinal);
+
+                if (LocalPreferencesStore.ShouldMuteAllyEntity(ent, keepCommandCenter: isInfection))
+                {
+                    if (isInfection)
+                        LocalPreferencesStore.RecordSuppressedInfectedAlert();
+                    else
+                        LocalPreferencesStore.RecordSuppressedAttackAlert();
+
+                    __state = false;
+                    __result = false;
+                    return false;
+                }
+            }
+
+            LockstepClock.EnterVisualVfxContext();
+            __state = true;
+            return true;
+        }
+
+        [HarmonyFinalizer]
+        public static void Finalizer(bool __state)
+        {
+            if (__state)
+                LockstepClock.ExitVisualVfxContext();
+        }
+    }
+
+    /// <summary>
+    /// Suppresses the 2-second Color.Red minimap pixel blink on attacked teammate structures/units
+    /// (replacing Color.Red with the ally's steady faction color) when MuteAllyAlerts is enabled.
+    /// Fast-exits in a single int comparison for 99.99% of minimap pixel paints.
+    /// </summary>
+    [HarmonyPatch]
+    public static class Patch_MapLayers_SuppressAllyMinimapAttackBlinkRect
+    {
+        private const int RedArgb = -65536; // Color.Red.ToArgb() == 0xFFFF0000
+
+        public static MethodBase TargetMethod()
+        {
+            Type tLayers = GameBridge.GameAssembly?.GetType(ObfuscatedSymbols.Type_ZXSystemMapLayers);
+            return tLayers != null
+                ? AccessTools.Method(
+                    tLayers,
+                    ObfuscatedSymbols.Method_MapLayers_PaintEntityMinimap,
+                    new[] { typeof(Rectangle), typeof(Color) })
+                : null;
+        }
+
+        [HarmonyPrefix]
+        public static void Prefix(Rectangle __0, ref Color __1)
+        {
+            if (__1.ToArgb() != RedArgb
+                || !CoopSessionManager.IsMultiFactionActive
+                || !FactionOwnershipTracker.IsInitialized
+                || !LocalPreferencesStore.MuteAllyAlerts)
+            {
+                return;
+            }
+
+            int cx = __0.X + (__0.Width >> 1);
+            int cy = __0.Y + (__0.Height >> 1);
+            if (GameBridge.TryResolveAllySteadyMinimapColor(cx, cy, __0, CommandInterceptor.LocalPlayerId, out Color steady))
+            {
+                __1 = steady;
+                LocalPreferencesStore.RecordSuppressedMinimapBlink();
+            }
+        }
+    }
+
+    [HarmonyPatch]
+    public static class Patch_MapLayers_SuppressAllyMinimapAttackBlinkPoint
+    {
+        private const int RedArgb = -65536;
+
+        public static MethodBase TargetMethod()
+        {
+            Type tLayers = GameBridge.GameAssembly?.GetType(ObfuscatedSymbols.Type_ZXSystemMapLayers);
+            return tLayers != null
+                ? AccessTools.Method(
+                    tLayers,
+                    ObfuscatedSymbols.Method_MapLayers_PaintEntityMinimap,
+                    new[] { typeof(Point), typeof(Color) })
+                : null;
+        }
+
+        [HarmonyPrefix]
+        public static void Prefix(Point __0, ref Color __1)
+        {
+            if (__1.ToArgb() != RedArgb
+                || !CoopSessionManager.IsMultiFactionActive
+                || !FactionOwnershipTracker.IsInitialized
+                || !LocalPreferencesStore.MuteAllyAlerts)
+            {
+                return;
+            }
+
+            if (GameBridge.TryResolveAllySteadyMinimapColor(__0.X, __0.Y, null, CommandInterceptor.LocalPlayerId, out Color steady))
+            {
+                __1 = steady;
+                LocalPreferencesStore.RecordSuppressedMinimapBlink();
+            }
         }
     }
 
@@ -1862,6 +2016,7 @@ namespace TABCoopMod.Patches
         [HarmonyPrefix]
         public static void Prefix(object __0)
         {
+            FactionSpawnContext.ActiveDyingLifeEntity = null;
             if (__0 is DXEntity deadEnt)
             {
                 CoopTechManager.NotifyEntityDeadOrDisposed(deadEnt.ID);
@@ -1984,9 +2139,9 @@ namespace TABCoopMod.Patches
         [HarmonyPostfix]
         public static void Postfix(DXEntity __instance, ref Color? __result)
         {
-            if (!CoopSessionManager.IsMultiFactionActive || !FactionOwnershipTracker.IsInitialized || __instance == null)
+            if (!__result.HasValue || !CoopSessionManager.IsMultiFactionActive || !FactionOwnershipTracker.IsInitialized || __instance == null)
                 return;
-            if (!GameBridge.IsPlayerEntity(__instance))
+            if (GameBridge.IsZombieType(__instance.GetType()) || !GameBridge.IsPlayerEntity(__instance))
                 return;
 
             byte owner = FactionOwnershipTracker.GetOwner(__instance.ID);

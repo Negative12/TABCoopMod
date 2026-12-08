@@ -56,6 +56,7 @@ namespace TABCoopMod.Patches
                 return AccessTools.Method(GameBridge.TypeZXSystemGameLevel, "OnKeyDown", new[] { typeof(DXKeys) });
             }
 
+            [HarmonyPriority(Priority.High)]
             [HarmonyPrefix]
             public static bool Prefix(DXKeys __0, ref bool __result)
             {
@@ -77,6 +78,12 @@ namespace TABCoopMod.Patches
                     && !DXModalScreen.IsInModal)
                 {
                     UI.MultiFactionPanel.Toggle();
+                    __result = true;
+                    return false;
+                }
+
+                if (TowerGarrisonManager.TryHandleKeyDown(__0))
+                {
                     __result = true;
                     return false;
                 }
@@ -200,7 +207,7 @@ namespace TABCoopMod.Patches
                 }
                 if (!CanIntercept()) return true;
 
-                float speed = (float)Math.Max(0.0, Math.Min(20.0, DXGame.Current.GameSpeed + delta));
+                float speed = (float)Math.Max(0.2, Math.Min(20.0, DXGame.Current.GameSpeed + delta));
                 CommandInterceptor.Dispatch(new NetCommand
                 {
                     Type = NetCommandType.SetGameSpeed,

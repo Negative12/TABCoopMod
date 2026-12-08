@@ -501,7 +501,19 @@ namespace TABCoopMod.Patches
             if (mRebuild != null) yield return mRebuild;
 
             var mInit = AccessTools.Method(t, ObfuscatedSymbols.Method_MapLayers_InitEnergyConnectivity, Type.EmptyTypes);
-            if (mInit != null) yield return mInit;
+            if (mInit != null && !Equals(mInit, mRebuild)) yield return mInit;
+
+            if (ModLoaderCompat.IsModLoaderRuntime)
+            {
+                foreach (var m in AccessTools.GetDeclaredMethods(t))
+                {
+                    if (m.Name == "RebuildEnergyMap" && m.GetParameters().Length == 2)
+                    {
+                        yield return m;
+                        break;
+                    }
+                }
+            }
         }
 
         [HarmonyPostfix]
@@ -541,6 +553,7 @@ namespace TABCoopMod.Patches
         [HarmonyPostfix]
         public static void Postfix(object __instance, object __0, Point __1, int __2, int __3, bool __4)
         {
+            if (ModLoaderCompat.IsModLoaderRuntime) return;
             // Ignore local OCellAreaCursor hover previews (__4 == true)
             if (__4) return;
             CoopTechManager.ApplyRealEnergyCellsDelta(__instance, __0 as DXEntity, __1, __2, __3, isPreview: false);

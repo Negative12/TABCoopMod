@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
 using System.Runtime.CompilerServices;
@@ -89,9 +90,12 @@ namespace TABCoopMod.Bootstrap
                     ModLogger.Info($"[AssemblyLoad] TheyAreBillions loaded: {loaded.FullName}");
                     ModLogger.LogGameVersionInfo(loaded);
 
-                    // Ensure <Module>..cctor runs first so embedded DXVision / Steamworks.NET resolvers are active
+                    // Ensure <Module>..cctor runs first so embedded DXVision / Steamworks.NET / Costura resolvers are active
                     RuntimeHelpers.RunModuleConstructor(loaded.ManifestModule.ModuleHandle);
                     ModLogger.Info("Executed <Module>..cctor on TheyAreBillions.exe.");
+
+                    ModLoaderCompat.Initialize(loaded);
+                    ObfuscatedSymbols.ApplyRuntimeProfile(ModLoaderCompat.IsModLoaderRuntime);
 
                     ModEntry.Initialize();
                 }
@@ -115,6 +119,16 @@ namespace TABCoopMod.Bootstrap
 
             try
             {
+                // Pre-seed DXProject.GameTypes before Harmony 2.4.2 JIT-compiles DXEntity..ctor patches.
+                // Otherwise eager cctor execution of DXEntityTemplate.Default hits ArgumentNullException
+                // in DXProject.get_EntityTypes() while GameTypes is still null (DXProject.LoadFromFile
+                // later overwrites GameTypes with the full assembly scan).
+                var fGameTypes = AccessTools.Field(typeof(DXVision.DXProject), "GameTypes");
+                if (fGameTypes != null && fGameTypes.GetValue(null) == null)
+                {
+                    fGameTypes.SetValue(null, new List<Type> { typeof(DXVision.DXEntity) });
+                }
+
                 ModLogger.Info("Initializing GameBridge bindings...");
                 if (!GameBridge.InitializeAndValidate())
                 {
@@ -145,6 +159,11 @@ namespace TABCoopMod.Bootstrap
                         failed++;
                         ModLogger.WarnImmediate($"[Harmony] Skipped patch class {type.Name}: {patchEx.GetType().Name}: {patchEx.Message}");
                     }
+                }
+
+                if (ModLoaderCompat.IsModLoaderRuntime)
+                {
+                    Patches.ModLoaderMultiBaseEnergyPatch.ApplyIfModLoader(HarmonyInstance);
                 }
 
                 ModLogger.InfoImmediate($"All Harmony patches applied. Classes OK={applied}, failed-tolerant={failed}.");
