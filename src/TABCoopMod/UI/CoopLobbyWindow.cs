@@ -2012,7 +2012,7 @@ namespace TABCoopMod.UI
 
             if (playerId == 1)
             {
-                SetDynamicText(target, "房主节点 · 负责全局锁步与存档分发", textColor: Color.Khaki);
+                SetDynamicText(target, "Host", textColor: Color.Khaki);
                 return;
             }
 
@@ -2031,14 +2031,14 @@ namespace TABCoopMod.UI
 
             if (snap == null)
             {
-                SetDynamicText(target, "链路探测中...", textColor: Color.Silver);
+                SetDynamicText(target, "...", textColor: Color.Silver);
                 return;
             }
 
-            string pathZh = TranslatePathSummary(snap.PathSummary);
-            string delayText = snap.EstimatedActualDelayMs >= 0.0
-                ? $"延迟~{snap.EstimatedActualDelayMs:F0}ms (RTT {snap.RawRttMs:F0}ms)"
-                : "延迟探测中";
+            string pathShort = FormatShortPathTag(snap.PathSummary);
+            string delayShort = snap.EstimatedActualDelayMs >= 0.0
+                ? $"~{snap.EstimatedActualDelayMs:F0}ms"
+                : "--ms";
 
             Color color = snap.EstimatedActualDelayMs < 0.0
                 ? Color.LightSteelBlue
@@ -2046,58 +2046,58 @@ namespace TABCoopMod.UI
                     ? Color.SpringGreen
                     : (snap.EstimatedActualDelayMs <= 210.0 ? Color.Gold : Color.OrangeRed));
 
-            string bulkTag = string.Empty;
+            string speedShort = string.Empty;
             if (snap.BulkKbps > 0)
             {
-                string speedStr = snap.BulkKbps >= 1024
-                    ? $"{snap.BulkKbps / 1024.0:F1}MB/s"
-                    : $"{snap.BulkKbps}KB/s";
-                bulkTag = $" · 存档 {speedStr}";
+                speedShort = snap.BulkKbps >= 1024
+                    ? $" | {snap.BulkKbps / 1024.0:F1}MB/s"
+                    : $" | {snap.BulkKbps}KB/s";
             }
 
-            SetDynamicText(target, $"{pathZh} · {delayText}{bulkTag}", textColor: color);
+            SetDynamicText(target, $"{pathShort} | {delayShort}{speedShort}", textColor: color);
         }
 
-        private static string TranslateDirectKind(string kind)
+        private static string FormatShortDirectTag(string kind)
         {
             switch ((kind ?? string.Empty).Trim())
             {
-                case "PublicRelayUdp": return "FRP UDP隧道";
-                case "LanIPv4": return "局域网UDP";
-                case "VirtualLan": return "虚拟局域网UDP";
-                case "StunIPv4": return "STUN直连UDP";
-                case "PublicIPv6": return "IPv6直连UDP";
-                case "PublicIPv4": return "公网IPv4 UDP";
-                case "UpnpIPv4": return "UPnP UDP";
+                case "PublicRelayUdp": return "FRP";
+                case "LanIPv4": return "LAN";
+                case "VirtualLan": return "VLAN";
+                case "StunIPv4": return "STUN";
+                case "PublicIPv6": return "v6";
+                case "PublicIPv4": return "WAN";
+                case "UpnpIPv4": return "UPnP";
                 default: return kind;
             }
         }
 
-        private static string TranslatePathSummary(string raw)
+        private static string FormatShortPathTag(string raw)
         {
-            if (string.IsNullOrEmpty(raw)) return "探测中";
+            if (string.IsNullOrEmpty(raw)) return "...";
             int plusDirectIdx = raw.IndexOf(" + Direct ", StringComparison.Ordinal);
             if (plusDirectIdx >= 0)
             {
                 string directKind = raw.Substring(plusDirectIdx + " + Direct ".Length);
-                return "TCP+UDP双发 (" + TranslateDirectKind(directKind) + ")";
+                return $"TCP+UDP({FormatShortDirectTag(directKind)})";
             }
             if (raw.StartsWith("Direct ", StringComparison.Ordinal))
             {
                 string directKind = raw.Substring("Direct ".Length);
-                return directKind == "PublicRelayUdp"
-                    ? "FRP UDP隧道"
-                    : "UDP直连 (" + TranslateDirectKind(directKind) + ")";
+                return $"UDP({FormatShortDirectTag(directKind)})";
             }
-            if (raw == "Steam Relay") return "Steam 中继 (Relay)";
-            if (raw == "Steam Direct") return "Steam 直连 (P2P)";
-            if (raw == "Steam Connecting") return "Steam 连接中...";
-            if (raw == "Steam Idle") return "Steam 待握手";
-            if (raw.StartsWith("Local Loopback", StringComparison.Ordinal))
-                return raw.Replace("Local Loopback", "本地回环");
-            if (raw.StartsWith("LAN TCP", StringComparison.Ordinal))
-                return "仅TCP (UDP未通)";
+            if (raw == "Steam Relay") return "Steam(Relay)";
+            if (raw == "Steam Direct") return "Steam(P2P)";
+            if (raw == "Steam Connecting") return "Steam(...)";
+            if (raw == "Steam Idle") return "Steam(Idle)";
+            if (raw.StartsWith("Local Loopback", StringComparison.Ordinal)) return "Loopback";
+            if (raw.StartsWith("LAN TCP", StringComparison.Ordinal)) return "TCP";
             return raw;
+        }
+
+        private static string TranslatePathSummary(string raw)
+        {
+            return FormatShortPathTag(raw);
         }
 
         private static void OpenHostSingleplayerMenu(
