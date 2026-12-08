@@ -13,6 +13,8 @@ namespace TABCoopMod.Core
         private static bool _loaded;
         private static string _lastJoinAddress = string.Empty;
         private static int _lastHostPort;
+        private static int _lastHostUdpPort;
+        private static string _lastPublicUdpEndpoint = string.Empty;
 
         public static string LastJoinAddress
         {
@@ -22,6 +24,16 @@ namespace TABCoopMod.Core
         public static int LastHostPort
         {
             get { EnsureLoaded(); return _lastHostPort; }
+        }
+
+        public static int LastHostUdpPort
+        {
+            get { EnsureLoaded(); return _lastHostUdpPort; }
+        }
+
+        public static string LastPublicUdpEndpoint
+        {
+            get { EnsureLoaded(); return _lastPublicUdpEndpoint; }
         }
 
         public static void EnsureLoaded()
@@ -54,6 +66,15 @@ namespace TABCoopMod.Core
                         if (int.TryParse(value, out int port) && port > 0 && port <= 65535)
                             _lastHostPort = port;
                     }
+                    else if (key.Equals("last_host_udp_port", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (int.TryParse(value, out int udpPort) && udpPort > 0 && udpPort <= 65535)
+                            _lastHostUdpPort = udpPort;
+                    }
+                    else if (key.Equals("last_public_udp", StringComparison.OrdinalIgnoreCase))
+                    {
+                        _lastPublicUdpEndpoint = value;
+                    }
                 }
             }
             catch (Exception ex)
@@ -81,6 +102,18 @@ namespace TABCoopMod.Core
             Save();
         }
 
+        public static void SaveLastHostUdpConfig(int udpPort, string publicUdpEndpoint)
+        {
+            EnsureLoaded();
+            int normalizedPort = (udpPort > 0 && udpPort <= 65535) ? udpPort : 0;
+            string normalizedPublic = (publicUdpEndpoint ?? string.Empty).Trim();
+            if (_lastHostUdpPort == normalizedPort && string.Equals(_lastPublicUdpEndpoint, normalizedPublic, StringComparison.Ordinal))
+                return;
+            _lastHostUdpPort = normalizedPort;
+            _lastPublicUdpEndpoint = normalizedPublic;
+            Save();
+        }
+
         private static void Save()
         {
             try
@@ -94,6 +127,8 @@ namespace TABCoopMod.Core
                 sb.AppendLine("# TABCoopMod LAN endpoint cache");
                 sb.AppendLine("last_join=" + (_lastJoinAddress ?? string.Empty));
                 sb.AppendLine("last_host_port=" + (_lastHostPort > 0 ? _lastHostPort.ToString() : string.Empty));
+                sb.AppendLine("last_host_udp_port=" + (_lastHostUdpPort > 0 ? _lastHostUdpPort.ToString() : string.Empty));
+                sb.AppendLine("last_public_udp=" + (_lastPublicUdpEndpoint ?? string.Empty));
                 File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
             }
             catch (Exception ex)

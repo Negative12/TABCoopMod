@@ -19,7 +19,8 @@ namespace TABCoopMod.Networking
         PublicIPv6 = 3,
         PublicIPv4 = 4,
         UpnpIPv4 = 5,
-        StunIPv4 = 6
+        StunIPv4 = 6,
+        PublicRelayUdp = 7
     }
 
     public sealed class DirectEndpointCandidate
@@ -220,6 +221,7 @@ namespace TABCoopMod.Networking
         private Socket _udpSocket;
         private bool _isDualMode;
         private int _localUdpPort;
+        private readonly int _preferredLocalUdpPort;
         private volatile bool _disposed;
         private volatile bool _discoveryCompleted;
         private Thread _recvThread;
@@ -244,9 +246,19 @@ namespace TABCoopMod.Networking
         public ulong SessionToken => _sessionToken;
         public int LocalUdpPort => _localUdpPort;
 
-        public DirectFastPathManager(bool isHost)
+        public DirectFastPathManager(bool isHost, int preferredLocalUdpPort = 0)
         {
             _isHost = isHost;
+            if (preferredLocalUdpPort > 0 && preferredLocalUdpPort <= 65535)
+            {
+                _preferredLocalUdpPort = preferredLocalUdpPort;
+            }
+            else
+            {
+                string envUdpPort = Environment.GetEnvironmentVariable("TABCOOP_LAN_UDP_PORT");
+                if (int.TryParse(envUdpPort, out int parsedUdpPort) && parsedUdpPort > 0 && parsedUdpPort <= 65535)
+                    _preferredLocalUdpPort = parsedUdpPort;
+            }
             string lossEnv = Environment.GetEnvironmentVariable("TABCOOP_TEST_DIRECT_LOSS");
             if (!string.IsNullOrEmpty(lossEnv)
                 && double.TryParse(lossEnv, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double lossFrac)
@@ -711,23 +723,48 @@ namespace TABCoopMod.Networking
             }
         }
 
+        private bool TryBindUdpSocket(int port)
+        {
+            try
+            {
+                _udpSocket = new Socket(AddressFamily.InterNetworkV6, SocketType.Dgram, ProtocolType.Udp);
+                _udpSocket.DualMode = true;
+                _udpSocket.Bind(new IPEndPoint(IPAddress.IPv6Any, port));
+                _isDualMode = true;
+                return true;
+            }
+            catch
+            {
+                try { _udpSocket?.Close(); } catch { }
+                _udpSocket = null;
+            }
+
+            try
+            {
+                _udpSocket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+                _udpSocket.Bind(new IPEndPoint(IPAddress.Any, port));
+                _isDualMode = false;
+                return true;
+            }
+            catch
+            {
+                try { _udpSocket?.Close(); } catch { }
+                _udpSocket = null;
+                return false;
+            }
+        }
+
         private void StartSocketAndWorkers()
         {
             try
             {
-                try
+                bool boundPreferred = _preferredLocalUdpPort > 0 && TryBindUdpSocket(_preferredLocalUdpPort);
+                if (!boundPreferred)
                 {
-                    _udpSocket = new Socket(AddressFamily.InterNetworkV6, SocketType.Dgram, ProtocolType.Udp);
-                    _udpSocket.DualMode = true;
-                    _udpSocket.Bind(new IPEndPoint(IPAddress.IPv6Any, 0));
-                    _isDualMode = true;
-                }
-                catch
-                {
-                    _udpSocket?.Close();
-                    _udpSocket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
-                    _udpSocket.Bind(new IPEndPoint(IPAddress.Any, 0));
-                    _isDualMode = false;
+                    if (_preferredLocalUdpPort > 0)
+                        ModLogger.Warn($"[DirectFastPath] Preferred UDP port {_preferredLocalUdpPort} unavailable; falling back to ephemeral port.");
+                    if (!TryBindUdpSocket(0))
+                        throw new SocketException((int)SocketError.AddressNotAvailable);
                 }
 
                 try { _udpSocket.IOControl((IOControlCode)SIO_UDP_CONNRESET, new byte[] { 0 }, null); } catch { }
@@ -1074,6 +1111,104 @@ namespace TABCoopMod.Networking
                     Interlocked.Exchange(ref _stunRefreshInFlight, 0);
                 }
             });
+        }
+
+        /// <summary>
+        /// Adds one or more explicit public/FRP UDP relay endpoints (e.g. "frp-hip.com:11071")
+        /// to local candidates so peers behind NAT/FRP can establish DirectUDP without STUN hole-punching.
+        /// </summary>
+        public void SetExplicitPublicEndpointsAsync(string endpointSpec)
+        {
+            if (_disposed || _udpSocket == null || string.IsNullOrWhiteSpace(endpointSpec))
+                return;
+
+            string[] tokens = endpointSpec.Split(new[] { ',', ';', '|' }, StringSplitOptions.RemoveEmptyEntries);
+            if (tokens.Length == 0) return;
+
+            var pendingHostnames = new List<KeyValuePair<string, int>>();
+            bool addedImmediate = false;
+
+            for (int i = 0; i < tokens.Length; i++)
+            {
+                if (!TryParseHostPortToken(tokens[i], out string host, out int port))
+                    continue;
+
+                if (IPAddress.TryParse(host, out IPAddress ip))
+                {
+                    if (ip.AddressFamily == AddressFamily.InterNetworkV6 && !_isDualMode)
+                        continue;
+                    addedImmediate |= AddExternalCandidate(DirectCandidateKind.PublicRelayUdp, ip, port);
+                }
+                else
+                {
+                    pendingHostnames.Add(new KeyValuePair<string, int>(host, port));
+                }
+            }
+
+            if (addedImmediate)
+                NotifyLocalCandidatesUpdated();
+
+            if (pendingHostnames.Count == 0)
+                return;
+
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                if (_disposed) return;
+                bool addedAsync = false;
+                for (int i = 0; i < pendingHostnames.Count; i++)
+                {
+                    if (_disposed) return;
+                    string host = pendingHostnames[i].Key;
+                    int port = pendingHostnames[i].Value;
+                    try
+                    {
+                        IPAddress[] ips = Dns.GetHostAddresses(host);
+                        int addedForHost = 0;
+                        for (int j = 0; j < ips.Length && addedForHost < 4; j++)
+                        {
+                            IPAddress ip = ips[j];
+                            if (ip.AddressFamily == AddressFamily.InterNetworkV6 && !_isDualMode)
+                                continue;
+                            if (AddExternalCandidate(DirectCandidateKind.PublicRelayUdp, ip, port))
+                            {
+                                addedAsync = true;
+                                addedForHost++;
+                            }
+                            else if (!IPAddress.IsLoopback(ip))
+                            {
+                                addedForHost++;
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        ModLogger.Warn($"[DirectFastPath] Failed to resolve explicit UDP endpoint {host}:{port}: {ex.Message}");
+                    }
+                }
+                if (addedAsync && !_disposed)
+                    NotifyLocalCandidatesUpdated();
+            });
+        }
+
+        private static bool TryParseHostPortToken(string raw, out string host, out int port)
+        {
+            host = null;
+            port = 0;
+            if (string.IsNullOrWhiteSpace(raw)) return false;
+            string s = raw.Trim();
+            if (s.StartsWith("[", StringComparison.Ordinal))
+            {
+                int close = s.IndexOf(']');
+                if (close <= 1 || close + 2 >= s.Length || s[close + 1] != ':') return false;
+                host = s.Substring(1, close - 1).Trim();
+                return int.TryParse(s.Substring(close + 2).Trim(), out port) && port > 0 && port <= 65535;
+            }
+            int colon = s.LastIndexOf(':');
+            if (colon <= 0 || colon + 1 >= s.Length) return false;
+            host = s.Substring(0, colon).Trim();
+            return !string.IsNullOrEmpty(host)
+                && int.TryParse(s.Substring(colon + 1).Trim(), out port)
+                && port > 0 && port <= 65535;
         }
 
         public bool HasUnverifiedPeers()
@@ -2579,6 +2714,7 @@ namespace TABCoopMod.Networking
                 case DirectCandidateKind.PublicIPv4: return 3;
                 case DirectCandidateKind.UpnpIPv4: return 4;
                 case DirectCandidateKind.StunIPv4: return 5;
+                case DirectCandidateKind.PublicRelayUdp: return 6;
                 default: return 10;
             }
         }

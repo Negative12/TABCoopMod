@@ -2111,23 +2111,42 @@ namespace TABCoopMod.UI
             string envPortText = Environment.GetEnvironmentVariable("TABCOOP_LAN_PORT");
             if (int.TryParse(envPortText, out int envPort) && envPort > 0 && envPort <= 65535)
                 defaultPort = envPort;
+
+            int defaultUdpPort = LanEndpointStore.LastHostUdpPort > 0 ? LanEndpointStore.LastHostUdpPort : 0;
+            string envUdpText = Environment.GetEnvironmentVariable("TABCOOP_LAN_UDP_PORT");
+            if (int.TryParse(envUdpText, out int envUdp) && envUdp > 0 && envUdp <= 65535)
+                defaultUdpPort = envUdp;
+
+            string defaultPublicUdp = !string.IsNullOrWhiteSpace(LanEndpointStore.LastPublicUdpEndpoint)
+                ? LanEndpointStore.LastPublicUdpEndpoint
+                : (Environment.GetEnvironmentVariable("TABCOOP_FRP_UDP_ENDPOINT")
+                    ?? Environment.GetEnvironmentVariable("TABCOOP_PUBLIC_UDP_ENDPOINT")
+                    ?? string.Empty);
+
+            string defaultInput = defaultPort.ToString();
+            if (defaultUdpPort > 0 && defaultUdpPort != defaultPort)
+                defaultInput += "," + defaultUdpPort;
+            if (!string.IsNullOrWhiteSpace(defaultPublicUdp))
+                defaultInput += "@" + defaultPublicUdp.Trim();
+
             GameBridge.ShowInputBox(
                 "创建局域网房间",
-                "请输入监听端口（默认 27099；frp/nps 请映射这个 TCP 端口）：",
-                defaultPort.ToString(),
+                "监听端口（默认 27099，本地 UDP 默认同端口；可选 TCP,UDP@公网UDP地址:端口）：",
+                defaultInput,
                 text =>
                 {
-                    if (!int.TryParse((text ?? string.Empty).Trim(), out int port) || port <= 0 || port > 65535)
+                    if (!TryParseLanHostSpec(text, out int port, out int udpPort, out string publicUdp))
                     {
-                        _entryStatusMessage = "端口无效，请输入 1~65535。";
+                        _entryStatusMessage = "格式无效。示例: 27099 或 27099,27100@frp-hip.com:11071";
                         RefreshUI();
                         return;
                     }
 
                     try
                     {
-                        CoopSessionManager.StartHostSession(useLoopback: true, lanPort: port);
+                        CoopSessionManager.StartHostSession(useLoopback: true, lanPort: port, lanUdpPort: udpPort, publicUdpEndpoint: publicUdp);
                         LanEndpointStore.SaveLastHostPort(port);
+                        LanEndpointStore.SaveLastHostUdpConfig(udpPort, publicUdp);
                         RefreshUI();
                     }
                     catch (Exception ex)
@@ -2137,7 +2156,38 @@ namespace TABCoopMod.UI
                         RefreshUI();
                     }
                 },
-                maxLength: 5);
+                maxLength: 96);
+        }
+
+        private static bool TryParseLanHostSpec(string raw, out int tcpPort, out int udpPort, out string publicUdp)
+        {
+            tcpPort = 0;
+            udpPort = 0;
+            publicUdp = string.Empty;
+            string s = (raw ?? string.Empty).Trim();
+            if (s.Length == 0) return false;
+
+            int at = s.IndexOf('@');
+            string portPart = at >= 0 ? s.Substring(0, at).Trim() : s;
+            if (at >= 0)
+                publicUdp = s.Substring(at + 1).Trim();
+
+            int comma = portPart.IndexOf(',');
+            if (comma >= 0)
+            {
+                string tcpStr = portPart.Substring(0, comma).Trim();
+                string udpStr = portPart.Substring(comma + 1).Trim();
+                if (!int.TryParse(tcpStr, out tcpPort) || tcpPort <= 0 || tcpPort > 65535)
+                    return false;
+                if (udpStr.Length > 0 && (!int.TryParse(udpStr, out udpPort) || udpPort <= 0 || udpPort > 65535))
+                    return false;
+            }
+            else
+            {
+                if (!int.TryParse(portPart, out tcpPort) || tcpPort <= 0 || tcpPort > 65535)
+                    return false;
+            }
+            return true;
         }
 
         private static void JoinLanRoomClicked()

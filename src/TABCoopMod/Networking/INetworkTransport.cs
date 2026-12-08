@@ -503,6 +503,8 @@ namespace TABCoopMod.Networking
         public bool IsLanMode { get; set; }
         public string BindAddress { get; set; } = "127.0.0.1";
         public int ListenPort { get; set; } = DefaultPort;
+        public int ListenUdpPort { get; set; }
+        public string PublicUdpEndpoint { get; set; } = string.Empty;
         public string JoinAddress { get; set; } = "127.0.0.1";
         public int JoinPort { get; set; } = DefaultPort;
         public string ConnectedRemoteAddress { get; private set; } = string.Empty;
@@ -1664,7 +1666,24 @@ namespace TABCoopMod.Networking
             DisposeDirectSidecar();
             try
             {
-                _direct = new DirectFastPathManager(isHost);
+                int preferredUdpPort = 0;
+                if (isHost && IsLanMode)
+                {
+                    if (ListenUdpPort > 0 && ListenUdpPort <= 65535)
+                    {
+                        preferredUdpPort = ListenUdpPort;
+                    }
+                    else
+                    {
+                        string envUdpPort = Environment.GetEnvironmentVariable("TABCOOP_LAN_UDP_PORT");
+                        if (int.TryParse(envUdpPort, out int parsedUdp) && parsedUdp > 0 && parsedUdp <= 65535)
+                            preferredUdpPort = parsedUdp;
+                        else if (ListenPort > 0 && ListenPort <= 65535)
+                            preferredUdpPort = ListenPort;
+                    }
+                }
+
+                _direct = new DirectFastPathManager(isHost, preferredUdpPort);
                 _direct.SetLocalPlayerId(LocalPlayerId);
                 _direct.LocalCandidatesUpdated = (cands, token) =>
                     _mainThreadActions.Enqueue(() => BroadcastDirectCandidatesOverTcp(cands, token));
@@ -1672,6 +1691,16 @@ namespace TABCoopMod.Networking
                     _mainThreadActions.Enqueue(() => SendDirectCutoverOverTcp(peerId));
                 _direct.PeerFallbackTriggered = (peerId, msgs) =>
                     _mainThreadActions.Enqueue(() => SendFallbackBatchOverTcp(peerId, msgs));
+
+                if (isHost && IsLanMode)
+                {
+                    string explicitPublicUdp = !string.IsNullOrWhiteSpace(PublicUdpEndpoint)
+                        ? PublicUdpEndpoint
+                        : (Environment.GetEnvironmentVariable("TABCOOP_FRP_UDP_ENDPOINT")
+                            ?? Environment.GetEnvironmentVariable("TABCOOP_PUBLIC_UDP_ENDPOINT"));
+                    if (!string.IsNullOrWhiteSpace(explicitPublicUdp))
+                        _direct.SetExplicitPublicEndpointsAsync(explicitPublicUdp);
+                }
             }
             catch (Exception ex)
             {

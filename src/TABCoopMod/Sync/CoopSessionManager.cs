@@ -2583,7 +2583,7 @@ namespace TABCoopMod.Sync
             return GameBridge.SaveCurrentLevelAndExit(overrideSaveName);
         }
 
-        public static void StartHostSession(bool useLoopback, int lanPort = 0)
+        public static void StartHostSession(bool useLoopback, int lanPort = 0, int lanUdpPort = 0, string publicUdpEndpoint = null)
         {
             StopSession();
             int seed = RollNewGameSeed();
@@ -2593,7 +2593,7 @@ namespace TABCoopMod.Sync
 
             LocalTcpLoopbackTransport.HostRoomPhaseProvider = () => (byte)RoomPhase;
             Transport = lanPort > 0
-                ? (INetworkTransport)CreateLanTransport(host: true, port: lanPort)
+                ? (INetworkTransport)CreateLanTransport(host: true, port: lanPort, udpPort: lanUdpPort, publicUdpEndpoint: publicUdpEndpoint)
                 : CreateTransport(useLoopback);
             BindTransportEvents();
             Transport.StartHost(CoopLimits.MaxPlayers);
@@ -2961,13 +2961,15 @@ namespace TABCoopMod.Sync
             LobbyStateChanged?.Invoke();
         }
 
-        private static INetworkTransport CreateLanTransport(bool host, int port)
+        private static INetworkTransport CreateLanTransport(bool host, int port, int udpPort = 0, string publicUdpEndpoint = null)
         {
             INetworkTransport transport = new LocalTcpLoopbackTransport
             {
                 IsLanMode = true,
                 BindAddress = host ? "0.0.0.0" : "127.0.0.1",
-                ListenPort = (host && port > 0 && port <= 65535) ? port : LocalTcpLoopbackTransport.DefaultPort
+                ListenPort = (host && port > 0 && port <= 65535) ? port : LocalTcpLoopbackTransport.DefaultPort,
+                ListenUdpPort = (host && udpPort > 0 && udpPort <= 65535) ? udpPort : 0,
+                PublicUdpEndpoint = host ? (publicUdpEndpoint ?? string.Empty) : string.Empty
             };
             if (TestHarnessConfig.HasChaos)
             {
