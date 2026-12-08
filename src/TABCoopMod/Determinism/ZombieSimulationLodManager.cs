@@ -150,6 +150,10 @@ namespace TABCoopMod.Determinism
         internal static long DiagLogicZU2Count;
         internal static long DiagLogicZUOtherTicks;
         internal static long DiagLogicZUOtherCount;
+        internal static bool DiagMeasuringZ2M;
+        internal static long DiagZ2MBehTicks;
+        internal static long DiagZ2MMovTicks;
+        internal static long _diagZ2MMovStart;
 
         internal static bool EffectiveDormancyEnabled =>
             Sync.CoopSessionManager.IsInSyncedLevel
@@ -229,6 +233,7 @@ namespace TABCoopMod.Determinism
             DiagLogicZU1Ticks = 0; DiagLogicZU1Count = 0;
             DiagLogicZU2Ticks = 0; DiagLogicZU2Count = 0;
             DiagLogicZUOtherTicks = 0; DiagLogicZUOtherCount = 0;
+            DiagZ2MBehTicks = 0; DiagZ2MMovTicks = 0;
         }
 
         internal static void Invalidate()
@@ -1635,7 +1640,9 @@ namespace TABCoopMod.Determinism
             }
             else
             {
+                if (samplePerf && zUBucket == 2) DiagMeasuringZ2M = true;
                 InvokeEntityUpdate(entity);
+                DiagMeasuringZ2M = false;
                 if (samplePerf)
                 {
                     long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -1822,6 +1829,23 @@ namespace TABCoopMod.Determinism
         {
             Type tMov = GameBridge.TypeCMovable ?? GameBridge.GameAssembly?.GetType("ZX.Components.CMovable");
             return tMov != null ? AccessTools.DeclaredMethod(tMov, ObfuscatedSymbols.Method_CMovable_OnUpdate, Type.EmptyTypes) : null;
+        }
+
+        [HarmonyPrefix]
+        public static void Prefix()
+        {
+            if (ZombieSimulationLodManager.DiagMeasuringZ2M)
+                ZombieSimulationLodManager._diagZ2MMovStart = System.Diagnostics.Stopwatch.GetTimestamp();
+        }
+
+        [HarmonyFinalizer]
+        public static void Finalizer()
+        {
+            if (ZombieSimulationLodManager.DiagMeasuringZ2M && ZombieSimulationLodManager._diagZ2MMovStart != 0L)
+            {
+                ZombieSimulationLodManager.DiagZ2MMovTicks += System.Diagnostics.Stopwatch.GetTimestamp() - ZombieSimulationLodManager._diagZ2MMovStart;
+                ZombieSimulationLodManager._diagZ2MMovStart = 0L;
+            }
         }
 
         [HarmonyTranspiler]
