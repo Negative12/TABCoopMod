@@ -1203,6 +1203,25 @@ namespace TABCoopMod.Determinism
     [HarmonyPatch(typeof(DXEntity), "IsFreePhysicPath", new[] { typeof(PointF), typeof(uint) })]
     public static class EntityFree1uPathFastPatch
     {
+        internal static bool IsDiagonalCornerPinchBlocked(int dx, int dy, bool cardXAvailable, bool cardYAvailable)
+        {
+            if ((dx != 1 && dx != -1) || (dy != 1 && dy != -1))
+                return false;
+            return !cardXAvailable && !cardYAvailable;
+        }
+
+        private static bool IsEntityDiagonalPinchBlocked(DXEntity entity, PointF destiny)
+        {
+            Point cell = entity.Cell;
+            Point targetCell = DXWorldGrid.CellFromPoint(destiny);
+            int dx = targetCell.X - cell.X;
+            int dy = targetCell.Y - cell.Y;
+            if ((dx != 1 && dx != -1) || (dy != 1 && dy != -1))
+                return false;
+            return !DXWorldGrid.IsCellAvailable(cell.X + dx, cell.Y)
+                && !DXWorldGrid.IsCellAvailable(cell.X, cell.Y + dy);
+        }
+
         [HarmonyPrefix]
         public static bool Prefix(DXEntity __instance, PointF destiny, uint mask, ref bool __result)
         {
@@ -1212,6 +1231,9 @@ namespace TABCoopMod.Determinism
             float radius = __instance.Size.Width / 3f;
             if (Physics1uGrid.TryEvaluateSegment1uFast(__instance.Position, destiny, radius, SwarmAlgorithmicOptManager.OptPhys1uRejectActive, out bool freeRes))
             {
+                if (freeRes && IsEntityDiagonalPinchBlocked(__instance, destiny))
+                    freeRes = false;
+
                 if (DeterministicSandboxPatches.DiagPerfSamplingActive)
                 {
                     if (freeRes)
@@ -1223,6 +1245,19 @@ namespace TABCoopMod.Determinism
                 return false;
             }
             return true;
+        }
+
+        [HarmonyPostfix]
+        public static void Postfix(DXEntity __instance, PointF destiny, ref bool __result)
+        {
+            if (!__result || !LockstepClock.IsDeterministicModeActive || LockstepClock.LoadingLevel || __instance == null)
+                return;
+
+            // Keep DXEntity.IsFreePhysicPath aligned with CMovable's diagonal pinch guard
+            // (`!IsCellAvailable(cx+dx, cy) && !IsCellAvailable(cx, cy+dy)`) so A* routes around
+            // tight diagonal terrain/wall pinches instead of clearing Path into a zero-force stall.
+            if (IsEntityDiagonalPinchBlocked(__instance, destiny))
+                __result = false;
         }
     }
 

@@ -1903,6 +1903,185 @@ namespace TABCoopMod.Determinism
             return false;
         }
 
+        internal static bool ShouldRetryUnclusteredOrigin(Point p1, Point clusteredP1, Point p2, List<Point> path)
+        {
+            if (clusteredP1 == p1)
+                return false;
+            if (path == null || path.Count == 0)
+                return true;
+            return path.Count <= 2 && path[path.Count - 1] != p2;
+        }
+
+        private static List<Point> ResolvePathWithFlowAndCache(
+            int safeCellSize,
+            Point origin,
+            Point p2,
+            uint mask,
+            bool nearPath,
+            int? maxNodes,
+            int curVer,
+            uint[,] grid,
+            bool p2InBounds,
+            FlowKey fk,
+            ref FlowFieldEntry existingFlow,
+            bool samplePerf)
+        {
+            var key = new PathCacheKey
+            {
+                CellSize = safeCellSize,
+                X1 = origin.X, Y1 = origin.Y,
+                X2 = p2.X, Y2 = p2.Y,
+                Mask = mask,
+                NearPath = nearPath,
+                MaxNodes = maxNodes ?? -1,
+                SolverMode = (byte)(existingFlow != null ? 1 : 0)
+            };
+
+            if (_exactPathCache.TryGetValue(key, out List<Point> cachedPath))
+            {
+                if (samplePerf)
+                    System.Threading.Interlocked.Increment(ref DeterministicSandboxPatches.DiagTickPathfindCacheHits);
+                return cachedPath != null ? new List<Point>(cachedPath) : null;
+            }
+
+            List<Point> solved = null;
+            bool solvedByFlow = false;
+            Point queryEnd = p2;
+            bool queryNear = nearPath;
+            bool fastUnreachable = false;
+
+            if (p2InBounds)
+            {
+                bool p2Blocked = (grid[p2.X, p2.Y] & mask) != 0u;
+                FlowFieldEntry flow = existingFlow;
+
+                if (!maxNodes.HasValue)
+                {
+                    if (flow == null && (p2Blocked || origin.DistanceMaxAxis(p2) >= 24))
+                    {
+                        int qc;
+                        lock (_flowCacheLock)
+                        {
+                            _targetQueryCounts.TryGetValue(fk, out qc);
+                            qc++;
+                            _targetQueryCounts[fk] = qc;
+                        }
+                        if (qc >= 3)
+                            flow = GetOrBuildFlowField(safeCellSize, mask, p2, nearPath, grid, curVer);
+                        if (flow != null)
+                        {
+                            existingFlow = flow;
+                            key.SolverMode = 1;
+                        }
+                    }
+
+                    if (flow != null && TryExtractFlowPath(flow, grid, mask, origin, p2, nearPath, out var flowPath))
+                    {
+                        solved = flowPath;
+                        solvedByFlow = true;
+                        key.SolverMode = 1;
+                    }
+                }
+
+                if (!solvedByFlow)
+                {
+                    if (!nearPath && p2Blocked && origin != p2)
+                    {
+                        fastUnreachable = true;
+                    }
+                    else if (p2Blocked || origin.DistanceMaxAxis(p2) >= 24)
+                    {
+                        var comp = GetOrBuildComponentMap(safeCellSize, mask, grid, curVer);
+                        fastUnreachable = TryResolveTargetWithComp(comp, grid, mask, origin, p2, nearPath, out queryEnd, out queryNear);
+                    }
+                }
+            }
+
+            if (!solvedByFlow)
+            {
+                if (fastUnreachable)
+                {
+                    solved = null;
+                }
+                else if (grid != null)
+                {
+                    solved = SolveSyncAStar(safeCellSize, grid, origin, queryEnd, mask, queryNear, maxNodes);
+                }
+                else
+                {
+                    solved = DXWorldGrid.FindPath(safeCellSize, origin, queryEnd, mask, queryNear, maxNodes);
+                }
+            }
+
+            _exactPathCache[key] = solved != null ? new List<Point>(solved) : null;
+            return solved;
+        }
+
+        private static List<Point> ResolveClusteredPathWithFallback(
+            int safeCellSize,
+            Dictionary<int, uint[,]> grids,
+            Point p1,
+            Point p2,
+            uint mask,
+            bool nearPath,
+            int? maxNodes,
+            int curVer,
+            bool samplePerf)
+        {
+            Point clusteredP1 = TryClusterOrigin(safeCellSize, p1, p2, mask, grids);
+
+            uint[,] grid = null;
+            bool hasGrid = grids != null && grids.TryGetValue(safeCellSize, out grid) && grid != null;
+            bool p2InBounds = hasGrid && (uint)p2.X < (uint)grid.GetLength(0) && (uint)p2.Y < (uint)grid.GetLength(1);
+            FlowFieldEntry existingFlow = null;
+            var fk = new FlowKey { CellSize = safeCellSize, TargetX = p2.X, TargetY = p2.Y, Mask = mask, NearPath = nearPath };
+            if (!maxNodes.HasValue && p2InBounds)
+            {
+                lock (_flowCacheLock)
+                {
+                    if (_cachedFlowVersion != curVer)
+                        ClearFlowCacheAndQueriesLocked(curVer);
+                    if (!_flowCache.TryGetValue(fk, out existingFlow) || existingFlow == null || !ReferenceEquals(existingFlow.GridRef, grid))
+                        existingFlow = null;
+                }
+            }
+
+            List<Point> resolved = ResolvePathWithFlowAndCache(
+                safeCellSize, clusteredP1, p2, mask, nearPath, maxNodes, curVer, grid, p2InBounds, fk, ref existingFlow, samplePerf);
+
+            if (ShouldRetryUnclusteredOrigin(p1, clusteredP1, p2, resolved))
+            {
+                // Clustering p1 -> clusteredP1 can skip past a local pocket or yield a 1-cell [clusteredP1]
+                // failure that breaks CMovable's single-cell stuck abort (`cell == Path[0]`).
+                // Deterministically re-solve from the exact unit tile p1.
+                resolved = ResolvePathWithFlowAndCache(
+                    safeCellSize, p1, p2, mask, nearPath, maxNodes, curVer, grid, p2InBounds, fk, ref existingFlow, samplePerf);
+            }
+
+            return resolved;
+        }
+
+        internal static List<Point> TestResolveGridPathWithClusterFallback(
+            uint[,] grid,
+            int cellSize,
+            Point p1,
+            Point p2,
+            uint mask,
+            bool nearPath,
+            int? maxNodes,
+            int gridVer)
+        {
+            int safeCellSize = cellSize < 1 ? 1 : (cellSize > 3 ? 3 : cellSize);
+            if (_cachedGridVersion != gridVer || _exactPathCache.Count >= MaxExactPathCacheEntries)
+            {
+                _exactPathCache.Clear();
+                _cachedGridVersion = gridVer;
+            }
+
+            var grids = grid != null ? new Dictionary<int, uint[,]> { { safeCellSize, grid } } : null;
+            return ResolveClusteredPathWithFallback(safeCellSize, grids, p1, p2, mask, nearPath, maxNodes, gridVer, samplePerf: false);
+        }
+
         private static void RunSyncPathfinding(
             out DXWorldGrid.PathFindingRequest pfr,
             int cellSize,
@@ -1968,111 +2147,7 @@ namespace TABCoopMod.Determinism
 
             EnsureGridAccessorBound();
             var grids = _fastGetGrids?.Invoke();
-            Point clusteredP1 = TryClusterOrigin(safeCellSize, p1, p2, mask, grids);
-
-            uint[,] grid = null;
-            bool hasGrid = grids != null && grids.TryGetValue(safeCellSize, out grid) && grid != null;
-            bool p2InBounds = hasGrid && (uint)p2.X < (uint)grid.GetLength(0) && (uint)p2.Y < (uint)grid.GetLength(1);
-            FlowFieldEntry existingFlow = null;
-            var fk = new FlowKey { CellSize = safeCellSize, TargetX = p2.X, TargetY = p2.Y, Mask = mask, NearPath = nearPath };
-            if (!maxNodes.HasValue && p2InBounds)
-            {
-                lock (_flowCacheLock)
-                {
-                    if (_cachedFlowVersion != curVer)
-                        ClearFlowCacheAndQueriesLocked(curVer);
-                    if (!_flowCache.TryGetValue(fk, out existingFlow) || existingFlow == null || !ReferenceEquals(existingFlow.GridRef, grid))
-                        existingFlow = null;
-                }
-            }
-
-            var key = new PathCacheKey
-            {
-                CellSize = safeCellSize,
-                X1 = clusteredP1.X, Y1 = clusteredP1.Y,
-                X2 = p2.X, Y2 = p2.Y,
-                Mask = mask,
-                NearPath = nearPath,
-                MaxNodes = maxNodes ?? -1,
-                SolverMode = (byte)(existingFlow != null ? 1 : 0)
-            };
-
-            if (_exactPathCache.TryGetValue(key, out List<Point> cachedPath))
-            {
-                req.Path = cachedPath != null ? new List<Point>(cachedPath) : null;
-                if (samplePerf)
-                    System.Threading.Interlocked.Increment(ref DeterministicSandboxPatches.DiagTickPathfindCacheHits);
-            }
-            else
-            {
-                List<Point> solved = null;
-                bool solvedByFlow = false;
-                Point queryEnd = p2;
-                bool queryNear = nearPath;
-                bool fastUnreachable = false;
-
-                if (p2InBounds)
-                {
-                    bool p2Blocked = (grid[p2.X, p2.Y] & mask) != 0u;
-                    FlowFieldEntry flow = existingFlow;
-
-                    if (!maxNodes.HasValue)
-                    {
-                        if (flow == null && (p2Blocked || clusteredP1.DistanceMaxAxis(p2) >= 24))
-                        {
-                            int qc;
-                            lock (_flowCacheLock)
-                            {
-                                _targetQueryCounts.TryGetValue(fk, out qc);
-                                qc++;
-                                _targetQueryCounts[fk] = qc;
-                            }
-                            if (qc >= 3)
-                                flow = GetOrBuildFlowField(safeCellSize, mask, p2, nearPath, grid, curVer);
-                            if (flow != null)
-                                key.SolverMode = 1;
-                        }
-
-                        if (flow != null && TryExtractFlowPath(flow, grid, mask, clusteredP1, p2, nearPath, out var flowPath))
-                        {
-                            solved = flowPath;
-                            solvedByFlow = true;
-                            key.SolverMode = 1;
-                        }
-                    }
-
-                    if (!solvedByFlow)
-                    {
-                        if (!nearPath && p2Blocked && clusteredP1 != p2)
-                        {
-                            fastUnreachable = true;
-                        }
-                        else if (p2Blocked || clusteredP1.DistanceMaxAxis(p2) >= 24)
-                        {
-                            var comp = GetOrBuildComponentMap(safeCellSize, mask, grid, curVer);
-                            fastUnreachable = TryResolveTargetWithComp(comp, grid, mask, clusteredP1, p2, nearPath, out queryEnd, out queryNear);
-                        }
-                    }
-                }
-
-                if (!solvedByFlow)
-                {
-                    if (fastUnreachable)
-                    {
-                        solved = null;
-                    }
-                    else if (grid != null)
-                    {
-                        solved = SolveSyncAStar(safeCellSize, grid, clusteredP1, queryEnd, mask, queryNear, maxNodes);
-                    }
-                    else
-                    {
-                        solved = DXWorldGrid.FindPath(safeCellSize, clusteredP1, queryEnd, mask, queryNear, maxNodes);
-                    }
-                }
-                _exactPathCache[key] = solved != null ? new List<Point>(solved) : null;
-                req.Path = solved;
-            }
+            req.Path = ResolveClusteredPathWithFallback(safeCellSize, grids, p1, p2, mask, nearPath, maxNodes, curVer, samplePerf);
 
             req.Status = DXWorldGrid.PathFindingRequest.TStatus.Computed;
             onPathFound?.Invoke(req);

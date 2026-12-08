@@ -1315,7 +1315,32 @@ namespace TABCoopMod.Core
         /// logic tick immediately re-evaluates obstacle clearance and re-pathfinds from the new spot
         /// instead of pushing straight into walls or corners with old waypoints.
         /// </summary>
-        public static void ResetMovablePathAfterAsyncTeleport(DXEntity entity, bool zeroVelocity)
+        internal static bool TryShiftAnchorPoint(PointF anchor, float snapDx, float snapDy, out PointF shifted)
+        {
+            if ((snapDx == 0f && snapDy == 0f)
+                || float.IsNaN(snapDx) || float.IsInfinity(snapDx)
+                || float.IsNaN(snapDy) || float.IsInfinity(snapDy)
+                || float.IsNaN(anchor.X) || float.IsInfinity(anchor.X)
+                || float.IsNaN(anchor.Y) || float.IsInfinity(anchor.Y)
+                || (anchor.X == 0f && anchor.Y == 0f))
+            {
+                shifted = anchor;
+                return false;
+            }
+
+            shifted = new PointF(anchor.X + snapDx, anchor.Y + snapDy);
+            return true;
+        }
+
+        private static void ShiftMovablePointField(object movable, FieldInfo field, float snapDx, float snapDy)
+        {
+            if (field == null) return;
+            object raw = field.GetValue(movable);
+            if (raw is PointF pt && TryShiftAnchorPoint(pt, snapDx, snapDy, out PointF shifted))
+                field.SetValue(movable, shifted);
+        }
+
+        public static void ResetMovablePathAfterAsyncTeleport(DXEntity entity, bool zeroVelocity, float snapDx = 0f, float snapDy = 0f)
         {
             if (entity == null || entity.Disposed) return;
             try
@@ -1335,19 +1360,15 @@ namespace TABCoopMod.Core
                         _propMovableMinDist?.SetValue(movable, float.MaxValue, null);
                         _propMovableNTries?.SetValue(movable, 10, null);
 
-                        if (hasActiveTarget)
+                        if (hasActiveTarget && (snapDx != 0f || snapDy != 0f))
                         {
-                            // Refresh CMovable's 1s/2s/5s stuck-abort baseline at the post-snap position so
-                            // clearing Path or snapping sideways never falsely trips Travel -> Stop.
-                            int nowGameTime = DXGame.Current?.GameTimeInt ?? 0;
-                            PointF curPos = entity.Position;
-                            _propMovableTimeTargetPos?.SetValue(movable, nowGameTime, null);
-                            _fieldMovableStuckTs5s?.SetValue(movable, nowGameTime);
-                            _fieldMovableStuckTs2s?.SetValue(movable, nowGameTime);
-                            _fieldMovableStuckTs1s?.SetValue(movable, nowGameTime);
-                            _fieldMovableStuckPos5s?.SetValue(movable, curPos);
-                            _fieldMovableStuckPos2s?.SetValue(movable, curPos);
-                            _fieldMovableStuckPos1s?.SetValue(movable, curPos);
+                            // Shift CMovable's 1s/2s/5s stuck-abort position anchors by the snap vector
+                            // instead of resetting the stuck timestamps: marching units preserve walking
+                            // displacement (preventing false Travel -> Stop aborts), while truly stuck
+                            // units still hit their natural 1s/2s/5s abort instead of looping on snaps.
+                            ShiftMovablePointField(movable, _fieldMovableStuckPos5s, snapDx, snapDy);
+                            ShiftMovablePointField(movable, _fieldMovableStuckPos2s, snapDx, snapDy);
+                            ShiftMovablePointField(movable, _fieldMovableStuckPos1s, snapDx, snapDy);
                         }
                     }
                 }

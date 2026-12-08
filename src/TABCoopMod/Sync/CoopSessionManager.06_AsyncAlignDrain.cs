@@ -364,11 +364,12 @@ namespace TABCoopMod.Sync
                 {
                     if (_lastEntityPosCorrectedTick.Count > 512)
                     {
+                        int maxCooldown = Math.Max(EntityPosRealignCooldownTicks, PlayerUnitPosRealignCooldownTicks);
                         var expiredIds = new List<ulong>();
                         foreach (var kv in _lastEntityPosCorrectedTick)
                         {
-                            int age = item.Tick - kv.Value;
-                            if (age < 0 || age >= EntityPosRealignCooldownTicks)
+                            int age = liveSimTick - kv.Value;
+                            if (age < 0 || age >= maxCooldown)
                                 expiredIds.Add(kv.Key);
                         }
                         for (int k = 0; k < expiredIds.Count; k++)
@@ -385,13 +386,9 @@ namespace TABCoopMod.Sync
                         if (e == null || e.Disposed || e.PhysicalType != DXBodyType.Dynamic) continue;
 
                         bool isZombie = GameBridge.IsZombieType(e.GetType());
-                        if (_lastEntityPosCorrectedTick.TryGetValue(d.Id, out int prevTick))
-                        {
-                            int elapsedTicks = item.Tick - prevTick;
-                            int cooldownTicks = isZombie ? EntityPosRealignCooldownTicks : PlayerUnitPosRealignCooldownTicks;
-                            if (elapsedTicks >= 0 && elapsedTicks < cooldownTicks)
-                                continue;
-                        }
+                        int cooldownTicks = isZombie ? EntityPosRealignCooldownTicks : PlayerUnitPosRealignCooldownTicks;
+                        if (IsEntityWithinPosRealignCooldown(d.Id, liveSimTick, cooldownTicks))
+                            continue;
                         float dist = (float)Math.Sqrt(d.Dx * d.Dx + d.Dy * d.Dy);
                         bool idNotShifted = !item.IdCounterDrifted
                             || (e.ID & LockstepClock.SpawnerScopedGuidMask) == LockstepClock.SpawnerScopedGuidPrefix;
@@ -576,7 +573,7 @@ namespace TABCoopMod.Sync
                                         }
                                         else if (idNotShifted && item.ApplyCorrection && !GameBridge.IsBossZombieType(e.GetType()))
                                         {
-                                            _lastEntityPosCorrectedTick[e.ID] = item.Tick;
+                                            _lastEntityPosCorrectedTick[e.ID] = liveSimTick;
                                             MarkZombieKilledRemotely(e.ID);
                                             if (GameBridge.TryCorrectLife(e, 0, forceKill: true))
                                                 defenseZoneKillsApplied++;
@@ -609,7 +606,7 @@ namespace TABCoopMod.Sync
                             body.PhysicPosition = newPos;
                         }
                         if (!isZombie)
-                            GameBridge.ResetMovablePathAfterAsyncTeleport(e, zeroVelocity: dist >= 1.5f);
+                            GameBridge.ResetMovablePathAfterAsyncTeleport(e, zeroVelocity: dist >= 1.5f, snapDx: actualDx, snapDy: actualDy);
                         else
                             GameBridge.ResetZombieJumpAndVelocityAfterTeleport(e);
                         if (isZombie && (dist > MaxAsyncNudgeCells
@@ -618,7 +615,7 @@ namespace TABCoopMod.Sync
                         {
                             GameBridge.RefreshEntityFogVisibility(e);
                         }
-                        _lastEntityPosCorrectedTick[e.ID] = item.Tick;
+                        _lastEntityPosCorrectedTick[e.ID] = liveSimTick;
                         if (dist <= MaxAsyncNudgeCells)
                             RenderVisualInterpolationPatch.RecordVisualSnapOffset(e.ID, -actualDx, -actualDy);
                         if (item.TargetFixes != null && item.TargetFixes.TryGetValue(e.ID, out var snappedTf)
@@ -964,12 +961,8 @@ namespace TABCoopMod.Sync
                     if (!hs.IsDynamic || !revMap.TryGetValue(hs.Id, out var u))
                         continue;
 
-                    if (_lastEntityPosCorrectedTick.TryGetValue(u.Id, out int prevTick))
-                    {
-                        int elapsed = curTick - prevTick;
-                        if (elapsed >= 0 && elapsed < EntityPosRealignCooldownTicks)
-                            continue;
-                    }
+                    if (IsEntityWithinPosRealignCooldown(u.Id, curTick, EntityPosRealignCooldownTicks))
+                        continue;
 
                     DXEntity e = game.GetEntityByID(u.Id);
                     if (e == null || e.Disposed || e.PhysicalType != DXBodyType.Dynamic) continue;
@@ -1028,7 +1021,7 @@ namespace TABCoopMod.Sync
                 body.PhysicPosition = newPos;
             }
             if (resetPath)
-                GameBridge.ResetMovablePathAfterAsyncTeleport(e, zeroVelocity: zeroVelocity);
+                GameBridge.ResetMovablePathAfterAsyncTeleport(e, zeroVelocity: zeroVelocity, snapDx: actualDx, snapDy: actualDy);
             if (dist <= MaxAsyncNudgeCells)
                 RenderVisualInterpolationPatch.RecordVisualSnapOffset(e.ID, -actualDx, -actualDy);
             return true;
@@ -1369,6 +1362,8 @@ namespace TABCoopMod.Sync
                     if (curOwner == localPid)
                         continue;
                     if (pkt.Tick < lastOrderTick)
+                        continue;
+                    if (IsEntityWithinPosRealignCooldown(e.ID, curTick, PlayerUnitPosRealignCooldownTicks))
                         continue;
 
                     bool hostCustodian = pkt.AuthoritativeOwner == 1

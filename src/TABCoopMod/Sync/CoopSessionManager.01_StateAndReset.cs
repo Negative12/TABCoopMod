@@ -509,6 +509,18 @@ namespace TABCoopMod.Sync
         private static readonly Dictionary<ulong, int> _lastEntityPosCorrectedTick = new Dictionary<ulong, int>();
         private static bool _desyncDumped;
 
+        internal static bool IsElapsedWithinCooldown(int prevTick, int curTick, int cooldownTicks)
+        {
+            int elapsed = curTick - prevTick;
+            return elapsed >= 0 && elapsed < cooldownTicks;
+        }
+
+        private static bool IsEntityWithinPosRealignCooldown(ulong entityId, int curTick, int cooldownTicks)
+        {
+            return _lastEntityPosCorrectedTick.TryGetValue(entityId, out int prevTick)
+                && IsElapsedWithinCooldown(prevTick, curTick, cooldownTicks);
+        }
+
         private static string EffectiveResyncMode =>
             string.IsNullOrEmpty(TestHarnessConfig.ResyncMode) ? "async_align" : TestHarnessConfig.ResyncMode.ToLowerInvariant();
         internal static bool IsStrictMode => EffectiveResyncMode == "strict";

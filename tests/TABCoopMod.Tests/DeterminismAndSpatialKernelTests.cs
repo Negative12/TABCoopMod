@@ -882,5 +882,86 @@ namespace TABCoopMod.Tests
             Assert.True(resetHard);
             Assert.True(zeroVelHard);
         }
+
+        [Fact]
+        public void AsyncTeleport_ShiftsStuckAnchorsWithoutWipingDisplacement()
+        {
+            var anchor = new PointF(12.5f, 24.25f);
+            bool shifted = TABCoopMod.Core.GameBridge.TryShiftAnchorPoint(anchor, -0.75f, 0.5f, out PointF moved);
+            Assert.True(shifted);
+            Assert.Equal(11.75f, moved.X, precision: 5);
+            Assert.Equal(24.75f, moved.Y, precision: 5);
+
+            // Displacement relative to pre-snap entity pos equals post-snap displacement (no false stuck-abort)
+            var posBefore = new PointF(14.0f, 25.0f);
+            var posAfter = new PointF(posBefore.X - 0.75f, posBefore.Y + 0.5f);
+            Assert.Equal(posBefore.X - anchor.X, posAfter.X - moved.X, precision: 5);
+            Assert.Equal(posBefore.Y - anchor.Y, posAfter.Y - moved.Y, precision: 5);
+
+            // Sentinel / NaN / zero-snap anchors remain untouched
+            Assert.False(TABCoopMod.Core.GameBridge.TryShiftAnchorPoint(PointF.Empty, 1.0f, 1.0f, out _));
+            Assert.False(TABCoopMod.Core.GameBridge.TryShiftAnchorPoint(new PointF(float.NaN, 5f), 1.0f, 1.0f, out _));
+            Assert.False(TABCoopMod.Core.GameBridge.TryShiftAnchorPoint(anchor, 0f, 0f, out _));
+        }
+
+        [Fact]
+        public void PosRealignCooldown_BlocksRapidResnapAndHandlesTickSkew()
+        {
+            int cooldown = TABCoopMod.Sync.CoopSessionManager.PlayerUnitPosRealignCooldownTicks;
+            Assert.True(cooldown >= 30);
+
+            Assert.True(TABCoopMod.Sync.CoopSessionManager.IsElapsedWithinCooldown(1000, 1000, cooldown));
+            Assert.True(TABCoopMod.Sync.CoopSessionManager.IsElapsedWithinCooldown(1000, 1000 + cooldown - 1, cooldown));
+            Assert.False(TABCoopMod.Sync.CoopSessionManager.IsElapsedWithinCooldown(1000, 1000 + cooldown, cooldown));
+            Assert.False(TABCoopMod.Sync.CoopSessionManager.IsElapsedWithinCooldown(1000, 995, cooldown));
+        }
+
+        [Fact]
+        public void ClusteredPathfinding_RetriesExactOriginWhenClusterYieldsShortOrNullPath()
+        {
+            var p1 = new Point(11, 11);
+            var clustered = new Point(10, 10);
+            var p2 = new Point(80, 80);
+
+            Assert.False(DeterministicPathfindingPatch.ShouldRetryUnclusteredOrigin(p1, p1, p2, null));
+            Assert.True(DeterministicPathfindingPatch.ShouldRetryUnclusteredOrigin(p1, clustered, p2, null));
+            Assert.True(DeterministicPathfindingPatch.ShouldRetryUnclusteredOrigin(p1, clustered, p2, new List<Point>()));
+            Assert.True(DeterministicPathfindingPatch.ShouldRetryUnclusteredOrigin(p1, clustered, p2, new List<Point> { clustered }));
+            Assert.True(DeterministicPathfindingPatch.ShouldRetryUnclusteredOrigin(p1, clustered, p2, new List<Point> { clustered, p1 }));
+            Assert.False(DeterministicPathfindingPatch.ShouldRetryUnclusteredOrigin(p1, clustered, p2, new List<Point> { clustered, new Point(11, 11), p2 }));
+            Assert.False(DeterministicPathfindingPatch.ShouldRetryUnclusteredOrigin(p1, clustered, p2, new List<Point> { clustered, p2 }));
+
+            // Enclosed 4x4 room [8..11, 8..11] facing distant target (80,80) with nearPath=true:
+            // retrying from exact unclustered p1=(11,11) must resolve [p1] (stopping cleanly on entity cell)
+            // rather than leaving Path starting at clusteredP1 != p1.
+            DeterministicPathfindingPatch.InvalidateAllCachedData();
+            uint[,] grid = new uint[96, 96];
+            for (int i = 7; i <= 12; i++)
+            {
+                grid[i, 7] = 1u;
+                grid[i, 12] = 1u;
+                grid[7, i] = 1u;
+                grid[12, i] = 1u;
+            }
+
+            List<Point> resolved = DeterministicPathfindingPatch.TestResolveGridPathWithClusterFallback(
+                grid, cellSize: 1, p1: p1, p2: p2, mask: 1u, nearPath: true, maxNodes: null, gridVer: 99123);
+
+            Assert.NotNull(resolved);
+            Assert.NotEmpty(resolved);
+            Assert.Equal(p1, resolved[0]);
+            Assert.Equal(p1, resolved[resolved.Count - 1]);
+        }
+
+        [Fact]
+        public void DiagonalCornerPinch_BlocksShortcutOnlyWhenBothCardinalNeighborsBlocked()
+        {
+            Assert.True(EntityFree1uPathFastPatch.IsDiagonalCornerPinchBlocked(1, 1, cardXAvailable: false, cardYAvailable: false));
+            Assert.True(EntityFree1uPathFastPatch.IsDiagonalCornerPinchBlocked(-1, 1, cardXAvailable: false, cardYAvailable: false));
+            Assert.False(EntityFree1uPathFastPatch.IsDiagonalCornerPinchBlocked(1, 1, cardXAvailable: true, cardYAvailable: false));
+            Assert.False(EntityFree1uPathFastPatch.IsDiagonalCornerPinchBlocked(1, 1, cardXAvailable: false, cardYAvailable: true));
+            Assert.False(EntityFree1uPathFastPatch.IsDiagonalCornerPinchBlocked(1, 0, cardXAvailable: false, cardYAvailable: false));
+            Assert.False(EntityFree1uPathFastPatch.IsDiagonalCornerPinchBlocked(2, 2, cardXAvailable: false, cardYAvailable: false));
+        }
     }
 }
