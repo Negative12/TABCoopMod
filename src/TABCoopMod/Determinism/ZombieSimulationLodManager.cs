@@ -1687,12 +1687,14 @@ namespace TABCoopMod.Determinism
                 {
                     _activeSequentialZombie = entity;
                     _activeSequentialSkipMovGate = true;
+                    _activeSequentialSkipStep = true;
                 }
                 if (samplePerf && zUBucket == 2) DiagMeasuringZ2M = true;
                 InvokeEntityUpdate(entity);
                 DiagMeasuringZ2M = false;
                 if (skipMovGate)
                 {
+                    _activeSequentialSkipStep = false;
                     _activeSequentialSkipMovGate = false;
                     _activeSequentialZombie = null;
                 }
