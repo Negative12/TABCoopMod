@@ -748,7 +748,8 @@ namespace TABCoopMod.Patches
                         var generated = _mNestGenerateUnits.Invoke(nestComp, new object[] { factor }) as IList;
                         if (generated != null && generated.Count > 0)
                         {
-                            _mNestSpawnToScene.Invoke(nestComp, new object[] { generated, netCmd.TargetPausedState, activityCell });
+                            bool spawnAttackCc = netCmd.TargetPausedState || GameBridge.HasTriggeredAllInfectedFinalSwarm();
+                            _mNestSpawnToScene.Invoke(nestComp, new object[] { generated, spawnAttackCc, activityCell });
                             GameBridge.FlushStartFramePostMethods();
                             TotalExecutedWorldSpawns++;
                         }

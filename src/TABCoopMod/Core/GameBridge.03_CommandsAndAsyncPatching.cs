@@ -1486,9 +1486,15 @@ namespace TABCoopMod.Core
 
         public static bool TryCaptureDynamicSpawnMeta(DXEntity entity, out ulong templateId, out byte teamRaw, out ulong targetId)
         {
+            return TryCaptureDynamicSpawnMeta(entity, out templateId, out teamRaw, out targetId, out _);
+        }
+
+        public static bool TryCaptureDynamicSpawnMeta(DXEntity entity, out ulong templateId, out byte teamRaw, out ulong targetId, out bool attackCommandCenter)
+        {
             templateId = 0UL;
             teamRaw = 0;
             targetId = 0UL;
+            attackCommandCenter = false;
             if (entity == null || entity.Disposed || entity.Template == null)
                 return false;
 
@@ -1498,6 +1504,7 @@ namespace TABCoopMod.Core
                 try { teamRaw = Convert.ToByte(_propEntityTeam.GetValue(entity)); } catch { }
             }
             GetEntityCombatAndMoveTargets(entity, out targetId, out _, out _);
+            attackCommandCenter = GetUnitAttackCommandCenter(entity);
             return templateId != 0UL;
         }
 
@@ -1509,7 +1516,8 @@ namespace TABCoopMod.Core
             int life,
             byte teamRaw,
             ulong targetId,
-            byte ownerPlayerId = 0)
+            byte ownerPlayerId = 0,
+            bool attackCommandCenter = false)
         {
             var game = DXGame.Current;
             var proj = DXProject.Current;
@@ -1542,6 +1550,9 @@ namespace TABCoopMod.Core
 
                 ent.InvokeAddToScene();
                 FlushStartFramePostMethods();
+
+                if (attackCommandCenter)
+                    SetUnitAttackCommandCenter(ent, true);
 
                 if (Sync.CoopSessionManager.IsMultiFactionActive && ownerPlayerId >= 1 && ownerPlayerId <= 3)
                 {

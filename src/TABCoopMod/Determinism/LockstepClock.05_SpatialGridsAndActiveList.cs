@@ -1449,6 +1449,18 @@ namespace TABCoopMod.Determinism
             _parkedTrackedSlots = 0;
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void ClearParkedSlot(DXEntity entity)
+        {
+            if (!_usingActiveList || entity == null)
+                return;
+            if (_slotByEntity.TryGetValue(entity, out int slot) && (uint)slot < (uint)ParkedTilePlusOne.Length)
+            {
+                ParkedTilePlusOne[slot] = 0;
+                DormantStreakBySlot[slot] = 0;
+            }
+        }
+
         internal static void Invalidate()
         {
             _usingActiveList = false;

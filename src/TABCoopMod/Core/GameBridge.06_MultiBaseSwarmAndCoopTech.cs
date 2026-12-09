@@ -339,6 +339,24 @@ namespace TABCoopMod.Core
             catch { return false; }
         }
 
+        public static bool HasTriggeredAllInfectedFinalSwarm()
+        {
+            var events = GetCurrentLevelEvents();
+            if (events == null) return false;
+            try
+            {
+                foreach (object ev in events)
+                {
+                    if (ev == null) continue;
+                    IsLevelEventPeriodicSwarm(ev, out bool isFinalSwarm, out _, out _, out _);
+                    if (isFinalSwarm && IsLevelEventAllInfectedToCC(ev) && GetLevelEventNTimesTriggered(ev) > 0)
+                        return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
         public static void PrewarmFinalSwarmMapZombiesParallel()
         {
             if (!Determinism.LockstepClock.IsDeterministicModeActive)

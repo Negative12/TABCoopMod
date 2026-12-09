@@ -2911,6 +2911,27 @@ namespace TABCoopMod.Core
             catch { return false; }
         }
 
+        public static bool SetUnitAttackCommandCenter(DXEntity entity, bool enabled)
+        {
+            if (entity == null || _typeZombie == null || !_typeZombie.IsInstanceOfType(entity))
+                return false;
+            if (!_zombieAggroReflectionInit)
+            {
+                _zombieAggroReflectionInit = true;
+                _propZombieAttackCC = _typeZombie.GetProperty("AttackCommandCenter", BindingFlags.Public | BindingFlags.Instance);
+            }
+            if (_propZombieAttackCC == null) return false;
+            try
+            {
+                _propZombieAttackCC.SetValue(entity, enabled);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         public static long GetZombieAggroSignature(DXEntity entity, out bool isAlerted)
         {
             isAlerted = false;

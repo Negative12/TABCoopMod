@@ -160,7 +160,7 @@ namespace TABCoopMod.Sync
 
                         if (wantSpawn)
                         {
-                            if (GameBridge.TryCaptureDynamicSpawnMeta(ent, out ulong dTplId, out byte teamRaw, out ulong dTgtId))
+                            if (GameBridge.TryCaptureDynamicSpawnMeta(ent, out ulong dTplId, out byte teamRaw, out ulong dTgtId, out bool dAtkCc))
                             {
                                 if (spawnMetaMap == null) spawnMetaMap = new Dictionary<ulong, DynamicSpawnMeta>(64);
                                 spawnMetaMap[s.Id] = new DynamicSpawnMeta
@@ -169,7 +169,8 @@ namespace TABCoopMod.Sync
                                     TemplateId = dTplId,
                                     TeamRaw = teamRaw,
                                     TargetEntityId = dTgtId,
-                                    OwnerPlayerId = IsMultiFactionActive && teamRaw == 0 ? FactionOwnershipTracker.ResolveOrAssignOwner(ent) : (byte)0
+                                    OwnerPlayerId = IsMultiFactionActive && teamRaw == 0 ? FactionOwnershipTracker.ResolveOrAssignOwner(ent) : (byte)0,
+                                    AttackCommandCenter = dAtkCc
                                 };
                             }
                         }
@@ -243,8 +244,8 @@ namespace TABCoopMod.Sync
                         using (var rawMs = new MemoryStream(estCap))
                         using (var bw = new BinaryWriter(rawMs))
                         {
-                            bw.Write((ushort)0x0000); // v6 compact sentinel (sentMask is always non-zero)
-                            bw.Write((byte)6);
+                            bw.Write((ushort)0x0000); // v7 compact sentinel (sentMask is always non-zero)
+                            bw.Write((byte)7);
                             bw.Write(sentMask);
                             bw.Write(flags);
                             bw.Write(seq);
@@ -324,6 +325,7 @@ namespace TABCoopMod.Sync
                                     bw.Write(dsm.TeamRaw);
                                     bw.Write(dsm.TargetEntityId);
                                     bw.Write(dsm.OwnerPlayerId);
+                                    bw.Write((byte)(dsm.AttackCommandCenter ? 1 : 0));
                                 }
                             }
 
@@ -658,7 +660,7 @@ namespace TABCoopMod.Sync
                         if (firstU16 == 0)
                         {
                             byte ver = br.ReadByte();
-                            if (ver < 2 || ver > 6) throw new InvalidDataException($"Unsupported PosDriftSync v{ver}");
+                            if (ver < 2 || ver > 7) throw new InvalidDataException($"Unsupported PosDriftSync v{ver}");
                             hasSampleKind = ver >= 3;
                             hasInfectedSet = ver >= 5;
                             hasTechPayload = ver >= 6;
@@ -785,7 +787,8 @@ namespace TABCoopMod.Sync
                                             TemplateId = br.ReadUInt64(),
                                             TeamRaw = br.ReadByte(),
                                             TargetEntityId = br.ReadUInt64(),
-                                            OwnerPlayerId = br.ReadByte()
+                                            OwnerPlayerId = br.ReadByte(),
+                                            AttackCommandCenter = ver >= 7 && br.ReadByte() != 0
                                         });
                                     }
                                 }
@@ -1685,7 +1688,8 @@ namespace TABCoopMod.Sync
                                 Life = hs.Life,
                                 TeamRaw = dsm.TeamRaw,
                                 TargetEntityId = dsm.TargetEntityId,
-                                OwnerPlayerId = dsm.OwnerPlayerId
+                                OwnerPlayerId = dsm.OwnerPlayerId,
+                                AttackCommandCenter = dsm.AttackCommandCenter
                             });
                         }
                         if (pendingSpawns.Count > 0)

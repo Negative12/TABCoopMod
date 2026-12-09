@@ -895,6 +895,7 @@ namespace TABCoopMod.Sync
             public byte TeamRaw;
             public ulong TargetEntityId;
             public byte OwnerPlayerId;
+            public bool AttackCommandCenter;
         }
 
         private struct ZombieFavorKeepFarFix
@@ -1083,6 +1084,7 @@ namespace TABCoopMod.Sync
             public byte TeamRaw;
             public ulong TargetEntityId;
             public byte OwnerPlayerId;
+            public bool AttackCommandCenter;
         }
 
         private struct ProdQueueFixItem

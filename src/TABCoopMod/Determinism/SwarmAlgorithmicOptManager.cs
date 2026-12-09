@@ -2238,6 +2238,8 @@ namespace TABCoopMod.Determinism
 
         private static readonly List<DeferredRoamerMobilization> _deferredMobilizations = new List<DeferredRoamerMobilization>(4096);
         private static int _deferredMobHead;
+        private static DXLevel _finalSwarmConfirmedLevel;
+        private static bool _finalSwarmConfirmed;
 
         internal static bool ShouldDeferUnitGeneratorSpawn(object unitGen)
         {
@@ -2423,6 +2425,7 @@ namespace TABCoopMod.Determinism
                 if (z != null && !z.Disposed && _tZombie != null && _tZombie.IsInstanceOfType(z))
                 {
                     _pUnitAttackCC.SetValue(z, true, null);
+                    ActiveUpdateEntityManager.ClearParkedSlot(z);
                     if (budget > 0 && budget < int.MaxValue)
                         budget--;
                 }
@@ -2433,7 +2436,107 @@ namespace TABCoopMod.Determinism
             {
                 _deferredMobilizations.Clear();
                 _deferredMobHead = 0;
+                DiagRoamerStaggerPending = 0;
+                if (curTick > 0 && (curTick % 120) == 0 && IsPostFinalSwarmSafetySweepActive())
+                    WakeStrayNonAttackingZombies(game, "FinalSwarmSafetySweep");
             }
+        }
+
+        private static bool IsPostFinalSwarmSafetySweepActive()
+        {
+            var level = DXLevel.Current;
+            if (level == null)
+                return false;
+            if (ReferenceEquals(level, _finalSwarmConfirmedLevel))
+                return _finalSwarmConfirmed;
+            bool triggered = GameBridge.HasTriggeredAllInfectedFinalSwarm();
+            _finalSwarmConfirmedLevel = level;
+            _finalSwarmConfirmed = triggered;
+            return triggered;
+        }
+
+        private static void WakeStrayNonAttackingZombies(DXGame game, string reason)
+        {
+            if (game == null || !LockstepClock.IsDeterministicModeActive || LockstepClock.LoadingLevel)
+                return;
+            EnsureMeta();
+            if (_tZombie == null || _pUnitAttackCC == null)
+                return;
+            if (!(game.EntitiesOfType(_tZombie) is HashSet<DXEntity> zombies) || zombies.Count == 0)
+                return;
+
+            int wokenCount = 0;
+            foreach (DXEntity z in zombies)
+            {
+                if (z == null || z.Disposed || (z.ID & 0x8000000000000000UL) != 0UL)
+                    continue;
+                if (_fastIsAlive != null && !_fastIsAlive(z))
+                    continue;
+                if ((bool)_pUnitAttackCC.GetValue(z, null))
+                    continue;
+
+                _pUnitAttackCC.SetValue(z, true, null);
+                ActiveUpdateEntityManager.ClearParkedSlot(z);
+                wokenCount++;
+            }
+
+            if (wokenCount > 0)
+            {
+                ModLogger.Info($"[SwarmOpt-M5] {reason}: mobilized {wokenCount} stray zombie(s) with AttackCommandCenter=false after FinalSwarm.");
+            }
+        }
+
+        internal static void ExportDeferredMobilizationsForSave(List<DeterministicSavePayload.DeferredRoamerState> dest)
+        {
+            if (dest == null) return;
+            dest.Clear();
+            int total = _deferredMobilizations.Count;
+            if (_deferredMobHead >= total)
+                return;
+            dest.Capacity = Math.Max(dest.Capacity, total - _deferredMobHead);
+            for (int i = _deferredMobHead; i < total; i++)
+            {
+                var item = _deferredMobilizations[i];
+                if (item.EntityId == 0UL) continue;
+                dest.Add(new DeterministicSavePayload.DeferredRoamerState
+                {
+                    DueTick = item.DueTick,
+                    HardDeadlineTick = item.HardDeadlineTick,
+                    EntityId = item.EntityId
+                });
+            }
+        }
+
+        internal static void ImportDeferredMobilizationsFromSave(IReadOnlyList<DeterministicSavePayload.DeferredRoamerState> items)
+        {
+            _deferredMobilizations.Clear();
+            _deferredMobHead = 0;
+            if (items != null && items.Count > 0)
+            {
+                for (int i = 0; i < items.Count; i++)
+                {
+                    var item = items[i];
+                    if (item == null || item.EntityId == 0UL) continue;
+                    _deferredMobilizations.Add(new DeferredRoamerMobilization
+                    {
+                        DueTick = item.DueTick,
+                        HardDeadlineTick = item.HardDeadlineTick,
+                        EntityId = item.EntityId
+                    });
+                }
+                _deferredMobilizations.Sort();
+            }
+            DiagRoamerStaggerPending = _deferredMobilizations.Count;
+        }
+
+        internal static void ReconcilePostFinalSwarmOnLoad(DXGame game)
+        {
+            if (game == null || !LockstepClock.IsDeterministicModeActive)
+                return;
+            if (_deferredMobHead < _deferredMobilizations.Count)
+                return;
+            if (IsPostFinalSwarmSafetySweepActive())
+                WakeStrayNonAttackingZombies(game, "PostLoadFinalSwarmReconcile");
         }
 
         // =====================================================================
@@ -3097,6 +3200,8 @@ namespace TABCoopMod.Determinism
             _deferredMobilizations.Clear();
             _deferredMobHead = 0;
             DiagRoamerStaggerPending = 0;
+            _finalSwarmConfirmedLevel = null;
+            _finalSwarmConfirmed = false;
 
             lock (_kinematicStagingLock)
             {

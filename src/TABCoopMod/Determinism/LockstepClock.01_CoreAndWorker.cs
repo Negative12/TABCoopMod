@@ -1385,6 +1385,7 @@ namespace TABCoopMod.Determinism
                 restoreCountersFromMax: !inLiveSession,
                 restoreClocksAndPhysics: true,
                 restoreMtStates: true);
+            SwarmAlgorithmicOptManager.ReconcilePostFinalSwarmOnLoad(DXGame.Current);
 
             // The 6s opening camera pan is wall-clock driven; on two processes it lands on
             // different frames, changing which cells are "watched" (and thus visibility-driven
@@ -1946,6 +1947,7 @@ namespace TABCoopMod.Determinism
 
             CaptureDynamicPhysicsEntities(game, payload.DynamicPhysicsEntities);
             DeterministicPathfindingPatch.ExportFlowStateForSave(out payload.FlowCacheSeeds, out payload.PendingFlowQueryKeys);
+            SwarmAlgorithmicOptManager.ExportDeferredMobilizationsForSave(payload.DeferredRoamerMobilizations);
 
             return payload;
         }
@@ -2536,6 +2538,12 @@ namespace TABCoopMod.Determinism
                 DeterministicPathfindingPatch.ImportFlowStateFromSave(payload.FlowCacheSeeds, payload.PendingFlowQueryKeys);
                 ModLogger.Info($"[LockstepClock] StageC restored pathfinding flow state: seeds={payload.FlowCacheSeeds?.Count ?? 0}, pending={payload.PendingFlowQueryKeys?.Count ?? 0}.");
             }
+
+            if (restoreEntitiesAndPhysics && payload.DeferredRoamerMobilizations != null && payload.DeferredRoamerMobilizations.Count > 0)
+            {
+                SwarmAlgorithmicOptManager.ImportDeferredMobilizationsFromSave(payload.DeferredRoamerMobilizations);
+                ModLogger.Info($"[LockstepClock] StageC restored M5-B deferred roamer mobilizations: count={payload.DeferredRoamerMobilizations.Count}.");
+            }
         }
 
         public static void SaveDeterministicStateToLevelScriptVariables()
@@ -2638,6 +2646,7 @@ namespace TABCoopMod.Determinism
                                 restoreCountersFromMax: true,
                                 restoreClocksAndPhysics: true,
                                 restoreMtStates: true);
+                            SwarmAlgorithmicOptManager.ReconcilePostFinalSwarmOnLoad(DXGame.Current);
                             GameBridge.DisableCameraIntroAnimation();
                             LoadingLevel = false;
                             PausedBySession = true;
@@ -4220,8 +4229,15 @@ namespace TABCoopMod.Determinism
     public sealed class DeterministicSavePayload
     {
         public const int Magic = 0x54444554; // "TDET"
-        public const int CurrentVersion = 7;
+        public const int CurrentVersion = 8;
         public const string ScriptVarKey = "TABCoop_DetState";
+
+        public sealed class DeferredRoamerState
+        {
+            public int DueTick;
+            public int HardDeadlineTick;
+            public ulong EntityId;
+        }
 
         public sealed class FlowCacheSeedState
         {
@@ -4421,6 +4437,7 @@ namespace TABCoopMod.Determinism
         public List<DynamicPhysicsEntityState> DynamicPhysicsEntities = new List<DynamicPhysicsEntityState>();
         public List<FlowCacheSeedState> FlowCacheSeeds = new List<FlowCacheSeedState>();
         public List<PendingFlowQueryKey> PendingFlowQueryKeys = new List<PendingFlowQueryKey>();
+        public List<DeferredRoamerState> DeferredRoamerMobilizations = new List<DeferredRoamerState>();
 
         public byte[] SerializeToBytes()
         {
@@ -4645,6 +4662,16 @@ namespace TABCoopMod.Determinism
                 w.Write(pk.Y2);
                 w.Write(pk.Mask);
                 w.Write(pk.NearPath);
+            }
+
+            int dmCnt = DeferredRoamerMobilizations?.Count ?? 0;
+            w.Write(dmCnt);
+            for (int i = 0; i < dmCnt; i++)
+            {
+                var dm = DeferredRoamerMobilizations[i];
+                w.Write(dm.DueTick);
+                w.Write(dm.HardDeadlineTick);
+                w.Write(dm.EntityId);
             }
         }
 
@@ -5052,6 +5079,25 @@ namespace TABCoopMod.Determinism
                             Y2 = r.ReadInt32(),
                             Mask = r.ReadUInt32(),
                             NearPath = r.ReadBoolean()
+                        });
+                    }
+                }
+            }
+
+            if (ver >= 8)
+            {
+                int dmCnt = r.ReadInt32();
+                if (dmCnt < 0 || dmCnt > 250000) return null;
+                if (dmCnt > 0)
+                {
+                    p.DeferredRoamerMobilizations = new List<DeferredRoamerState>(dmCnt);
+                    for (int i = 0; i < dmCnt; i++)
+                    {
+                        p.DeferredRoamerMobilizations.Add(new DeferredRoamerState
+                        {
+                            DueTick = r.ReadInt32(),
+                            HardDeadlineTick = r.ReadInt32(),
+                            EntityId = r.ReadUInt64()
                         });
                     }
                 }

@@ -332,7 +332,7 @@ namespace TABCoopMod.Sync
                                 continue;
                             }
                         }
-                        if (GameBridge.SpawnSyncedDynamicEntity(ds.Id, ds.TemplateId, ds.X, ds.Y, ds.Life, ds.TeamRaw, ds.TargetEntityId, ds.OwnerPlayerId))
+                        if (GameBridge.SpawnSyncedDynamicEntity(ds.Id, ds.TemplateId, ds.X, ds.Y, ds.Life, ds.TeamRaw, ds.TargetEntityId, ds.OwnerPlayerId, ds.AttackCommandCenter))
                             dynSpawned++;
                     }
                     if (dynSpawned > 0 || dynSpawnBlockedNearBase > 0)

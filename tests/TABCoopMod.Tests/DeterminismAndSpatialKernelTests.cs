@@ -991,5 +991,83 @@ namespace TABCoopMod.Tests
             Assert.False(EntityFree1uPathFastPatch.IsDiagonalCornerPinchBlocked(1, 0, cardXAvailable: false, cardYAvailable: false));
             Assert.False(EntityFree1uPathFastPatch.IsDiagonalCornerPinchBlocked(2, 2, cardXAvailable: false, cardYAvailable: false));
         }
+
+        [Fact]
+        public void DeterministicSavePayload_RoundTripsDeferredRoamerMobilizations_V8()
+        {
+            var payload = new DeterministicSavePayload
+            {
+                IAIterationInt = 61200,
+                PhysicsIteration = 24480u,
+                PhysicsNUpdates = 24480u
+            };
+            payload.DeferredRoamerMobilizations.Add(new DeterministicSavePayload.DeferredRoamerState
+            {
+                DueTick = 61350,
+                HardDeadlineTick = 62100,
+                EntityId = 9001001UL
+            });
+            payload.DeferredRoamerMobilizations.Add(new DeterministicSavePayload.DeferredRoamerState
+            {
+                DueTick = 61800,
+                HardDeadlineTick = 62100,
+                EntityId = 9001002UL
+            });
+
+            byte[] wire = payload.SerializeToBytes();
+            Assert.True(DeterministicSavePayload.TryDeserialize(wire, out var decoded));
+            Assert.Equal(2, decoded.DeferredRoamerMobilizations.Count);
+            Assert.Equal(61350, decoded.DeferredRoamerMobilizations[0].DueTick);
+            Assert.Equal(62100, decoded.DeferredRoamerMobilizations[0].HardDeadlineTick);
+            Assert.Equal(9001001UL, decoded.DeferredRoamerMobilizations[0].EntityId);
+            Assert.Equal(61800, decoded.DeferredRoamerMobilizations[1].DueTick);
+            Assert.Equal(62100, decoded.DeferredRoamerMobilizations[1].HardDeadlineTick);
+            Assert.Equal(9001002UL, decoded.DeferredRoamerMobilizations[1].EntityId);
+
+            var emptyPayload = new DeterministicSavePayload();
+            byte[] emptyWire = emptyPayload.SerializeToBytes();
+            Assert.True(DeterministicSavePayload.TryDeserialize(emptyWire, out var decodedEmpty));
+            Assert.Empty(decodedEmpty.DeferredRoamerMobilizations);
+        }
+
+        [Fact]
+        public void SwarmAlgorithmicOptManager_ImportExportDeferredMobilizations_SortsAndInvalidatesCleanly()
+        {
+            SwarmAlgorithmicOptManager.Invalidate();
+            try
+            {
+                var input = new List<DeterministicSavePayload.DeferredRoamerState>
+                {
+                    new DeterministicSavePayload.DeferredRoamerState { DueTick = 500, HardDeadlineTick = 900, EntityId = 30UL },
+                    new DeterministicSavePayload.DeferredRoamerState { DueTick = 100, HardDeadlineTick = 900, EntityId = 20UL },
+                    new DeterministicSavePayload.DeferredRoamerState { DueTick = 100, HardDeadlineTick = 900, EntityId = 10UL },
+                    new DeterministicSavePayload.DeferredRoamerState { DueTick = 100, HardDeadlineTick = 800, EntityId = 40UL },
+                    new DeterministicSavePayload.DeferredRoamerState { DueTick = 200, HardDeadlineTick = 900, EntityId = 0UL }
+                };
+
+                SwarmAlgorithmicOptManager.ImportDeferredMobilizationsFromSave(input);
+                Assert.Equal(4L, SwarmAlgorithmicOptManager.DiagRoamerStaggerPending);
+
+                var exported = new List<DeterministicSavePayload.DeferredRoamerState>();
+                SwarmAlgorithmicOptManager.ExportDeferredMobilizationsForSave(exported);
+                Assert.Equal(4, exported.Count);
+                Assert.Equal(10UL, exported[0].EntityId);
+                Assert.Equal(20UL, exported[1].EntityId);
+                Assert.Equal(40UL, exported[2].EntityId);
+                Assert.Equal(800, exported[2].HardDeadlineTick);
+                Assert.Equal(30UL, exported[3].EntityId);
+
+                SwarmAlgorithmicOptManager.Invalidate();
+                Assert.Equal(0L, SwarmAlgorithmicOptManager.DiagRoamerStaggerPending);
+
+                exported.Clear();
+                SwarmAlgorithmicOptManager.ExportDeferredMobilizationsForSave(exported);
+                Assert.Empty(exported);
+            }
+            finally
+            {
+                SwarmAlgorithmicOptManager.Invalidate();
+            }
+        }
     }
 }
