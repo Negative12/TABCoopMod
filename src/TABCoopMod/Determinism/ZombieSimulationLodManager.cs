@@ -54,6 +54,23 @@ namespace TABCoopMod.Determinism
         private static readonly int DormantRefreshTicks =
             int.TryParse(Environment.GetEnvironmentVariable("TABCOOP_DORM_REFRESH_TICKS"), out int _drt) && _drt > 0 ? _drt : 60;
 
+        // Strip native Chipmunk CollisionMask (keep CategoryMask intact) while zombies are parked in dormant buckets
+        // so cpSpaceStep skips collision pair checks for far idle zombies. Set TABCOOP_DORMANT_NO_COLLISION=0 to disable.
+        private static readonly bool DormantNoCollisionEnabled =
+            !string.Equals(Environment.GetEnvironmentVariable("TABCOOP_DORMANT_NO_COLLISION"), "0", StringComparison.Ordinal);
+
+        private struct PendingDormantMaskOp
+        {
+            public DXEntity Entity;
+            public bool Strip;
+        }
+
+        private static readonly object _dormantMaskLock = new object();
+        private static readonly List<PendingDormantMaskOp> _pendingDormantMaskOps = new List<PendingDormantMaskOp>(2048);
+        private static readonly Dictionary<DXEntity, bool> _stagedDormantMaskDesired = new Dictionary<DXEntity, bool>(16384);
+        private static readonly Dictionary<DXEntity, uint> _dormantStrippedOrigMask = new Dictionary<DXEntity, uint>(16384);
+        private static volatile int _pendingDormantMaskOpCount;
+
         private delegate int InspectZombieDel(DXEntity entity, bool checkDormantGoals, out int cellX, out int cellY, out int rawIndex);
 
         private static readonly object _metaLock = new object();
@@ -1158,6 +1175,13 @@ namespace TABCoopMod.Determinism
             _nonEmptyBucketTiles.Clear();
             Array.Clear(_entityDormantTilePlusOne, 0, _entityDormantTilePlusOne.Length);
             _dormantBucketedCount = 0;
+            lock (_dormantMaskLock)
+            {
+                _pendingDormantMaskOps.Clear();
+                _pendingDormantMaskOpCount = 0;
+                _stagedDormantMaskDesired.Clear();
+                _dormantStrippedOrigMask.Clear();
+            }
         }
 
         internal static void FlushAllDormantBucketsToActive()
@@ -1207,7 +1231,10 @@ namespace TABCoopMod.Determinism
                     if (_dormantBucketedCount > 0) _dormantBucketedCount--;
                 }
                 if (!ent.Disposed)
+                {
                     ActiveUpdateEntityManager.WakeDormantEntity(ent);
+                    StageDormantBodyMaskOp(ent, strip: false);
+                }
             }
             bucket.Clear();
         }
@@ -1252,6 +1279,7 @@ namespace TABCoopMod.Determinism
             }
             if (!entity.Disposed)
                 ActiveUpdateEntityManager.WakeDormantEntity(entity);
+            StageDormantBodyMaskOp(entity, strip: false);
         }
 
         internal static void RemoveFromDormantBucket(DXEntity entity)
@@ -1283,6 +1311,7 @@ namespace TABCoopMod.Determinism
                     }
                 }
             }
+            StageDormantBodyMaskOp(entity, strip: false);
         }
 
         private static void ParkIntoDormantBucket(DXEntity entity, int slotIdx, int rawIndex, int tileIdx)
@@ -1308,6 +1337,83 @@ namespace TABCoopMod.Determinism
             _entityDormantSimTick[rawIndex] = int.MaxValue;
             _dormantBucketedCount++;
             ActiveUpdateEntityManager.ParkDormantSlot(entity, slotIdx);
+            StageDormantBodyMaskOp(entity, strip: true);
+        }
+
+        internal static bool HasPendingDormantMaskOps => _pendingDormantMaskOpCount > 0;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void StageDormantBodyMaskOp(DXEntity entity, bool strip)
+        {
+            if (!DormantNoCollisionEnabled || entity == null)
+                return;
+            lock (_dormantMaskLock)
+            {
+                if (_stagedDormantMaskDesired.TryGetValue(entity, out bool prev) && prev == strip)
+                    return;
+                _stagedDormantMaskDesired[entity] = strip;
+                _pendingDormantMaskOps.Add(new PendingDormantMaskOp { Entity = entity, Strip = strip });
+                _pendingDormantMaskOpCount = _pendingDormantMaskOps.Count;
+            }
+        }
+
+        internal static void ApplyPendingDormantBodyMaskOps()
+        {
+            if (_pendingDormantMaskOpCount == 0)
+                return;
+
+            lock (_dormantMaskLock)
+            {
+                for (int i = 0; i < _pendingDormantMaskOps.Count; i++)
+                {
+                    var op = _pendingDormantMaskOps[i];
+                    DXEntity ent = op.Entity;
+                    if (ent == null) continue;
+
+                    if (op.Strip && !ent.Disposed)
+                    {
+                        if (_stagedDormantMaskDesired.TryGetValue(ent, out bool want) && want)
+                        {
+                            if (!_dormantStrippedOrigMask.ContainsKey(ent)
+                                && !SwarmAlgorithmicOptManager.IsKinematicBodyParked(ent))
+                            {
+                                var b = ent.Body;
+                                if (b != null && b.Handle != IntPtr.Zero && ent.PhysicalType == DXBodyType.Dynamic
+                                    && System.Runtime.InteropServices.Marshal.ReadIntPtr(b.Handle, 0x88) != IntPtr.Zero)
+                                {
+                                    uint col = b.CollisionMask;
+                                    uint origMask = col != 0u ? col : ent.BodyCollisionMask;
+                                    if (origMask != 0u)
+                                    {
+                                        // Keep CategoryMask intact so Space_BBQuery / Space_RayCast remain identical.
+                                        b.CollisionMask = 0u;
+                                        _dormantStrippedOrigMask[ent] = origMask;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    else
+                    {
+                        _stagedDormantMaskDesired.Remove(ent);
+                        if (_dormantStrippedOrigMask.TryGetValue(ent, out uint origMask))
+                        {
+                            _dormantStrippedOrigMask.Remove(ent);
+                            if (!ent.Disposed && !SwarmAlgorithmicOptManager.IsKinematicBodyParked(ent))
+                            {
+                                var b = ent.Body;
+                                if (b != null && b.Handle != IntPtr.Zero
+                                    && System.Runtime.InteropServices.Marshal.ReadIntPtr(b.Handle, 0x88) != IntPtr.Zero)
+                                {
+                                    b.CollisionMask = origMask;
+                                }
+                            }
+                        }
+                    }
+                }
+                _pendingDormantMaskOps.Clear();
+                _pendingDormantMaskOpCount = 0;
+            }
         }
 
         /// <summary>
@@ -2225,6 +2331,8 @@ namespace TABCoopMod.Determinism
 
             if (wantKin)
                 SwarmAlgorithmicOptManager.ApplyPendingKinematicTransitions();
+            if (HasPendingDormantMaskOps)
+                ApplyPendingDormantBodyMaskOps();
 
             int dormStamp = _builtSimTick + 1;
             int[] dormArr = _entityDormantSimTick;

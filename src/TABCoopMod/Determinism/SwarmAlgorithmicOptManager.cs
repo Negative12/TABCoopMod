@@ -1484,6 +1484,8 @@ namespace TABCoopMod.Determinism
                 return false;
 
             ApplyPendingKinematicTransitions();
+            if (ZombieSimulationLodManager.HasPendingDormantMaskOps)
+                ZombieSimulationLodManager.ApplyPendingDormantBodyMaskOps();
 
             int total = end - start;
             if (total < 512)

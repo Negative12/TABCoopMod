@@ -294,6 +294,8 @@ namespace TABCoopMod.Determinism
                 if (!SwarmAlgorithmicOptManager.TryRunParallelStartUpdatePhysics(__0, __1)
                     && !ZombieSimulationLodManager.TryRunFilteredStartUpdatePhysics(__0, __1))
                 {
+                    if (!LockstepClock.InPhysicsReadback && ZombieSimulationLodManager.HasPendingDormantMaskOps)
+                        ZombieSimulationLodManager.ApplyPendingDormantBodyMaskOps();
                     __2(__0, __1);
                 }
 

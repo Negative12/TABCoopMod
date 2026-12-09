@@ -87,3 +87,17 @@ Head commits covered: `1672d1a` .. `bad1fe5`
 ### Next-Step Scaling Observations (40k+ Zombies)
 - `logic` scales well (`21.3 -> 29.5 ms` across `26.6k -> 39.2k` zombies) thanks to Phase-A parallel pre-classification, lock-free M6 checks, and M3 `flat` (`17,068/t`).
 - At `~40k` zombies, **`cpSpaceStep` (`24.66 ms/step`) overtakes `logic` as the #1 bottleneck** because `29,590` dynamic bodies remain in Chipmunk's spatial hash — notably including `12,646` `zDorm` dormant zombies (`vel=0`) whose collision masks are still active in `cpSpace`. Removing dormant bodies' collision masks (or parking dormant bodies similarly to M6) and parallelizing `M3 FlatZombieStep` in Phase A are the clearest next levers if 40k+ maps need further speedup.
+
+---
+
+## 7. Dormant Zombie `CollisionMask` Stripping (Implemented)
+
+- **Mechanism** (`ZombieSimulationLodManager`, toggleable via `TABCOOP_DORMANT_NO_COLLISION=0`):
+  - When a zombie is parked into `_dormantBuckets` (`ParkIntoDormantBucket`), it stages a strip op (`StageDormantBodyMaskOp(entity, strip: true)`).
+  - When woken (`WakeTileBucketInternal`, `WakeDormantEntity`, `FlushAllDormantBucketsToActive`) or removed (`RemoveFromDormantBucket`), it stages a restore op (`strip: false`).
+  - On the **Physics thread** before `cpSpaceStep` (in `TryRunParallelStartUpdatePhysics`, `TryRunFilteredStartUpdatePhysics`, and `DeterministicTaskPatch.ForRange.Prefix` fallback), `ApplyPendingDormantBodyMaskOps()` drains the queue: sets `body.CollisionMask = 0u` while keeping `CategoryMask` intact (so `Space_BBQuery` / `Space_RayCast` remain identical), skipping bodies already M6-parked (`SwarmAlgorithmicOptManager.IsKinematicBodyParked`), and restoring `OrigCollisionMask` on wake.
+- **Benchmark (`all` config, `360 ticks`, `-TriggerFinalSwarm`)**:
+  - `bench_900_coop3p.zxsav` (39k zombies): `phys` `38.70 ms -> 35.60 ms` (`-3.10 ms`; `cpSpaceStep` `24.66 -> 22.21 ms`, `physFor2` `10.36 -> 9.17 ms`), `TPS 18.2 -> 18.5`, `kills=+8`, `errs=0`. (Note: in `all` config, M6 `fKin=9599` already stripped the outer-ring bodies, so the gain comes from the remaining mid-ring dormant bodies; when M6 is disabled, all dormant bodies benefit.)
+  - `Survival_Backup.zxsav`: `TPS=24.2`, `FPS=13.5`, `cpuMSPT=29.44 ms`, `logic=22.26 ms`, `phys=17.96 ms` (`step=9.86 ms`, `f1=1.87 ms`, `f2=5.77 ms`), `kills=+59`, `errs=0`.
+- **Determinism Audit (`scripts/run_hetero_replay_audit.ps1`, `Survival_Backup.zxsav`, `900 ticks`, `TABCOOP_FAR_KIN_MIN_BODIES=0`, `H3_Worker1`)**:
+  - `Identical=True`, `Errors=0`, `HashResult=[compare] PASS: 900 ticks identical`, `PosResult=[pos] common=14202, moved(>0.01)=0`.
