@@ -32,7 +32,8 @@ namespace TABCoopMod.Commands
         SyncCommandCenterState = 17,  // Host-authoritative CommandCenter infection/destruction/repair state sync
         ScheduledWorldSpawn = 18,     // Host-scheduled planned-tick deterministic world spawn (nests, holes, infected buildings)
         ScheduledBossIntent = 19,     // Host-scheduled planned-tick Boss wake/retarget/melee-engage alignment
-        TestSpawnUnits = 20           // Test-harness synced batch unit spawn on walkable cells
+        TestSpawnUnits = 20,          // Test-harness synced batch unit spawn on walkable cells
+        StartSwarmWave = 21           // Campaign Swarm deployment complete -> start wave & unpause deterministically
     }
 
     /// <summary>
@@ -553,6 +554,13 @@ namespace TABCoopMod.Commands
                                     Color.Gold, netCmd.TargetPausedState ? 0 : 1500);
                             }
                         }
+                        break;
+
+                    case NetCommandType.StartSwarmWave:
+                        TABCoopMod.Sync.PauseSyncController.HandleSetPausedExecuted(false);
+                        TABCoopMod.Determinism.LockstepClock.SetSessionPause(false);
+                        GameBridge.SetCampaignSwarmDeploymentCompleted();
+                        ShowBannerOutsideDet($"Player {netCmd.PlayerId} started the Swarm wave!", Color.Gold, 1800);
                         break;
 
                     case NetCommandType.SetGameSpeed:

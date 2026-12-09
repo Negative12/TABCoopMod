@@ -34,7 +34,8 @@ namespace TABCoopMod.Sync
         InLobby = 1,
         HostSelectingMenu = 2,
         HostLoadingLevel = 3,
-        InGame = 4
+        InGame = 4,
+        InCampaignHub = 5
     }
 
     public enum HostLaunchKind : byte
@@ -42,13 +43,16 @@ namespace TABCoopMod.Sync
         None = 0,
         NewSurvival = 1,
         LoadSave = 2,
-        CustomMap = 3
+        CustomMap = 3,
+        NewCampaign = 4
     }
 
     public enum LobbyHostNoticeType : byte
     {
         PhaseChanged = 1,
-        ReturnToLobby = 2
+        ReturnToLobby = 2,
+        HostEnteringCampaignHub = 3,
+        HostExitingCampaignToLobby = 4
     }
 
     internal enum PauseSyncControlOp : byte
@@ -699,10 +703,13 @@ namespace TABCoopMod.Sync
         // thread stack (0xc00000fd) and re-entered the session callbacks.
         private static bool _pendingHostSnapshotExport;
         private static string _pendingClientSnapshotLoadPath;
+        private static string _activeHostTempSnapshotPath;
+        private static string _activeClientTempSnapshotPath;
         private static byte[] _pendingBroadcastSavBytes;
         private static string _pendingBroadcastChkText;
         private static int _pendingBroadcastSeed;
         private static long _pendingBroadcastIdCounter;
+        private static string _pendingBroadcastStem = string.Empty;
         private static bool _kickingLoadFade;
         private static int _loadFadeKickFrames;
         private static double _loadFadeKickStartTicks = -1.0;
@@ -714,6 +721,7 @@ namespace TABCoopMod.Sync
         private static int _expectedChunks;
         private static int _expectedSaveBytes;
         private static string _incomingCheckContent = string.Empty;
+        private static string _incomingSnapshotStem = string.Empty;
         private static int _incomingRandomSeed = 1337;
         private static long _incomingEntityIdCounter;
         private static double _lastSnapshotRxTicks = -1.0;
@@ -728,6 +736,7 @@ namespace TABCoopMod.Sync
         private static int _lastAssembledSaveBytes;
         private static int _lastAssembledChunks;
         private static string _lastAssembledCheckContent = string.Empty;
+        private static string _lastAssembledSnapshotStem = string.Empty;
         private static int _lastAssembledSeed;
         private static long _lastAssembledIdCounter;
         private static double _lastAssembledAtTicks = -1.0;
@@ -745,8 +754,44 @@ namespace TABCoopMod.Sync
         private static byte[] _activeSnapshotSavBytes;
         private static int _activeSnapshotTotalChunks;
         private static string _activeSnapshotCheckContent = string.Empty;
+        private static string _activeSnapshotFileStem = string.Empty;
         private static int _activeSnapshotSeed;
         private static long _activeSnapshotIdCounter;
+
+        private static void CleanupHostTempSnapshotPath()
+        {
+            string p = _activeHostTempSnapshotPath;
+            _activeHostTempSnapshotPath = null;
+            if (!string.IsNullOrEmpty(p))
+                GameBridge.ReleaseAndDeleteTempSnapshot(p);
+        }
+
+        private static void CleanupClientTempSnapshotPath(string expectedPath = null)
+        {
+            string p;
+            if (!string.IsNullOrEmpty(expectedPath)
+                && !string.Equals(_activeClientTempSnapshotPath, expectedPath, StringComparison.OrdinalIgnoreCase))
+            {
+                p = expectedPath;
+            }
+            else
+            {
+                p = _activeClientTempSnapshotPath;
+                _activeClientTempSnapshotPath = null;
+            }
+            if (!string.IsNullOrEmpty(p))
+                GameBridge.ReleaseAndDeleteTempSnapshot(p);
+        }
+
+        private static void CleanupActiveLevelTempSnapshotPaths()
+        {
+            CleanupHostTempSnapshotPath();
+            CleanupClientTempSnapshotPath();
+            string pending = _pendingClientSnapshotLoadPath;
+            _pendingClientSnapshotLoadPath = null;
+            if (!string.IsNullOrEmpty(pending))
+                GameBridge.ReleaseAndDeleteTempSnapshot(pending);
+        }
 
         // Ally Cursor & Camera State
         public sealed class AllyVisualState

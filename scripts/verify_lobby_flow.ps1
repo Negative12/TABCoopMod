@@ -19,7 +19,11 @@ function Invoke-Control {
     $client.ReceiveTimeout = 5000
     $client.SendTimeout = 5000
     $client.Connect("127.0.0.1", $Port)
-    try {
+    $savesDirForCollisionCheck = Join-Path ([Environment]::GetFolderPath("MyDocuments")) "My Games\They Are Billions\Saves"
+$preExistingHostSnap = Join-Path $savesDirForCollisionCheck "coop_host_snapshot.zxsav"
+$preExistingHostSnapTime = if (Test-Path $preExistingHostSnap) { (Get-Item $preExistingHostSnap).LastWriteTimeUtc } else { $null }
+
+try {
         $stream = $client.GetStream()
         $writer = New-Object System.IO.StreamWriter($stream, [System.Text.Encoding]::UTF8)
         $writer.AutoFlush = $true
@@ -42,7 +46,11 @@ function Invoke-Control {
 
 function Try-Control {
     param([int]$Port, [string]$Cmd, [hashtable]$Params = @{})
-    try { return Invoke-Control -Port $Port -Cmd $Cmd -Params $Params }
+    $savesDirForCollisionCheck = Join-Path ([Environment]::GetFolderPath("MyDocuments")) "My Games\They Are Billions\Saves"
+$preExistingHostSnap = Join-Path $savesDirForCollisionCheck "coop_host_snapshot.zxsav"
+$preExistingHostSnapTime = if (Test-Path $preExistingHostSnap) { (Get-Item $preExistingHostSnap).LastWriteTimeUtc } else { $null }
+
+try { return Invoke-Control -Port $Port -Cmd $Cmd -Params $Params }
     catch { return $null }
 }
 
@@ -98,6 +106,10 @@ function Start-TabInstance {
     $psi.EnvironmentVariables.Remove("TABCOOP_TEST")
     return [System.Diagnostics.Process]::Start($psi)
 }
+
+$savesDirForCollisionCheck = Join-Path ([Environment]::GetFolderPath("MyDocuments")) "My Games\They Are Billions\Saves"
+$preExistingHostSnap = Join-Path $savesDirForCollisionCheck "coop_host_snapshot.zxsav"
+$preExistingHostSnapTime = if (Test-Path $preExistingHostSnap) { (Get-Item $preExistingHostSnap).LastWriteTimeUtc } else { $null }
 
 try {
     Write-Host "[1/9] Launching Host (port 27901) & Client (port 27902)..."
@@ -225,11 +237,28 @@ try {
     Invoke-Control 27901 "screenshot" @{ tag = "13_host_after_return" } | Out-Null
     Invoke-Control 27902 "screenshot" @{ tag = "14_client_after_return" } | Out-Null
 
+    Start-Sleep -Milliseconds 300
+    $saves = Join-Path ([Environment]::GetFolderPath("MyDocuments")) "My Games\They Are Billions\Saves"
+    $leakedTemp = Get-ChildItem $saves -Filter "__tabcoop_tmp_*" -ErrorAction SilentlyContinue
+    Assert-True ($null -eq $leakedTemp -or $leakedTemp.Count -eq 0) "Saves folder must have zero leftover __tabcoop_tmp_* files, found: $($leakedTemp.Name -join ',')"
+    if ($null -ne $preExistingHostSnapTime) {
+        Assert-True (Test-Path $preExistingHostSnap) "Pre-existing coop_host_snapshot.zxsav must not be deleted"
+        Assert-True ((Get-Item $preExistingHostSnap).LastWriteTimeUtc -eq $preExistingHostSnapTime) "Pre-existing coop_host_snapshot.zxsav must not be overwritten"
+    }
+
     Write-Host "[9/9] ALL ASSERTIONS PASSED!"
 }
 finally {
-    if ($hostProc -and -not $hostProc.HasExited) { try { $hostProc.Kill() } catch {} }
-    if ($clientProc -and -not $clientProc.HasExited) { try { $clientProc.Kill() } catch {} }
+    if ($hostProc -and -not $hostProc.HasExited) { $savesDirForCollisionCheck = Join-Path ([Environment]::GetFolderPath("MyDocuments")) "My Games\They Are Billions\Saves"
+$preExistingHostSnap = Join-Path $savesDirForCollisionCheck "coop_host_snapshot.zxsav"
+$preExistingHostSnapTime = if (Test-Path $preExistingHostSnap) { (Get-Item $preExistingHostSnap).LastWriteTimeUtc } else { $null }
+
+try { $hostProc.Kill() } catch {} }
+    if ($clientProc -and -not $clientProc.HasExited) { $savesDirForCollisionCheck = Join-Path ([Environment]::GetFolderPath("MyDocuments")) "My Games\They Are Billions\Saves"
+$preExistingHostSnap = Join-Path $savesDirForCollisionCheck "coop_host_snapshot.zxsav"
+$preExistingHostSnapTime = if (Test-Path $preExistingHostSnap) { (Get-Item $preExistingHostSnap).LastWriteTimeUtc } else { $null }
+
+try { $clientProc.Kill() } catch {} }
     Get-Process *TheyAreBillions* -ErrorAction SilentlyContinue | Stop-Process -Force
 
     foreach ($logName in @("TABCoopMod.lobby_host.log", "TABCoopMod.lobby_client.log")) {

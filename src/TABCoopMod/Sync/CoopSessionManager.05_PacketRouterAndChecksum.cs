@@ -172,7 +172,7 @@ namespace TABCoopMod.Sync
                         HostActionHint = string.Empty;
                         ShouldOpenLobbyOnMainMenu = true;
                         Transport.SyncPeers(_lobbyRoster);
-                        if (GameBridge.CurrentLevelState != null)
+                        if (GameBridge.CurrentLevelState != null || CampaignHubSyncManager.IsInCampaignHub || !GameBridge.IsOnMainMenu())
                         {
                             _pendingClientReturnToMainMenu = true;
                         }
@@ -204,6 +204,7 @@ namespace TABCoopMod.Sync
                     string newCheckContent = r.ReadString();
                     int newRandomSeed = r.ReadInt32();
                     long newEntityIdCounter = r.ReadInt64();
+                    string newStem = r.BaseStream.Position < r.BaseStream.Length ? r.ReadString() : string.Empty;
 
                     bool isDuplicateOfAssembled = _expectedChunks <= 0
                         && _lastAssembledChunks > 0
@@ -212,6 +213,7 @@ namespace TABCoopMod.Sync
                         && _lastAssembledSeed == newRandomSeed
                         && _lastAssembledIdCounter == newEntityIdCounter
                         && string.Equals(_lastAssembledCheckContent, newCheckContent ?? string.Empty, StringComparison.Ordinal)
+                        && string.Equals(_lastAssembledSnapshotStem, newStem ?? string.Empty, StringComparison.Ordinal)
                         && (_awaitingSnapshotLoad
                             || !string.IsNullOrEmpty(_pendingClientSnapshotLoadPath)
                             || _clientWaitingSessionStartAfterAck
@@ -238,6 +240,7 @@ namespace TABCoopMod.Sync
                     _expectedSaveBytes = newSaveBytes;
                     _expectedChunks = newExpectedChunks;
                     _incomingCheckContent = newCheckContent;
+                    _incomingSnapshotStem = newStem;
                     _incomingRandomSeed = newRandomSeed;
                     _incomingEntityIdCounter = newEntityIdCounter;
                     _firstUnheadedChunkRxTicks = -1.0;
@@ -315,6 +318,7 @@ namespace TABCoopMod.Sync
                         string chk = _activeSnapshotCheckContent ?? string.Empty;
                         int seed = _activeSnapshotSeed;
                         long idc = _activeSnapshotIdCounter;
+                        string stem = _activeSnapshotFileStem ?? string.Empty;
                         Transport.SendToPeer(senderId, SendChannel.ReliableOrdered, PacketType.SnapshotBegin, w =>
                         {
                             w.Write(savCopy.Length);
@@ -322,6 +326,7 @@ namespace TABCoopMod.Sync
                             w.Write(chk);
                             w.Write(seed);
                             w.Write(idc);
+                            w.Write(stem);
                         });
                     }
                     for (int i = 0; i < requested.Count; i++)
@@ -1354,6 +1359,18 @@ namespace TABCoopMod.Sync
                     });
                     break;
                 }
+
+                case PacketType.CampaignHubSnapshot:
+                    CampaignHubSyncManager.HandleCampaignHubSnapshotPacket(senderId, r);
+                    break;
+
+                case PacketType.CampaignHubAction:
+                    CampaignHubSyncManager.HandleCampaignHubActionPacket(senderId, r);
+                    break;
+
+                case PacketType.CampaignHubCamera:
+                    CampaignHubSyncManager.HandleCampaignHubCameraPacket(senderId, r);
+                    break;
 
                 case PacketType.TacticalPing:
                 {

@@ -396,6 +396,8 @@ namespace TABCoopMod.Testing
                     };
                 case "start_campaign":
                     return StartCampaignTool(args);
+                case "campaign_hub_action":
+                    return CampaignHubActionTool(args);
                 case "test_dwelling_train_guard":
                     return TestDwellingTrainGuardTool(args);
                 case "batch_upgrade_probe":
@@ -1011,6 +1013,11 @@ namespace TABCoopMod.Testing
                 ["onMainMenu"] = GameBridge.IsOnMainMenu(),
                 ["mainMenuReady"] = GameBridge.IsMainMenuReadyForInput(),
                 ["inLevel"] = GameBridge.CurrentLevelState != null,
+                ["inCampaignHub"] = GameBridge.IsInCampaignHub,
+                ["campaignHubSection"] = GameBridge.GetCampaignHubSection(),
+                ["campaignHubConfig"] = BuildCampaignHubConfigDict(),
+                ["hostInCutscene"] = Sync.CampaignHubSyncManager.HostInCutscene,
+                ["clientAwaitingReturn"] = Sync.CampaignHubSyncManager.ClientAwaitingHostReturnFromMission,
                 ["loading"] = GameBridge.IsGameLoading(),
                 ["anyModalOpen"] = GameBridge.IsAnyModalOpen(),
                 ["modalHasEditBox"] = DXVision.GUI.DXModalScreen.IsInModal && HasModalEditBox(DXVision.GUI.DXModalScreen.CurrentModalObject),
@@ -1464,6 +1471,89 @@ namespace TABCoopMod.Testing
                 ["missionName"] = GameBridge.CampaignStartMissionName ?? string.Empty,
                 ["error"] = GameBridge.CampaignStartLastError ?? string.Empty
             };
+        }
+
+        private static Dictionary<string, object> BuildCampaignHubConfigDict()
+        {
+            if (!GameBridge.TryCaptureCampaignConfig(out var cfg) || cfg == null)
+                return null;
+            return new Dictionary<string, object>
+            {
+                ["campaignId"] = cfg.CampaignId,
+                ["userName"] = cfg.UserName,
+                ["difficulty"] = cfg.DefaultDifficultyType,
+                ["heroId"] = cfg.IDHero,
+                ["isHeroChosen"] = cfg.IsHeroChosen,
+                ["empirePoints"] = cfg.EmpirePoints,
+                ["researchPoints"] = cfg.ResearchPoints,
+                ["heroPerksAvailable"] = cfg.HeroPerksAvailable,
+                ["lastMissionId"] = cfg.IDLastMissionPlayed,
+                ["techUnlocked"] = cfg.IDResearchUnlocked,
+                ["perksTaken"] = cfg.HeroPerksTaken
+            };
+        }
+
+        private static object CampaignHubActionTool(Dictionary<string, object> args)
+        {
+            string op = (GetStr(args, "op") ?? "").ToLowerInvariant();
+            switch (op)
+            {
+                case "enter_test_hub":
+                {
+                    int rp = GetInt(args, "researchPoints", 200);
+                    bool ok = GameBridge.EnterTestCampaignHubAsync(rp);
+                    return new Dictionary<string, object> { ["ok"] = ok };
+                }
+                case "set_section":
+                {
+                    int sec = GetInt(args, "section", 0);
+                    bool ok = GameBridge.SetCampaignHubSection(sec);
+                    return new Dictionary<string, object> { ["ok"] = ok, ["section"] = GameBridge.GetCampaignHubSection() };
+                }
+                case "buy_research":
+                {
+                    string rid = GetStr(args, "researchId");
+                    bool ok = GameBridge.TryBuyOrRefundResearch(rid, refund: false);
+                    return new Dictionary<string, object> { ["ok"] = ok, ["config"] = BuildCampaignHubConfigDict() };
+                }
+                case "refund_research":
+                {
+                    string rid = GetStr(args, "researchId");
+                    bool ok = GameBridge.TryBuyOrRefundResearch(rid, refund: true);
+                    return new Dictionary<string, object> { ["ok"] = ok, ["config"] = BuildCampaignHubConfigDict() };
+                }
+                case "set_difficulty":
+                {
+                    int diff = GetInt(args, "difficulty", 1);
+                    bool ok = GameBridge.TrySetCampaignDifficulty(diff);
+                    return new Dictionary<string, object> { ["ok"] = ok, ["config"] = BuildCampaignHubConfigDict() };
+                }
+                case "open_mission_modal":
+                {
+                    string mid = GetStr(args, "missionId");
+                    var wnd = GameBridge.OpenMirroredMissionBriefingWindow(mid);
+                    return new Dictionary<string, object> { ["ok"] = wnd != null, ["missionId"] = mid };
+                }
+                case "launch_mission":
+                {
+                    string q = GetStr(args, "mission") ?? string.Empty;
+                    bool ok = GameBridge.LaunchMissionFromCampaignHub(q);
+                    return new Dictionary<string, object> { ["ok"] = ok, ["mission"] = q };
+                }
+                case "exit_level_to_hub":
+                {
+                    bool save = GetBool(args, "save", true);
+                    bool ok = GameBridge.ExitLevelToCampaignHub(save);
+                    return new Dictionary<string, object> { ["ok"] = ok };
+                }
+                case "return_to_main_menu":
+                {
+                    bool ok = GameBridge.ReturnToMainMenu();
+                    return new Dictionary<string, object> { ["ok"] = ok };
+                }
+                default:
+                    return new Dictionary<string, object> { ["ok"] = false, ["error"] = $"unknown op '{op}'" };
+            }
         }
 
         private static object CapturePanoramaTool(Dictionary<string, object> args)

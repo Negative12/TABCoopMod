@@ -104,6 +104,7 @@ namespace TABCoopMod.UI
         private static DXButton _btnInviteSteam;
         private static DXButton _btnHostLoadSave;
         private static DXButton _btnHostNewSurvival;
+        private static DXButton _btnHostNewCampaign;
         private static DXButton _btnHostCustomMap;
         private static DXObject _roomSettingsPanelBg;
         private static DXTextObject _lblGameMode;
@@ -175,6 +176,9 @@ namespace TABCoopMod.UI
                     return true;
                 case "open_new_survival":
                     OpenHostSingleplayerMenu("房主正在配置新生存地图...", GameBridge.OpenMainMenuNewSurvival, rollSeed: true, HostLaunchKind.NewSurvival);
+                    return true;
+                case "open_new_campaign":
+                    OpenHostSingleplayerMenu("房主正在创建新战役...", GameBridge.OpenMainMenuNewCampaign, rollSeed: true, HostLaunchKind.NewCampaign);
                     return true;
                 case "open_custom_map":
                     OpenHostSingleplayerMenu("房主正在选择自定义地图...", GameBridge.OpenMainMenuCustomMap, rollSeed: true, HostLaunchKind.CustomMap);
@@ -350,9 +354,15 @@ namespace TABCoopMod.UI
 
                 if (_reopenAfterSingleplayerMenu)
                 {
-                    if (GameBridge.IsGameLoading() || GameBridge.CurrentLevelState != null)
+                    if (GameBridge.IsGameLoading() || GameBridge.CurrentLevelState != null || GameBridge.IsInCampaignHub)
                     {
                         _reopenAfterSingleplayerMenu = false;
+                        _noModalSinceTicks = -1.0;
+                        return;
+                    }
+
+                    if (CampaignHubSyncManager.HostInCutscene)
+                    {
                         _noModalSinceTicks = -1.0;
                         return;
                     }
@@ -739,10 +749,17 @@ namespace TABCoopMod.UI
             _roomView.AddObject(_btnHostNewSurvival);
 
             ry += _btnHostNewSurvival.Height + gapY;
-            _btnHostCustomMap = CreateNativeButton("自定义地图...", rightX, ry, -30, () =>
+            _btnHostNewCampaign = CreateNativeButton("新建战役...", rightX, ry, -30, () =>
+            {
+                OpenHostSingleplayerMenu("房主正在创建新战役...", GameBridge.OpenMainMenuNewCampaign, rollSeed: true, HostLaunchKind.NewCampaign);
+            }, smallFont: true);
+            _roomView.AddObject(_btnHostNewCampaign);
+
+            float customBtnX = rightX + Math.Max(_btnHostNewCampaign.Width + 6f * u, rightW * 0.50f);
+            _btnHostCustomMap = CreateNativeButton("自定义地图", customBtnX, ry, -30, () =>
             {
                 OpenHostSingleplayerMenu("房主正在选择自定义地图...", GameBridge.OpenMainMenuCustomMap, rollSeed: true, HostLaunchKind.CustomMap);
-            });
+            }, smallFont: true);
             _roomView.AddObject(_btnHostCustomMap);
 
             float leaveY = bodyH - _btnInviteSteam.Height + 2f * u;
@@ -1170,6 +1187,7 @@ namespace TABCoopMod.UI
             _btnInviteSteam.Visible = isHost;
             _btnHostLoadSave.Visible = isHost;
             _btnHostNewSurvival.Visible = isHost;
+            if (_btnHostNewCampaign != null) _btnHostNewCampaign.Visible = isHost;
             _btnHostCustomMap.Visible = isHost;
             if (_roomSettingsPanelBg != null) _roomSettingsPanelBg.Visible = isHost;
             if (_lblGameMode != null) _lblGameMode.Visible = isHost;
@@ -1217,6 +1235,7 @@ namespace TABCoopMod.UI
 
                 _btnHostLoadSave.Enabled = canStart && hasSaves;
                 _btnHostNewSurvival.Enabled = canStart;
+                if (_btnHostNewCampaign != null) _btnHostNewCampaign.Enabled = canStart;
                 _btnHostCustomMap.Enabled = canStart;
 
                 if (_cmbGameMode != null) _cmbGameMode.Enabled = !settingsLocked;
@@ -1226,6 +1245,7 @@ namespace TABCoopMod.UI
 
                 GameBridge.SetZXButtonSteamHue(_btnHostLoadSave, (canStart && hasSaves) ? -30 : 0);
                 GameBridge.SetZXButtonSteamHue(_btnHostNewSurvival, canStart ? -30 : 0);
+                if (_btnHostNewCampaign != null) GameBridge.SetZXButtonSteamHue(_btnHostNewCampaign, canStart ? -30 : 0);
                 GameBridge.SetZXButtonSteamHue(_btnHostCustomMap, canStart ? -30 : 0);
 
                 EnsureComboBoxThemeApplied();
@@ -1302,9 +1322,11 @@ namespace TABCoopMod.UI
                     ? $"\n  合作模式: 独立基地 (M4)\n  出生布局: {spawnDesc}\n  败北规则: {defeatDesc}"
                     : "\n  合作模式: 执政官共控";
 
-                SetDynamicText(_clientHintText, (CoopSessionManager.RoomPhase == LobbyRoomPhase.InGame
-                    ? "  房主当前正在对局中，\n  等待房主返回大厅或同步重连。"
-                    : "  点击上方按钮切换准备状态。\n  全员准备后房主即可选图或读档，\n  加载完毕后将自动同步并开始。")
+                SetDynamicText(_clientHintText, (CoopSessionManager.RoomPhase == LobbyRoomPhase.InCampaignHub
+                    ? "  房主正在战役大地图 / 科技配置中，\n  进入时将自动同步观战并随房主开战。"
+                    : (CoopSessionManager.RoomPhase == LobbyRoomPhase.InGame
+                        ? "  房主当前正在对局中，\n  等待房主返回大厅或同步重连。"
+                        : "  点击上方按钮切换准备状态。\n  全员准备后房主即可选图或读档，\n  加载完毕后将自动同步并开始。"))
                     + $"{modeDesc}\n  新生存预设: {presetDesc}");
             }
 
@@ -1892,6 +1914,13 @@ namespace TABCoopMod.UI
             });
         }
 
+        internal static void NotifyHostEnteredCampaignHub()
+        {
+            _reopenAfterSingleplayerMenu = false;
+            _noModalSinceTicks = -1.0;
+            ForceHideWithoutStopping();
+        }
+
         private static string DescribePhase(LobbyRoomPhase phase)
         {
             switch (phase)
@@ -1900,6 +1929,7 @@ namespace TABCoopMod.UI
                 case LobbyRoomPhase.HostSelectingMenu: return "房主正在选图";
                 case LobbyRoomPhase.HostLoadingLevel: return "正在加载同步关卡";
                 case LobbyRoomPhase.InGame: return "游戏中（支持重连/中途加入）";
+                case LobbyRoomPhase.InCampaignHub: return "战役大地图 / 科技配置中";
                 default: return "就绪";
             }
         }

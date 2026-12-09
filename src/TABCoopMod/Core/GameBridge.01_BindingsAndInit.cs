@@ -29,6 +29,12 @@ namespace TABCoopMod.Core
         public static Type TypeZXSystem { get; private set; }
         public static Type TypeZXSystemGameLevel { get; private set; }
         public static Type TypeZXSystemMainMenu { get; private set; }
+        public static Type TypeZXSystemCampaign { get; private set; }
+        public static Type TypeZXCampaignState { get; private set; }
+        public static Type TypeZXResearch { get; private set; }
+        public static Type TypeZXHeroPerk { get; private set; }
+        public static Type TypeZXCampaignDifficulty { get; private set; }
+        public static Type TypeZXWindow { get; private set; }
         public static Type TypeZXMessageBoxHelper { get; private set; }
         public static Type TypeZXWindowMessage { get; private set; }
         public static Type TypeZXSteamManager { get; private set; }
@@ -38,8 +44,14 @@ namespace TABCoopMod.Core
         private static MethodInfo _mZXGameCurrent;
         private static MethodInfo _mLevelSysCurrent;
         private static MethodInfo _mMainMenuCurrent;
+        private static MethodInfo _mCampaignSysCurrent;
         private static MethodInfo _mGameStateCurrent;
+        private static MethodInfo _mCampaignStateCurrent;
         private static MethodInfo _mLevelStateCurrent;
+        private static MethodInfo _methodZXGameExitToCampaign;
+        private static MethodInfo _methodZXGamePlayTextClip;
+        private static MethodInfo _methodZXGamePlayVideo;
+        private static MethodInfo _methodZXGameShowCampaignCompleted;
         private static MethodInfo _methodLevelStateAvailFood;
         private static MethodInfo _methodLevelStateAvailWorkers;
         private static MethodInfo _methodLevelStateAvailEnergy;
@@ -525,6 +537,12 @@ namespace TABCoopMod.Core
                 TypeZXSystem = GameAssembly.GetType(ObfuscatedSymbols.Type_ZXSystem);
                 TypeZXSystemGameLevel = GameAssembly.GetType(ObfuscatedSymbols.Type_ZXSystemGameLevel);
                 TypeZXSystemMainMenu = GameAssembly.GetType(ObfuscatedSymbols.Type_ZXSystemMainMenu);
+                TypeZXSystemCampaign = GameAssembly.GetType(ObfuscatedSymbols.Type_ZXSystemCampaign);
+                TypeZXCampaignState = GameAssembly.GetType("ZX.ZXCampaignState");
+                TypeZXResearch = GameAssembly.GetType("ZX.ZXResearch");
+                TypeZXHeroPerk = GameAssembly.GetType("ZX.ZXHeroPerk");
+                TypeZXCampaignDifficulty = GameAssembly.GetType("ZX.ZXCampaignDifficulty");
+                TypeZXWindow = GameAssembly.GetType("ZX.GUI.ZXWindow");
                 TypeZXMessageBoxHelper = GameAssembly.GetType(ObfuscatedSymbols.Type_ZXMessageBoxHelper);
                 TypeZXWindowMessage = GameAssembly.GetType("ZX.Editor.ZXWindowMessage");
                 TypeZXSteamManager = GameAssembly.GetType(ObfuscatedSymbols.Type_ZXSteamManager);
@@ -533,6 +551,9 @@ namespace TABCoopMod.Core
                 Check(TypeZXGame, $"Type ZXGame ({ObfuscatedSymbols.Type_ZXGame})");
                 Check(TypeZXSystemGameLevel, $"Type ZXSystemGameLevel ({ObfuscatedSymbols.Type_ZXSystemGameLevel})");
                 Check(TypeZXSystemMainMenu, $"Type ZXSystemMainMenu ({ObfuscatedSymbols.Type_ZXSystemMainMenu})");
+                Check(TypeZXSystemCampaign, $"Type ZXSystemCampaign ({ObfuscatedSymbols.Type_ZXSystemCampaign})");
+                Check(TypeZXCampaignState, "Type ZX.ZXCampaignState");
+                Check(TypeZXWindow, "Type ZX.GUI.ZXWindow");
                 Check(TypeZXMessageBoxHelper, $"Type ZXMessageBoxHelper ({ObfuscatedSymbols.Type_ZXMessageBoxHelper})");
                 Check(TypeZXWindowMessage, "Type ZXWindowMessage (ZX.Editor.ZXWindowMessage)");
                 Check(TypeDXEditBoxTypeOfInput, "Type DXEditBoxObject.TypeOfInput");
@@ -541,13 +562,23 @@ namespace TABCoopMod.Core
                 _mZXGameCurrent = AccessTools.Method(TypeZXGame, ObfuscatedSymbols.Method_GetCurrentSingleton, Type.EmptyTypes);
                 _mLevelSysCurrent = AccessTools.Method(TypeZXSystemGameLevel, ObfuscatedSymbols.Method_GetCurrentSingleton, Type.EmptyTypes);
                 _mMainMenuCurrent = AccessTools.Method(TypeZXSystemMainMenu, ObfuscatedSymbols.Method_GetCurrentSingleton, Type.EmptyTypes);
+                _mCampaignSysCurrent = TypeZXSystemCampaign != null
+                    ? (AccessTools.Method(TypeZXSystemCampaign, ObfuscatedSymbols.Method_GetCurrentSingleton, Type.EmptyTypes)
+                       ?? AccessTools.Property(TypeZXSystemCampaign, "Current")?.GetGetMethod(true))
+                    : null;
                 _mGameStateCurrent = AccessTools.Method(typeof(ZXGameState), ObfuscatedSymbols.Method_GetCurrentSingleton, Type.EmptyTypes);
+                _mCampaignStateCurrent = TypeZXCampaignState != null
+                    ? (AccessTools.Method(TypeZXCampaignState, ObfuscatedSymbols.Method_GetCurrentSingleton, Type.EmptyTypes)
+                       ?? AccessTools.Property(TypeZXCampaignState, "Current")?.GetGetMethod(true))
+                    : null;
                 _mLevelStateCurrent = AccessTools.Method(typeof(ZXLevelState), ObfuscatedSymbols.Method_GetCurrentSingleton, Type.EmptyTypes);
 
                 Check(_mZXGameCurrent, "ZXGame.Current getter");
                 Check(_mLevelSysCurrent, "ZXSystemGameLevel.Current getter");
                 Check(_mMainMenuCurrent, "ZXSystemMainMenu.Current getter");
+                Check(_mCampaignSysCurrent, "ZXSystemCampaign.Current getter");
                 Check(_mGameStateCurrent, "ZXGameState.Current getter");
+                Check(_mCampaignStateCurrent, "ZXCampaignState.Current getter");
                 Check(_mLevelStateCurrent, "ZXLevelState.Current getter");
 
                 // 3. Save / Load & Localization on ZXGame
@@ -1914,6 +1945,9 @@ namespace TABCoopMod.Core
                 Check(TypePickableItem, "Type ZX.Entities.PickableItem");
                 Check(_fieldBDataActionTarget, "BData.SerialActionTarget");
                 Check(_fieldCmdTargetEntityRef, "ZXCommandTarget.SerEntityRef");
+
+                // 31. Campaign Hub (Out-of-Match Co-op Sync) Bindings
+                ResolveAndCheckCampaignHubBindings(Check);
 
                 if (missingCount == 0)
                 {

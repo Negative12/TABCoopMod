@@ -253,5 +253,136 @@ namespace TABCoopMod.Tests
                 try { Directory.Delete(tempRoot, recursive: true); } catch { }
             }
         }
+
+        [Fact]
+        public void CampaignHubSyncManager_ConfigRoundTripAndReset_WorkAndClearDirtyState()
+        {
+            TestRuntimeBootstrap.EnsureVanillaGameBridgeInitialized();
+
+            var cfg = new GameBridge.CampaignConfigState
+            {
+                CampaignId = "CampaignHuman",
+                UserName = "TestCommander",
+                DefaultDifficultyType = 2,
+                IDHero = "HB",
+                IsHeroChosen = true,
+                EmpirePoints = 350,
+                ResearchPoints = 180,
+                HeroPerksAvailable = 3,
+                IDLastMissionPlayed = "M01"
+            };
+            cfg.IDResearchUnlocked.Add("Soldier");
+            cfg.IDResearchsRecentUnlocked.Add("Farm");
+            cfg.HeroPerksTaken.Add("PerkHealth1");
+            cfg.HeroPerksTakenNow.Add("PerkAttack1");
+            cfg.NewsWatched.Add(4);
+
+            byte[] raw;
+            using (var ms = new MemoryStream())
+            using (var bw = new BinaryWriter(ms))
+            {
+                CampaignHubSyncManager.WriteCampaignConfig(bw, cfg);
+                bw.Flush();
+                raw = ms.ToArray();
+            }
+
+            GameBridge.CampaignConfigState parsed;
+            using (var ms = new MemoryStream(raw))
+            using (var br = new BinaryReader(ms))
+            {
+                parsed = CampaignHubSyncManager.ReadCampaignConfig(br);
+            }
+
+            Assert.Equal("CampaignHuman", parsed.CampaignId);
+            Assert.Equal("TestCommander", parsed.UserName);
+            Assert.Equal(2, parsed.DefaultDifficultyType);
+            Assert.Equal("HB", parsed.IDHero);
+            Assert.True(parsed.IsHeroChosen);
+            Assert.Equal(350, parsed.EmpirePoints);
+            Assert.Equal(180, parsed.ResearchPoints);
+            Assert.Equal(3, parsed.HeroPerksAvailable);
+            Assert.Equal("M01", parsed.IDLastMissionPlayed);
+            Assert.Equal(cfg.IDResearchUnlocked, parsed.IDResearchUnlocked);
+            Assert.Equal(cfg.IDResearchsRecentUnlocked, parsed.IDResearchsRecentUnlocked);
+            Assert.Equal(cfg.HeroPerksTaken, parsed.HeroPerksTaken);
+            Assert.Equal(cfg.HeroPerksTakenNow, parsed.HeroPerksTakenNow);
+            Assert.Equal(cfg.NewsWatched, parsed.NewsWatched);
+
+            // Dirty flags in CampaignHubSyncManager must reset cleanly on StopSession().
+            const BindingFlags StaticAll = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+            typeof(CampaignHubSyncManager).GetProperty("HostInCutscene", StaticAll).SetValue(null, true);
+            typeof(CampaignHubSyncManager).GetProperty("ClientAwaitingHostReturnFromMission", StaticAll).SetValue(null, true);
+            typeof(CampaignHubSyncManager).GetField("_hostConfigDirty", StaticAll).SetValue(null, true);
+            typeof(CoopSessionManager).GetProperty("RoomPhase", StaticAll).SetValue(null, LobbyRoomPhase.InCampaignHub);
+
+            CoopSessionManager.StopSession();
+
+            Assert.False(CampaignHubSyncManager.HostInCutscene);
+            Assert.False(CampaignHubSyncManager.ClientAwaitingHostReturnFromMission);
+            Assert.False((bool)typeof(CampaignHubSyncManager).GetField("_hostConfigDirty", StaticAll).GetValue(null));
+            Assert.Equal(LobbyRoomPhase.Idle, CoopSessionManager.RoomPhase);
+        }
+
+        [Fact]
+        public void TempSnapshotStorage_NeverCollidesWithExistingSaves_AndDeletesImmediately()
+        {
+            TestRuntimeBootstrap.EnsureVanillaGameBridgeInitialized();
+
+            // Populate a dedicated temporary folder mimicking TAB's Saves dir with pre-existing saves
+            // matching the historical hardcoded snapshot names.
+            string mockDir = Path.Combine(Path.GetTempPath(), "TABCoopMod_CollisionAudit_" + Guid.NewGuid().ToString("N").Substring(0, 8));
+            Directory.CreateDirectory(mockDir);
+            try
+            {
+                string existingLvlSav = Path.Combine(mockDir, "coop_host_snapshot.zxsav");
+                string existingHubSav = Path.Combine(mockDir, "coop_host_campaign_hub.zxsav");
+                string existingTestSav = Path.Combine(mockDir, "coop_test_campaign_hub.zxsav");
+                File.WriteAllText(existingLvlSav, "USER_SAVE_LVL");
+                File.WriteAllText(existingHubSav, "USER_SAVE_HUB");
+                File.WriteAllText(existingTestSav, "USER_SAVE_TEST");
+
+                string allocLvl = GameBridge.CreateUniqueTempSnapshotSavPath("lvl");
+                string allocHub = GameBridge.CreateUniqueTempSnapshotSavPath("hub");
+                Assert.NotEqual(allocLvl, allocHub);
+                Assert.True(GameBridge.IsTempSnapshotStem(allocLvl));
+                Assert.True(GameBridge.IsTempSnapshotStem(allocHub));
+                Assert.DoesNotContain("coop_host_snapshot", allocLvl, StringComparison.OrdinalIgnoreCase);
+                Assert.DoesNotContain("coop_host_campaign_hub", allocHub, StringComparison.OrdinalIgnoreCase);
+
+                string sav = GameBridge.GetSnapshotSavPathInSaves("malicious/../outside_name");
+                Assert.True(GameBridge.IsTempSnapshotStem(sav));
+                Assert.StartsWith(GameBridge.TempSnapshotStemPrefix, Path.GetFileNameWithoutExtension(sav));
+
+                // Verify immediate delete + multi-reader .use lease safety
+                string chk = Path.ChangeExtension(allocLvl, ".zxcheck");
+                string fakeOtherUse = allocLvl + ".p999999.use"; // non-existent PID
+                GameBridge.AcquireTempSnapshotUseMarker(allocLvl);
+                File.WriteAllBytes(allocLvl, new byte[] { 1, 2, 3 });
+                File.WriteAllText(chk, "12345");
+                File.WriteAllText(fakeOtherUse, string.Empty);
+
+                GameBridge.ReleaseAndDeleteTempSnapshot(allocLvl);
+                Assert.False(File.Exists(allocLvl));
+                Assert.False(File.Exists(chk));
+                Assert.False(File.Exists(fakeOtherUse));
+
+                // Verify sweep cleans stale dead-PID temp files without touching real user saves
+                string orphanSav = Path.Combine(mockDir, GameBridge.TempSnapshotStemPrefix + "lvl_p999999_1_deadbeef.zxsav");
+                string orphanChk = Path.ChangeExtension(orphanSav, ".zxcheck");
+                File.WriteAllBytes(orphanSav, new byte[] { 9, 8 });
+                File.WriteAllText(orphanChk, "98");
+                GameBridge.SweepOrphanedTempSnapshotsInDirectory(mockDir);
+
+                Assert.False(File.Exists(orphanSav));
+                Assert.False(File.Exists(orphanChk));
+                Assert.Equal("USER_SAVE_LVL", File.ReadAllText(existingLvlSav));
+                Assert.Equal("USER_SAVE_HUB", File.ReadAllText(existingHubSav));
+                Assert.Equal("USER_SAVE_TEST", File.ReadAllText(existingTestSav));
+            }
+            finally
+            {
+                try { if (Directory.Exists(mockDir)) Directory.Delete(mockDir, recursive: true); } catch { }
+            }
+        }
     }
 }

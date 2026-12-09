@@ -301,10 +301,14 @@ namespace TABCoopMod.Core
                     return false;
 
                 string chosenName = !string.IsNullOrWhiteSpace(saveName) ? saveName.Trim() : CurrentGameStateName;
-                if (string.IsNullOrWhiteSpace(chosenName) || string.Equals(chosenName, "coop_host_snapshot", StringComparison.OrdinalIgnoreCase))
+                if (string.IsNullOrWhiteSpace(chosenName)
+                    || string.Equals(chosenName, "coop_host_snapshot", StringComparison.OrdinalIgnoreCase)
+                    || IsTempSnapshotStem(chosenName))
                 {
                     string orig = Sync.CoopSessionManager.HostOriginalSaveName;
-                    chosenName = !string.IsNullOrWhiteSpace(orig) && !string.Equals(orig, "coop_host_snapshot", StringComparison.OrdinalIgnoreCase)
+                    chosenName = !string.IsNullOrWhiteSpace(orig)
+                        && !string.Equals(orig, "coop_host_snapshot", StringComparison.OrdinalIgnoreCase)
+                        && !IsTempSnapshotStem(orig)
                         ? orig
                         : "CoopSave_" + DateTime.Now.ToString("yyyyMMdd_HHmmss");
                 }

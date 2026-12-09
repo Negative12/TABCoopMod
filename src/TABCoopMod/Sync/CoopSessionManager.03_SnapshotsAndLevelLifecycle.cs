@@ -190,10 +190,10 @@ namespace TABCoopMod.Sync
                 CaptureLocalControlGroupsForMidGameReload();
                 DXGame.Current.Paused = true;
 
-                string savesDir = GameBridge.GetSavesDirectory();
-                string tempBaseName = "coop_host_snapshot";
-                string savPath = Path.Combine(savesDir, tempBaseName + ".zxsav");
-                string chkPath = Path.Combine(savesDir, tempBaseName + ".zxcheck");
+                string savPath = GameBridge.CreateUniqueTempSnapshotSavPath("lvl");
+                string savStem = Path.GetFileNameWithoutExtension(savPath);
+                string chkPath = Path.ChangeExtension(savPath, ".zxcheck");
+                GameBridge.AcquireTempSnapshotUseMarker(savPath);
 
                 if (IsMultiFactionActive)
                 {
@@ -224,7 +224,8 @@ namespace TABCoopMod.Sync
 
                 string curSaveName = GameBridge.CurrentGameStateName;
                 if (!string.IsNullOrWhiteSpace(curSaveName)
-                    && !string.Equals(curSaveName, "coop_host_snapshot", StringComparison.OrdinalIgnoreCase))
+                    && !string.Equals(curSaveName, "coop_host_snapshot", StringComparison.OrdinalIgnoreCase)
+                    && !GameBridge.IsTempSnapshotStem(curSaveName))
                 {
                     HostOriginalSaveName = curSaveName;
                 }
@@ -248,6 +249,7 @@ namespace TABCoopMod.Sync
                 bool hasRemotePeers = Transport.ConnectedPeers != null && Transport.ConnectedPeers.Count > 1;
                 if (!hasRemotePeers)
                 {
+                    GameBridge.ReleaseAndDeleteTempSnapshot(savPath);
                     LockstepClock.ApplyDeterministicLevelBaseline(syncSeed, idCounter);
                     _syncedBarrierEpochTick = DXGame.Current?.IAIterationInt ?? 0;
                     EnterSyncedLevel();
@@ -280,21 +282,26 @@ namespace TABCoopMod.Sync
                     // Host starts its own symmetric reload so network streaming and Host reload run in parallel.
                     _pendingBroadcastSavBytes = null;
                     _pendingBroadcastChkText = null;
-                    BroadcastSnapshotChunksToClients(savBytes, chkText, syncSeed, idCounter);
+                    _pendingBroadcastStem = string.Empty;
+                    BroadcastSnapshotChunksToClients(savBytes, chkText, syncSeed, idCounter, savStem);
                     string modeTag = IsLanSession ? "LAN TCP" : "Steam P2P";
-                    ModLogger.InfoImmediate($"[CoopSessionManager] Parallel {modeTag} reload: queued snapshot ({savBytes.Length:N0} bytes) before starting Host reload of {savPath}...");
+                    ModLogger.InfoImmediate($"[CoopSessionManager] Parallel {modeTag} reload: queued snapshot ({savBytes.Length:N0} bytes, stem={savStem}) before starting Host reload of {savPath}...");
                 }
                 else
                 {
-                    // Local loopback shares the same Saves directory (coop_host_snapshot.zxsav), so Host reloads
-                    // first before streaming to avoid same-disk file-lock collisions.
+                    // Local loopback shares the same Saves directory, so Host reloads
+                    // first and deletes its temp file before streaming to avoid file-lock collisions.
                     _pendingBroadcastSavBytes = savBytes;
                     _pendingBroadcastChkText = chkText;
                     _pendingBroadcastSeed = syncSeed;
                     _pendingBroadcastIdCounter = idCounter;
+                    _pendingBroadcastStem = savStem;
                     ModLogger.Info($"[CoopSessionManager] Host starting symmetric reload of {savPath} ({savBytes.Length:N0} bytes) before broadcasting...");
                 }
 
+                CleanupHostTempSnapshotPath();
+                _activeHostTempSnapshotPath = savPath;
+                _activeSnapshotFileStem = savStem;
                 LockstepClock.EnableDeterministicSandbox(syncSeed);
                 LockstepClock.RequestPostLoadCalibration(syncSeed, idCounter);
                 if (DXGame.Current != null && DXGame.Current.Paused) DXGame.Current.Paused = false;
@@ -312,6 +319,7 @@ namespace TABCoopMod.Sync
                 ModLogger.Error("[CoopSessionManager] Failed to broadcast level snapshot", ex);
                 _pendingBroadcastSavBytes = null;
                 _pendingBroadcastChkText = null;
+                _pendingBroadcastStem = string.Empty;
                 _hostSnapshotReloadPending = false;
                 _hostWaitingOwnReload = false;
                 _awaitingClientSnapshotAck = false;
@@ -325,6 +333,7 @@ namespace TABCoopMod.Sync
                 }
                 if (enteredReloadTransition && !reloadLaunchStarted && GameBridge.CurrentLevelState != null)
                 {
+                    CleanupHostTempSnapshotPath();
                     IsInSyncedLevel = wasInSyncedLevel;
                     CommandInterceptor.IsInterceptionEnabled = wasInterceptionEnabled;
                     LockstepClock.SetSessionPause(wasPausedBefore);
@@ -349,6 +358,7 @@ namespace TABCoopMod.Sync
             _activeSnapshotSavBytes = null;
             _activeSnapshotTotalChunks = 0;
             _activeSnapshotCheckContent = string.Empty;
+            _activeSnapshotFileStem = string.Empty;
             _activeSnapshotSeed = 0;
             _activeSnapshotIdCounter = 0;
             _snapshotTxTotalBytes = 0;
@@ -358,13 +368,16 @@ namespace TABCoopMod.Sync
             _hostPeerLastRateSampleTicks.Clear();
         }
 
-        private static void BroadcastSnapshotChunksToClients(byte[] savBytes, string chkText, int syncSeed, long idCounter)
+        private static void BroadcastSnapshotChunksToClients(byte[] savBytes, string chkText, int syncSeed, long idCounter, string savStem = null)
         {
             if (savBytes == null || Transport == null || !Transport.IsHost) return;
             int totalChunks = (savBytes.Length + ChunkSizeBytes - 1) / ChunkSizeBytes;
             _activeSnapshotSavBytes = savBytes;
             _activeSnapshotTotalChunks = totalChunks;
             _activeSnapshotCheckContent = chkText ?? string.Empty;
+            _activeSnapshotFileStem = string.IsNullOrWhiteSpace(savStem)
+                ? (_activeSnapshotFileStem ?? string.Empty)
+                : savStem;
             _activeSnapshotSeed = syncSeed;
             _activeSnapshotIdCounter = idCounter;
             _snapshotTxTotalBytes = savBytes.Length;
@@ -377,8 +390,9 @@ namespace TABCoopMod.Sync
             _awaitingClientSnapshotAck = true;
             double startTicks = DXHelper_Environment.Ticks;
             _awaitingClientAckStartTicks = startTicks;
-            ModLogger.InfoImmediate($"[CoopSessionManager] Broadcasting Snapshot ({savBytes.Length:N0} bytes in {totalChunks} chunks, seed={syncSeed}, idCounter={idCounter})...");
+            ModLogger.InfoImmediate($"[CoopSessionManager] Broadcasting Snapshot ({savBytes.Length:N0} bytes in {totalChunks} chunks, stem={_activeSnapshotFileStem}, seed={syncSeed}, idCounter={idCounter})...");
             GameBridge.ShowTopBanner("Waiting for Client to finish loading...", Color.Cyan, 4000);
+            string txStem = _activeSnapshotFileStem ?? string.Empty;
             Transport.Broadcast(SendChannel.ReliableOrdered, PacketType.SnapshotBegin, w =>
             {
                 w.Write(savBytes.Length);
@@ -386,6 +400,7 @@ namespace TABCoopMod.Sync
                 w.Write(chkText ?? string.Empty);
                 w.Write(syncSeed);
                 w.Write(idCounter);
+                w.Write(txStem);
             });
             for (int i = 0; i < totalChunks; i++)
             {
@@ -1947,20 +1962,24 @@ namespace TABCoopMod.Sync
                     }
                     CoopTechManager.RefreshSceneStateAfterLoad();
                     if (!string.IsNullOrWhiteSpace(HostOriginalSaveName)
-                        && string.Equals(GameBridge.CurrentGameStateName, "coop_host_snapshot", StringComparison.OrdinalIgnoreCase))
+                        && (string.Equals(GameBridge.CurrentGameStateName, "coop_host_snapshot", StringComparison.OrdinalIgnoreCase)
+                            || GameBridge.IsTempSnapshotStem(GameBridge.CurrentGameStateName)))
                     {
                         GameBridge.CurrentGameStateName = HostOriginalSaveName;
                     }
                     RestoreLocalControlGroupsAfterMidGameReload();
+                    CleanupHostTempSnapshotPath();
                     _hostWaitingOwnReload = false;
                     ModLogger.InfoImmediate($"[CoopSessionManager] Host symmetric snapshot reload finished at tick={DXGame.Current?.IAIterationInt ?? 0} (clientAck={_clientSnapshotAckReceived}).");
                     byte[] savBytes = _pendingBroadcastSavBytes;
+                    string savStem = _pendingBroadcastStem;
                     _pendingBroadcastSavBytes = null;
+                    _pendingBroadcastStem = string.Empty;
                     if (savBytes != null && Transport != null && Transport.IsHost)
                     {
                         string chkText = _pendingBroadcastChkText ?? string.Empty;
                         _pendingBroadcastChkText = null;
-                        BroadcastSnapshotChunksToClients(savBytes, chkText, _pendingBroadcastSeed, _pendingBroadcastIdCounter);
+                        BroadcastSnapshotChunksToClients(savBytes, chkText, _pendingBroadcastSeed, _pendingBroadcastIdCounter, savStem);
                     }
                     else if (_awaitingClientSnapshotAck)
                     {
@@ -1975,7 +1994,8 @@ namespace TABCoopMod.Sync
                     SyncLocalFactionSlotFromRoster();
                     string loadedSaveName = GameBridge.CurrentGameStateName;
                     if (!string.IsNullOrWhiteSpace(loadedSaveName)
-                        && !string.Equals(loadedSaveName, "coop_host_snapshot", StringComparison.OrdinalIgnoreCase))
+                        && !string.Equals(loadedSaveName, "coop_host_snapshot", StringComparison.OrdinalIgnoreCase)
+                        && !GameBridge.IsTempSnapshotStem(loadedSaveName))
                     {
                         HostOriginalSaveName = loadedSaveName;
                     }
@@ -2042,6 +2062,7 @@ namespace TABCoopMod.Sync
             if (!_awaitingSnapshotLoad) return;
 
             _awaitingSnapshotLoad = false;
+            CleanupClientTempSnapshotPath();
             SyncLocalFactionSlotFromRoster();
             FactionOwnershipTracker.TryLoadLevelMetadataFromScriptVariables();
             if (FactionOwnershipTracker.IsInitialized)
@@ -2125,7 +2146,15 @@ namespace TABCoopMod.Sync
             _peerLastSimTick.Clear();
             _peerLastSimTickWallMs.Clear();
             _hasEnteredSyncedLevelInMatch = false;
+            _hasSentSessionStartInLevel = false;
+            _deferredSessionStartPending = false;
+            _clientWaitingSessionStartAfterAck = false;
+            _awaitingSnapshotLoad = false;
+            _awaitingClientSnapshotAck = false;
+            _hostSnapshotReloadPending = false;
+            _hostWaitingOwnReload = false;
             _pendingResyncSelectionGroups = null;
+            ClearActiveSnapshotCache();
             _networkGate = new TurnInputTickGate();
             LockstepClock.TickGate = null;
         }

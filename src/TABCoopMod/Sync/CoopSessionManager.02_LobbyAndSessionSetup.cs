@@ -988,6 +988,8 @@ namespace TABCoopMod.Sync
             _pendingOpenGameMenuRequestedAtTicks = -1.0;
             _allowDirectGameMenuOpenOnce = false;
             _coopGameMenuModalOpened = false;
+            CampaignHubSyncManager.Reset();
+            CleanupActiveLevelTempSnapshotPaths();
             _lastManualResyncRequestTicks = -100000.0;
             _peerLastManualResyncRequestTicks.Clear();
             UI.AllyOverlayRenderer.ClearUnitFactionRings();
@@ -1122,6 +1124,8 @@ namespace TABCoopMod.Sync
             _pendingOpenGameMenuRequestedAtTicks = -1.0;
             _allowDirectGameMenuOpenOnce = false;
             _coopGameMenuModalOpened = false;
+            CampaignHubSyncManager.Reset();
+            CleanupActiveLevelTempSnapshotPaths();
             _lastManualResyncRequestTicks = -100000.0;
             _peerLastManualResyncRequestTicks.Clear();
             UI.AllyOverlayRenderer.ClearUnitFactionRings();
@@ -1238,6 +1242,64 @@ namespace TABCoopMod.Sync
                     ModLogger.Info("[CoopSessionManager] Client followed Host back to Lobby.");
                 }
             }
+            CampaignHubSyncManager.Reset();
+            CleanupActiveLevelTempSnapshotPaths();
+            LobbyStateChanged?.Invoke();
+        }
+
+        internal static void OnEnteredCampaignHubOnHost()
+        {
+            if (!IsSessionActive || Transport == null || !Transport.IsHost) return;
+            if (IsInSyncedLevel)
+                OnExitedSyncedLevelToNonMainMenu();
+
+            _hostSnapshotReloadPending = false;
+            _hostWaitingOwnReload = false;
+            _awaitingClientSnapshotAck = false;
+            _awaitingClientAckStartTicks = -1.0;
+            _pendingHostSnapshotExport = false;
+            _hasSentSessionStartInLevel = false;
+            _deferredSessionStartPending = false;
+            _levelEndedSynced = false;
+            PauseSyncController.CancelCountdown(broadcastToPeers: false);
+            LockstepClock.SetSessionPause(false);
+            ClearActiveSnapshotCache();
+
+            RoomPhase = LobbyRoomPhase.InCampaignHub;
+            HostActionHint = "房主正在战役大地图界面...";
+            BroadcastLobbyRoster();
+            LobbyStateChanged?.Invoke();
+        }
+
+        internal static void OnClientPrepareForCampaignHubLoad()
+        {
+            if (!IsSessionActive || Transport == null || Transport.IsHost) return;
+            if (IsInSyncedLevel)
+                OnExitedSyncedLevelToNonMainMenu();
+
+            _awaitingSnapshotLoad = false;
+            _pendingClientSnapshotLoadPath = null;
+            _clientWaitingSessionStartAfterAck = false;
+            _deferredSessionStartPending = false;
+            _hasSentSessionStartInLevel = false;
+            _clientHostLoadingPhaseSinceTicks = -1.0;
+            _incomingChunks.Clear();
+            _expectedChunks = 0;
+            _expectedSaveBytes = 0;
+            _clientReceivedSnapshotBytes = 0;
+            _levelEndedSynced = false;
+            PauseSyncController.CancelCountdown(broadcastToPeers: false);
+            LockstepClock.SetSessionPause(false);
+            ClearActiveSnapshotCache();
+
+            RoomPhase = LobbyRoomPhase.InCampaignHub;
+            HostActionHint = "房主正在战役大地图界面...";
+        }
+
+        internal static void NotifyClientReceivedCampaignHubSnapshot()
+        {
+            RoomPhase = LobbyRoomPhase.InCampaignHub;
+            HostActionHint = "房主正在战役大地图界面...";
             LobbyStateChanged?.Invoke();
         }
 

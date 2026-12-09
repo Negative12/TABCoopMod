@@ -259,6 +259,7 @@ namespace TABCoopMod.Core
             if (TypeZXSystemMainMenu != null)
             {
                 _methodMainMenuLoadSave = AccessTools.Method(TypeZXSystemMainMenu, ObfuscatedSymbols.Method_MainMenu_OnContinueLoad, new[] { typeof(DXButton) });
+                _methodMainMenuNewCampaign = AccessTools.Method(TypeZXSystemMainMenu, ObfuscatedSymbols.Method_MainMenu_OnNewCampaign, new[] { typeof(DXButton) });
                 _methodMainMenuNewSurvival = AccessTools.Method(TypeZXSystemMainMenu, ObfuscatedSymbols.Method_MainMenu_OnNewSurvival, new[] { typeof(DXButton) });
                 _methodMainMenuCustomMap = AccessTools.Method(TypeZXSystemMainMenu, ObfuscatedSymbols.Method_MainMenu_OnCustomMap, new[] { typeof(DXButton) });
                 _fieldMainMenuContinueBtn = AccessTools.Field(TypeZXSystemMainMenu, ObfuscatedSymbols.Field_MainMenu_ContinueButton);
@@ -299,6 +300,40 @@ namespace TABCoopMod.Core
         public static bool OpenMainMenuLoadSave()
         {
             return InvokeMainMenuAction(_methodMainMenuLoadSave, "OpenMainMenuLoadSave");
+        }
+
+        private static MethodInfo _methodMainMenuNewCampaign;
+
+        public static bool OpenMainMenuNewCampaign()
+        {
+            if (InvokeMainMenuAction(_methodMainMenuNewCampaign, "OpenMainMenuNewCampaign"))
+                return true;
+
+            // Structural fallback (e.g. TABModLoader if handler name differs): invoke New -> item 0 button.
+            EnsureLobbyUiMeta();
+            try
+            {
+                var menu = MainMenuInstance;
+                if (menu == null || TypeZXSystemMainMenu == null) return false;
+                if (_fieldMainMenuReadyForInput != null)
+                    _fieldMainMenuReadyForInput.SetValue(menu, true);
+                var fCat = AccessTools.Field(TypeZXSystemMainMenu, ObfuscatedSymbols.Field_MainMenu_CategoryButtonsDict);
+                var enumType = TypeZXSystemMainMenu.GetNestedType(ObfuscatedSymbols.NestedEnum_MainMenu_TMenuCategory, BindingFlags.Public | BindingFlags.NonPublic);
+                if (fCat?.GetValue(menu) is IDictionary dict && enumType != null)
+                {
+                    object newCatKey = Enum.Parse(enumType, "New");
+                    if (dict.Contains(newCatKey) && dict[newCatKey] is IList list && list.Count > 0 && list[0] is DXButton campaignBtn)
+                    {
+                        campaignBtn.Activate();
+                        return true;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Error("[GameBridge] OpenMainMenuNewCampaign fallback failed", ex);
+            }
+            return false;
         }
 
         public static bool OpenMainMenuNewSurvival()
@@ -2893,6 +2928,1350 @@ namespace TABCoopMod.Core
                 if (!reached) return false;
             }
             return true;
+        }
+
+        // ====================================================================
+        // 31. Campaign Hub (Out-of-Match Co-op Sync) Bindings & Helpers
+        // ====================================================================
+
+        private static Type _typeCampaignSectionEnum;
+        private static MethodInfo _methodCampaignSetSection;
+        private static MethodInfo _methodCampaignOpenGameMenu;
+        private static MethodInfo _methodCampaignShowDifficultyDlg;
+        private static MethodInfo _methodCampaignShowHeroChooseDlg;
+        private static MethodInfo _methodCampaignShowNewsDlg;
+        private static MethodInfo _methodCampaignShowMissionEndStats;
+        private static MethodInfo _methodCampaignShowMissionInLevelDlg;
+        private static MethodInfo _methodCampaignShowCampaignScoreDlg;
+        private static MethodInfo _methodCampaignRefreshResearchTree;
+        private static MethodInfo _methodCampaignRefreshHeroPanel;
+        private static MethodInfo _methodCampaignRefreshHeroPerks;
+        private static MethodInfo _methodCampaignOpenMissionWindow;
+        private static MethodInfo _methodCampaignOnMissionClicked;
+        private static MethodInfo _methodCampaignPanToWorldPoint;
+        private static FieldInfo _fieldCampaignSection;
+        private static FieldInfo _fieldCampaignInputEnabled;
+        private static FieldInfo _fieldCampaignWorldMapObj;
+        private static FieldInfo _fieldCampaignWorldMapZoom;
+        private static FieldInfo _fieldCampaignTechTreeCtrl;
+        private static FieldInfo _fieldCampaignHeroPanelObj;
+        private static FieldInfo _fieldCampaignRootHudObj;
+        private static FieldInfo _fieldCampaignMissionObjList;
+        private static FieldInfo _fieldCampaignHudStripObj;
+
+        private static MethodInfo _methodCampaignStateUnlockRefresh;
+        private static MethodInfo _methodCampaignStateEntitiesRefresh;
+        private static MethodInfo _methodCampaignStateBuyResearch;
+        private static MethodInfo _methodCampaignStateRefundResearch;
+        private static MethodInfo _methodCampaignStateBuyHeroPerk;
+        private static MethodInfo _methodCampaignStateRefundHeroPerk;
+        private static MethodInfo _methodCampaignStateSetLastMission;
+        private static PropertyInfo _propZXLevelStateInSwarmDeploy;
+
+        public sealed class CampaignConfigState
+        {
+            public string CampaignId = string.Empty;
+            public string UserName = string.Empty;
+            public int DefaultDifficultyType;
+            public string IDHero = string.Empty;
+            public bool IsHeroChosen;
+            public int EmpirePoints;
+            public int ResearchPoints;
+            public int HeroPerksAvailable;
+            public string IDLastMissionPlayed = string.Empty;
+            public List<string> IDResearchUnlocked = new List<string>();
+            public List<string> IDResearchsRecentUnlocked = new List<string>();
+            public List<string> HeroPerksTaken = new List<string>();
+            public List<string> HeroPerksTakenNow = new List<string>();
+            public List<int> NewsWatched = new List<int>();
+        }
+
+        private static MethodInfo ResolveMethodWithSigFallback(Type type, string primaryName, BindingFlags flags, Type returnType, params Type[] paramTypes)
+        {
+            if (type == null) return null;
+            if (!string.IsNullOrEmpty(primaryName))
+            {
+                var direct = AccessTools.Method(type, primaryName, paramTypes);
+                if (direct != null && ((flags & BindingFlags.Static) != 0 ? direct.IsStatic : !direct.IsStatic))
+                    return direct;
+            }
+            foreach (var m in type.GetMethods(flags | BindingFlags.DeclaredOnly))
+            {
+                if (m.IsSpecialName) continue;
+                if (returnType != null && m.ReturnType != returnType) continue;
+                var ps = m.GetParameters();
+                if (ps.Length != paramTypes.Length) continue;
+                bool match = true;
+                for (int i = 0; i < ps.Length; i++)
+                {
+                    if (ps[i].ParameterType != paramTypes[i]) { match = false; break; }
+                }
+                if (match) return m;
+            }
+            return null;
+        }
+
+        private static FieldInfo ResolveUniqueFieldByType(Type type, string primaryName, BindingFlags flags, Type fieldType)
+        {
+            if (type == null) return null;
+            if (!string.IsNullOrEmpty(primaryName))
+            {
+                var direct = type.GetField(primaryName, flags);
+                if (direct != null) return direct;
+            }
+            if (fieldType == null) return null;
+            FieldInfo found = null;
+            foreach (var f in type.GetFields(flags | BindingFlags.DeclaredOnly))
+            {
+                if (f.FieldType == fieldType)
+                {
+                    if (found != null) return null;
+                    found = f;
+                }
+            }
+            return found;
+        }
+
+        internal static void ResolveAndCheckCampaignHubBindings(Action<object, string> check)
+        {
+            const BindingFlags Inst = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+            const BindingFlags Stat = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+
+            _methodZXGameExitToCampaign = ResolveMethodWithSigFallback(TypeZXGame, ObfuscatedSymbols.Method_ZXGame_ExitLevelToCampaign, Inst, typeof(void), typeof(bool), typeof(Action));
+            _methodZXGamePlayTextClip = ResolveMethodWithSigFallback(TypeZXGame, ObfuscatedSymbols.Method_ZXGame_PlayTextClip, Inst, typeof(void), typeof(string), typeof(Action));
+            _methodZXGamePlayVideo = ResolveMethodWithSigFallback(TypeZXGame, ObfuscatedSymbols.Method_ZXGame_PlayVideo, Inst, typeof(void), typeof(string), typeof(Action), typeof(int));
+            _methodZXGameShowCampaignCompleted = ResolveMethodWithSigFallback(TypeZXGame, ObfuscatedSymbols.Method_ZXGame_ShowCampaignCompleted, Inst, typeof(void), typeof(Action));
+
+            if (TypeZXSystemCampaign != null)
+            {
+                _typeCampaignSectionEnum = TypeZXSystemCampaign.GetNestedType("SectionType", BindingFlags.Public | BindingFlags.NonPublic);
+                if (_typeCampaignSectionEnum != null)
+                    _methodCampaignSetSection = ResolveMethodWithSigFallback(TypeZXSystemCampaign, ObfuscatedSymbols.Method_CampaignSys_SetSection, Inst, typeof(void), _typeCampaignSectionEnum);
+
+                _methodCampaignOpenGameMenu = ResolveMethodWithSigFallback(TypeZXSystemCampaign, ObfuscatedSymbols.Method_CampaignSys_OpenGameMenu, Inst, typeof(void));
+                _methodCampaignShowDifficultyDlg = ResolveMethodWithSigFallback(TypeZXSystemCampaign, ObfuscatedSymbols.Method_CampaignSys_ShowDifficultyDlg, Inst, typeof(void), typeof(Action));
+                _methodCampaignShowHeroChooseDlg = AccessTools.Method(TypeZXSystemCampaign, ObfuscatedSymbols.Method_CampaignSys_ShowHeroChooseDlg, Type.EmptyTypes);
+                _methodCampaignShowNewsDlg = AccessTools.Method(TypeZXSystemCampaign, ObfuscatedSymbols.Method_CampaignSys_ShowNewsDlg, Type.EmptyTypes);
+                _methodCampaignShowMissionEndStats = ResolveMethodWithSigFallback(TypeZXSystemCampaign, ObfuscatedSymbols.Method_CampaignSys_ShowMissionEndStats, Stat, typeof(void), typeof(bool), typeof(Action));
+                _methodCampaignShowMissionInLevelDlg = AccessTools.Method(TypeZXSystemCampaign, ObfuscatedSymbols.Method_CampaignSys_ShowMissionInLevelDlg, Type.EmptyTypes);
+                _methodCampaignShowCampaignScoreDlg = ResolveMethodWithSigFallback(TypeZXSystemCampaign, ObfuscatedSymbols.Method_CampaignSys_ShowCampaignScoreDlg, Stat, typeof(void), typeof(Action));
+                _methodCampaignRefreshResearchTree = AccessTools.Method(TypeZXSystemCampaign, ObfuscatedSymbols.Method_CampaignSys_RefreshResearchTree, Type.EmptyTypes);
+                _methodCampaignRefreshHeroPanel = AccessTools.Method(TypeZXSystemCampaign, ObfuscatedSymbols.Method_CampaignSys_RefreshHeroPanel, Type.EmptyTypes);
+                _methodCampaignRefreshHeroPerks = AccessTools.Method(TypeZXSystemCampaign, ObfuscatedSymbols.Method_CampaignSys_RefreshHeroPerks, Type.EmptyTypes);
+                Type oMissionNested = TypeZXSystemCampaign.GetNestedType("OMission", BindingFlags.Public | BindingFlags.NonPublic);
+                Type listOMission = oMissionNested != null ? typeof(List<>).MakeGenericType(oMissionNested) : null;
+                Type tOTechTree = GameAssembly?.GetType("ZX.GUI.OTechTree");
+                Type tZXMission = GameAssembly?.GetType("ZX.ZXMission");
+
+                _methodCampaignOpenMissionWindow = tZXMission != null
+                    ? ResolveMethodWithSigFallback(TypeZXSystemCampaign, ObfuscatedSymbols.Method_CampaignSys_OpenMissionWindow, Stat, _typeZXWindow, tZXMission)
+                    : AccessTools.Method(TypeZXSystemCampaign, ObfuscatedSymbols.Method_CampaignSys_OpenMissionWindow);
+                _methodCampaignOnMissionClicked = ResolveMethodWithSigFallback(TypeZXSystemCampaign, ObfuscatedSymbols.Method_CampaignSys_OnMissionClicked, Inst, typeof(void), typeof(DXObject));
+                _methodCampaignPanToWorldPoint = ResolveMethodWithSigFallback(TypeZXSystemCampaign, ObfuscatedSymbols.Method_CampaignSys_PanToWorldPoint, Inst, typeof(void), typeof(PointF), typeof(float), typeof(Action), typeof(int));
+
+                _fieldCampaignSection = ResolveUniqueFieldByType(TypeZXSystemCampaign, ObfuscatedSymbols.Field_CampaignSys_CurrentSection, Inst, _typeCampaignSectionEnum);
+                _fieldCampaignInputEnabled = ResolveUniqueFieldByType(TypeZXSystemCampaign, ObfuscatedSymbols.Field_CampaignSys_InputEnabled, Inst, typeof(bool));
+                _fieldCampaignWorldMapObj = TypeZXSystemCampaign.GetField(ObfuscatedSymbols.Field_CampaignSys_WorldMapObj, Inst);
+                _fieldCampaignWorldMapZoom = TypeZXSystemCampaign.GetField(ObfuscatedSymbols.Field_CampaignSys_WorldMapZoom, Inst);
+                _fieldCampaignTechTreeCtrl = ResolveUniqueFieldByType(TypeZXSystemCampaign, ObfuscatedSymbols.Field_CampaignSys_TechTreeCtrl, Inst, tOTechTree);
+                _fieldCampaignHeroPanelObj = TypeZXSystemCampaign.GetField(ObfuscatedSymbols.Field_CampaignSys_HeroPanelObj, Inst);
+                _fieldCampaignRootHudObj = TypeZXSystemCampaign.GetField(ObfuscatedSymbols.Field_CampaignSys_RootHudObj, Inst);
+                _fieldCampaignHudStripObj = TypeZXSystemCampaign.GetField(ObfuscatedSymbols.Field_CampaignSys_HudStripObj, Inst);
+                _fieldCampaignMissionObjList = ResolveUniqueFieldByType(TypeZXSystemCampaign, ObfuscatedSymbols.Field_CampaignSys_MissionObjList, Inst, listOMission);
+            }
+
+            if (TypeZXCampaignState != null)
+            {
+                Type tZXMission = GameAssembly?.GetType("ZX.ZXMission");
+                _methodCampaignStateUnlockRefresh = ResolveMethodWithSigFallback(TypeZXCampaignState, ObfuscatedSymbols.Method_CampaignState_UnlockRefresh, Inst, typeof(void));
+                _methodCampaignStateEntitiesRefresh = ResolveMethodWithSigFallback(TypeZXCampaignState, ObfuscatedSymbols.Method_CampaignState_EntitiesRefresh, Inst, typeof(void));
+                _methodCampaignStateBuyResearch = AccessTools.Method(TypeZXCampaignState, ObfuscatedSymbols.Method_CampaignState_BuyResearch, new[] { typeof(string) });
+                _methodCampaignStateRefundResearch = AccessTools.Method(TypeZXCampaignState, ObfuscatedSymbols.Method_CampaignState_RefundResearch, new[] { typeof(string) });
+                if (TypeZXHeroPerk != null)
+                {
+                    _methodCampaignStateBuyHeroPerk = AccessTools.Method(TypeZXCampaignState, ObfuscatedSymbols.Method_CampaignState_BuyHeroPerk, new[] { TypeZXHeroPerk });
+                    _methodCampaignStateRefundHeroPerk = AccessTools.Method(TypeZXCampaignState, ObfuscatedSymbols.Method_CampaignState_RefundHeroPerk, new[] { TypeZXHeroPerk });
+                }
+                _methodCampaignStateSetLastMission = tZXMission != null
+                    ? ResolveMethodWithSigFallback(TypeZXCampaignState, ObfuscatedSymbols.Method_CampaignState_SetLastMission, Inst, typeof(void), tZXMission)
+                    : AccessTools.Method(TypeZXCampaignState, ObfuscatedSymbols.Method_CampaignState_SetLastMission);
+            }
+
+            Type tZXLevelState = GameAssembly?.GetType("ZX.ZXLevelState");
+            _propZXLevelStateInSwarmDeploy = tZXLevelState != null ? AccessTools.Property(tZXLevelState, "InCampaignSwarmMissionDeploymentMode") : null;
+
+            check(_methodZXGameExitToCampaign, "ZXGame.ExitLevelToCampaign");
+            check(_methodZXGamePlayTextClip, "ZXGame.PlayTextClip");
+            check(_methodZXGamePlayVideo, "ZXGame.PlayVideo");
+            check(_methodZXGameShowCampaignCompleted, "ZXGame.ShowCampaignCompleted");
+            check(_typeCampaignSectionEnum, "ZXSystemCampaign.SectionType");
+            check(_methodCampaignSetSection, "ZXSystemCampaign.SetSection");
+            check(_methodCampaignShowMissionEndStats, "ZXSystemCampaign.ShowMissionEndStats");
+            check(_methodCampaignShowCampaignScoreDlg, "ZXSystemCampaign.ShowCampaignScoreDlg");
+            check(_methodCampaignOpenMissionWindow, "ZXSystemCampaign.OpenMissionWindow");
+            check(_fieldCampaignSection, "ZXSystemCampaign.CurrentSection");
+            check(_fieldCampaignTechTreeCtrl, "ZXSystemCampaign.TechTreeCtrl");
+            check(_fieldCampaignMissionObjList, "ZXSystemCampaign.MissionObjList");
+            check(_methodCampaignStateBuyResearch, "ZXCampaignState.BuyResearch");
+            check(_methodCampaignStateRefundResearch, "ZXCampaignState.RefundResearch");
+            check(_methodCampaignStateBuyHeroPerk, "ZXCampaignState.BuyHeroPerk");
+            check(_methodCampaignStateRefundHeroPerk, "ZXCampaignState.RefundHeroPerk");
+            check(_methodCampaignOnMissionClicked, "ZXSystemCampaign.OnMissionClicked");
+            check(_propZXLevelStateInSwarmDeploy, "ZXLevelState.InCampaignSwarmMissionDeploymentMode");
+        }
+
+        internal static MethodInfo MethodZXGameExitToCampaign => _methodZXGameExitToCampaign;
+        internal static MethodInfo MethodZXGamePlayTextClip => _methodZXGamePlayTextClip;
+        internal static MethodInfo MethodZXGamePlayVideo => _methodZXGamePlayVideo;
+        internal static MethodInfo MethodZXGameShowCampaignCompleted => _methodZXGameShowCampaignCompleted;
+        internal static MethodInfo MethodCampaignSetSection => _methodCampaignSetSection;
+        internal static MethodInfo MethodCampaignOpenGameMenu => _methodCampaignOpenGameMenu;
+        internal static MethodInfo MethodCampaignShowDifficultyDlg => _methodCampaignShowDifficultyDlg;
+        internal static MethodInfo MethodCampaignShowHeroChooseDlg => _methodCampaignShowHeroChooseDlg;
+        internal static MethodInfo MethodCampaignShowNewsDlg => _methodCampaignShowNewsDlg;
+        internal static MethodInfo MethodCampaignShowCampaignScoreDlg => _methodCampaignShowCampaignScoreDlg;
+        internal static MethodInfo MethodCampaignOpenMissionWindow => _methodCampaignOpenMissionWindow;
+        internal static MethodInfo MethodCampaignOnMissionClicked => _methodCampaignOnMissionClicked;
+        internal static MethodInfo MethodCampaignStateBuyResearch => _methodCampaignStateBuyResearch;
+        internal static MethodInfo MethodCampaignStateRefundResearch => _methodCampaignStateRefundResearch;
+        internal static MethodInfo MethodCampaignStateBuyHeroPerk => _methodCampaignStateBuyHeroPerk;
+        internal static MethodInfo MethodCampaignStateRefundHeroPerk => _methodCampaignStateRefundHeroPerk;
+        internal static MethodInfo MethodSetInCampaignSwarmDeploy => _propZXLevelStateInSwarmDeploy?.GetSetMethod(true);
+
+        public static DXSystem CampaignHubInstance => _mCampaignSysCurrent?.Invoke(null, null) as DXSystem;
+
+        public static bool IsInCampaignHub
+        {
+            get
+            {
+                try
+                {
+                    var hub = CampaignHubInstance;
+                    var cur = CurrentGameSystem;
+                    return hub != null && cur != null && TypeZXSystemCampaign != null && TypeZXSystemCampaign.IsInstanceOfType(cur);
+                }
+                catch { return false; }
+            }
+        }
+
+        public static object CurrentCampaignStateObject
+        {
+            get
+            {
+                try { return _mCampaignStateCurrent?.Invoke(null, null); }
+                catch { return null; }
+            }
+        }
+
+        public static int GetCampaignHubSection()
+        {
+            try
+            {
+                var hub = CampaignHubInstance;
+                if (hub == null || _fieldCampaignSection == null) return -1;
+                return Convert.ToInt32(_fieldCampaignSection.GetValue(hub));
+            }
+            catch { return -1; }
+        }
+
+        public static bool IsCampaignHubInputEnabled()
+        {
+            try
+            {
+                var hub = CampaignHubInstance;
+                if (hub == null || _fieldCampaignInputEnabled == null) return false;
+                return (bool)_fieldCampaignInputEnabled.GetValue(hub);
+            }
+            catch { return false; }
+        }
+
+        public static bool SetCampaignHubSection(int sectionValue)
+        {
+            try
+            {
+                var hub = CampaignHubInstance;
+                if (hub == null || _methodCampaignSetSection == null || _typeCampaignSectionEnum == null) return false;
+                object enumVal = Enum.ToObject(_typeCampaignSectionEnum, sectionValue);
+                _methodCampaignSetSection.Invoke(hub, new[] { enumVal });
+                return true;
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[GameBridge] SetCampaignHubSection({sectionValue}) failed: {ex.Message}");
+                return false;
+            }
+        }
+
+        public static bool TryGetCampaignHubCamera(
+            out byte section,
+            out float mapCenterNormX,
+            out float mapCenterNormY,
+            out float mapZoom,
+            out float techScrollNormX,
+            out float techScrollNormY)
+        {
+            section = 0;
+            mapCenterNormX = 0.5f;
+            mapCenterNormY = 0.5f;
+            mapZoom = 2f;
+            techScrollNormX = 0f;
+            techScrollNormY = 0f;
+
+            try
+            {
+                var hub = CampaignHubInstance;
+                if (hub == null) return false;
+
+                int sec = GetCampaignHubSection();
+                section = sec >= 0 ? (byte)Math.Min(255, sec) : (byte)0;
+
+                if (_fieldCampaignWorldMapObj?.GetValue(hub) is DXObject worldMap && worldMap.Parent != null && worldMap.Width > 1f && worldMap.Height > 1f)
+                {
+                    PointF parentCenter = DXScene.ScreenArea.GetCenter();
+                    try
+                    {
+                        parentCenter = worldMap.Parent.ObjectPointToPixelPoint(worldMap.Parent.InnerCenter);
+                    }
+                    catch { }
+                    PointF centerLocal = worldMap.PixelPointToObjectPoint(parentCenter);
+                    mapCenterNormX = Math.Max(0f, Math.Min(1f, centerLocal.X / worldMap.Width));
+                    mapCenterNormY = Math.Max(0f, Math.Min(1f, centerLocal.Y / worldMap.Height));
+                    if (_fieldCampaignWorldMapZoom != null)
+                        mapZoom = Convert.ToSingle(_fieldCampaignWorldMapZoom.GetValue(hub));
+                    else
+                        mapZoom = worldMap.ScalingXY;
+                    if (mapZoom < 1f || float.IsNaN(mapZoom)) mapZoom = 1f;
+                    if (mapZoom > 3f) mapZoom = 3f;
+                }
+
+                if (_fieldCampaignTechTreeCtrl?.GetValue(hub) is DXObject tech && tech.Parent != null)
+                {
+                    float minX = Math.Min(0f, tech.Parent.Width - tech.Width);
+                    float minY = Math.Min(0f, tech.Parent.Height - tech.Height);
+                    techScrollNormX = minX < -0.5f ? Math.Max(0f, Math.Min(1f, tech.X / minX)) : 0f;
+                    techScrollNormY = minY < -0.5f ? Math.Max(0f, Math.Min(1f, tech.Y / minY)) : 0f;
+                }
+                return true;
+            }
+            catch { return false; }
+        }
+
+        public static void ApplyCampaignHubCamera(float mapCenterNormX, float mapCenterNormY, float mapZoom, float techScrollNormX, float techScrollNormY)
+        {
+            try
+            {
+                var hub = CampaignHubInstance;
+                if (hub == null) return;
+
+                if (_fieldCampaignWorldMapObj?.GetValue(hub) is DXObject worldMap && worldMap.Parent != null && worldMap.Width > 1f && worldMap.Height > 1f && !worldMap.IsAnimating)
+                {
+                    float clampedZoom = Math.Max(1f, Math.Min(3f, mapZoom));
+                    if (_fieldCampaignWorldMapZoom != null)
+                        _fieldCampaignWorldMapZoom.SetValue(hub, clampedZoom);
+                    worldMap.ScalingXY = clampedZoom;
+
+                    PointF desiredLocal = new PointF(
+                        Math.Max(0f, Math.Min(1f, mapCenterNormX)) * worldMap.Width,
+                        Math.Max(0f, Math.Min(1f, mapCenterNormY)) * worldMap.Height);
+                    PointF currentInParent = worldMap.Parent.ObjectPointToObjectPoint(worldMap, desiredLocal);
+                    PointF parentCenter = worldMap.Parent.InnerCenter;
+                    worldMap.X += parentCenter.X - currentInParent.X;
+                    worldMap.Y += parentCenter.Y - currentInParent.Y;
+
+                    // Clamp cleanly within viewport bounds (identical to CampaignWorldMap bounds check).
+                    PointF topLeft = worldMap.Parent.ObjectPointToObjectPoint(worldMap, worldMap.InnerTopLeft);
+                    PointF botRight = worldMap.Parent.ObjectPointToObjectPoint(worldMap, worldMap.InnerBottomRight);
+                    float pw = worldMap.Parent.Width;
+                    float ph = worldMap.Parent.Height;
+                    if (topLeft.X > 0f) worldMap.X -= topLeft.X;
+                    if (topLeft.Y > 0f) worldMap.Y -= topLeft.Y;
+                    if (botRight.X < pw) worldMap.X += pw - botRight.X;
+                    if (botRight.Y < ph) worldMap.Y += ph - botRight.Y;
+                }
+
+                if (_fieldCampaignTechTreeCtrl?.GetValue(hub) is DXObject tech && tech.Parent != null)
+                {
+                    float minX = Math.Min(0f, tech.Parent.Width - tech.Width);
+                    float minY = Math.Min(0f, tech.Parent.Height - tech.Height);
+                    tech.X = minX * Math.Max(0f, Math.Min(1f, techScrollNormX));
+                    tech.Y = minY * Math.Max(0f, Math.Min(1f, techScrollNormY));
+                }
+            }
+            catch { }
+        }
+
+        public static bool TryCaptureCampaignConfig(out CampaignConfigState cfg)
+        {
+            cfg = null;
+            try
+            {
+                object cs = CurrentCampaignStateObject;
+                if (cs == null) return false;
+                Type t = cs.GetType();
+                cfg = new CampaignConfigState
+                {
+                    CampaignId = t.GetProperty("IDCampaign")?.GetValue(cs) as string ?? string.Empty,
+                    UserName = t.GetProperty("UserName")?.GetValue(cs) as string ?? string.Empty,
+                    DefaultDifficultyType = Convert.ToInt32(t.GetProperty("DefaultDifficultyType")?.GetValue(cs) ?? 0),
+                    IDHero = t.GetProperty("IDHero")?.GetValue(cs) as string ?? string.Empty,
+                    IsHeroChosen = Convert.ToBoolean(t.GetProperty("IsHeroChosen")?.GetValue(cs) ?? false),
+                    EmpirePoints = Convert.ToInt32(t.GetProperty("EmpirePoints")?.GetValue(cs) ?? 0),
+                    ResearchPoints = Convert.ToInt32(t.GetProperty("ResearchPoints")?.GetValue(cs) ?? 0),
+                    HeroPerksAvailable = Convert.ToInt32(t.GetProperty("HeroPerksAvailable")?.GetValue(cs) ?? 0),
+                    IDLastMissionPlayed = t.GetProperty("IDLastMissionPlayed")?.GetValue(cs) as string ?? string.Empty
+                };
+
+                CopyStringList(t.GetProperty("IDResearchUnlocked")?.GetValue(cs), cfg.IDResearchUnlocked);
+                CopyStringList(t.GetProperty("IDResearchsRecentUnlocked")?.GetValue(cs), cfg.IDResearchsRecentUnlocked);
+                CopyStringList(t.GetProperty("HeroPerksTaken")?.GetValue(cs), cfg.HeroPerksTaken);
+                CopyStringList(t.GetProperty("HeroPerksTakenNow")?.GetValue(cs), cfg.HeroPerksTakenNow);
+
+                if (t.GetProperty("NewsWatched")?.GetValue(cs) is IEnumerable newsList)
+                {
+                    foreach (object n in newsList)
+                        cfg.NewsWatched.Add(Convert.ToInt32(n));
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[GameBridge] TryCaptureCampaignConfig failed: {ex.Message}");
+                cfg = null;
+                return false;
+            }
+        }
+
+        private static void CopyStringList(object srcObj, List<string> dest)
+        {
+            if (srcObj is IEnumerable src)
+            {
+                foreach (object item in src)
+                {
+                    if (item is string s) dest.Add(s);
+                }
+            }
+        }
+
+        private static void ReplaceListContents(object targetListObj, IEnumerable<string> values)
+        {
+            if (targetListObj is IList list)
+            {
+                list.Clear();
+                if (values != null)
+                {
+                    foreach (string s in values)
+                        list.Add(s);
+                }
+            }
+        }
+
+        public static void ApplyCampaignConfig(CampaignConfigState cfg)
+        {
+            if (cfg == null) return;
+            try
+            {
+                object cs = CurrentCampaignStateObject;
+                if (cs == null) return;
+                Type t = cs.GetType();
+
+                string prevHero = t.GetProperty("IDHero")?.GetValue(cs) as string ?? string.Empty;
+
+                var pDiff = t.GetProperty("DefaultDifficultyType");
+                if (pDiff != null)
+                    pDiff.SetValue(cs, Enum.ToObject(pDiff.PropertyType, cfg.DefaultDifficultyType));
+
+                t.GetProperty("IDHero")?.SetValue(cs, cfg.IDHero ?? string.Empty);
+                t.GetProperty("IsHeroChosen")?.SetValue(cs, cfg.IsHeroChosen);
+                t.GetProperty("EmpirePoints")?.SetValue(cs, cfg.EmpirePoints);
+                t.GetProperty("ResearchPoints")?.SetValue(cs, cfg.ResearchPoints);
+                t.GetProperty("HeroPerksAvailable")?.SetValue(cs, cfg.HeroPerksAvailable);
+                t.GetProperty("IDLastMissionPlayed")?.SetValue(cs, string.IsNullOrEmpty(cfg.IDLastMissionPlayed) ? null : cfg.IDLastMissionPlayed);
+
+                ReplaceListContents(t.GetProperty("IDResearchUnlocked")?.GetValue(cs), cfg.IDResearchUnlocked);
+                ReplaceListContents(t.GetProperty("IDResearchsRecentUnlocked")?.GetValue(cs), cfg.IDResearchsRecentUnlocked);
+                ReplaceListContents(t.GetProperty("HeroPerksTaken")?.GetValue(cs), cfg.HeroPerksTaken);
+                ReplaceListContents(t.GetProperty("HeroPerksTakenNow")?.GetValue(cs), cfg.HeroPerksTakenNow);
+
+                if (t.GetProperty("NewsWatched")?.GetValue(cs) is IList nwList)
+                {
+                    nwList.Clear();
+                    foreach (int id in cfg.NewsWatched)
+                        nwList.Add(id);
+                }
+
+                _methodCampaignStateUnlockRefresh?.Invoke(cs, null);
+                _methodCampaignStateEntitiesRefresh?.Invoke(cs, null);
+
+                var hub = CampaignHubInstance;
+                if (hub != null)
+                {
+                    _methodCampaignRefreshResearchTree?.Invoke(hub, null);
+                    if (!string.Equals(prevHero, cfg.IDHero ?? string.Empty, StringComparison.Ordinal))
+                        _methodCampaignRefreshHeroPanel?.Invoke(hub, null);
+                    else
+                        _methodCampaignRefreshHeroPerks?.Invoke(hub, null);
+                }
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[GameBridge] ApplyCampaignConfig failed: {ex.Message}");
+            }
+        }
+
+        public static void RefreshCampaignHubVisuals()
+        {
+            try
+            {
+                var hub = CampaignHubInstance;
+                if (hub == null) return;
+                _methodCampaignRefreshResearchTree?.Invoke(hub, null);
+                _methodCampaignRefreshHeroPerks?.Invoke(hub, null);
+            }
+            catch { }
+        }
+
+        public static DXObject OpenMirroredMissionBriefingWindow(string missionId)
+        {
+            try
+            {
+                EnsureLobbyUiMeta();
+                if (string.IsNullOrEmpty(missionId) || _methodCampaignOpenMissionWindow == null)
+                    return null;
+
+                Type tZXCampaign = GameAssembly?.GetType("ZX.ZXCampaign");
+                object campaign = tZXCampaign != null
+                    ? AccessTools.Method(tZXCampaign, ObfuscatedSymbols.Method_GetCurrentSingleton, Type.EmptyTypes)?.Invoke(null, null)
+                    : null;
+                var missions = tZXCampaign?.GetProperty("Missions", BindingFlags.Public | BindingFlags.Instance)?.GetValue(campaign) as IEnumerable;
+                if (missions == null) return null;
+
+                object mission = null;
+                PropertyInfo pMissionId = null;
+                foreach (object m in missions)
+                {
+                    if (m == null) continue;
+                    if (pMissionId == null) pMissionId = m.GetType().GetProperty("ID", BindingFlags.Public | BindingFlags.Instance);
+                    if (string.Equals(pMissionId?.GetValue(m) as string, missionId, StringComparison.Ordinal))
+                    {
+                        mission = m;
+                        break;
+                    }
+                }
+                if (mission == null) return null;
+
+                if (DXModalScreen.IsInModal)
+                    DXModalScreen.CloseAll();
+
+                object wndObj = _methodCampaignOpenMissionWindow.Invoke(null, new object[] { mission });
+                if (wndObj is DXObject wnd)
+                {
+                    // Disable interactive buttons so read-only Client mirrors Host's view without clicking Play.
+                    foreach (DXObject child in wnd.DescendantsZAscending)
+                    {
+                        if (child is DXButton btn)
+                            btn.Enabled = false;
+                    }
+                    if (_windowShowMethod != null && _typeZXWindowAnimEnum != null)
+                        _windowShowMethod.Invoke(wnd, new object[] { null, Enum.Parse(_typeZXWindowAnimEnum, "Blend") });
+                    return wnd;
+                }
+                return null;
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[GameBridge] OpenMirroredMissionBriefingWindow({missionId}) failed: {ex.Message}");
+                return null;
+            }
+        }
+
+        public static void DisableCampaignHubInteractiveInputsForClient()
+        {
+            try
+            {
+                var hub = CampaignHubInstance;
+                if (hub == null) return;
+
+                if (_fieldCampaignWorldMapObj?.GetValue(hub) is DXObject worldMap)
+                {
+                    worldMap.MouseDragEnabled = false;
+                    worldMap.MouseWheelInteractionEnabled = false;
+                }
+                if (_fieldCampaignTechTreeCtrl?.GetValue(hub) is DXObject techTree)
+                {
+                    techTree.MouseDragEnabled = false;
+                    techTree.MouseWheelInteractionEnabled = false;
+                }
+                // Keep hover tooltips working on Missions/Tech/Hero items; clicks are guarded in patches.
+            }
+            catch { }
+        }
+
+        public static PointF GetCampaignMissionWorldCenterNorm(string missionId)
+        {
+            try
+            {
+                var hub = CampaignHubInstance;
+                if (hub == null || string.IsNullOrEmpty(missionId)) return new PointF(-1f, -1f);
+                if (!(_fieldCampaignWorldMapObj?.GetValue(hub) is DXObject worldMap) || worldMap.Width <= 1f || worldMap.Height <= 1f)
+                    return new PointF(-1f, -1f);
+                if (!(_fieldCampaignMissionObjList?.GetValue(hub) is IList missions))
+                    return new PointF(-1f, -1f);
+
+                for (int i = 0; i < missions.Count; i++)
+                {
+                    if (!(missions[i] is DXObject oMission)) continue;
+                    var missionProp = oMission.GetType().GetProperty("Mission", BindingFlags.Public | BindingFlags.Instance);
+                    object zm = missionProp?.GetValue(oMission);
+                    string zmId = zm?.GetType().GetProperty("ID", BindingFlags.Public | BindingFlags.Instance)?.GetValue(zm) as string;
+                    if (string.Equals(zmId, missionId, StringComparison.Ordinal))
+                    {
+                        return new PointF(oMission.Center.X / worldMap.Width, oMission.Center.Y / worldMap.Height);
+                    }
+                }
+            }
+            catch { }
+            return new PointF(-1f, -1f);
+        }
+
+        public static bool IsCampaignSwarmDeploymentMode()
+        {
+            try
+            {
+                object ls = CurrentLevelState;
+                if (ls == null || _propZXLevelStateInSwarmDeploy == null) return false;
+                return (bool)_propZXLevelStateInSwarmDeploy.GetValue(ls);
+            }
+            catch { return false; }
+        }
+
+        public static void SetCampaignSwarmDeploymentCompleted()
+        {
+            try
+            {
+                object ls = CurrentLevelState;
+                if (ls != null && _propZXLevelStateInSwarmDeploy != null)
+                    _propZXLevelStateInSwarmDeploy.SetValue(ls, false);
+
+                var lvlSys = LevelSystemInstance;
+                if (lvlSys != null && TypeZXSystemGameLevel != null)
+                {
+                    var fPlay = AccessTools.Field(TypeZXSystemGameLevel, ObfuscatedSymbols.Field_LevelSys_PauseButton);
+                    if (fPlay?.GetValue(lvlSys) is DXButton btn)
+                        btn.Enabled = true;
+
+                    // Hide the "Start Wave" DXObject_ProjectClip button inside _OGUI if present.
+                    var fHud = AccessTools.Field(TypeZXSystemGameLevel, ObfuscatedSymbols.Field_LevelSys_HudRoot);
+                    if (fHud?.GetValue(lvlSys) is DXObject hud)
+                    {
+                        foreach (DXObject obj in hud.Children)
+                        {
+                            if (obj is DXObject_ProjectClip clip)
+                            {
+                                foreach (DXObject sub in clip.Children)
+                                {
+                                    if (sub is DXButton)
+                                        sub.Visible = false;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (DXGame.Current != null)
+                    DXGame.Current.Paused = false;
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[GameBridge] SetCampaignSwarmDeploymentCompleted failed: {ex.Message}");
+            }
+        }
+
+        public static bool ExitLevelToCampaignHub(bool save = true)
+        {
+            try
+            {
+                var game = _mZXGameCurrent?.Invoke(null, null);
+                if (game == null || _methodZXGameExitToCampaign == null) return false;
+                _methodZXGameExitToCampaign.Invoke(game, new object[] { save, null });
+                return true;
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Error("[GameBridge] ExitLevelToCampaignHub failed", ex);
+                return false;
+            }
+        }
+
+        // Avoid mutating persistent user tutorial flags cleanly by returning early;
+        // client-side tutorials inside CampaignHub are suppressed in CampaignHubPatches instead.
+        public static bool IsCampaignModalCurrentlyOpen(out string modalKind, out string detailId)
+        {
+            modalKind = string.Empty;
+            detailId = string.Empty;
+            if (!DXModalScreen.IsInModal) return false;
+            return true;
+        }
+
+        public static bool OpenMirroredDifficultyModal()
+        {
+            try
+            {
+                var hub = CampaignHubInstance;
+                if (hub == null || _methodCampaignShowDifficultyDlg == null) return false;
+                if (DXModalScreen.IsInModal) DXModalScreen.CloseAll();
+                _methodCampaignShowDifficultyDlg.Invoke(hub, new object[] { null });
+                return DXModalScreen.IsInModal;
+            }
+            catch { return false; }
+        }
+
+        public static bool OpenMirroredHeroChooseModal()
+        {
+            try
+            {
+                var hub = CampaignHubInstance;
+                object cs = CurrentCampaignStateObject;
+                if (hub == null || cs == null || _methodCampaignShowHeroChooseDlg == null) return false;
+                if (DXModalScreen.IsInModal) DXModalScreen.CloseAll();
+                var pChosen = cs.GetType().GetProperty("IsHeroChosen", BindingFlags.Public | BindingFlags.Instance);
+                bool prevChosen = pChosen != null && Convert.ToBoolean(pChosen.GetValue(cs));
+                try
+                {
+                    pChosen?.SetValue(cs, false);
+                    _methodCampaignShowHeroChooseDlg.Invoke(hub, null);
+                }
+                finally
+                {
+                    if (prevChosen)
+                        pChosen?.SetValue(cs, true);
+                }
+                return DXModalScreen.IsInModal;
+            }
+            catch { return false; }
+        }
+
+        public static bool OpenMirroredNewsModal()
+        {
+            try
+            {
+                var hub = CampaignHubInstance;
+                if (hub == null || _methodCampaignShowNewsDlg == null) return false;
+                if (DXModalScreen.IsInModal) DXModalScreen.CloseAll();
+                _methodCampaignShowNewsDlg.Invoke(hub, null);
+                return DXModalScreen.IsInModal;
+            }
+            catch { return false; }
+        }
+
+        public static bool OpenMirroredCampaignScoreModal()
+        {
+            try
+            {
+                if (_methodCampaignShowCampaignScoreDlg == null) return false;
+                if (DXModalScreen.IsInModal) DXModalScreen.CloseAll();
+                _methodCampaignShowCampaignScoreDlg.Invoke(null, new object[] { null });
+                return DXModalScreen.IsInModal;
+            }
+            catch { return false; }
+        }
+
+        public static void CloseAllModalsSafe()
+        {
+            try
+            {
+                if (DXModalScreen.IsInModal)
+                    DXModalScreen.CloseAll();
+            }
+            catch { }
+        }
+
+        public static int GetActiveModalListSelectedIndex()
+        {
+            try
+            {
+                DXObject modal = DXModalScreen.CurrentModalObject;
+                if (modal == null) return -1;
+                foreach (DXObject child in modal.DescendantsZAscending)
+                {
+                    if (child is DXListView lv)
+                        return lv.SelectedIndex;
+                }
+            }
+            catch { }
+            return -1;
+        }
+
+        public static void SetActiveModalListSelectedIndex(int idx)
+        {
+            if (idx < 0) return;
+            try
+            {
+                DXObject modal = DXModalScreen.CurrentModalObject;
+                if (modal == null) return;
+                foreach (DXObject child in modal.DescendantsZAscending)
+                {
+                    if (child is DXListView lv)
+                    {
+                        if (lv.SelectedIndex != idx && idx < lv.Rows.Count)
+                            lv.SelectedIndex = idx;
+                        break;
+                    }
+                }
+            }
+            catch { }
+        }
+
+        public static void MakeModalReadOnlyForClient(DXObject modalObj)
+        {
+            if (modalObj == null) return;
+            try
+            {
+                modalObj.KeyboardInteractionEnabled = false;
+                foreach (DXObject child in modalObj.DescendantsZAscending)
+                {
+                    child.KeyboardInteractionEnabled = false;
+                    if (child is DXButton btn)
+                        btn.Enabled = false;
+                    else
+                        child.MouseClickInteractionEnabled = false;
+                }
+            }
+            catch { }
+        }
+
+        public const string TempSnapshotStemPrefix = "__tabcoop_tmp_";
+
+        private static readonly object _tempSnapLock = new object();
+        private static int _tempSnapSeq;
+        private static bool _staleSavesTempSwept;
+        private static string _unitTestFallbackSnapshotDir;
+
+        /// <summary>
+        /// Returns true if <paramref name="nameOrPath"/> matches our internal transient snapshot
+        /// stem prefix (`__tabcoop_tmp_`) so it is never mistaken for a player save name.
+        /// </summary>
+        public static bool IsTempSnapshotStem(string nameOrPath)
+        {
+            if (string.IsNullOrWhiteSpace(nameOrPath)) return false;
+            try
+            {
+                string stem = System.IO.Path.GetFileNameWithoutExtension(nameOrPath.Trim());
+                return !string.IsNullOrEmpty(stem)
+                    && stem.StartsWith(TempSnapshotStemPrefix, StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static string GetSnapshotDirectory()
+        {
+            // TAB's native save integrity gate (ZXGame.#=zGQN$8GM48urIpvI5bA== / CheckSaveGame)
+            // requires loadable saves to reside inside ZXGame.GetSavesDirectory() and binds both
+            // .zxcheck and ZipSerializer password keys to the .zxsav filename.
+            string savesDir = null;
+            try { savesDir = GetSavesDirectory(); } catch { }
+            if (!string.IsNullOrWhiteSpace(savesDir))
+            {
+                try
+                {
+                    if (!System.IO.Directory.Exists(savesDir))
+                        System.IO.Directory.CreateDirectory(savesDir);
+                }
+                catch { }
+                return savesDir;
+            }
+
+            lock (_tempSnapLock)
+            {
+                if (string.IsNullOrEmpty(_unitTestFallbackSnapshotDir))
+                {
+                    int pid = 0;
+                    try { pid = System.Diagnostics.Process.GetCurrentProcess().Id; } catch { }
+                    _unitTestFallbackSnapshotDir = System.IO.Path.Combine(
+                        System.IO.Path.GetTempPath(),
+                        "TABCoopMod_SnapshotTests",
+                        $"p{pid}");
+                }
+                if (!System.IO.Directory.Exists(_unitTestFallbackSnapshotDir))
+                    System.IO.Directory.CreateDirectory(_unitTestFallbackSnapshotDir);
+                return _unitTestFallbackSnapshotDir;
+            }
+        }
+
+        private static string SanitizeTag(string tag)
+        {
+            if (string.IsNullOrWhiteSpace(tag)) return "snap";
+            var sb = new System.Text.StringBuilder(tag.Length);
+            foreach (char c in tag.Trim())
+            {
+                if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))
+                    sb.Append(char.ToLowerInvariant(c));
+                if (sb.Length >= 10) break;
+            }
+            return sb.Length > 0 ? sb.ToString() : "snap";
+        }
+
+        public static string SanitizeTempSnapshotStem(string incomingStem, string fallbackTag = "snap")
+        {
+            if (!string.IsNullOrWhiteSpace(incomingStem))
+            {
+                string nameOnly = System.IO.Path.GetFileNameWithoutExtension(incomingStem.Trim());
+                if (!string.IsNullOrEmpty(nameOnly)
+                    && nameOnly.StartsWith(TempSnapshotStemPrefix, StringComparison.OrdinalIgnoreCase)
+                    && nameOnly.IndexOfAny(System.IO.Path.GetInvalidFileNameChars()) < 0)
+                {
+                    return nameOnly;
+                }
+            }
+
+            int pid = 0;
+            try { pid = System.Diagnostics.Process.GetCurrentProcess().Id; } catch { }
+            int seq = System.Threading.Interlocked.Increment(ref _tempSnapSeq);
+            string tok = Guid.NewGuid().ToString("N").Substring(0, 8);
+            return $"{TempSnapshotStemPrefix}{SanitizeTag(fallbackTag)}_p{pid}_{seq}_{tok}";
+        }
+
+        public static string GetSnapshotSavPathInSaves(string stemOrFileName)
+        {
+            SweepOrphanedTempSnapshotsOnce();
+            string dir = GetSnapshotDirectory();
+            string safeStem = SanitizeTempSnapshotStem(stemOrFileName, "snap");
+            return System.IO.Path.Combine(dir, safeStem + ".zxsav");
+        }
+
+        /// <summary>
+        /// Allocates a collision-proof transient snapshot `.zxsav` path in TAB's Saves directory
+        /// so no existing save (even `coop_host_snapshot` or `coop_host_campaign_hub`) can ever
+        /// be overwritten, while satisfying native `CheckSaveGame` path validation.
+        /// </summary>
+        public static string CreateUniqueTempSnapshotSavPath(string tag = "snap")
+        {
+            SweepOrphanedTempSnapshotsOnce();
+            string dir = GetSnapshotDirectory();
+            string cleanTag = SanitizeTag(tag);
+            int pid = 0;
+            try { pid = System.Diagnostics.Process.GetCurrentProcess().Id; } catch { }
+
+            for (int attempt = 0; attempt < 64; attempt++)
+            {
+                int seq = System.Threading.Interlocked.Increment(ref _tempSnapSeq);
+                string tok = Guid.NewGuid().ToString("N").Substring(0, 8);
+                string stem = $"{TempSnapshotStemPrefix}{cleanTag}_p{pid}_{seq}_{tok}";
+                string savPath = System.IO.Path.Combine(dir, stem + ".zxsav");
+                string chkPath = System.IO.Path.Combine(dir, stem + ".zxcheck");
+                string backupPath = System.IO.Path.Combine(dir, stem + "_Backup.zxsav");
+                string crashPath = System.IO.Path.Combine(dir, stem + "_Crash.zxsav");
+                if (!System.IO.File.Exists(savPath)
+                    && !System.IO.File.Exists(chkPath)
+                    && !System.IO.File.Exists(backupPath)
+                    && !System.IO.File.Exists(crashPath))
+                {
+                    return savPath;
+                }
+            }
+
+            string fallback = $"{TempSnapshotStemPrefix}{cleanTag}_p{pid}_{Guid.NewGuid():N}";
+            return System.IO.Path.Combine(dir, fallback + ".zxsav");
+        }
+
+        public static string AcquireTempSnapshotUseMarker(string savPath)
+        {
+            if (string.IsNullOrWhiteSpace(savPath)) return null;
+            try
+            {
+                int pid = 0;
+                try { pid = System.Diagnostics.Process.GetCurrentProcess().Id; } catch { }
+                string marker = $"{savPath}.p{pid}.use";
+                System.IO.File.WriteAllText(marker, string.Empty);
+                return marker;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        public static void TryDeleteSnapshotPair(string savPath)
+        {
+            if (string.IsNullOrWhiteSpace(savPath)) return;
+            try
+            {
+                int pid = 0;
+                try { pid = System.Diagnostics.Process.GetCurrentProcess().Id; } catch { }
+                string marker = $"{savPath}.p{pid}.use";
+                if (System.IO.File.Exists(marker))
+                    System.IO.File.Delete(marker);
+            }
+            catch { }
+            try
+            {
+                if (System.IO.File.Exists(savPath))
+                    System.IO.File.Delete(savPath);
+            }
+            catch { }
+            try
+            {
+                string chkPath = System.IO.Path.ChangeExtension(savPath, ".zxcheck");
+                if (!string.IsNullOrEmpty(chkPath) && System.IO.File.Exists(chkPath))
+                    System.IO.File.Delete(chkPath);
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// Releases this process's `.use` lease on a transient snapshot path and immediately deletes
+        /// the `.zxsav` + `.zxcheck` pair once no other live local process holds an active lease
+        /// (protects same-PC multi-client loopback sessions while keeping immediate zero-leftover cleanup).
+        /// </summary>
+        public static void ReleaseAndDeleteTempSnapshot(string savPath)
+        {
+            if (string.IsNullOrWhiteSpace(savPath)) return;
+            int selfPid = 0;
+            try { selfPid = System.Diagnostics.Process.GetCurrentProcess().Id; } catch { }
+
+            try
+            {
+                string ownMarker = $"{savPath}.p{selfPid}.use";
+                if (System.IO.File.Exists(ownMarker))
+                    System.IO.File.Delete(ownMarker);
+            }
+            catch { }
+
+            bool otherLiveLease = false;
+            try
+            {
+                string dir = System.IO.Path.GetDirectoryName(savPath);
+                string file = System.IO.Path.GetFileName(savPath);
+                if (!string.IsNullOrEmpty(dir) && System.IO.Directory.Exists(dir) && !string.IsNullOrEmpty(file))
+                {
+                    foreach (string markerPath in System.IO.Directory.GetFiles(dir, file + ".p*.use"))
+                    {
+                        string markerName = System.IO.Path.GetFileName(markerPath);
+                        int pIdx = markerName.LastIndexOf(".p", StringComparison.OrdinalIgnoreCase);
+                        int useIdx = markerName.EndsWith(".use", StringComparison.OrdinalIgnoreCase)
+                            ? markerName.Length - 4
+                            : -1;
+                        if (pIdx >= 0 && useIdx > pIdx + 2
+                            && int.TryParse(markerName.Substring(pIdx + 2, useIdx - (pIdx + 2)), out int ownerPid))
+                        {
+                            if (ownerPid != selfPid && IsProcessAlive(ownerPid))
+                            {
+                                otherLiveLease = true;
+                                continue;
+                            }
+                        }
+                        try { System.IO.File.Delete(markerPath); } catch { }
+                    }
+                }
+            }
+            catch { }
+
+            if (!otherLiveLease)
+                TryDeleteSnapshotPair(savPath);
+        }
+
+        private static bool IsProcessAlive(int pid)
+        {
+            if (pid <= 0) return false;
+            try
+            {
+                var proc = System.Diagnostics.Process.GetProcessById(pid);
+                return proc != null && !proc.HasExited;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static void SweepOrphanedTempSnapshotsOnce()
+        {
+            lock (_tempSnapLock)
+            {
+                if (_staleSavesTempSwept) return;
+                _staleSavesTempSwept = true;
+            }
+            SweepOrphanedTempSnapshotsInDirectory(GetSnapshotDirectory());
+        }
+
+        public static void SweepOrphanedTempSnapshotsInDirectory(string dir)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(dir) || !System.IO.Directory.Exists(dir)) return;
+                int selfPid = 0;
+                try { selfPid = System.Diagnostics.Process.GetCurrentProcess().Id; } catch { }
+                DateTime staleCutoffUtc = DateTime.UtcNow.AddSeconds(-30);
+
+                // First clean dead-PID .use markers.
+                foreach (string markerPath in System.IO.Directory.GetFiles(dir, TempSnapshotStemPrefix + "*.zxsav.p*.use"))
+                {
+                    string markerName = System.IO.Path.GetFileName(markerPath);
+                    int pIdx = markerName.LastIndexOf(".p", StringComparison.OrdinalIgnoreCase);
+                    int useIdx = markerName.EndsWith(".use", StringComparison.OrdinalIgnoreCase) ? markerName.Length - 4 : -1;
+                    if (pIdx >= 0 && useIdx > pIdx + 2
+                        && int.TryParse(markerName.Substring(pIdx + 2, useIdx - (pIdx + 2)), out int ownerPid))
+                    {
+                        if (ownerPid == selfPid || IsProcessAlive(ownerPid))
+                            continue;
+                    }
+                    try { System.IO.File.Delete(markerPath); } catch { }
+                }
+
+                // Then remove orphaned transient .zxsav / .zxcheck files from dead PIDs (never touch any non-temp file).
+                foreach (string file in System.IO.Directory.GetFiles(dir, TempSnapshotStemPrefix + "*"))
+                {
+                    string ext = System.IO.Path.GetExtension(file);
+                    if (!string.Equals(ext, ".zxsav", StringComparison.OrdinalIgnoreCase)
+                        && !string.Equals(ext, ".zxcheck", StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    string savFile = System.IO.Path.ChangeExtension(file, ".zxsav");
+                    string savName = System.IO.Path.GetFileName(savFile);
+                    bool hasLiveLease = System.IO.Directory.GetFiles(dir, savName + ".p*.use").Length > 0;
+                    if (hasLiveLease) continue;
+
+                    string stem = System.IO.Path.GetFileNameWithoutExtension(file);
+                    bool ownerAlive = false;
+                    int pMarker = stem.IndexOf("_p", StringComparison.OrdinalIgnoreCase);
+                    if (pMarker >= 0)
+                    {
+                        int nextUnderscore = stem.IndexOf('_', pMarker + 2);
+                        string pidSlice = nextUnderscore > pMarker + 2
+                            ? stem.Substring(pMarker + 2, nextUnderscore - (pMarker + 2))
+                            : stem.Substring(pMarker + 2);
+                        if (int.TryParse(pidSlice, out int pid))
+                            ownerAlive = (pid == selfPid) || IsProcessAlive(pid);
+                    }
+
+                    if (!ownerAlive)
+                    {
+                        try
+                        {
+                            var lastWrite = System.IO.File.GetLastWriteTimeUtc(file);
+                            if (lastWrite <= staleCutoffUtc || pMarker >= 0)
+                                System.IO.File.Delete(file);
+                        }
+                        catch { }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        public static bool EnterTestCampaignHubAsync(int researchPoints = 200)
+        {
+            string savPath = null;
+            try
+            {
+                if (TypeZXGame == null || _typeZXGameState == null)
+                    return false;
+                if (!TryGetLoadedCampaigns(out Assembly gameAsm, out IList campaigns, out Type typeCampaign, out Type typeCampaignState, out Type typeMission))
+                    return false;
+                if (!TryFindCampaignMission(campaigns, typeCampaign, typeMission, string.Empty, requireColonyWhenEmpty: true,
+                    out string campaignId, out object chosenMission, out string missionId, out _, out _))
+                    return false;
+
+                UI.CoopLobbyWindow.ForceHideWithoutStopping();
+                CloseAllModalsSafe();
+                PrepareForProgrammaticLoad();
+
+                if (Sync.CoopSessionManager.IsSessionActive && Sync.CoopSessionManager.Transport != null && Sync.CoopSessionManager.Transport.IsHost)
+                {
+                    Sync.CoopSessionManager.SetHostLaunchIntent(Sync.HostLaunchKind.NewCampaign);
+                    Sync.CoopSessionManager.SetHostRoomPhase(Sync.LobbyRoomPhase.HostSelectingMenu, "房主正在进入战役界面...");
+                }
+
+                object gameState = Activator.CreateInstance(_typeZXGameState, "coop_test_campaign_hub");
+                AccessTools.Property(_typeZXGameState, "GameMode")?.SetValue(gameState, ZXGameModeType.Campaign);
+                AccessTools.Property(_typeZXGameState, "ChallengeType")?.SetValue(gameState, ZXGameChallengeType.Default);
+                AccessTools.Method(_typeZXGameState, ObfuscatedSymbols.Method_ZXGameState_SetCurrent, new[] { _typeZXGameState })
+                    ?.Invoke(null, new object[] { gameState });
+
+                if (!TryAttachTestCampaignState(gameAsm, gameState, typeCampaignState, campaignId, missionId, chosenMission, unlockAllResearch: false, "coop_test_campaign"))
+                    return false;
+
+                object cs = CurrentCampaignStateObject;
+                if (cs != null)
+                {
+                    cs.GetType().GetProperty("ID", BindingFlags.Public | BindingFlags.Instance)?.SetValue(cs, "coop_test_campaign_hub");
+                    cs.GetType().GetProperty("UserName", BindingFlags.Public | BindingFlags.Instance)?.SetValue(cs, "CoopTestCampaign");
+                    cs.GetType().GetProperty("IDCurrentMission", BindingFlags.Public | BindingFlags.Instance)?.SetValue(cs, null);
+                    cs.GetType().GetProperty("IDHero", BindingFlags.Public | BindingFlags.Instance)?.SetValue(cs, "HA");
+                    cs.GetType().GetProperty("IsHeroChosen", BindingFlags.Public | BindingFlags.Instance)?.SetValue(cs, true);
+                    cs.GetType().GetProperty("DifficultyWindowDisplayed", BindingFlags.Public | BindingFlags.Instance)?.SetValue(cs, true);
+                    cs.GetType().GetProperty("ResearchPoints", BindingFlags.Public | BindingFlags.Instance)?.SetValue(cs, researchPoints);
+                    cs.GetType().GetProperty("EmpirePoints", BindingFlags.Public | BindingFlags.Instance)?.SetValue(cs, 300);
+                    _methodCampaignStateUnlockRefresh?.Invoke(cs, null);
+                    _methodCampaignStateEntitiesRefresh?.Invoke(cs, null);
+                }
+                AccessTools.Property(_typeZXGameState, "LevelState")?.SetValue(gameState, null);
+
+                savPath = CreateUniqueTempSnapshotSavPath("testhub");
+                AcquireTempSnapshotUseMarker(savPath);
+                Sync.CampaignHubSyncManager.TrackPendingTestHubTempPath(savPath);
+                WriteSaveFile(savPath);
+                LoadSaveFileAndEnter(savPath);
+                Sync.CoopSessionManager.NotifyExternalLoadStarted();
+                KickLoadingFade(700.0);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                ReleaseAndDeleteTempSnapshot(savPath);
+                Sync.CampaignHubSyncManager.TrackPendingTestHubTempPath(null);
+                ModLogger.Error("[GameBridge] EnterTestCampaignHubAsync failed", ex);
+                return false;
+            }
+        }
+
+        public static bool LaunchMissionFromCampaignHub(string missionQuery)
+        {
+            try
+            {
+                object cs = CurrentCampaignStateObject;
+                if (cs == null || !IsInCampaignHub || TypeZXGame == null || TypeZXSystemGameLevel == null || _mInitLevel == null)
+                    return false;
+
+                if (!TryGetLoadedCampaigns(out _, out IList campaigns, out Type typeCampaign, out _, out Type typeMission))
+                    return false;
+                if (!TryFindCampaignMission(campaigns, typeCampaign, typeMission, missionQuery ?? string.Empty, requireColonyWhenEmpty: true,
+                    out _, out object chosenMission, out string missionId, out string missionName, out _))
+                    return false;
+
+                DXLevel missionMap = AccessTools.Property(typeMission, "Map")?.GetValue(chosenMission) as DXLevel;
+                if (missionMap == null) return false;
+
+                CloseAllModalsSafe();
+                PrepareForProgrammaticLoad();
+
+                var game = ZXGameInstance;
+                var asyncTransitionMethod = AccessTools.Method(
+                    TypeZXGame,
+                    ObfuscatedSymbols.Method_ZXGame_AsyncTransition,
+                    new[] { typeof(int), typeof(Action), typeof(Action), typeof(List<string>), typeof(bool) });
+                if (asyncTransitionMethod == null) return false;
+
+                MethodInfo loadGeneric = null;
+                foreach (var m in typeof(DXSystem).GetMethods(BindingFlags.Public | BindingFlags.Static))
+                {
+                    if (m.Name == "Load" && m.IsGenericMethodDefinition && m.GetParameters().Length == 1)
+                    {
+                        loadGeneric = m.MakeGenericMethod(TypeZXSystemGameLevel);
+                        break;
+                    }
+                }
+
+                object newSys = null;
+                Action workerAction = () =>
+                {
+                    try
+                    {
+                        newSys = loadGeneric?.Invoke(null, new object[] { false });
+                        AccessTools.Property(TypeZXGame, "CurrentGameSystem")?.SetValue(game, newSys);
+                        cs.GetType().GetProperty("IDCurrentMission", BindingFlags.Public | BindingFlags.Instance)?.SetValue(cs, missionId);
+                        _methodCampaignStateSetLastMission?.Invoke(cs, new object[] { chosenMission });
+                        _mInitLevel.Invoke(newSys, new object[] { missionMap });
+                    }
+                    catch (Exception ex)
+                    {
+                        ModLogger.Error("[GameBridge] LaunchMissionFromCampaignHub worker failed", ex);
+                    }
+                };
+
+                Action finishAction = () =>
+                {
+                    try
+                    {
+                        if (newSys != null)
+                        {
+                            _methodLevelSysEnterGameView?.Invoke(newSys, Type.EmptyTypes);
+                            ClearLoadingFadeOverlay();
+                            ClearWaitCursor();
+                            if (game != null) game.Paused = true;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        ModLogger.Error("[GameBridge] LaunchMissionFromCampaignHub finish failed", ex);
+                    }
+                };
+
+                ModLogger.Info($"[GameBridge] LaunchMissionFromCampaignHub: starting mission {missionId} ({missionName})...");
+                asyncTransitionMethod.Invoke(game, new object[] { 8, workerAction, finishAction, null, true });
+                Sync.CoopSessionManager.NotifyExternalLoadStarted();
+                KickLoadingFade(700.0);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Error("[GameBridge] LaunchMissionFromCampaignHub failed", ex);
+                return false;
+            }
+        }
+
+        public static bool TryBuyOrRefundResearch(string researchId, bool refund)
+        {
+            try
+            {
+                object cs = CurrentCampaignStateObject;
+                if (cs == null || string.IsNullOrEmpty(researchId)) return false;
+
+                if (!refund && string.Equals(researchId, "auto", StringComparison.OrdinalIgnoreCase) && TypeZXResearch != null)
+                {
+                    int rp = Convert.ToInt32(cs.GetType().GetProperty("ResearchPoints", BindingFlags.Public | BindingFlags.Instance)?.GetValue(cs) ?? 0);
+                    var unlocked = cs.GetType().GetProperty("IDResearchUnlocked", BindingFlags.Public | BindingFlags.Instance)?.GetValue(cs) as IList;
+                    Type dictType = typeof(Dictionary<,>).MakeGenericType(typeof(string), TypeZXResearch);
+                    foreach (FieldInfo f in TypeZXResearch.GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static))
+                    {
+                        if (f.FieldType != dictType) continue;
+                        if (f.GetValue(null) is IDictionary dict)
+                        {
+                            PropertyInfo pCost = TypeZXResearch.GetProperty("Cost", BindingFlags.Public | BindingFlags.Instance);
+                            foreach (DictionaryEntry de in dict)
+                            {
+                                string k = de.Key as string;
+                                if (string.IsNullOrEmpty(k) || (unlocked != null && unlocked.Contains(k))) continue;
+                                int cost = Convert.ToInt32(pCost?.GetValue(de.Value) ?? 999999);
+                                if (cost > 0 && cost <= rp)
+                                {
+                                    researchId = k;
+                                    break;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    if (string.Equals(researchId, "auto", StringComparison.OrdinalIgnoreCase))
+                        return false;
+                }
+
+                MethodInfo m = refund ? _methodCampaignStateRefundResearch : _methodCampaignStateBuyResearch;
+                if (m == null) return false;
+                m.Invoke(cs, new object[] { researchId });
+                var recent = cs.GetType().GetProperty("IDResearchsRecentUnlocked", BindingFlags.Public | BindingFlags.Instance)?.GetValue(cs) as IList;
+                if (recent != null && !refund && !recent.Contains(researchId))
+                    recent.Add(researchId);
+                RefreshCampaignHubVisuals();
+                return true;
+            }
+            catch { return false; }
+        }
+
+        public static bool TrySetCampaignDifficulty(int difficultyValue)
+        {
+            try
+            {
+                object cs = CurrentCampaignStateObject;
+                if (cs == null) return false;
+                var p = cs.GetType().GetProperty("DefaultDifficultyType", BindingFlags.Public | BindingFlags.Instance);
+                if (p == null) return false;
+                p.SetValue(cs, Enum.ToObject(p.PropertyType, difficultyValue));
+                Sync.CampaignHubSyncManager.MarkHostConfigDirty();
+                return true;
+            }
+            catch { return false; }
         }
     }
 }

@@ -1947,6 +1947,7 @@ namespace TABCoopMod.Sync
             _lastAssembledSaveBytes = _expectedSaveBytes > 0 ? _expectedSaveBytes : total;
             _lastAssembledChunks = _expectedChunks;
             _lastAssembledCheckContent = _incomingCheckContent ?? string.Empty;
+            _lastAssembledSnapshotStem = _incomingSnapshotStem ?? string.Empty;
             _lastAssembledSeed = _incomingRandomSeed;
             _lastAssembledIdCounter = _incomingEntityIdCounter;
             _lastAssembledAtTicks = DXHelper_Environment.Ticks;
@@ -1962,24 +1963,24 @@ namespace TABCoopMod.Sync
             _firstUnheadedChunkRxTicks = -1.0;
             _clientHostLoadingPhaseSinceTicks = -1.0;
 
-            ApplyReceivedSnapshotOnClient(savBytes, _incomingCheckContent, _incomingRandomSeed, _incomingEntityIdCounter);
+            ApplyReceivedSnapshotOnClient(savBytes, _incomingCheckContent, _incomingRandomSeed, _incomingEntityIdCounter, _incomingSnapshotStem);
         }
 
         private static void ApplyReceivedSnapshotOnClient(byte[] savBytes, string chkContent, int randomSeed,
-            long hostEntityIdCounter)
+            long hostEntityIdCounter, string snapshotStem)
         {
+            string savPath = null;
             try
             {
-                string savesDir = GameBridge.GetSavesDirectory();
-                // Reuse the Host's exact file stem: the engine's .zxcheck sidecar appears to be bound
-                // to the save name (renaming it made ReadSaveFile fail with "error while loading").
-                string clientSaveName = "coop_host_snapshot";
-                string savPath = Path.Combine(savesDir, clientSaveName + ".zxsav");
-                string chkPath = Path.Combine(savesDir, clientSaveName + ".zxcheck");
+                savPath = GameBridge.GetSnapshotSavPathInSaves(snapshotStem);
+                string chkPath = Path.ChangeExtension(savPath, ".zxcheck");
+                CleanupClientTempSnapshotPath();
+                GameBridge.AcquireTempSnapshotUseMarker(savPath);
+                _activeClientTempSnapshotPath = savPath;
 
                 WriteSnapshotFileSharedSafe(savPath, savBytes);
                 // ZXGame validates saves via Path.ChangeExtension(path, ".zxcheck") and the sidecar
-                // is bound to the save name, hence we reuse the Host's file stem above.
+                // is bound to the save name, hence we reuse Host's unique temp stem above.
                 WriteSnapshotTextSharedSafe(chkPath, chkContent);
 
                 ModLogger.Info($"[CoopSessionManager] Saved received snapshot to {savPath} ({savBytes.Length:N0} bytes, check={chkContent.Length} chars). Deferring load to next frame...");
@@ -1992,6 +1993,7 @@ namespace TABCoopMod.Sync
             }
             catch (Exception ex)
             {
+                CleanupClientTempSnapshotPath(savPath);
                 ModLogger.Error("[CoopSessionManager] Failed to apply received snapshot on Client", ex);
             }
         }
@@ -2084,6 +2086,7 @@ namespace TABCoopMod.Sync
                 if (!GameBridge.IsSaveLoadable(savPath))
                 {
                     ModLogger.Error($"[CoopSessionManager] ZXGame rejected the received snapshot as unloadable: {savPath}");
+                    CleanupClientTempSnapshotPath(savPath);
                     GameBridge.ShowTopBanner("Received snapshot failed the save-file validity check", Color.OrangeRed, 4000);
                     return;
                 }
@@ -2104,6 +2107,7 @@ namespace TABCoopMod.Sync
             catch (Exception ex)
             {
                 ModLogger.Error("[CoopSessionManager] Client snapshot load threw", ex);
+                CleanupClientTempSnapshotPath(savPath);
             }
         }
 

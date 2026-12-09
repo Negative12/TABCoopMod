@@ -40,7 +40,7 @@ namespace TABCoopMod.Sync
             if (_pendingClientReturnToMainMenu)
             {
                 _pendingClientReturnToMainMenu = false;
-                if (GameBridge.CurrentLevelState != null)
+                if (GameBridge.CurrentLevelState != null || GameBridge.IsInCampaignHub || !GameBridge.IsOnMainMenu())
                 {
                     ModLogger.Info("[CoopSessionManager] Host returned to lobby -> returning Client to Main Menu...");
                     _suppressReturnNotice = true;
@@ -48,6 +48,8 @@ namespace TABCoopMod.Sync
                     CommandInterceptor.IsInterceptionEnabled = false;
                     CommandInterceptor.ClearPendingLocalBuilds();
                     LockstepClock.SetSessionPause(false);
+                    CampaignHubSyncManager.ClearOverlayUi();
+                    GameBridge.CloseAllModalsSafe();
                     GameBridge.ReturnToMainMenu();
                     return;
                 }
@@ -126,6 +128,7 @@ namespace TABCoopMod.Sync
             // Keep the engine's loader fades advancing while the Client waits to enter the level.
             TickLoadingFade();
             PumpClientSnapshotMissingCheck();
+            CampaignHubSyncManager.Tick();
 
             if (!IsSessionActive || Transport == null || DXGame.Current == null || DXGame.Current.Disposing)
                 return;
