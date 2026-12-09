@@ -329,6 +329,109 @@ namespace TABCoopMod.Core
             return string.Equals(command.GetType().Name, "Build", StringComparison.Ordinal);
         }
 
+        public static bool IsLocalUiNavigationCommand(object command)
+        {
+            if (command == null) return false;
+            return (_typeCustomCommandCategory != null && _typeCustomCommandCategory.IsInstanceOfType(command))
+                || (_typeCustomCategoryBack != null && _typeCustomCategoryBack.IsInstanceOfType(command));
+        }
+
+        public static void ClearCustomCommandCategory()
+        {
+            try { _fieldCustomCategoryCurrent?.SetValue(null, null); } catch { }
+        }
+
+        public static bool IsContractEmpireCommand(object command)
+        {
+            return command != null && _typeContractEmpireResource != null && _typeContractEmpireResource.IsInstanceOfType(command);
+        }
+
+        public static bool TryGetContractEmpireInfo(
+            object command,
+            out bool isArmy,
+            out int slot,
+            out Type entityType,
+            out bool isStructure,
+            out DXEntityTemplate template,
+            out int empirePointsCost)
+        {
+            isArmy = false;
+            slot = 0;
+            entityType = null;
+            isStructure = false;
+            template = null;
+            empirePointsCost = 0;
+            if (!IsContractEmpireCommand(command))
+                return false;
+
+            isArmy = _typeContractEmpireArmy != null && _typeContractEmpireArmy.IsInstanceOfType(command);
+            try
+            {
+                if (_propEmpireCmdNSlot != null)
+                    slot = Convert.ToInt32(_propEmpireCmdNSlot.GetValue(command, null));
+
+                // Never read ContractEmpireResource.EntityTemplate when NSlot <= 0 because vanilla indexes list[NSlot - 1].
+                IList available = _propEmpireCmdAvailableTemplates?.GetValue(command, null) as IList;
+                if (slot <= 0 || available == null || slot > available.Count)
+                    return true;
+
+                template = available[slot - 1] as DXEntityTemplate;
+                DXEntity entity = template?.Entity;
+                if (entity != null)
+                {
+                    entityType = entity.GetType();
+                    isStructure = TypeStructure != null && TypeStructure.IsInstanceOfType(entity);
+                    if (_methodEntityGetDefaultParams != null && _propDefEmpirePointsCost != null)
+                    {
+                        object dp = _methodEntityGetDefaultParams.Invoke(entity, null);
+                        if (dp != null)
+                            empirePointsCost = Math.Max(0, Convert.ToInt32(_propDefEmpirePointsCost.GetValue(dp, null)));
+                    }
+                }
+            }
+            catch { }
+            return true;
+        }
+
+        public static DXEntity GetOutpostEntity()
+        {
+            var game = DXGame.Current;
+            if (game?.Entities == null || TypeOutpost == null) return null;
+            foreach (var e in game.Entities)
+            {
+                if (e != null && !e.Disposed && TypeOutpost.IsInstanceOfType(e))
+                    return e;
+            }
+            return null;
+        }
+
+        public static bool CanPlaceEntityAtCenterTarget(Type entityType, PointF targetPos, PointF targetOrigin)
+        {
+            if (entityType == null) return false;
+            try
+            {
+                DXGame zxGame = ZXGameInstance;
+                if (zxGame == null || _methodGetTemplateFromEntityType == null || _methodEntityCanPlaceAtCenter == null)
+                    return true;
+
+                var template = _methodGetTemplateFromEntityType.Invoke(zxGame, new object[] { entityType }) as DXEntityTemplate;
+                DXEntity templateEntity = template?.Entity;
+                if (templateEntity == null) return true;
+
+                PointF effectivePos = targetPos != PointF.Empty ? targetPos : targetOrigin;
+                Point cell = DXWorldGrid.CellFromPoint(effectivePos);
+                if (!DXWorldGrid.ExistCell(cell))
+                    return false;
+
+                return (bool)_methodEntityCanPlaceAtCenter.Invoke(templateEntity, new object[] { cell.X, cell.Y });
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[GameBridge] CanPlaceEntityAtCenterTarget({entityType.Name}) failed: {ex.Message}");
+                return true;
+            }
+        }
+
         public static int GetBonusEntityCount(Type entityType, out DXEntityTemplate matchedTemplate)
         {
             matchedTemplate = null;
@@ -493,6 +596,44 @@ namespace TABCoopMod.Core
                 return null;
             }
 
+            if (string.Equals(typeOrSlotTag, "ZX.Commands.ContractEmpireArmy", StringComparison.Ordinal)
+                || typeOrSlotTag.StartsWith("ZX.Commands.ContractEmpireArmy|", StringComparison.Ordinal)
+                || string.Equals(typeOrSlotTag, "ZX.Commands.ContractEmpireDefense", StringComparison.Ordinal)
+                || typeOrSlotTag.StartsWith("ZX.Commands.ContractEmpireDefense|", StringComparison.Ordinal))
+            {
+                bool expectedArmy = typeOrSlotTag.StartsWith("ZX.Commands.ContractEmpireArmy", StringComparison.Ordinal);
+                string expectedTypeName = null;
+                int sep = typeOrSlotTag.IndexOf('|');
+                if (sep >= 0 && sep + 1 < typeOrSlotTag.Length)
+                    expectedTypeName = typeOrSlotTag.Substring(sep + 1);
+
+                IList avail = GetAvailableCommandsForExecutor(executor)
+                    ?? GetAvailableCommandsForExecutor(GetOutpostEntity());
+                if (avail != null)
+                {
+                    object fallbackTypeMatch = null;
+                    foreach (object c in avail)
+                    {
+                        if (!TryGetContractEmpireInfo(c, out bool isArmy, out int slot, out Type entType, out _, out _, out _))
+                            continue;
+                        if (isArmy != expectedArmy || slot <= 0 || entType == null)
+                            continue;
+                        if (!string.IsNullOrEmpty(expectedTypeName)
+                            && !string.Equals(entType.FullName, expectedTypeName, StringComparison.Ordinal))
+                            continue;
+                        if (slot == slotIndex)
+                            return c;
+                        if (fallbackTypeMatch == null)
+                            fallbackTypeMatch = c;
+                    }
+                    if (fallbackTypeMatch != null)
+                        return fallbackTypeMatch;
+                }
+
+                ModLogger.Warn($"[GameBridge] ResolveReplayCommand({typeOrSlotTag}, slot={slotIndex}) unavailable on {(executor as DXEntity)?.ID ?? 0UL}.");
+                return null;
+            }
+
             // EntityBonusCreation for a Unit (or any non-structure bonus): CommandCenter.#=z0rkMLsM_Q666() populates slots 1..12.
             IList ccAvail = GetAvailableCommandsForExecutor(executor)
                 ?? GetAvailableCommandsForExecutor(GetCommandCenterEntity());
@@ -534,6 +675,46 @@ namespace TABCoopMod.Core
         public static bool CanExecuteCommandOnEntity(object command, object executor)
         {
             if (command == null || executor == null) return true;
+            if (IsContractEmpireCommand(command))
+            {
+                if (!IsCampaignSwarmDeploymentMode())
+                    return false;
+                if (!TryGetContractEmpireInfo(command, out _, out int slot, out Type empType, out _, out _, out _)
+                    || slot <= 0 || empType == null)
+                    return false;
+
+                // Temporarily align CustomCommandCategory.#=zQFWYIvs= to this command's category so IsVisible
+                // validates research unlocks deterministically without changing any peer's local HUD submenu.
+                object prevCat = null;
+                bool swappedCat = false;
+                try
+                {
+                    if (_fieldCustomCategoryCurrent != null && _propEmpireCmdCustomCategory != null)
+                    {
+                        prevCat = _fieldCustomCategoryCurrent.GetValue(null);
+                        object reqCat = _propEmpireCmdCustomCategory.GetValue(command, null);
+                        _fieldCustomCategoryCurrent.SetValue(null, reqCat);
+                        swappedCat = true;
+                    }
+                    if (_methodIsVisibleCmd != null && !(bool)_methodIsVisibleCmd.Invoke(command, new[] { executor }))
+                        return false;
+                    if (_methodCanExecuteCmd != null && !(bool)_methodCanExecuteCmd.Invoke(command, new[] { executor }))
+                        return false;
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    ModLogger.Warn($"[GameBridge] CanExecuteCommandOnEntity(ContractEmpire) failed: {ex.Message}");
+                    return true;
+                }
+                finally
+                {
+                    if (swappedCat)
+                    {
+                        try { _fieldCustomCategoryCurrent.SetValue(null, prevCat); } catch { }
+                    }
+                }
+            }
             try
             {
                 if (_methodIsVisibleCmd != null && !(bool)_methodIsVisibleCmd.Invoke(command, new[] { executor }))
@@ -553,6 +734,8 @@ namespace TABCoopMod.Core
         {
             if (command == null) return false;
             if (_typeCreateEntityCommand != null && _typeCreateEntityCommand.IsInstanceOfType(command))
+                return true;
+            if (IsContractEmpireCommand(command))
                 return true;
             if (executor != null && _methodGetResourcesCost != null)
             {

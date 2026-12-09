@@ -557,6 +557,9 @@ namespace TABCoopMod.Commands
                         break;
 
                     case NetCommandType.StartSwarmWave:
+                        TABCoopMod.Sync.CampaignHubSyncManager.HostSwarmStartWaveDispatchPending = false;
+                        if (!GameBridge.IsCampaignSwarmDeploymentMode())
+                            break;
                         TABCoopMod.Sync.PauseSyncController.HandleSetPausedExecuted(false);
                         TABCoopMod.Determinism.LockstepClock.SetSessionPause(false);
                         GameBridge.SetCampaignSwarmDeploymentCompleted();
@@ -763,6 +766,18 @@ namespace TABCoopMod.Commands
 
             object target = BuildCommandTarget(netCmd);
 
+            bool isContractDefense = slotSensitive
+                && netCmd.BuildingTypeName.StartsWith("ZX.Commands.ContractEmpireDefense|", StringComparison.Ordinal);
+            bool isContractArmy = slotSensitive
+                && netCmd.BuildingTypeName.StartsWith("ZX.Commands.ContractEmpireArmy|", StringComparison.Ordinal);
+            string contractDefenseEntityTypeName = string.Empty;
+            if (isContractDefense)
+            {
+                int sep = netCmd.BuildingTypeName.IndexOf('|');
+                if (sep >= 0 && sep + 1 < netCmd.BuildingTypeName.Length)
+                    contractDefenseEntityTypeName = netCmd.BuildingTypeName.Substring(sep + 1);
+            }
+
             foreach (ulong entityId in netCmd.ExecutorEntityIds)
             {
                 try
@@ -804,6 +819,18 @@ namespace TABCoopMod.Commands
                         continue;
                     }
 
+                    if (isContractDefense && !string.IsNullOrEmpty(contractDefenseEntityTypeName))
+                    {
+                        Type empStructType = GameBridge.GameAssembly?.GetType(contractDefenseEntityTypeName);
+                        if (empStructType != null
+                            && !GameBridge.CanPlaceBuildingAtTarget(empStructType, netCmd.TargetPosition, netCmd.TargetSize, netCmd.TargetOrigin, netCmd.PlayerId))
+                        {
+                            // Vanilla ContractEmpireResource deducts EmpirePointsUsed even if Build.#=zBTwSMLo= fails CanPlaceAtCell; reject before execution.
+                            LogRejected($"empDefCell:{contractDefenseEntityTypeName}", $"[CommandExecutor] Rejected ContractEmpireDefense {contractDefenseEntityTypeName} at ({netCmd.TargetPosition.X:F1},{netCmd.TargetPosition.Y:F1}): target cells occupied or invalid.");
+                            continue;
+                        }
+                    }
+
                     GameBridge.ExecuteCommandOnEntity(cmd, executor, target);
                     GameBridge.NotifyUnitCommandExecuted(executor, cmd);
                     string execCmdTypeName = cmd.GetType().FullName;
@@ -812,14 +839,22 @@ namespace TABCoopMod.Commands
                     if (slotSensitive || isImmediateStructureRemoval)
                     {
                         GameBridge.FlushStartFramePostMethods();
-                        if (slotSensitive && GameBridge.IsTheInnEntity(executor))
+                        if ((slotSensitive && GameBridge.IsTheInnEntity(executor))
+                            || isContractDefense
+                            || isContractArmy
+                            || (isImmediateStructureRemoval && GameBridge.IsCampaignSwarmDeploymentMode()))
                             _pendingCommandPanelRefresh = true;
                     }
                 }
                 finally
                 {
                     if (confirmLocalPending)
-                        CommandInterceptor.ConfirmLocalPendingOrder(entityId, netCmd.CommandId, netCmd.PlayerId, netCmd.QueueSlotIndex);
+                    {
+                        if (isContractDefense)
+                            CommandInterceptor.ConfirmLocalPendingBuild(contractDefenseEntityTypeName, netCmd.BuildingCellArea);
+                        else
+                            CommandInterceptor.ConfirmLocalPendingOrder(entityId, netCmd.CommandId, netCmd.PlayerId, netCmd.QueueSlotIndex);
+                    }
                 }
             }
         }

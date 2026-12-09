@@ -91,6 +91,11 @@ namespace TABCoopMod.Patches
                 // Always query the active vanilla layout (Standard/WASD/Custom) instead of
                 // hardcoding Space, so custom Pause bindings work and rebound Space is not hijacked.
                 if (!GameBridge.IsKeyBoundToCommand(__0, ZXKeyboardCommand.Pause, DXKeys.Space)) return true;
+                if (GameBridge.IsCampaignSwarmDeploymentMode())
+                {
+                    __result = true;
+                    return false;
+                }
                 if (CoopSessionManager.IsGameplayInputLocked)
                 {
                     __result = true;
@@ -115,9 +120,12 @@ namespace TABCoopMod.Patches
             [HarmonyPrefix]
             public static bool Prefix(DXButton __instance)
             {
-                if (CoopSessionManager.IsGameplayInputLocked && IsPauseButton(__instance))
+                if (!IsPauseButton(__instance)) return true;
+                if (GameBridge.IsCampaignSwarmDeploymentMode())
                     return false;
-                if (!CanIntercept() || !IsPauseButton(__instance)) return true;
+                if (CoopSessionManager.IsGameplayInputLocked)
+                    return false;
+                if (!CanIntercept()) return true;
 
                 // Preserve DXButton's native activation debounce while skipping the local Paused toggle.
                 var scene = DXScene.Current;

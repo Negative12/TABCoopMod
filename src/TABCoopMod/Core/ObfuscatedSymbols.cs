@@ -665,6 +665,7 @@ namespace TABCoopMod.Core
         public static string Method_CampaignSys_OnMissionClicked   = "#=zHsnYfYJ9R8QCAE2ITnw5mOw=";
         public static string Method_CampaignSys_PanToWorldPoint    = "#=zla68d1FtXCduq1gg7A==";
         public static string Method_CampaignSys_OpenMissionWindow  = "#=zTXVeLEzmp9Q3Xxvsig==";
+        public static string Method_CampaignSys_InitWorldMap       = "#=zFpgaOrgqHAzLKPVeVw==";
         public static string Field_CampaignSys_CurrentSection      = "#=zJp_imGTmE$cF";
         public static string Field_CampaignSys_InputEnabled        = "#=zghU0SVAik$L3";
         public static string Field_CampaignSys_WorldMapObj         = "#=zT2kHpnxKPvIZ92A_gQ==";
@@ -681,6 +682,7 @@ namespace TABCoopMod.Core
         public static string Method_CampaignState_BuyHeroPerk      = "#=znl8geUq8H$xB";
         public static string Method_CampaignState_RefundHeroPerk   = "#=zwrsw9ZH2_NKyfHF$cQ==";
         public static string Method_CampaignState_SetLastMission   = "#=zKCoKYUasWZjk3rBl0nkgrU3hMML5";
+        public static string Field_CustomCommandCategory_Current   = "#=zQFWYIvs=";
 
         /// <summary>
         /// Switches symbol bindings at startup when running inside JKstring's TABModLoader
@@ -1212,6 +1214,7 @@ namespace TABCoopMod.Core
             Method_CampaignSys_OnMissionClicked    = "OMission_MouseLeftDown";
             Method_CampaignSys_PanToWorldPoint     = "MoveWorldMapTo";
             Method_CampaignSys_OpenMissionWindow   = "CreateMissionWindow";
+            Method_CampaignSys_InitWorldMap        = "CreateWorldMap";
             Field_CampaignSys_CurrentSection       = "_CurrentSection";
             Field_CampaignSys_InputEnabled         = "_InputEnabled";
             Field_CampaignSys_WorldMapObj          = "_OWorldMap";
@@ -1228,6 +1231,7 @@ namespace TABCoopMod.Core
             Method_CampaignState_BuyHeroPerk       = "AddHeroPerk";
             Method_CampaignState_RefundHeroPerk    = "RemoveHeroPerk";
             Method_CampaignState_SetLastMission    = "SetLastMissionPlayed";
+            Field_CustomCommandCategory_Current    = "Current";
         }
     }
 }

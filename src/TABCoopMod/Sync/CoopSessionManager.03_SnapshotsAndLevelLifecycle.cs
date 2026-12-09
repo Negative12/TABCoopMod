@@ -244,6 +244,8 @@ namespace TABCoopMod.Sync
                 _hostSymmetricQueue.Clear();
                 _localOutgoingQueue.Clear();
                 CommandInterceptor.ClearPendingLocalBuilds();
+            CampaignHubSyncManager.HostSwarmStartWaveDispatchPending = false;
+            GameBridge.ClearCustomCommandCategory();
                 _hostSealedPauseAtTick = -1;
 
                 bool hasRemotePeers = Transport.ConnectedPeers != null && Transport.ConnectedPeers.Count > 1;
@@ -962,7 +964,8 @@ namespace TABCoopMod.Sync
 
             bool lateJoinCompleted = _lateJoinInProgress;
             byte lateJoinPeerId = _lateJoinPeerId;
-            bool startPaused = forcedStartPaused ?? (lateJoinCompleted && _lateJoinWasAlreadyPaused);
+            bool isSwarmDeploy = GameBridge.IsCampaignSwarmDeploymentMode();
+            bool startPaused = forcedStartPaused ?? ((lateJoinCompleted && _lateJoinWasAlreadyPaused) || isSwarmDeploy);
             _lateJoinInProgress = false;
             _lateJoinPeerId = 0;
             _lateJoinForcedPause = false;
@@ -1063,7 +1066,7 @@ namespace TABCoopMod.Sync
             bool startPaused = (protoFlags & SessionStartProtoFlag_StartPaused) != 0;
             InputDelayTicks = Math.Max(MinInputDelayTicks, Math.Min(MaxInputDelayTicks, (int)hostDelay));
             EnterSyncedLevel(startPaused);
-            ModLogger.InfoImmediate($"[CoopSessionManager] Received SessionStart from Host (tick={startTick}, localTick={localTick}, seed={seed}, idCounter={idCounter}, inputDelay={InputDelayTicks}, compact={_useCompactWireProtocol}, physQuant={SyncedPhysicsPosQuantScale}/{SyncedPhysicsVelQuantScale}, swarmOpt=(M5A={SyncedOptWaveMetering}@{SyncedWaveActiveCap},M5B={SyncedOptRoamerStagger},M6={SyncedOptFarKinematic}>={SyncedFarKinematicMinActive}), mode={EffectiveResyncMode}, cfg=0x{hostConfigDigest:X16}). Unpausing in lockstep!");
+            ModLogger.InfoImmediate($"[CoopSessionManager] Received SessionStart from Host (tick={startTick}, localTick={localTick}, seed={seed}, idCounter={idCounter}, inputDelay={InputDelayTicks}, compact={_useCompactWireProtocol}, physQuant={SyncedPhysicsPosQuantScale}/{SyncedPhysicsVelQuantScale}, swarmOpt=(M5A={SyncedOptWaveMetering}@{SyncedWaveActiveCap},M5B={SyncedOptRoamerStagger},M6={SyncedOptFarKinematic}>={SyncedFarKinematicMinActive}), mode={EffectiveResyncMode}, startPaused={startPaused}, cfg=0x{hostConfigDigest:X16}). {(startPaused ? "Holding paused in lockstep!" : "Unpausing in lockstep!")}");
         }
 
         private static void OnLocalCommandCaptured(NetCommand cmd)
@@ -1222,6 +1225,8 @@ namespace TABCoopMod.Sync
             _hostSymmetricQueue.Clear();
             PauseSyncController.CancelCountdown();
             CommandInterceptor.ClearPendingLocalBuilds();
+            CampaignHubSyncManager.HostSwarmStartWaveDispatchPending = false;
+            GameBridge.ClearCustomCommandCategory();
             _hostLastBroadcastSimTick = -1;
             _hostLastBroadcastTargetTick = -1;
             _gateWaitStartTicks = -1.0;
@@ -1270,7 +1275,7 @@ namespace TABCoopMod.Sync
             if (DXGame.Current != null)
             {
                 DXGame.Current.Paused = startPaused;
-                if (DXGame.Current.GameSpeed <= 0.0) DXGame.Current.GameSpeed = 1.0;
+                if (!startPaused && DXGame.Current.GameSpeed <= 0.0) DXGame.Current.GameSpeed = 1.0;
                 if (!DXGame.Current.InputEnabled)
                 {
                     DXGame.Current.InputEnabled = true;
@@ -1942,6 +1947,8 @@ namespace TABCoopMod.Sync
         /// <summary>Called from LevelLoadCompletePatch on the main thread after a level fully loads.</summary>
         public static void OnLevelLoadComplete()
         {
+            CampaignHubSyncManager.HostSwarmStartWaveDispatchPending = false;
+            GameBridge.ClearCustomCommandCategory();
             if (!IsSessionActive) return;
 
             if (Transport.IsHost)
@@ -2140,6 +2147,8 @@ namespace TABCoopMod.Sync
             _hostSymmetricQueue.Clear();
             _pendingTurnCommands.Clear();
             CommandInterceptor.ClearPendingLocalBuilds();
+            CampaignHubSyncManager.HostSwarmStartWaveDispatchPending = false;
+            GameBridge.ClearCustomCommandCategory();
             _hostLastBroadcastSimTick = -1;
             _hostLastBroadcastTargetTick = -1;
             _hostSealedPauseAtTick = -1;

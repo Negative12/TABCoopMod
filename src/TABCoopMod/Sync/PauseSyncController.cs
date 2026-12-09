@@ -50,7 +50,7 @@ namespace TABCoopMod.Sync
         /// <summary>Local human intent: pause now, or resume (with optional countdown).</summary>
         public static void RequestPause(bool paused)
         {
-            if (CoopSessionManager.IsGameplayInputLocked || LockstepClock.LoadingLevel || GameBridge.IsLevelEnded())
+            if (CoopSessionManager.IsGameplayInputLocked || LockstepClock.LoadingLevel || GameBridge.IsLevelEnded() || GameBridge.IsCampaignSwarmDeploymentMode())
                 return;
 
             if (!paused)
@@ -125,7 +125,7 @@ namespace TABCoopMod.Sync
 
         internal static void OnHostReceivedClientResumeRequest(byte initiatorSlot)
         {
-            if (!InNetworkSession || CoopSessionManager.Transport == null || !CoopSessionManager.Transport.IsHost)
+            if (!InNetworkSession || CoopSessionManager.Transport == null || !CoopSessionManager.Transport.IsHost || GameBridge.IsCampaignSwarmDeploymentMode())
                 return;
 
             bool currentlyPaused = LockstepClock.PausedBySession || (DXGame.Current != null && DXGame.Current.Paused);

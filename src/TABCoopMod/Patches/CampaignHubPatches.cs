@@ -462,16 +462,53 @@ namespace TABCoopMod.Patches
                     && !CommandExecutor.IsReplayingCommand
                     && GameBridge.IsCampaignSwarmDeploymentMode())
                 {
-                    CampaignHubSyncManager.HostSwarmStartWaveDispatchPending = true;
-                    LockstepClock.SetSessionPause(true);
-                    CommandInterceptor.OnLocalCommandCaptured?.Invoke(new NetCommand
+                    if (!CampaignHubSyncManager.HostSwarmStartWaveDispatchPending)
                     {
-                        Type = NetCommandType.StartSwarmWave,
-                        PlayerId = CommandInterceptor.LocalPlayerId
-                    });
+                        CampaignHubSyncManager.HostSwarmStartWaveDispatchPending = true;
+                        CommandInterceptor.OnLocalCommandCaptured?.Invoke(new NetCommand
+                        {
+                            Type = NetCommandType.StartSwarmWave,
+                            PlayerId = CommandInterceptor.LocalPlayerId
+                        });
+                    }
+                    // Vanilla's Start Wave callback sets DXGame.Paused=false & PauseBtn.Enabled=true
+                    // immediately after clearing InCampaignSwarmMissionDeploymentMode; re-lock locally
+                    // until the synchronized StartSwarmWave turn replays identically on all peers.
+                    GameBridge.MaintainSwarmDeploymentLockBeforeWaveStart();
+                    DXGame.Current?.InvokeOnStartFrame(GameBridge.MaintainSwarmDeploymentLockBeforeWaveStart);
                     return false;
                 }
                 return true;
+            }
+        }
+
+        [HarmonyPatch]
+        public static class Patch_CampaignSys_OnStartFrame
+        {
+            public static MethodBase TargetMethod() =>
+                GameBridge.TypeZXSystemCampaign != null
+                    ? AccessTools.DeclaredMethod(GameBridge.TypeZXSystemCampaign, "OnStartFrame", Type.EmptyTypes)
+                    : null;
+
+            [HarmonyPostfix]
+            public static void Postfix()
+            {
+                TABCoopMod.UI.CampaignHubMissionSkipOverlay.Tick();
+            }
+        }
+
+        [HarmonyPatch]
+        public static class Patch_CampaignSys_OnDispose
+        {
+            public static MethodBase TargetMethod() =>
+                GameBridge.TypeZXSystemCampaign != null
+                    ? AccessTools.DeclaredMethod(GameBridge.TypeZXSystemCampaign, "OnDispose", Type.EmptyTypes)
+                    : null;
+
+            [HarmonyPrefix]
+            public static void Prefix()
+            {
+                TABCoopMod.UI.CampaignHubMissionSkipOverlay.Reset();
             }
         }
     }

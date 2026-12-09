@@ -249,7 +249,8 @@ namespace TABCoopMod.Patches
                     if (!executorMatches)
                         continue;
 
-                    if (entry.UniqueKind == PendingOrderUniqueKind.PerExecutorSlot && entry.SlotIndex != slotIndex)
+                    if ((entry.UniqueKind == PendingOrderUniqueKind.PerExecutorSlot || entry.SlotIndex > 0 || slotIndex > 0)
+                        && entry.SlotIndex != slotIndex)
                         continue;
 
                     _entries.RemoveAt(i);
@@ -546,6 +547,11 @@ namespace TABCoopMod.Patches
             if (LockstepClock.IsSimulationThreadActive || GameBridge.IsWeaponSubCommand(__instance))
                 return true;
 
+            // Keep Campaign Swarm Outpost category toggles (Army/Structures/Back) strictly local UI state
+            // so switching categories does not hijack teammates' HUD panels.
+            if (GameBridge.IsLocalUiNavigationCommand(__instance))
+                return true;
+
             if (!TABCoopMod.Sync.FactionOwnershipTracker.CanPlayerControl(CommandInterceptor.LocalPlayerId, executor))
                 return false;
 
@@ -654,8 +660,115 @@ namespace TABCoopMod.Patches
             byte extraSlotIndex = 0;
             bool isBonusUnit = false;
             bool isMercenary = false;
+            bool handledEmpireArmy = false;
             Type resolvedOrderEntityType = null;
-            if (GameBridge.TryGetEntityBonusInfo(__instance, out int bonusUnitSlot, out Type bonusEntityType, out bool bonusIsStructure, out _)
+            if (GameBridge.TryGetContractEmpireInfo(
+                __instance,
+                out bool isEmpireArmy,
+                out int empireSlot,
+                out Type empireEntityType,
+                out bool empireIsStructure,
+                out _,
+                out int empirePointsCost))
+            {
+                if (empireSlot <= 0 || empireEntityType == null || !GameBridge.IsCampaignSwarmDeploymentMode())
+                    return false;
+
+                if (!GameBridge.CanExecuteCommandOnEntity(__instance, executor))
+                    return false;
+
+                double nowEmpireMs = DXHelper_Environment.Ticks;
+                bool isPausedEmpire = LockstepClock.PausedBySession || (DXGame.Current != null && DXGame.Current.Paused);
+                bool requireTickEmpire = TABCoopMod.Sync.CoopSessionManager.IsSessionActive
+                    && TABCoopMod.Sync.CoopSessionManager.IsInSyncedLevel;
+                var empireCost = new GameBridge.PendingResourceCost { EmpirePoints = empirePointsCost };
+                byte clampedEmpireSlot = (byte)Math.Max(0, Math.Min(255, empireSlot));
+
+                if (empireIsStructure)
+                {
+                    if (!GameBridge.CanPlaceBuildingAtTarget(empireEntityType, targetPos, targetSize, targetOrigin, CommandInterceptor.LocalPlayerId))
+                        return false;
+
+                    Rectangle empFootprint = GameBridge.ResolveBuildCellArea(null, targetPos, targetSize, targetOrigin);
+                    bool reservedEmpDef = _pendingLedger.TryReserveBuild(
+                        CommandInterceptor.LocalPlayerId,
+                        empFootprint,
+                        empireEntityType.FullName,
+                        isBonus: false,
+                        empireCost,
+                        curTick,
+                        nowEmpireMs,
+                        isPausedEmpire,
+                        _canAffordPending,
+                        out long newEmpGhostId,
+                        out List<long> expiredEmpGhosts,
+                        out var pendingEmpSum,
+                        requireTickEmpire);
+
+                    RemovePendingBuildGhosts(expiredEmpGhosts);
+                    if (!reservedEmpDef)
+                    {
+                        if (!GameBridge.CanAffordWithPending(empireCost, pendingEmpSum))
+                            ModLogger.Info($"[CommandInterceptor] Rejected local ContractEmpireDefense {empireEntityType.Name}: insufficient EmpirePoints (pending={pendingEmpSum.EmpirePoints}, new={empireCost.EmpirePoints}).");
+                        return false;
+                    }
+
+                    if (!empFootprint.IsEmpty && newEmpGhostId > 0)
+                        AllyOverlayRenderer.SetPendingBuildGhost(newEmpGhostId, empFootprint, CommandInterceptor.LocalPlayerId);
+
+                    var netEmpireDef = new NetCommand
+                    {
+                        Type = NetCommandType.ExecuteCommand,
+                        PlayerId = CommandInterceptor.LocalPlayerId,
+                        TargetSimTick = curTick,
+                        IsShiftQueued = isShift,
+                        CommandId = cmdId,
+                        BuildingTypeName = $"ZX.Commands.ContractEmpireDefense|{empireEntityType.FullName}",
+                        QueueSlotIndex = clampedEmpireSlot,
+                        ExecutorEntityIds = new[] { executor.ID },
+                        TargetEntityId = targetEntityId,
+                        TargetPosition = targetPos,
+                        TargetSize = targetSize,
+                        TargetOrigin = targetOrigin,
+                        BuildingCellArea = empFootprint
+                    };
+                    GameBridge.PlayLocalBuildOrOrderFeedback(empireEntityType, preferCreationSound: true, fallbackExecutor: executor);
+                    CommandInterceptor.OnLocalCommandCaptured?.Invoke(netEmpireDef);
+                    return false;
+                }
+
+                if (!GameBridge.CanPlaceEntityAtCenterTarget(empireEntityType, targetPos, targetOrigin))
+                    return false;
+
+                bool reservedEmpArmy = _pendingLedger.TryReserveOrder(
+                    CommandInterceptor.LocalPlayerId,
+                    executor.ID,
+                    cmdId,
+                    clampedEmpireSlot,
+                    PendingOrderUniqueKind.None,
+                    empireCost,
+                    curTick,
+                    nowEmpireMs,
+                    isPausedEmpire,
+                    _canAffordPending,
+                    out List<long> expiredEmpOrderGhosts,
+                    out var pendingEmpOrderBefore,
+                    out string empRejectReason,
+                    requireTickEmpire);
+
+                RemovePendingBuildGhosts(expiredEmpOrderGhosts);
+                if (!reservedEmpArmy)
+                {
+                    ModLogger.Info($"[CommandInterceptor] Rejected local ContractEmpireArmy {empireEntityType.Name}: {empRejectReason} (pending={pendingEmpOrderBefore.EmpirePoints}, new={empireCost.EmpirePoints}).");
+                    return false;
+                }
+
+                extraTypeOrSlotTag = $"ZX.Commands.ContractEmpireArmy|{empireEntityType.FullName}";
+                extraSlotIndex = clampedEmpireSlot;
+                handledEmpireArmy = true;
+                resolvedOrderEntityType = empireEntityType;
+            }
+            else if (GameBridge.TryGetEntityBonusInfo(__instance, out int bonusUnitSlot, out Type bonusEntityType, out bool bonusIsStructure, out _)
                 && !bonusIsStructure)
             {
                 // Empty bonus slot (already claimed/exhausted) — ignore safely.
@@ -706,6 +819,7 @@ namespace TABCoopMod.Patches
             }
 
             if (!isBonusUnit
+                && !handledEmpireArmy
                 && !GameBridge.IsGroupRoutedCommand(__instance)
                 && GameBridge.IsResourceSpendingCommand(__instance, executor))
             {
@@ -775,12 +889,12 @@ namespace TABCoopMod.Patches
                 TargetOrigin = targetOrigin
             };
 
-            if (targetPos != PointF.Empty)
+            if (targetPos != PointF.Empty && !handledEmpireArmy)
                 GameBridge.ShowGroundIndicatorForCommand(__instance, targetPos, targetEntityId != 0UL ? 0.6f : 1f);
 
             Type orderEntityType = resolvedOrderEntityType ?? GameBridge.GetBuildingTypeFromCommand(__instance);
             if (orderEntityType != null)
-                GameBridge.PlayLocalBuildOrOrderFeedback(orderEntityType, preferCreationSound: isBonusUnit || isMercenary, fallbackExecutor: executor);
+                GameBridge.PlayLocalBuildOrOrderFeedback(orderEntityType, preferCreationSound: isBonusUnit || isMercenary || handledEmpireArmy, fallbackExecutor: executor);
             else
                 GameBridge.PlayUnitCommandVoice(executor, GameBridge.IsAttackCommand(__instance));
 

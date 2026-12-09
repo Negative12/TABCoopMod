@@ -1228,10 +1228,12 @@ namespace TABCoopMod.Core
             public int Energy;
             public int Food;
             public int Workers;
+            public int EmpirePoints;
 
             public bool IsZero =>
                 Gold == 0 && Wood == 0 && Stone == 0 && Iron == 0
-                && Oil == 0 && Energy == 0 && Food == 0 && Workers == 0;
+                && Oil == 0 && Energy == 0 && Food == 0 && Workers == 0
+                && EmpirePoints == 0;
 
             public static PendingResourceCost operator +(PendingResourceCost a, PendingResourceCost b)
             {
@@ -1244,7 +1246,8 @@ namespace TABCoopMod.Core
                     Oil = a.Oil + b.Oil,
                     Energy = a.Energy + b.Energy,
                     Food = a.Food + b.Food,
-                    Workers = a.Workers + b.Workers
+                    Workers = a.Workers + b.Workers,
+                    EmpirePoints = a.EmpirePoints + b.EmpirePoints
                 };
             }
         }
@@ -1313,7 +1316,8 @@ namespace TABCoopMod.Core
             int curOil,
             int availEnergy,
             int availFood,
-            int availWorkers)
+            int availWorkers,
+            int availEmpirePoints = int.MaxValue)
         {
             PendingResourceCost total = candidate + pendingTotal;
             if (candidate.Gold > 0 && curGold < total.Gold) return false;
@@ -1324,6 +1328,7 @@ namespace TABCoopMod.Core
             if (candidate.Energy > 0 && availEnergy < total.Energy) return false;
             if (candidate.Food > 0 && availFood < total.Food) return false;
             if (candidate.Workers > 0 && availWorkers < total.Workers) return false;
+            if (candidate.EmpirePoints > 0 && availEmpirePoints < total.EmpirePoints) return false;
             return true;
         }
 
@@ -1352,6 +1357,9 @@ namespace TABCoopMod.Core
                 int availWorkers = candidate.Workers > 0 && _methodLevelStateAvailWorkers != null
                     ? Convert.ToInt32(_methodLevelStateAvailWorkers.Invoke(ls, null))
                     : int.MaxValue;
+                int availEmpire = candidate.EmpirePoints > 0
+                    ? GetCampaignEmpirePointsRemaining()
+                    : int.MaxValue;
 
                 return CanAffordWithPendingAmounts(
                     in candidate,
@@ -1363,7 +1371,8 @@ namespace TABCoopMod.Core
                     curOil,
                     availEnergy,
                     availFood,
-                    availWorkers);
+                    availWorkers,
+                    availEmpire);
             }
             catch
             {
@@ -2385,6 +2394,10 @@ namespace TABCoopMod.Core
             if (propCampaignId == null || propMissions == null || propMissionId == null || propMissionType == null)
                 return result;
 
+            object cs = CurrentCampaignStateObject;
+            bool hasCampaignState = cs != null;
+            HashSet<string> playableIds = hasCampaignState ? BuildPlayableMissionIdSet(cs) : null;
+
             foreach (object campaign in campaigns)
             {
                 if (campaign == null) continue;
@@ -2404,7 +2417,7 @@ namespace TABCoopMod.Core
                     bool isLast = false;
                     try { isLast = propIsLast != null && (bool)propIsLast.GetValue(m); } catch { }
 
-                    result.Add(new Dictionary<string, object>
+                    var entry = new Dictionary<string, object>
                     {
                         ["campaignId"] = cid,
                         ["id"] = id,
@@ -2413,7 +2426,9 @@ namespace TABCoopMod.Core
                         ["colonistsFromTrain"] = string.Equals(mt, "Colony", StringComparison.Ordinal),
                         ["hasMap"] = hasMap,
                         ["isLastMission"] = isLast
-                    });
+                    };
+                    PopulateCampaignMissionSummaryFields(m, playableIds, hasCampaignState, entry);
+                    result.Add(entry);
                 }
             }
 
@@ -3118,6 +3133,7 @@ namespace TABCoopMod.Core
             check(_methodCampaignStateRefundHeroPerk, "ZXCampaignState.RefundHeroPerk");
             check(_methodCampaignOnMissionClicked, "ZXSystemCampaign.OnMissionClicked");
             check(_propZXLevelStateInSwarmDeploy, "ZXLevelState.InCampaignSwarmMissionDeploymentMode");
+            ResolveAndCheckCampaignSkipBindings(check);
         }
 
         internal static MethodInfo MethodZXGameExitToCampaign => _methodZXGameExitToCampaign;
@@ -3533,6 +3549,53 @@ namespace TABCoopMod.Core
             return new PointF(-1f, -1f);
         }
 
+        public static object CurrentMissionStateObject
+        {
+            get
+            {
+                try { return _mMissionStateCurrent?.Invoke(null, null); }
+                catch { return null; }
+            }
+        }
+
+        public static bool IsInCampaignLevel()
+        {
+            try
+            {
+                object inCamp = GetGameStateProperty("InCampaign");
+                return inCamp is bool b && b && CurrentLevelState != null;
+            }
+            catch { return false; }
+        }
+
+        public static bool GetCampaignEmpirePointsInfo(out int totalPoints, out int usedPoints, out int remainingPoints)
+        {
+            totalPoints = 0;
+            usedPoints = 0;
+            remainingPoints = 0;
+            try
+            {
+                object cs = CurrentCampaignStateObject;
+                object ms = CurrentMissionStateObject;
+                if (cs == null || ms == null || _propCampaignStateEmpirePoints == null || _propMissionStateEmpirePointsUsed == null)
+                    return false;
+
+                totalPoints = Convert.ToInt32(_propCampaignStateEmpirePoints.GetValue(cs, null));
+                usedPoints = Convert.ToInt32(_propMissionStateEmpirePointsUsed.GetValue(ms, null));
+                remainingPoints = Math.Max(0, totalPoints - usedPoints);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static int GetCampaignEmpirePointsRemaining()
+        {
+            return GetCampaignEmpirePointsInfo(out _, out _, out int remaining) ? remaining : 0;
+        }
+
         public static bool IsCampaignSwarmDeploymentMode()
         {
             try
@@ -3544,6 +3607,90 @@ namespace TABCoopMod.Core
             catch { return false; }
         }
 
+        private static void SetStartSwarmWaveButtonVisible(bool visible)
+        {
+            try
+            {
+                var lvlSys = LevelSystemInstance;
+                if (lvlSys == null || TypeZXSystemGameLevel == null) return;
+                var fHud = AccessTools.Field(TypeZXSystemGameLevel, ObfuscatedSymbols.Field_LevelSys_HudRoot);
+                if (fHud?.GetValue(lvlSys) is DXObject hud)
+                {
+                    foreach (DXObject obj in hud.Children)
+                    {
+                        if (obj is DXObject_ProjectClip clip)
+                        {
+                            foreach (DXObject sub in clip.Children)
+                            {
+                                // Only the Swarm Start Wave button uses ZXButtonSteam; ZXButtonScreen is used for cancel buttons.
+                                if (_typeZXButtonSteam != null ? _typeZXButtonSteam.IsInstanceOfType(sub) : sub is DXButton)
+                                    sub.Visible = visible;
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private static void SetLevelPauseButtonEnabled(bool enabled)
+        {
+            try
+            {
+                var lvlSys = LevelSystemInstance;
+                if (lvlSys == null || TypeZXSystemGameLevel == null) return;
+                var fPlay = AccessTools.Field(TypeZXSystemGameLevel, ObfuscatedSymbols.Field_LevelSys_PauseButton);
+                if (fPlay?.GetValue(lvlSys) is DXButton btn)
+                    btn.Enabled = enabled;
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// Counteracts local post-setter mutations inside vanilla's Start Wave confirmation delegate
+        /// (DXGame.Paused = false and PauseButton.Enabled = true) until StartSwarmWave replays in lockstep.
+        /// </summary>
+        internal static void MaintainSwarmDeploymentLockBeforeWaveStart()
+        {
+            if (!IsCampaignSwarmDeploymentMode())
+                return;
+            if (Determinism.LockstepClock.PausedBySession && DXGame.Current != null)
+                DXGame.Current.Paused = true;
+            SetLevelPauseButtonEnabled(false);
+            SetStartSwarmWaveButtonVisible(false);
+        }
+
+        public static bool TryInvokeStartSwarmWaveButton()
+        {
+            try
+            {
+                if (!IsCampaignSwarmDeploymentMode())
+                    return false;
+                var lvlSys = LevelSystemInstance;
+                if (lvlSys == null || TypeZXSystemGameLevel == null) return false;
+                var fHud = AccessTools.Field(TypeZXSystemGameLevel, ObfuscatedSymbols.Field_LevelSys_HudRoot);
+                if (!(fHud?.GetValue(lvlSys) is DXObject hud)) return false;
+
+                foreach (DXObject obj in hud.Children)
+                {
+                    if (!(obj is DXObject_ProjectClip clip)) continue;
+                    foreach (DXObject sub in clip.Children)
+                    {
+                        if (_typeZXButtonSteam != null && _typeZXButtonSteam.IsInstanceOfType(sub) && sub is DXButton btn)
+                        {
+                            btn.Activate();
+                            return true;
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[GameBridge] TryInvokeStartSwarmWaveButton failed: {ex.Message}");
+            }
+            return false;
+        }
+
         public static void SetCampaignSwarmDeploymentCompleted()
         {
             try
@@ -3552,30 +3699,11 @@ namespace TABCoopMod.Core
                 if (ls != null && _propZXLevelStateInSwarmDeploy != null)
                     _propZXLevelStateInSwarmDeploy.SetValue(ls, false);
 
-                var lvlSys = LevelSystemInstance;
-                if (lvlSys != null && TypeZXSystemGameLevel != null)
-                {
-                    var fPlay = AccessTools.Field(TypeZXSystemGameLevel, ObfuscatedSymbols.Field_LevelSys_PauseButton);
-                    if (fPlay?.GetValue(lvlSys) is DXButton btn)
-                        btn.Enabled = true;
+                SetLevelPauseButtonEnabled(true);
+                SetStartSwarmWaveButtonVisible(false);
+                ClearCustomCommandCategory();
+                RefreshCommandPanel();
 
-                    // Hide the "Start Wave" DXObject_ProjectClip button inside _OGUI if present.
-                    var fHud = AccessTools.Field(TypeZXSystemGameLevel, ObfuscatedSymbols.Field_LevelSys_HudRoot);
-                    if (fHud?.GetValue(lvlSys) is DXObject hud)
-                    {
-                        foreach (DXObject obj in hud.Children)
-                        {
-                            if (obj is DXObject_ProjectClip clip)
-                            {
-                                foreach (DXObject sub in clip.Children)
-                                {
-                                    if (sub is DXButton)
-                                        sub.Visible = false;
-                                }
-                            }
-                        }
-                    }
-                }
                 if (DXGame.Current != null)
                     DXGame.Current.Paused = false;
             }
@@ -4060,7 +4188,7 @@ namespace TABCoopMod.Core
             catch { }
         }
 
-        public static bool EnterTestCampaignHubAsync(int researchPoints = 200)
+        public static bool EnterTestCampaignHubAsync(int researchPoints = 200, bool unlockAllResearch = false, string completedMissionIdsCsv = null)
         {
             string savPath = null;
             try
@@ -4089,7 +4217,7 @@ namespace TABCoopMod.Core
                 AccessTools.Method(_typeZXGameState, ObfuscatedSymbols.Method_ZXGameState_SetCurrent, new[] { _typeZXGameState })
                     ?.Invoke(null, new object[] { gameState });
 
-                if (!TryAttachTestCampaignState(gameAsm, gameState, typeCampaignState, campaignId, missionId, chosenMission, unlockAllResearch: false, "coop_test_campaign"))
+                if (!TryAttachTestCampaignState(gameAsm, gameState, typeCampaignState, campaignId, missionId, chosenMission, unlockAllResearch, "coop_test_campaign"))
                     return false;
 
                 object cs = CurrentCampaignStateObject;
@@ -4103,6 +4231,7 @@ namespace TABCoopMod.Core
                     cs.GetType().GetProperty("DifficultyWindowDisplayed", BindingFlags.Public | BindingFlags.Instance)?.SetValue(cs, true);
                     cs.GetType().GetProperty("ResearchPoints", BindingFlags.Public | BindingFlags.Instance)?.SetValue(cs, researchPoints);
                     cs.GetType().GetProperty("EmpirePoints", BindingFlags.Public | BindingFlags.Instance)?.SetValue(cs, 300);
+                    SeedTestCompletedMissionsForTestHub(cs, completedMissionIdsCsv);
                     _methodCampaignStateUnlockRefresh?.Invoke(cs, null);
                     _methodCampaignStateEntitiesRefresh?.Invoke(cs, null);
                 }

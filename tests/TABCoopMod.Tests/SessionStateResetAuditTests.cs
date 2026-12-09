@@ -312,6 +312,7 @@ namespace TABCoopMod.Tests
             const BindingFlags StaticAll = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
             typeof(CampaignHubSyncManager).GetProperty("HostInCutscene", StaticAll).SetValue(null, true);
             typeof(CampaignHubSyncManager).GetProperty("ClientAwaitingHostReturnFromMission", StaticAll).SetValue(null, true);
+            typeof(CampaignHubSyncManager).GetProperty("HostSwarmStartWaveDispatchPending", StaticAll).SetValue(null, true);
             typeof(CampaignHubSyncManager).GetField("_hostConfigDirty", StaticAll).SetValue(null, true);
             typeof(CoopSessionManager).GetProperty("RoomPhase", StaticAll).SetValue(null, LobbyRoomPhase.InCampaignHub);
 
@@ -319,6 +320,7 @@ namespace TABCoopMod.Tests
 
             Assert.False(CampaignHubSyncManager.HostInCutscene);
             Assert.False(CampaignHubSyncManager.ClientAwaitingHostReturnFromMission);
+            Assert.False(CampaignHubSyncManager.HostSwarmStartWaveDispatchPending);
             Assert.False((bool)typeof(CampaignHubSyncManager).GetField("_hostConfigDirty", StaticAll).GetValue(null));
             Assert.Equal(LobbyRoomPhase.Idle, CoopSessionManager.RoomPhase);
         }
@@ -383,6 +385,31 @@ namespace TABCoopMod.Tests
             {
                 try { if (Directory.Exists(mockDir)) Directory.Delete(mockDir, recursive: true); } catch { }
             }
+        }
+
+        [Fact]
+        public void CampaignHubSkip_ResetClearsOverlayAndPendingSyncQueue_AndFormatsRewards()
+        {
+            TestRuntimeBootstrap.EnsureVanillaGameBridgeInitialized();
+
+            const BindingFlags StaticAll = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+            var pendingSkipped = (Queue<string>)typeof(CampaignHubSyncManager)
+                .GetField("_pendingClientSkippedMissions", StaticAll)
+                .GetValue(null);
+            Assert.NotNull(pendingSkipped);
+            pendingSkipped.Enqueue("RS1");
+
+            CoopSessionManager.StopSession();
+
+            Assert.Empty(pendingSkipped);
+            Assert.Empty(UI.CampaignHubMissionSkipOverlay.GetOverlaySnapshot());
+
+            Assert.Equal("帝国点数 +100、科技点数 +50、英雄技能点 +1",
+                GameBridge.FormatCampaignSkipRewardsSummary(100, 50, 1, chinese: true));
+            Assert.Equal("Empire +100, Research +50",
+                GameBridge.FormatCampaignSkipRewardsSummary(100, 50, 0, chinese: false));
+            Assert.Equal("解锁后续关卡路径",
+                GameBridge.FormatCampaignSkipRewardsSummary(0, 0, 0, chinese: true));
         }
     }
 }

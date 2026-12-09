@@ -532,6 +532,11 @@ namespace TABCoopMod.Determinism
             {
                 Mix(unchecked((long)TABCoopMod.Sync.CoopTechManager.ComputeHash()));
             }
+            if (GameBridge.IsInCampaignLevel() && GameBridge.GetCampaignEmpirePointsInfo(out _, out int empirePointsUsed, out _))
+            {
+                Mix(empirePointsUsed);
+                Mix(GameBridge.IsCampaignSwarmDeploymentMode() ? 1L : 0L);
+            }
             digest.HardHash = hash;
 
             Mix(acc.PosChecksum);

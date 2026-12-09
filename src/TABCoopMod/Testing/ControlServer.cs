@@ -398,6 +398,15 @@ namespace TABCoopMod.Testing
                     return StartCampaignTool(args);
                 case "campaign_hub_action":
                     return CampaignHubActionTool(args);
+                case "empire_slots":
+                    return GetEmpireSlotsInfo();
+                case "invoke_empire_slot":
+                    return InvokeEmpireSlot(args);
+                case "start_swarm_wave":
+                {
+                    bool invoked = GameBridge.TryInvokeStartSwarmWaveButton();
+                    return new Dictionary<string, object> { ["ok"] = invoked, ["inSwarmDeploy"] = GameBridge.IsCampaignSwarmDeploymentMode() };
+                }
                 case "test_dwelling_train_guard":
                     return TestDwellingTrainGuardTool(args);
                 case "batch_upgrade_probe":
@@ -480,6 +489,8 @@ namespace TABCoopMod.Testing
                 catch { }
             }
 
+            GameBridge.GetCampaignEmpirePointsInfo(out int empTotal, out int empUsed, out int empRem);
+            DXEntity outpostEnt = GameBridge.GetOutpostEntity();
             return new Dictionary<string, object>
             {
                 ["tick"] = game?.IAIterationInt ?? 0,
@@ -521,6 +532,11 @@ namespace TABCoopMod.Testing
                 ["levelEnded"] = GameBridge.IsLevelEnded(),
                 ["gameMode"] = gameMode?.ToString(),
                 ["inCampaign"] = inCampaign is bool ic && ic,
+                ["inSwarmDeploy"] = GameBridge.IsCampaignSwarmDeploymentMode(),
+                ["empirePoints"] = empTotal,
+                ["empirePointsUsed"] = empUsed,
+                ["empirePointsRemaining"] = empRem,
+                ["outpostId"] = outpostEnt?.ID ?? 0UL,
                 ["difficulty"] = difficulty?.ToString(),
                 ["survivalMode"] = survivalParams != null,
                 ["survivalNCells"] = survivalParams != null ? GameBridge.GetRandomParamsNCells(survivalParams) : 0,
@@ -1501,7 +1517,9 @@ namespace TABCoopMod.Testing
                 case "enter_test_hub":
                 {
                     int rp = GetInt(args, "researchPoints", 200);
-                    bool ok = GameBridge.EnterTestCampaignHubAsync(rp);
+                    bool unlockAll = GetBool(args, "unlockAllResearch", false);
+                    string completeMissions = GetStr(args, "completeMissions");
+                    bool ok = GameBridge.EnterTestCampaignHubAsync(rp, unlockAll, completeMissions);
                     return new Dictionary<string, object> { ["ok"] = ok };
                 }
                 case "set_section":
@@ -1545,6 +1563,33 @@ namespace TABCoopMod.Testing
                     bool save = GetBool(args, "save", true);
                     bool ok = GameBridge.ExitLevelToCampaignHub(save);
                     return new Dictionary<string, object> { ["ok"] = ok };
+                }
+                case "skip_overlay_state":
+                {
+                    var buttons = UI.CampaignHubMissionSkipOverlay.GetOverlaySnapshot();
+                    return new Dictionary<string, object> { ["ok"] = true, ["buttons"] = buttons };
+                }
+                case "click_skip_button":
+                {
+                    string mid = GetStr(args, "missionId");
+                    bool ok = UI.CampaignHubMissionSkipOverlay.TryActivateButton(mid);
+                    return new Dictionary<string, object>
+                    {
+                        ["ok"] = ok,
+                        ["missionId"] = mid,
+                        ["inModal"] = GameBridge.IsAnyModalOpen()
+                    };
+                }
+                case "skip_mission":
+                {
+                    string mid = GetStr(args, "missionId");
+                    bool ok = GameBridge.SkipCampaignMission(mid, refreshUi: true);
+                    return new Dictionary<string, object>
+                    {
+                        ["ok"] = ok,
+                        ["missionId"] = mid,
+                        ["config"] = BuildCampaignHubConfigDict()
+                    };
                 }
                 case "return_to_main_menu":
                 {
@@ -1645,6 +1690,112 @@ namespace TABCoopMod.Testing
                 ["slot"] = targetSlot,
                 ["entityType"] = entType?.FullName ?? string.Empty,
                 ["isStructure"] = isStructure
+            };
+        }
+
+        private static object GetEmpireSlotsInfo()
+        {
+            var outpost = GameBridge.GetOutpostEntity();
+            GameBridge.GetCampaignEmpirePointsInfo(out int empTotal, out int empUsed, out int empRem);
+            var slots = new List<Dictionary<string, object>>();
+            var cmds = outpost != null ? GameBridge.GetAvailableCommandsForEntity(outpost) : null;
+            if (cmds != null)
+            {
+                foreach (object cmd in cmds)
+                {
+                    if (!GameBridge.TryGetContractEmpireInfo(cmd, out bool isArmy, out int slot, out Type entType, out bool isStructure, out var tpl, out int empCost))
+                        continue;
+                    if (slot <= 0 || entType == null) continue;
+                    bool canExec = GameBridge.CanExecuteCommandOnEntity(cmd, outpost);
+                    Size cellSz = tpl?.Entity?.CellSize ?? Size.Empty;
+                    slots.Add(new Dictionary<string, object>
+                    {
+                        ["isArmy"] = isArmy,
+                        ["slot"] = slot,
+                        ["entityType"] = entType.FullName,
+                        ["isStructure"] = isStructure,
+                        ["cellW"] = Math.Max(1, cellSz.Width),
+                        ["cellH"] = Math.Max(1, cellSz.Height),
+                        ["empirePointsCost"] = empCost,
+                        ["canExecute"] = canExec
+                    });
+                }
+            }
+            return new Dictionary<string, object>
+            {
+                ["ok"] = outpost != null,
+                ["outpostId"] = outpost?.ID ?? 0UL,
+                ["outpostX"] = outpost?.Position.X ?? 0f,
+                ["outpostY"] = outpost?.Position.Y ?? 0f,
+                ["inSwarmDeploy"] = GameBridge.IsCampaignSwarmDeploymentMode(),
+                ["empirePoints"] = empTotal,
+                ["empirePointsUsed"] = empUsed,
+                ["empirePointsRemaining"] = empRem,
+                ["slots"] = slots
+            };
+        }
+
+        private static object InvokeEmpireSlot(Dictionary<string, object> args)
+        {
+            bool wantArmy = GetBool(args, "isArmy", true);
+            int targetSlot = GetInt(args, "slot", 1);
+            var outpost = GameBridge.GetOutpostEntity();
+            if (outpost == null)
+                return new Dictionary<string, object> { ["ok"] = false, ["error"] = "Outpost not found" };
+
+            object matched = null;
+            Type matchedType = null;
+            bool matchedIsStructure = false;
+            int matchedCost = 0;
+            Size matchedCellSize = Size.Empty;
+            var cmds = GameBridge.GetAvailableCommandsForEntity(outpost);
+            if (cmds != null)
+            {
+                foreach (object cmd in cmds)
+                {
+                    if (!GameBridge.TryGetContractEmpireInfo(cmd, out bool isArmy, out int slot, out Type entType, out bool isStructure, out var tpl, out int empCost))
+                        continue;
+                    if (isArmy == wantArmy && slot == targetSlot)
+                    {
+                        matched = cmd;
+                        matchedType = entType;
+                        matchedIsStructure = isStructure;
+                        matchedCost = empCost;
+                        matchedCellSize = tpl?.Entity?.CellSize ?? Size.Empty;
+                        break;
+                    }
+                }
+            }
+            if (matched == null)
+                return new Dictionary<string, object> { ["ok"] = false, ["error"] = $"Empire slot isArmy={wantArmy}, slot={targetSlot} not found" };
+
+            float defW = matchedIsStructure ? Math.Max(1, matchedCellSize.Width) : 0f;
+            float defH = matchedIsStructure ? Math.Max(1, matchedCellSize.Height) : 0f;
+            float x = GetFloat(args, "x", outpost.Position.X + 4f);
+            float y = GetFloat(args, "y", outpost.Position.Y);
+            float w = GetFloat(args, "sizeW", defW);
+            float h = GetFloat(args, "sizeH", defH);
+            object cmdTarget = GameBridge.CreateCommandTarget(
+                new PointF(x, y),
+                (w > 0f && h > 0f) ? new SizeF(w, h) : SizeF.Empty,
+                new PointF(x, y),
+                0UL);
+
+            bool canPlace = matchedIsStructure
+                ? GameBridge.CanPlaceBuildingAtTarget(matchedType, new PointF(x, y), new SizeF(w, h), new PointF(x, y), CommandInterceptor.LocalPlayerId)
+                : GameBridge.CanPlaceEntityAtCenterTarget(matchedType, new PointF(x, y), new PointF(x, y));
+
+            // Execute through Harmony Patch_ZXCommand_Execute identically to UI clicks.
+            GameBridge.ExecuteCommandOnEntity(matched, outpost, cmdTarget);
+            return new Dictionary<string, object>
+            {
+                ["ok"] = matchedType != null && canPlace,
+                ["canPlace"] = canPlace,
+                ["isArmy"] = wantArmy,
+                ["slot"] = targetSlot,
+                ["entityType"] = matchedType?.FullName ?? string.Empty,
+                ["isStructure"] = matchedIsStructure,
+                ["empirePointsCost"] = matchedCost
             };
         }
 

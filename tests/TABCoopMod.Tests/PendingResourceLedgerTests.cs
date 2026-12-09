@@ -337,5 +337,48 @@ namespace TABCoopMod.Tests
             Assert.Equal(g1, expiredOnRollback[0]);
             Assert.Equal(0, ledger.Count);
         }
+
+        [Fact]
+        public void EmpirePointsLedger_PreDeductsAcrossArmyAndDefenseWhilePausedAndDisambiguatesSlots()
+        {
+            var ledger = new LocalPendingResourceLedger();
+            var armyCost = new GameBridge.PendingResourceCost { EmpirePoints = 20 };
+            var wallCost = new GameBridge.PendingResourceCost { EmpirePoints = 10 };
+            Func<GameBridge.PendingResourceCost, GameBridge.PendingResourceCost, bool> empireBudget =
+                (candidate, pending) => GameBridge.CanAffordWithPendingAmounts(
+                    in candidate, in pending,
+                    curGold: 0, curWood: 0, curStone: 0, curIron: 0, curOil: 0,
+                    availEnergy: 0, availFood: 0, availWorkers: 0,
+                    availEmpirePoints: 40);
+
+            const byte pid = 1;
+            const ulong outpostId = 9001UL;
+            const int sharedArmyCmdId = 70001;
+
+            // Paused Swarm deployment: 20 EmpirePoints for slot 1 + 20 for slot 2 = 40 total.
+            Assert.True(ledger.TryReserveOrder(pid, outpostId, sharedArmyCmdId, slotIndex: 1, PendingOrderUniqueKind.None, armyCost, currentTick: 0, nowMs: 100.0, isPaused: true, empireBudget, out _, out _, out _, requireTickProgress: true));
+            Assert.True(ledger.TryReserveOrder(pid, outpostId, sharedArmyCmdId, slotIndex: 2, PendingOrderUniqueKind.None, armyCost, currentTick: 0, nowMs: 120.0, isPaused: true, empireBudget, out _, out _, out _, requireTickProgress: true));
+
+            // Next defense wall (+10 = 50 > 40) must reject even though Gold/Wood are 0.
+            Assert.False(ledger.TryReserveBuild(pid, new Rectangle(12, 12, 1, 1), "ZX.Entities.StoneWall", isBonus: false, wallCost, currentTick: 0, nowMs: 140.0, isPaused: true, empireBudget, out _, out _, out _, requireTickProgress: true));
+
+            // Paused pruning for 60s must keep unconfirmed Empire orders intact.
+            ledger.PruneExpired(currentTick: 0, nowMs: 61000.0, isPaused: true, out List<long> expiredWhilePaused, requireTickProgress: true);
+            Assert.Null(expiredWhilePaused);
+            Assert.Equal(2, ledger.Count);
+
+            // Confirming slot 2 removes ONLY slot 2 (not slot 1 despite identical sharedArmyCmdId).
+            Assert.False(ledger.ConfirmOrder(pid, outpostId, sharedArmyCmdId, slotIndex: 3));
+            Assert.True(ledger.ConfirmOrder(pid, outpostId, sharedArmyCmdId, slotIndex: 2));
+            Assert.Equal(1, ledger.Count);
+
+            // Remaining 20 EmpirePoints now fits two 10-point walls at distinct footprints.
+            Assert.True(ledger.TryReserveBuild(pid, new Rectangle(12, 12, 1, 1), "ZX.Entities.StoneWall", isBonus: false, wallCost, currentTick: 0, nowMs: 200.0, isPaused: true, empireBudget, out long gWall, out _, out _, requireTickProgress: true));
+            Assert.True(gWall > 0);
+            Assert.True(ledger.ConfirmOrder(pid, outpostId, sharedArmyCmdId, slotIndex: 1));
+            ledger.ConfirmBuild("ZX.Entities.StoneWall", new Rectangle(12, 12, 1, 1), out long removedWallGhost);
+            Assert.Equal(gWall, removedWallGhost);
+            Assert.Equal(0, ledger.Count);
+        }
     }
 }

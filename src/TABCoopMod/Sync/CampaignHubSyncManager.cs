@@ -20,7 +20,8 @@ namespace TABCoopMod.Sync
         OpenModal = 3,
         CloseModal = 4,
         CutsceneState = 5,
-        LaunchingMission = 6
+        LaunchingMission = 6,
+        MissionSkipped = 7
     }
 
     public enum CampaignModalKind : byte
@@ -95,6 +96,7 @@ namespace TABCoopMod.Sync
         private static string _pendingClientModalArg = string.Empty;
         private static int _pendingClientModalListIdx = -1;
         private static CampaignModalKind _clientMirroredModalKind = CampaignModalKind.None;
+        private static readonly Queue<string> _pendingClientSkippedMissions = new Queue<string>();
 
         // Post-load deferred config/view for Client immediately after LoadSaveFileAndEnter completes
         private static GameBridge.CampaignConfigState _postLoadConfig;
@@ -159,6 +161,7 @@ namespace TABCoopMod.Sync
                 _hasPendingClientCamera = false;
                 _hasPendingClientModalOp = false;
                 _clientMirroredModalKind = CampaignModalKind.None;
+                _pendingClientSkippedMissions.Clear();
 
                 _postLoadConfig = null;
                 _postLoadSection = -1;
@@ -362,6 +365,34 @@ namespace TABCoopMod.Sync
             byte secByte = sectionValue >= 0 ? (byte)Math.Min(255, sectionValue) : (byte)0;
             _lastSentSection = secByte;
             BroadcastAction(CampaignHubOp.SetSection, w => w.Write(secByte));
+        }
+
+        public static void ScheduleSnapshotBroadcast(double delayMs = 80.0)
+        {
+            if (!CoopSessionManager.IsSessionActive || CoopSessionManager.Transport == null || !CoopSessionManager.Transport.IsHost)
+                return;
+            lock (_syncLock)
+            {
+                _hostSnapshotBroadcastPending = true;
+                _hostSnapshotExportAfterTicks = DXHelper_Environment.Ticks + Math.Max(0.0, delayMs);
+            }
+        }
+
+        public static void NotifyHostMissionSkipped(string missionId)
+        {
+            if (string.IsNullOrEmpty(missionId)) return;
+            if (!CoopSessionManager.IsSessionActive || CoopSessionManager.Transport == null || !CoopSessionManager.Transport.IsHost)
+                return;
+
+            // If initial hub snapshot hasn't been exported yet, it will already carry this skip state.
+            lock (_syncLock)
+            {
+                if (_hostSnapshotBroadcastPending)
+                    return;
+            }
+
+            BroadcastAction(CampaignHubOp.MissionSkipped, w => w.Write(missionId));
+            ModLogger.Info($"[CampaignHubSync] Broadcast MissionSkipped('{missionId}') to Client.");
         }
 
         public static void MarkHostConfigDirty()
@@ -612,6 +643,27 @@ namespace TABCoopMod.Sync
 
             if (pendingCfg != null)
                 GameBridge.ApplyCampaignConfig(pendingCfg);
+
+            List<string> skippedMissions = null;
+            lock (_syncLock)
+            {
+                if (_pendingClientSkippedMissions.Count > 0)
+                {
+                    skippedMissions = new List<string>(_pendingClientSkippedMissions.Count);
+                    while (_pendingClientSkippedMissions.Count > 0)
+                        skippedMissions.Add(_pendingClientSkippedMissions.Dequeue());
+                }
+            }
+            if (skippedMissions != null)
+            {
+                IsMirroringHostAction = true;
+                try
+                {
+                    for (int i = 0; i < skippedMissions.Count; i++)
+                        GameBridge.ApplyRemoteSkipCampaignMission(skippedMissions[i]);
+                }
+                finally { IsMirroringHostAction = false; }
+            }
 
             if (pendingSec >= 0 && pendingSec != GameBridge.GetCampaignHubSection())
             {
@@ -933,6 +985,17 @@ namespace TABCoopMod.Sync
                     ModLogger.Info($"[CampaignHubSync] Host is launching mission {missionId} ({missionName}).");
                     break;
                 }
+                case CampaignHubOp.MissionSkipped:
+                {
+                    string missionId = r.ReadString();
+                    lock (_syncLock)
+                    {
+                        if (!string.IsNullOrEmpty(missionId))
+                            _pendingClientSkippedMissions.Enqueue(missionId);
+                    }
+                    ModLogger.Info($"[CampaignHubSync] Queued MissionSkipped('{missionId}') from Host.");
+                    break;
+                }
             }
         }
 
@@ -1221,6 +1284,7 @@ namespace TABCoopMod.Sync
         {
             ClearStatusPillOnly();
             CloseClientEscDialog();
+            UI.CampaignHubMissionSkipOverlay.Reset();
         }
     }
 }

@@ -81,7 +81,17 @@ namespace TABCoopMod.Core
         private static Type _typeEntityBonusCreation;
         private static Type _typeExtractFromSlot;
         private static Type _typeContractMercenary;
+        private static Type _typeContractEmpireResource;
+        private static Type _typeContractEmpireArmy;
+        private static Type _typeContractEmpireDefense;
+        private static Type _typeCustomCommandCategory;
+        private static Type _typeCustomCategoryBack;
         public static Type TypeTheInn { get; private set; }
+        public static Type TypeOutpost { get; private set; }
+        private static Type _typeZXMissionState;
+        private static MethodInfo _mMissionStateCurrent;
+        private static PropertyInfo _propMissionStateEmpirePointsUsed;
+        private static PropertyInfo _propCampaignStateEmpirePoints;
         public static Type TypeCUnitsHolder { get; private set; }
         private static PropertyInfo _propUnitsHolderSlots;
         private static PropertyInfo _propUnitsHolderTotalSlots;
@@ -97,6 +107,10 @@ namespace TABCoopMod.Core
         private static PropertyInfo _propMercCmdNSlot;
         private static PropertyInfo _propMercCmdTemplate;
         private static PropertyInfo _propMercCmdEntity;
+        private static PropertyInfo _propEmpireCmdNSlot;
+        private static PropertyInfo _propEmpireCmdAvailableTemplates;
+        private static PropertyInfo _propEmpireCmdCustomCategory;
+        private static FieldInfo _fieldCustomCategoryCurrent;
         private static MethodInfo _mTheInnGetMercenaries;
         private static PropertyInfo _propCmdableAvailableCmds;
         private static FieldInfo _fieldZXGameAllCommands;
@@ -494,6 +508,7 @@ namespace TABCoopMod.Core
         private static PropertyInfo _pDefArmor;
         private static PropertyInfo _pDefDeffensesLife;
         private static PropertyInfo _pDefHeight;
+        private static PropertyInfo _propDefEmpirePointsCost;
         private static Func<object, float> _fastMovableDefaultSpeedRatio;
         private static Func<DXEntity, int, bool> _fastZombieAddWaitMs;
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<object, int> _cmdAttackCycleMsCache =
@@ -628,7 +643,19 @@ namespace TABCoopMod.Core
                 _typeEntityBonusCreation = GameAssembly.GetType("ZX.Commands.EntityBonusCreation");
                 _typeExtractFromSlot = GameAssembly.GetType("ZX.Commands.ExtractFromUnitHolderSlot");
                 _typeContractMercenary = GameAssembly.GetType(ObfuscatedSymbols.Type_ContractMercenary);
+                _typeContractEmpireResource = GameAssembly.GetType("ZX.Commands.ContractEmpireResource");
+                _typeContractEmpireArmy = GameAssembly.GetType("ZX.Commands.ContractEmpireArmy");
+                _typeContractEmpireDefense = GameAssembly.GetType("ZX.Commands.ContractEmpireDefense");
+                _typeCustomCommandCategory = GameAssembly.GetType("ZX.Commands.CustomCommandCategory");
+                _typeCustomCategoryBack = GameAssembly.GetType("ZX.Commands.CustomCategoryBack");
                 TypeTheInn = GameAssembly.GetType(ObfuscatedSymbols.Type_TheInn);
+                TypeOutpost = GameAssembly.GetType("ZX.Entities.Outpost");
+                _typeZXMissionState = GameAssembly.GetType("ZX.ZXMissionState");
+                _mMissionStateCurrent = _typeZXMissionState != null
+                    ? AccessTools.Method(_typeZXMissionState, ObfuscatedSymbols.Method_GetCurrentSingleton, Type.EmptyTypes)
+                    : null;
+                _propMissionStateEmpirePointsUsed = _typeZXMissionState?.GetProperty("EmpirePointsUsed", BindingFlags.Public | BindingFlags.Instance);
+                _propCampaignStateEmpirePoints = TypeZXCampaignState?.GetProperty("EmpirePoints", BindingFlags.Public | BindingFlags.Instance);
                 _propBonusCmdNSlot = _typeEntityBonusCreation?.GetProperty("NSlot", BindingFlags.Public | BindingFlags.Instance);
                 _propBonusCmdTemplate = _typeEntityBonusCreation?.GetProperty("EntityTemplate", BindingFlags.Public | BindingFlags.Instance);
                 _propBonusCmdEntity = _typeEntityBonusCreation?.GetProperty("Entity", BindingFlags.Public | BindingFlags.Instance);
@@ -636,6 +663,14 @@ namespace TABCoopMod.Core
                 _propMercCmdNSlot = _typeContractMercenary?.GetProperty("NSlot", BindingFlags.Public | BindingFlags.Instance);
                 _propMercCmdTemplate = _typeContractMercenary?.GetProperty("EntityTemplate", BindingFlags.Public | BindingFlags.Instance);
                 _propMercCmdEntity = _typeContractMercenary?.GetProperty("Entity", BindingFlags.Public | BindingFlags.Instance);
+                _propEmpireCmdNSlot = _typeContractEmpireResource?.GetProperty("NSlot", BindingFlags.Public | BindingFlags.Instance);
+                _propEmpireCmdAvailableTemplates = _typeContractEmpireResource?.GetProperty("AvailableEntityTemplates", BindingFlags.Public | BindingFlags.Instance);
+                _propEmpireCmdCustomCategory = _typeContractEmpireResource?.GetProperty("CustomCategory", BindingFlags.Public | BindingFlags.Instance);
+                _fieldCustomCategoryCurrent = ResolveUniqueFieldByType(
+                    _typeCustomCommandCategory,
+                    ObfuscatedSymbols.Field_CustomCommandCategory_Current,
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static,
+                    _typeCustomCommandCategory);
                 _mTheInnGetMercenaries = TypeTheInn != null
                     ? AccessTools.Method(TypeTheInn, ObfuscatedSymbols.Method_TheInn_GetMercenaries, Type.EmptyTypes)
                     : null;
@@ -672,7 +707,21 @@ namespace TABCoopMod.Core
                 Check(_typeEntityBonusCreation, "Type ZX.Commands.EntityBonusCreation");
                 Check(_typeExtractFromSlot, "Type ZX.Commands.ExtractFromUnitHolderSlot");
                 Check(_typeContractMercenary, "Type ZX.Commands.ContractMercenary");
+                Check(_typeContractEmpireResource, "Type ZX.Commands.ContractEmpireResource");
+                Check(_typeContractEmpireArmy, "Type ZX.Commands.ContractEmpireArmy");
+                Check(_typeContractEmpireDefense, "Type ZX.Commands.ContractEmpireDefense");
+                Check(_typeCustomCommandCategory, "Type ZX.Commands.CustomCommandCategory");
+                Check(_typeCustomCategoryBack, "Type ZX.Commands.CustomCategoryBack");
+                Check(_propEmpireCmdNSlot, "ContractEmpireResource.NSlot");
+                Check(_propEmpireCmdAvailableTemplates, "ContractEmpireResource.AvailableEntityTemplates");
+                Check(_propEmpireCmdCustomCategory, "ContractEmpireResource.CustomCategory");
+                Check(_fieldCustomCategoryCurrent, "CustomCommandCategory.Current");
                 Check(TypeTheInn, "Type ZX.Entities.TheInn");
+                Check(TypeOutpost, "Type ZX.Entities.Outpost");
+                Check(_typeZXMissionState, "Type ZX.ZXMissionState");
+                Check(_mMissionStateCurrent, "ZXMissionState.Current");
+                Check(_propMissionStateEmpirePointsUsed, "ZXMissionState.EmpirePointsUsed");
+                Check(_propCampaignStateEmpirePoints, "ZXCampaignState.EmpirePoints");
                 Check(_mTheInnGetMercenaries, "TheInn.GetMercenaries");
                 Check(_methodLevelStateConsumeBonus, "ZXLevelState.ConsumeBonus");
                 Check(_methodPlaceBuilding, "Build.PlaceBuilding");
@@ -1835,6 +1884,7 @@ namespace TABCoopMod.Core
                     _pDefArmor = entDefType.GetProperty("Armor", bfInst3);
                     _pDefDeffensesLife = entDefType.GetProperty("DeffensesLife", bfInst3);
                     _pDefHeight = entDefType.GetProperty("Height", bfInst3);
+                    _propDefEmpirePointsCost = entDefType.GetProperty("EmpirePointsCost", bfInst3);
                 }
 
                 Check(TypeSoldiersCenter, "Type ZX.Entities.SoldiersCenter");
@@ -1866,6 +1916,7 @@ namespace TABCoopMod.Core
                 Check(_pDefVenomDamageFactor, "ZXEntityDefaultParams.VenomDamageFactor");
                 Check(_pDefArmor, "ZXEntityDefaultParams.Armor");
                 Check(_pDefDeffensesLife, "ZXEntityDefaultParams.DeffensesLife");
+                Check(_propDefEmpirePointsCost, "ZXEntityDefaultParams.EmpirePointsCost");
 
                 // 16. Multi-Faction Ally Alert & Minimap Blink Isolation Bindings
                 Type tBuilderSysCheck = GameAssembly.GetType(ObfuscatedSymbols.Type_ZXSystemBuilder);
