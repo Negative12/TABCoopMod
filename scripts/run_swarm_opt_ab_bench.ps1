@@ -328,6 +328,9 @@ foreach ($spec in $expandedConfigs) {
     # Skip first window if >= 2 windows so FinalSwarm wakeup transient doesn't skew steady-state averages
     $perfSteady = if ($perfAll.Count -ge 2) { @($perfAll | Select-Object -Skip 1) } else { $perfAll }
 
+    $avgFrameMs = Avg-Prop $perfSteady "frameMs"
+    $avgFps = if ($avgFrameMs -gt 0) { [Math]::Round(1000.0 / $avgFrameMs, 1) } else { 0.0 }
+
     $summary = [ordered]@{
         config                   = $cfg.Name
         modules                  = [ordered]@{
@@ -346,6 +349,7 @@ foreach ($spec in $expandedConfigs) {
         ticksSimulated           = $actualTicks
         wallSeconds              = $wallSec
         achievedTps              = $effectiveWallTps
+        achievedFps              = $avgFps
         errorCount               = $errLines.Count
         perfWindows              = $perfSteady.Count
         perfAvg                  = [ordered]@{
@@ -395,8 +399,8 @@ foreach ($spec in $expandedConfigs) {
         perfSamples              = $perfAll
     }
 
-    Write-Host ("[AB-Bench] {0,-10} | TPS={1,5:F1} | cpuMSPT={2,6:F2}ms | logic={3,5:F2}ms | phys={4,5:F2}ms (step={5,5:F2} f1={6,4:F2} f2={7,4:F2}) | watch+pre={8,5:F2}ms | kills=+{9} | near35={10} | errs={11}" -f `
-        $cfg.Name, $effectiveWallTps, $summary.perfAvg.cpuMsptEst, $summary.perfAvg.logicMs, $summary.perfAvg.physMs, `
+    Write-Host ("[AB-Bench] {0,-10} | TPS={1,5:F1} | FPS={2,5:F1} | cpuMSPT={3,6:F2}ms | logic={4,5:F2}ms | phys={5,5:F2}ms (step={6,5:F2} f1={7,4:F2} f2={8,4:F2}) | watch+pre={9,5:F2}ms | kills=+{10} | near35={11} | errs={12}" -f `
+        $cfg.Name, $effectiveWallTps, $avgFps, $summary.perfAvg.cpuMsptEst, $summary.perfAvg.logicMs, $summary.perfAvg.physMs, `
         $summary.perfAvg.spaceStepMs, $summary.perfAvg.physFor1Ms, $summary.perfAvg.physFor2Ms, `
         ($summary.perfAvg.watchMs + $summary.perfAvg.precompMs), $summary.mechanics.infectedKilledDelta, `
         $summary.mechanics.endNearCc35, $errLines.Count)
