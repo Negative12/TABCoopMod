@@ -278,6 +278,7 @@ namespace TABCoopMod.Core
         public static void WriteSaveFile(string fullFilePath)
         {
             Determinism.SwarmAlgorithmicOptManager.FlushAllKinematicBodiesToPhysics();
+            Determinism.ZombieSimulationLodManager.FlushAllDormantBucketsAndRestoreMasks();
             var game = _mZXGameCurrent.Invoke(null, null);
             var ls = CurrentLevelState;
             if (ls != null)
@@ -325,6 +326,7 @@ namespace TABCoopMod.Core
 
                 ModLogger.InfoImmediate($"[GameBridge] Triggering vanilla SaveGameFlow('{chosenName}') and exiting to MainMenu...");
                 Determinism.SwarmAlgorithmicOptManager.FlushAllKinematicBodiesToPhysics();
+                Determinism.ZombieSimulationLodManager.FlushAllDormantBucketsAndRestoreMasks();
                 _methodSaveGameFlow.Invoke(game, new object[] { chosenName, onComplete, false, true });
                 return true;
             }

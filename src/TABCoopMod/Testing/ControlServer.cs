@@ -2661,6 +2661,7 @@ namespace TABCoopMod.Testing
                 && !Determinism.LockstepClock.InPhysicsStep)
             {
                 Determinism.SwarmAlgorithmicOptManager.FlushAllKinematicBodiesToPhysics();
+                Determinism.ZombieSimulationLodManager.FlushAllDormantBucketsAndRestoreMasks();
             }
 
             if (GetBool(args, "resetCounters", false))

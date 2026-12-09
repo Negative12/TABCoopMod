@@ -1122,5 +1122,164 @@ namespace TABCoopMod.Tests
                 DXHelperTaskExecuteOnlyAfterTimePatch.ResetCache();
             }
         }
+
+        [Fact]
+        public void DormantMaskOps_MidMatchRebuildRestoresOrigMask_AndQueueCoalescesLatestIntent()
+        {
+            const BindingFlags StaticNonPub = BindingFlags.NonPublic | BindingFlags.Static;
+            MethodInfo mStage = typeof(ZombieSimulationLodManager).GetMethod("StageDormantBodyMaskOp", StaticNonPub);
+            MethodInfo mClear = typeof(ZombieSimulationLodManager).GetMethod("ClearDormantBucketsOnReset", StaticNonPub);
+            FieldInfo fQueue = typeof(ZombieSimulationLodManager).GetField("_pendingDormantMaskQueue", StaticNonPub);
+            FieldInfo fDesired = typeof(ZombieSimulationLodManager).GetField("_stagedDormantMaskDesired", StaticNonPub);
+            FieldInfo fStripped = typeof(ZombieSimulationLodManager).GetField("_dormantStrippedOrigMask", StaticNonPub);
+
+            Assert.NotNull(mStage);
+            Assert.NotNull(mClear);
+            Assert.NotNull(fQueue);
+            Assert.NotNull(fDesired);
+            Assert.NotNull(fStripped);
+
+            mClear.Invoke(null, new object[] { false });
+            try
+            {
+                var ent = new FakeInteractiveClosureOwner(90001UL);
+                var queue = (IList<DXVision.DXEntity>)fQueue.GetValue(null);
+                var desired = (IDictionary<DXVision.DXEntity, bool>)fDesired.GetValue(null);
+                var stripped = (IDictionary<DXVision.DXEntity, uint>)fStripped.GetValue(null);
+
+                // Park -> Wake -> Park in the same frame before physics drain must coalesce to 1 entry with desired=true.
+                mStage.Invoke(null, new object[] { ent, true });
+                mStage.Invoke(null, new object[] { ent, false });
+                mStage.Invoke(null, new object[] { ent, true });
+
+                Assert.Single(queue);
+                Assert.True(desired.TryGetValue(ent, out bool want) && want);
+
+                // Mid-match rebuild on the same live level (restoreLiveMasks: true) must keep OrigMask and queue a restore op.
+                stripped[ent] = 0x1Fu;
+                mClear.Invoke(null, new object[] { true });
+
+                Assert.True(stripped.ContainsKey(ent));
+                Assert.True(desired.TryGetValue(ent, out bool wantRestore) && !wantRestore);
+                Assert.Single(queue);
+                Assert.True(ZombieSimulationLodManager.HasPendingDormantMaskOps);
+
+                // Full reset (restoreLiveMasks: false) clears all tracking cleanly.
+                mClear.Invoke(null, new object[] { false });
+                Assert.Empty(stripped);
+                Assert.Empty(desired);
+                Assert.Empty(queue);
+                Assert.False(ZombieSimulationLodManager.HasPendingDormantMaskOps);
+            }
+            finally
+            {
+                mClear.Invoke(null, new object[] { false });
+            }
+        }
+
+        [Fact]
+        public void RawIdxCollisionProof_DormancyBucketsAndKinematicArrayResistDuplicateEntityIndex()
+        {
+            TestRuntimeBootstrap.EnsureVanillaGameBridgeInitialized();
+
+            const BindingFlags StaticNonPub = BindingFlags.NonPublic | BindingFlags.Static;
+            const BindingFlags InstAll = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+
+            FieldInfo fIndex = typeof(DXVision.DXEntity).GetField("_Index", InstAll);
+            Assert.NotNull(fIndex);
+
+            MethodInfo mParkBucket = typeof(ZombieSimulationLodManager).GetMethod("ParkIntoDormantBucket", StaticNonPub);
+            MethodInfo mStampDorm = typeof(ZombieSimulationLodManager).GetMethod("StampDormancyRawIdx", StaticNonPub);
+            MethodInfo mClearBuckets = typeof(ZombieSimulationLodManager).GetMethod("ClearDormantBucketsOnReset", StaticNonPub);
+            FieldInfo fDormIds = typeof(ZombieSimulationLodManager).GetField("_entityDormantIdByRawIdx", StaticNonPub);
+            FieldInfo fDormTicks = typeof(ZombieSimulationLodManager).GetField("_entityDormantSimTick", StaticNonPub);
+
+            SwarmAlgorithmicOptManager.EnsureInitialized();
+            MethodInfo mRegKin = typeof(SwarmAlgorithmicOptManager).GetMethod("RegisterParkedRawIdxOnPhysicsThread", StaticNonPub);
+            MethodInfo mUnregKin = typeof(SwarmAlgorithmicOptManager).GetMethod("UnregisterParkedRawIdxOnPhysicsThread", StaticNonPub);
+            Type tParkedBody = typeof(SwarmAlgorithmicOptManager).GetNestedType("ParkedKinematicBody", BindingFlags.NonPublic);
+            FieldInfo fKinByEnt = typeof(SwarmAlgorithmicOptManager).GetField("_kinematicByEntity", StaticNonPub);
+            FieldInfo fKinCount = typeof(SwarmAlgorithmicOptManager).GetField("_kinematicCount", StaticNonPub);
+            FieldInfo fParkedIds = typeof(SwarmAlgorithmicOptManager).GetField("_parkedEntityIdByRawIdx", StaticNonPub);
+
+            Assert.NotNull(mParkBucket);
+            Assert.NotNull(mStampDorm);
+            Assert.NotNull(mClearBuckets);
+            Assert.NotNull(mRegKin);
+            Assert.NotNull(mUnregKin);
+            Assert.NotNull(tParkedBody);
+            Assert.NotNull(fKinByEnt);
+            Assert.NotNull(fKinCount);
+            Assert.NotNull(fParkedIds);
+
+            mClearBuckets.Invoke(null, new object[] { false });
+            SwarmAlgorithmicOptManager.Invalidate();
+            try
+            {
+                var entA = new FakeInteractiveClosureOwner(1001UL);
+                var entB = new FakeInteractiveClosureOwner(2002UL);
+                var entC = new FakeInteractiveClosureOwner(3003UL);
+                fIndex.SetValue(entA, 42);
+                fIndex.SetValue(entB, 42);
+                fIndex.SetValue(entC, 42);
+
+                // 1. Dormancy bucket & Phys1 ID verification under colliding _Index=42.
+                mParkBucket.Invoke(null, new object[] { entA, -1, 42, 12 });
+                Assert.True(ZombieSimulationLodManager.IsEntityInDormantBucket(entA));
+                Assert.False(ZombieSimulationLodManager.IsEntityInDormantBucket(entB));
+                Assert.Equal(1, ZombieSimulationLodManager.DormantBucketedCount);
+
+                var dormIds = (ulong[])fDormIds.GetValue(null);
+                var dormTicks = (int[])fDormTicks.GetValue(null);
+                Assert.Equal(1001UL, dormIds[42]);
+                Assert.Equal(int.MaxValue, dormTicks[42]);
+
+                // Even after DXGame.RemoveEntityFromList sets entA._Index = -1, removal cleans up by LastRawIdx.
+                fIndex.SetValue(entA, -1);
+                ZombieSimulationLodManager.RemoveFromDormantBucket(entA);
+                Assert.False(ZombieSimulationLodManager.IsEntityInDormantBucket(entA));
+                Assert.Equal(0, ZombieSimulationLodManager.DormantBucketedCount);
+                Assert.Equal(0UL, dormIds[42]);
+                Assert.Equal(0, dormTicks[42]);
+
+                // 2. M6 kinematic parked rawIdx mirror handles multi-occupant _Index=42 collisions cleanly.
+                fIndex.SetValue(entA, 42);
+                var kinDict = (System.Collections.IDictionary)fKinByEnt.GetValue(null);
+
+                int rawA = (int)mRegKin.Invoke(null, new object[] { entA });
+                kinDict[entA] = Activator.CreateInstance(tParkedBody);
+                fKinCount.SetValue(null, kinDict.Count);
+                Assert.True(SwarmAlgorithmicOptManager.IsKinematicBodyParked(entA));
+                Assert.False(SwarmAlgorithmicOptManager.IsKinematicBodyParked(entB));
+
+                // Second colliding occupant triggers MultiOccupantSentinel without breaking lookup for A, B, or non-parked C.
+                int rawB = (int)mRegKin.Invoke(null, new object[] { entB });
+                kinDict[entB] = Activator.CreateInstance(tParkedBody);
+                fKinCount.SetValue(null, kinDict.Count);
+                Assert.True(SwarmAlgorithmicOptManager.IsKinematicBodyParked(entA));
+                Assert.True(SwarmAlgorithmicOptManager.IsKinematicBodyParked(entB));
+                Assert.False(SwarmAlgorithmicOptManager.IsKinematicBodyParked(entC));
+
+                // Unpark A after A._Index became -1: sentinel must remain for B until B unparks too.
+                fIndex.SetValue(entA, -1);
+                kinDict.Remove(entA);
+                fKinCount.SetValue(null, kinDict.Count);
+                mUnregKin.Invoke(null, new object[] { entA, rawA });
+                Assert.False(SwarmAlgorithmicOptManager.IsKinematicBodyParked(entA));
+                Assert.True(SwarmAlgorithmicOptManager.IsKinematicBodyParked(entB));
+                Assert.False(SwarmAlgorithmicOptManager.IsKinematicBodyParked(entC));
+
+                kinDict.Remove(entB);
+                fKinCount.SetValue(null, kinDict.Count);
+                mUnregKin.Invoke(null, new object[] { entB, rawB });
+                var parkedIds = (IntPtr[])fParkedIds.GetValue(null);
+                Assert.Equal(IntPtr.Zero, parkedIds[42]);
+            }
+            finally
+            {
+                mClearBuckets.Invoke(null, new object[] { false });
+                SwarmAlgorithmicOptManager.Invalidate();
+            }
+        }
     }
 }
