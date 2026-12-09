@@ -3852,6 +3852,7 @@ namespace TABCoopMod.Determinism
             {
                 SwarmAlgorithmicOptManager.UnparkKinematicBody(__instance.Entity);
                 ZombieSimulationLodManager.WakeDormantEntity(__instance.Entity);
+                ZombieSimulationLodManager.MarkEntityPreSlotDirty(__instance.Entity);
             }
         }
     }

@@ -1147,6 +1147,7 @@ namespace TABCoopMod.Determinism
                 LockstepClock.AmbientDamagedEntityId = __0.ID;
             if (PrecomputedPerceptionManager.InWatchWindow)
                 PrecomputedPerceptionManager.NotifyEntityGridOrMaskMutated(__0);
+            ZombieSimulationLodManager.MarkEntityPreSlotDirty(__0);
             Sync.CoopSessionManager.OnSyncedEntityDied(__0);
         }
 
