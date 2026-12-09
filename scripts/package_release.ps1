@@ -4,7 +4,7 @@
 
 param(
     [string]$WorkspaceDir = "",
-    [string]$Version = "v0.3.2"
+    [string]$Version = "v0.3.3"
 )
 
 $ErrorActionPreference = "Stop"
@@ -44,7 +44,7 @@ Copy-Item $workshopLevelPath (Join-Path $stageDir "CustomLevel.TABLevel") -Force
 
 [System.IO.File]::WriteAllText((Join-Path $stageDir "steam_appid.txt"), "644930")
 
-$asmVersion = "0.3.2.0"
+$asmVersion = "0.3.3.0"
 if ($Version -match '(\d+)\.(\d+)\.(\d+)') {
     $asmVersion = "$($Matches[1]).$($Matches[2]).$($Matches[3]).0"
 }
@@ -109,8 +109,8 @@ $guideText = @"
      - 同机双开本地测试：房主点击【创建本地测试房间】（127.0.0.1:27099），
        另一窗口点击【加入本地房间】即可。
   4. 房间准备与开局：
-     - 客机点击【进入准备状态】后，房主即可点击【读取存档...】、【新建生存游戏...】
-       或【自定义地图...】开启对局。
+     - 客机点击【进入准备状态】后，房主即可点击【读取存档...】、【新建生存游戏...】、
+       【战役...】或【自定义地图...】开启对局（战役支持大地图同步与虫群/英雄关跳过）。
      - 房主可在房间右侧切换新局预设：【联机均衡】（2P/3P 扩图与资源/尸潮配平）
        或【原版】。
   5. 局内协同功能：
