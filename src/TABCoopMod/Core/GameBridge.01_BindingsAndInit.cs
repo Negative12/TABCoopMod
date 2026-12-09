@@ -237,9 +237,12 @@ namespace TABCoopMod.Core
         private static PropertyInfo _propGameStateRandom;
 
         private static MethodInfo _mCurCmd;
+        private static MethodInfo _mSetCurrentCmd;
         private static MethodInfo _mCancelCur;
         private static MethodInfo _mCancelSlot;
         private static MethodInfo _mAdvanceCmdQueue;
+        private static FieldInfo _fieldCmdTarget;
+        private static FieldInfo _fieldCmdShouldUpdate;
 
         private static FieldInfo _fieldSelectedList;
         private static MethodInfo _mPrimarySel;
@@ -273,6 +276,8 @@ namespace TABCoopMod.Core
         internal static FieldInfo FieldOEntityMeterEntity { get; private set; }
         internal static MethodInfo MethodOEntityMeterOnRender { get; private set; }
         internal static FieldInfo FieldLevelSysMouseEntity { get; private set; }
+        internal static FieldInfo FieldLevelSysOWorld { get; private set; }
+        internal static MethodInfo MethodLevelSysOnSceneRightClick { get; private set; }
         internal static MethodInfo MethodLevelSysGetCurrent => _mLevelSysCurrent;
         public static Type TypeTrain { get; private set; }
         public static Type TypeUpgrade { get; private set; }
@@ -302,6 +307,7 @@ namespace TABCoopMod.Core
         private static MethodInfo _methodLevelExtGetCurrent;
         public static Type TypeUndoBuilding { get; private set; }
         public static Type TypeDestroy { get; private set; }
+        public static Type TypeInteract { get; private set; }
         public static Type TypeCResourceGenerator { get; private set; }
         public static Type TypePickableItem { get; private set; }
         public static Type TypeTheGreatTelescope { get; private set; }
@@ -683,16 +689,24 @@ namespace TABCoopMod.Core
                 Check(_typeZombie, "Type ZX.Entities.Zombie");
 
                 _mCurCmd = AccessTools.Method(typeof(CCommandable), ObfuscatedSymbols.Method_CCommandable_GetCurrentCmd, Type.EmptyTypes);
+                _mSetCurrentCmd = TypeCCommandable != null && TypeZXCommand != null
+                    ? AccessTools.Method(TypeCCommandable, ObfuscatedSymbols.Method_CCommandable_SetCurrentCmd, new[] { TypeZXCommand })
+                    : null;
                 _mCancelCur = AccessTools.Method(typeof(CCommandable), ObfuscatedSymbols.Method_CCommandable_CancelCurrent, Type.EmptyTypes);
                 _mCancelSlot = AccessTools.Method(typeof(CCommandable), ObfuscatedSymbols.Method_CCommandable_CancelQueueAt, new[] { typeof(int) });
                 _mAdvanceCmdQueue = TypeCCommandable != null
                     ? AccessTools.Method(TypeCCommandable, ObfuscatedSymbols.Method_CCommandable_AdvanceQueue, Type.EmptyTypes)
                     : null;
+                _fieldCmdTarget = TypeCCommandable?.GetField(ObfuscatedSymbols.Field_CCommandable_Target, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                _fieldCmdShouldUpdate = TypeCCommandable?.GetField(ObfuscatedSymbols.Field_CCommandable_ShouldUpdateCmd, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
 
                 Check(_mCurCmd, "CCommandable.GetCurrentCommand");
+                Check(_mSetCurrentCmd, "CCommandable.SetCurrentCommand");
                 Check(_mCancelCur, "CCommandable.CancelCurrentCommand");
                 Check(_mCancelSlot, "CCommandable.CancelQueueSlot");
                 Check(_mAdvanceCmdQueue, "CCommandable.AdvanceQueue");
+                Check(_fieldCmdTarget, "CCommandable._Target");
+                Check(_fieldCmdShouldUpdate, "CCommandable._ShouldUpdateCommand");
 
                 // 7. Selection Helpers
                 _fieldSelectedList = AccessTools.Field(typeof(CSelectable), ObfuscatedSymbols.Field_CSelectable_SelectedList);
@@ -1083,6 +1097,22 @@ namespace TABCoopMod.Core
                     ? AccessTools.Method(TypeOEntityMeter, "OnRender", Type.EmptyTypes)
                     : null;
                 FieldLevelSysMouseEntity = TypeZXSystemGameLevel?.GetField(ObfuscatedSymbols.Field_LevelSys_MouseEntity, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                FieldLevelSysOWorld = TypeZXSystemGameLevel?.GetField(ObfuscatedSymbols.Field_LevelSys_OWorld, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                if (FieldLevelSysOWorld == null && TypeZXSystemGameLevel != null)
+                {
+                    var lvlFields = TypeZXSystemGameLevel.GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    for (int i = 0; i < lvlFields.Length; i++)
+                    {
+                        if (typeof(DXIsometricGridObject).IsAssignableFrom(lvlFields[i].FieldType))
+                        {
+                            FieldLevelSysOWorld = lvlFields[i];
+                            break;
+                        }
+                    }
+                }
+                MethodLevelSysOnSceneRightClick = TypeZXSystemGameLevel != null
+                    ? AccessTools.Method(TypeZXSystemGameLevel, ObfuscatedSymbols.Method_LevelSys_OnSceneRightClick)
+                    : null;
                 var damageEnumType = GameAssembly.GetType(ObfuscatedSymbols.Type_ZXDamageType);
                 _methodCLifeApplyDamage = (TypeCLife != null && damageEnumType != null)
                     ? AccessTools.Method(TypeCLife, ObfuscatedSymbols.Method_CLife_ApplyDamage, new[] { typeof(int), typeof(bool), damageEnumType })
@@ -1163,6 +1193,7 @@ namespace TABCoopMod.Core
                 TypeTechnology = GameAssembly.GetType(ObfuscatedSymbols.Type_Technology);
                 TypeUndoBuilding = GameAssembly.GetType(ObfuscatedSymbols.Type_UndoBuilding);
                 TypeDestroy = GameAssembly.GetType(ObfuscatedSymbols.Type_Destroy);
+                TypeInteract = GameAssembly.GetType(ObfuscatedSymbols.Type_Interact);
                 TypeCResourceGenerator = GameAssembly.GetType(ObfuscatedSymbols.Type_CResourceGenerator);
                 TypePickableItem = GameAssembly.GetType(ObfuscatedSymbols.Type_PickableItem);
                 TypeTheGreatTelescope = GameAssembly.GetType("ZX.Entities.TheGreatTelescope");
@@ -1569,6 +1600,8 @@ namespace TABCoopMod.Core
                 Check(FieldOEntityMeterEntity, "OEntityMeter.Entity");
                 Check(MethodOEntityMeterOnRender, "OEntityMeter.OnRender");
                 Check(FieldLevelSysMouseEntity, "ZXSystemGameLevel.MouseEntity");
+                Check(FieldLevelSysOWorld, "ZXSystemGameLevel.OWorld");
+                Check(MethodLevelSysOnSceneRightClick, "ZXSystemGameLevel.OnSceneRightClick");
                 Check(TypeTrain, "Type ZX.Commands.Train");
                 Check(TypeUpgrade, "Type ZX.Commands.Upgrade");
                 Check(_fieldLevelStateCachedCC, "ZXLevelState.CachedCC");
@@ -1586,6 +1619,7 @@ namespace TABCoopMod.Core
                 Check(TypeTechnology, "Type ZX.Commands.Technology");
                 Check(TypeUndoBuilding, "Type ZX.Commands.UndoBuilding");
                 Check(TypeDestroy, "Type ZX.Commands.Destroy");
+                Check(TypeInteract, "Type ZX.Commands.Interact");
                 Check(TypeCResourceGenerator, "Type ZX.Components.CResourceGenerator");
                 Check(TypePickableItem, "Type ZX.Entities.PickableItem");
                 Check(TypeTheGreatTelescope, "Type ZX.Entities.TheGreatTelescope");

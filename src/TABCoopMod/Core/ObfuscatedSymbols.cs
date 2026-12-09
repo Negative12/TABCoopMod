@@ -74,6 +74,7 @@ namespace TABCoopMod.Core
         // ====================================================================
         // 5. ZXSystemGameLevel Members
         // ====================================================================
+        public static string Field_LevelSys_OWorld              = "#=zdQcz$vrrI8YR";
         public static string Field_LevelSys_PendingCommand      = "#=z0o_eM4o=";
         public static string Field_LevelSys_PendingTarget       = "#=zsP3wQ40=";
         public static string Field_LevelSys_MouseWorldPos       = "#=zetgfbFxpsSuV";
@@ -131,6 +132,7 @@ namespace TABCoopMod.Core
         public static string Method_ZXCommand_OnEnqueue         = "#=z2HSlEXo=";
         public static string Method_ZXCommand_OnDequeue         = "#=zpp4L3hE=";
         public static string Type_ContractMercenary             = "ZX.Commands.ContractMercenary";
+        public static string Type_Interact                      = "ZX.Commands.Interact";
         public static string Type_TheInn                        = "ZX.Entities.TheInn";
         public static string Method_TheInn_GetMercenaries       = "#=zsHCRSAjADbRATwM37ZifboM=";
         public static string Method_Build_PlaceBuilding         = "#=zBTwSMLo=";
@@ -702,6 +704,7 @@ namespace TABCoopMod.Core
             Method_MainMenu_OnCustomMap        = "_BCustomLevels_Activated";
 
             // 5. ZXSystemGameLevel Members
+            Field_LevelSys_OWorld                  = "_OWorld";
             Field_LevelSys_PendingCommand          = "_CurrentCommand";
             Field_LevelSys_PendingTarget           = "_CurrentTarget";
             Field_LevelSys_MouseWorldPos           = "_MouseWorldPosition";

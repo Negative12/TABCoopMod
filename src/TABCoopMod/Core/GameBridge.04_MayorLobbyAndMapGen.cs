@@ -674,9 +674,11 @@ namespace TABCoopMod.Core
 
         public struct CommandableSnapshot
         {
+            public ulong EntityId;
             public object Commandable;
             public object Cmd;
             public object Target;
+            public object ShouldUpdate;
         }
 
         private static bool _interactionMetaInit;
@@ -750,6 +752,339 @@ namespace TABCoopMod.Core
             try { return _fLevelMouseEntity.GetValue(levelSys) as DXEntity; } catch { return null; }
         }
 
+        public static DXIsometricGridObject GetOWorldOnLevelSys()
+        {
+            object levelSys = LevelSystemInstance;
+            if (levelSys == null || FieldLevelSysOWorld == null) return null;
+            try { return FieldLevelSysOWorld.GetValue(levelSys) as DXIsometricGridObject; } catch { return null; }
+        }
+
+        public static bool IsPixelOverLevelHud(Point viewerPixel)
+        {
+            EnsureCameraIntroFields();
+            object levelSys = LevelSystemInstance;
+            if (levelSys == null || _fLevelSysHudRoot == null) return false;
+            try
+            {
+                var hudRoot = _fLevelSysHudRoot.GetValue(levelSys) as DXObject;
+                return hudRoot != null && hudRoot.ContainsPixel(viewerPixel);
+            }
+            catch { return false; }
+        }
+
+        public static bool IsSafeWorldViewerPixel(Point viewerPixel, int margin = 28)
+        {
+            var sp = DXGame.Current?.ScreenParameters;
+            if (sp == null) return false;
+            Rectangle view = sp.ViewArea;
+            if (!view.Contains(viewerPixel)) return false;
+            if (margin > 0 && view.Width > margin * 4 && view.Height > margin * 4)
+            {
+                if (viewerPixel.X < view.X + margin || viewerPixel.X >= view.Right - margin
+                    || viewerPixel.Y < view.Y + margin || viewerPixel.Y >= view.Bottom - margin)
+                    return false;
+            }
+            return !IsPixelOverLevelHud(viewerPixel);
+        }
+
+        public static bool TryWorldToViewerPixel(PointF worldPos, out Point viewerPixel)
+        {
+            viewerPixel = Point.Empty;
+            var isoBottom = GetOWorldOnLevelSys()?.IsometricBottom;
+            if (isoBottom == null) return false;
+            try
+            {
+                PointF pf = isoBottom.ObjectPointToPixelPoint(worldPos);
+                if (float.IsNaN(pf.X) || float.IsNaN(pf.Y) || float.IsInfinity(pf.X) || float.IsInfinity(pf.Y))
+                    return false;
+                viewerPixel = Point.Round(pf);
+                return true;
+            }
+            catch { return false; }
+        }
+
+        private static DXEntity ResolvePickedEntityAtPixel(Point viewerPixel)
+        {
+            var scene = DXScene.Current;
+            if (scene == null) return null;
+            List<DXObject> hits;
+            try { hits = scene.VisibleObjectsFromPixel(viewerPixel, force: true); }
+            catch { return null; }
+            if (hits == null || hits.Count == 0) return null;
+
+            bool IgnoreObj(DXObject o)
+            {
+                if (o == null || o is DXObject_ProjectClip) return true;
+                return false;
+            }
+
+            // Mirror ZXSystemGameLevel hover priority: PickableItem/alive Unit first, then any entity.
+            for (int pass = 0; pass < 2; pass++)
+            {
+                for (int i = 0; i < hits.Count; i++)
+                {
+                    DXObject o = hits[i];
+                    if (IgnoreObj(o)) continue;
+                    DXEntity resolved = o.Entity ?? (o.Tag as DXEntity);
+                    if (resolved == null && o.Parent != null && o.Parent.Entity != null && o.Parent.Opacity > 0.3f)
+                        resolved = o.Parent.Entity;
+                    if (resolved == null || TypeZXEntity == null || !TypeZXEntity.IsInstanceOfType(resolved)) continue;
+                    if (pass == 0)
+                    {
+                        bool isPickable = IsPickableItemEntity(resolved);
+                        bool isTagUnit = o.Tag is DXEntity && TypeUnit != null && TypeUnit.IsInstanceOfType(o.Tag);
+                        bool isPickParent = o.Parent != null && IsPickableItemEntity(o.Parent.Entity) && o.Parent.Opacity > 0.3f;
+                        if (!isPickable && !isTagUnit && !isPickParent) continue;
+                    }
+                    if (TypeUnit != null && TypeUnit.IsInstanceOfType(resolved) && !IsEntityAlive(resolved))
+                        continue;
+                    return resolved;
+                }
+            }
+            return null;
+        }
+
+        public static bool TryFindEntityHoverPixel(DXEntity targetEntity, out Point viewerPixel, out string strategy, int skipMatches = 0)
+        {
+            viewerPixel = Point.Empty;
+            strategy = "none";
+            if (targetEntity == null || targetEntity.Disposed) return false;
+
+            var sp = DXGame.Current?.ScreenParameters;
+            Rectangle view = sp?.ViewArea ?? Rectangle.Empty;
+            var scene = DXScene.Current;
+
+            bool hasWorldPx = TryWorldToViewerPixel(targetEntity.Position, out Point worldPx);
+            var candidates = new List<KeyValuePair<Point, string>>(18);
+            if (hasWorldPx)
+                candidates.Add(new KeyValuePair<Point, string>(worldPx, "world_pos"));
+
+            if (targetEntity.SceneObject != null
+                && targetEntity.SceneObject.IsPixelAreaVisible
+                && targetEntity.SceneObject.PreComputedVisible)
+            {
+                Rectangle r = Rectangle.Round(targetEntity.SceneObject.PixelArea);
+                if (r.Width > 0 && r.Height > 0)
+                {
+                    float[] fx = { 0.5f, 0.5f, 0.5f, 0.35f, 0.65f, 0.35f, 0.65f, 0.5f, 0.5f };
+                    float[] fy = { 0.5f, 0.65f, 0.35f, 0.5f, 0.5f, 0.65f, 0.65f, 0.78f, 0.22f };
+                    for (int i = 0; i < fx.Length; i++)
+                    {
+                        var pt = new Point(
+                            r.X + (int)Math.Round(r.Width * fx[i]),
+                            r.Y + (int)Math.Round(r.Height * fy[i]));
+                        candidates.Add(new KeyValuePair<Point, string>(pt, i == 0 ? "sprite_center" : "sprite_sample"));
+                    }
+                }
+            }
+
+            if (hasWorldPx)
+            {
+                int[] dx = { -12, 12, 0, -16, 16 };
+                int[] dy = { 10, 10, 14, 16, 16 };
+                for (int i = 0; i < dx.Length; i++)
+                    candidates.Add(new KeyValuePair<Point, string>(new Point(worldPx.X + dx[i], worldPx.Y + dy[i]), "world_offset"));
+            }
+
+            // Pass 1: pixel that resolves cleanly to targetEntity AND is clickable (not covered by OEntityMeter / overlay).
+            int skipped = 0;
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                Point p = candidates[i].Key;
+                if (!view.IsEmpty && !view.Contains(p)) continue;
+                if (IsPixelOverLevelHud(p)) continue;
+                if (ReferenceEquals(ResolvePickedEntityAtPixel(p), targetEntity)
+                    && (scene == null || scene.VisibleObjectFromMouse(p, force: true) != null))
+                {
+                    if (skipped < skipMatches) { skipped++; continue; }
+                    viewerPixel = p;
+                    strategy = candidates[i].Value + "_pixel_hit";
+                    return true;
+                }
+            }
+
+            // Pass 2: unoccluded world projection (relies on ZXSystemGameLevel 3x3 cell fallback).
+            int[] p2Dx = { 0, -10, 10, 0 };
+            int[] p2Dy = { 0, 10, 10, 14 };
+            if (hasWorldPx)
+            {
+                for (int i = 0; i < p2Dx.Length; i++)
+                {
+                    Point p = new Point(worldPx.X + p2Dx[i], worldPx.Y + p2Dy[i]);
+                    if ((!view.IsEmpty && !view.Contains(p)) || IsPixelOverLevelHud(p)) continue;
+                    DXEntity blocker = ResolvePickedEntityAtPixel(p);
+                    if ((blocker == null || ReferenceEquals(blocker, targetEntity))
+                        && (scene == null || scene.VisibleObjectFromMouse(p, force: true) != null))
+                    {
+                        if (skipped < skipMatches) { skipped++; continue; }
+                        viewerPixel = p;
+                        strategy = i == 0 ? "world_fallback" : "world_offset_fallback";
+                        return true;
+                    }
+                }
+            }
+
+            // Pass 3: any valid in-view non-HUD candidate.
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                Point p = candidates[i].Key;
+                if ((!view.IsEmpty && !view.Contains(p)) || IsPixelOverLevelHud(p)) continue;
+                if (skipped < skipMatches) { skipped++; continue; }
+                viewerPixel = p;
+                strategy = candidates[i].Value + "_best_effort";
+                return true;
+            }
+
+            if (hasWorldPx)
+            {
+                viewerPixel = worldPx;
+                strategy = "world_unclamped";
+                return true;
+            }
+            return false;
+        }
+
+        public static Dictionary<string, object> GetMouseHoverDiagnostics(Point? overridePixel = null)
+        {
+            object levelSys = LevelSystemInstance;
+            DXEntity mouseEnt = GetMouseEntityOnLevelSys();
+            PointF mouseWorld = PointF.Empty;
+            Point mouseCell = Point.Empty;
+            try
+            {
+                if (levelSys != null && _fieldLevelSysMouseWorldPos != null)
+                    mouseWorld = (PointF)_fieldLevelSysMouseWorldPos.GetValue(levelSys);
+                if (levelSys != null && _fieldLevelSysMouseCell != null)
+                    mouseCell = (Point)_fieldLevelSysMouseCell.GetValue(levelSys);
+            }
+            catch { }
+
+            Point viewerPx = overridePixel ?? DXHelper_Mouse.ViewerPosition;
+            DXObject visObj = null;
+            DXObject forceVisObj = null;
+            int lastCount = 0;
+            int forceCount = -1;
+            int renderIter = -1;
+            Point curMouse = Point.Empty;
+            string lastObjectsDump = string.Empty;
+            try
+            {
+                var scene = DXScene.Current;
+                if (scene != null)
+                {
+                    renderIter = scene.Render_Iteration;
+                    var lastList = scene.LastObjectsAtMousePixel;
+                    lastCount = lastList?.Count ?? 0;
+                    if (lastList != null && lastList.Count > 0)
+                    {
+                        var sb = new System.Text.StringBuilder();
+                        var fDrawPos = typeof(DXObject).GetField("_DrawPosition", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+                        for (int li = 0; li < lastList.Count; li++)
+                        {
+                            var o = lastList[li];
+                            if (o == null) continue;
+                            if (sb.Length > 0) sb.Append(" | ");
+                            int dp = fDrawPos != null ? (int)fDrawPos.GetValue(o) : -1;
+                            string par = o.Parent != null ? (!string.IsNullOrEmpty(o.Parent.ID) ? o.Parent.ID : o.Parent.GetType().Name) : "null";
+                            sb.Append($"{(string.IsNullOrEmpty(o.ID) ? o.GetType().Name : o.ID)}(dp={dp},clk={o.MouseClickInteractionEnabled},pm={o.PixelVisibilityMode},par={par},ent={o.Entity?.ID})");
+                        }
+                        lastObjectsDump = sb.ToString();
+                    }
+                    var fCurMouse = typeof(DXScene).GetField("_CurrentMouse", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+                    if (fCurMouse != null) curMouse = (Point)fCurMouse.GetValue(scene);
+                    DXScene.UsePreviousFrameForComputing = true;
+                    visObj = scene.VisibleObjectFromMouse(viewerPx);
+                    forceVisObj = scene.VisibleObjectFromMouse(viewerPx, force: true);
+                    forceCount = scene.VisibleObjectsFromPixel(viewerPx, force: true)?.Count ?? 0;
+                    DXScene.UsePreviousFrameForComputing = false;
+                }
+            }
+            catch { DXScene.UsePreviousFrameForComputing = false; }
+
+            var game = DXGame.Current;
+            return new Dictionary<string, object>
+            {
+                ["mouseEntityId"] = mouseEnt != null && !mouseEnt.Disposed ? mouseEnt.ID : 0UL,
+                ["mouseEntityType"] = mouseEnt?.GetType().Name ?? string.Empty,
+                ["mouseWorldX"] = Math.Round(mouseWorld.X, 3),
+                ["mouseWorldY"] = Math.Round(mouseWorld.Y, 3),
+                ["mouseCellX"] = mouseCell.X,
+                ["mouseCellY"] = mouseCell.Y,
+                ["viewerX"] = viewerPx.X,
+                ["viewerY"] = viewerPx.Y,
+                ["dxMouseX"] = DXMouseState.Current.Position.X,
+                ["dxMouseY"] = DXMouseState.Current.Position.Y,
+                ["sceneCurMouseX"] = curMouse.X,
+                ["sceneCurMouseY"] = curMouse.Y,
+                ["renderIter"] = renderIter,
+                ["hudBlocked"] = IsPixelOverLevelHud(viewerPx),
+                ["visibleObjectHit"] = visObj != null ? (!string.IsNullOrEmpty(visObj.ID) ? visObj.ID : visObj.GetType().Name) : "null",
+                ["forceVisibleHit"] = forceVisObj != null ? (!string.IsNullOrEmpty(forceVisObj.ID) ? forceVisObj.ID : forceVisObj.GetType().Name) : "null",
+                ["lastObjectsAtMouseCount"] = lastCount,
+                ["lastObjectsDump"] = lastObjectsDump,
+                ["forceObjectsCount"] = forceCount,
+                ["dxFocused"] = game?.Focused ?? false,
+                ["dxVisible"] = game?.Visible ?? false,
+                ["dxInputEnabled"] = game?.InputEnabled ?? false,
+                ["dxEnableMouse"] = game?.EnableMouseEvents ?? false
+            };
+        }
+
+        public static bool SimulateSceneRightClick(Point viewerPixel, bool useDirectMethod, out string invokedVia, out string error)
+        {
+            invokedVia = "none";
+            error = null;
+            object levelSys = LevelSystemInstance;
+            if (levelSys == null)
+            {
+                error = "no active level system";
+                return false;
+            }
+
+            if (useDirectMethod)
+            {
+                if (MethodLevelSysOnSceneRightClick == null)
+                {
+                    error = "MethodLevelSysOnSceneRightClick missing";
+                    return false;
+                }
+                DXObject oWorld = GetOWorldOnLevelSys();
+                ParameterInfo[] ps = MethodLevelSysOnSceneRightClick.GetParameters();
+                object[] invokeArgs = ps.Length == 1 ? new object[] { oWorld } : Array.Empty<object>();
+                MethodLevelSysOnSceneRightClick.Invoke(levelSys, invokeArgs);
+                invokedVia = "MethodLevelSysOnSceneRightClick";
+                return true;
+            }
+
+            var game = DXGame.Current;
+            if (game == null || game.Scene?.RootObject == null)
+            {
+                error = "no active DXGame scene";
+                return false;
+            }
+            var buttons = DXInputState.Current?.Mouse?.Buttons;
+            Point prevPos = DXInputState.Current.Mouse.Position;
+            bool addedRight = buttons != null && !buttons.Contains(DXMouseState.TButton.Right);
+            try
+            {
+                DXInputState.Current.Mouse.Position = viewerPixel;
+                if (addedRight) buttons.Add(DXMouseState.TButton.Right);
+                game.ProcessMouseDown(DXMouseState.TButton.Right, viewerPixel);
+                invokedVia = "DXGame.ProcessMouseDown";
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+            finally
+            {
+                if (addedRight) buttons.Remove(DXMouseState.TButton.Right);
+                DXInputState.Current.Mouse.Position = prevPos;
+            }
+        }
+
         public static object GetAttackCommandObject() => GetCommandByName("Attack");
 
         public static bool IsEnemyOrAttackableCapsule(DXEntity targetEntity, DXEntity referencePlayerUnit)
@@ -783,9 +1118,11 @@ namespace TABCoopMod.Core
                 if (snaps == null) snaps = new List<CommandableSnapshot>();
                 snaps.Add(new CommandableSnapshot
                 {
+                    EntityId = ent.ID,
                     Commandable = cmdable,
                     Cmd = _fCmdableCurCmd.GetValue(cmdable),
-                    Target = _fCmdableCurTarget.GetValue(cmdable)
+                    Target = _fCmdableCurTarget.GetValue(cmdable),
+                    ShouldUpdate = _fieldCmdShouldUpdate?.GetValue(cmdable)
                 });
             }
             return snaps;
@@ -802,9 +1139,38 @@ namespace TABCoopMod.Core
                 {
                     _fCmdableCurCmd.SetValue(s.Commandable, s.Cmd);
                     _fCmdableCurTarget.SetValue(s.Commandable, s.Target);
+                    if (_fieldCmdShouldUpdate != null && s.ShouldUpdate != null)
+                        _fieldCmdShouldUpdate.SetValue(s.Commandable, s.ShouldUpdate);
                 }
                 catch { }
             }
+        }
+
+        public static bool IsPickableItemEntity(DXEntity entity) =>
+            entity != null && !entity.Disposed && TypePickableItem != null && TypePickableItem.IsInstanceOfType(entity);
+
+        public static ulong GetCommandableTargetEntityId(object cmdable)
+        {
+            if (cmdable == null || _fCmdableCurTarget == null)
+                return 0UL;
+            try
+            {
+                object target = _fCmdableCurTarget.GetValue(cmdable);
+                if (target == null)
+                    return 0UL;
+                UnpackCommandTarget(target, out ulong tgtId, out _, out _, out _);
+                return tgtId;
+            }
+            catch
+            {
+                return 0UL;
+            }
+        }
+
+        public static int GetTravelCommandId()
+        {
+            object travelCmd = GetCommandByName("Travel");
+            return travelCmd != null ? GetCommandId(travelCmd) : 0;
         }
 
         public static bool IsWeaponSubCommand(object cmdObj)

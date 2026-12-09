@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Drawing;
 using System.Reflection;
 using System.Reflection.Emit;
 using DXVision;
@@ -70,6 +71,7 @@ namespace TABCoopMod.Testing
             [HarmonyPrefix]
             public static void Prefix()
             {
+                ControlServer.SyntheticMousePosition = null;
                 _initLevelSw = Stopwatch.StartNew();
                 ModLogger.Info("[LoadTiming] InitLevel started...");
             }
@@ -538,6 +540,18 @@ namespace TABCoopMod.Testing
                 catch { }
             }
             return true;
+        }
+    }
+
+    [HarmonyPatch(typeof(DXGame), "ProcessInputEvents")]
+    public static class Patch_DXGame_ProcessInputEvents_SyntheticCursor
+    {
+        [HarmonyPostfix]
+        public static void Postfix()
+        {
+            Point? synth = ControlServer.SyntheticMousePosition;
+            if (synth.HasValue && TestHarnessConfig.ControlPort > 0 && DXInputState.Current?.Mouse != null)
+                DXInputState.Current.Mouse.Position = synth.Value;
         }
     }
 }

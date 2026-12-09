@@ -265,15 +265,25 @@ namespace TABCoopMod.Core
 
         public static void SelectOnlyEntity(DXEntity entity)
         {
-            if (entity == null || entity.Disposed || _mUnselectAll == null || _mGetEntitySel == null) return;
+            if (entity == null || entity.Disposed) return;
+            SelectEntities(new[] { entity });
+        }
+
+        public static void SelectEntities(IEnumerable<DXEntity> entities)
+        {
+            if (entities == null || _mUnselectAll == null || _mGetEntitySel == null) return;
             try
             {
                 _mUnselectAll.Invoke(null, null);
-                object sel = _mGetEntitySel.Invoke(entity, null);
-                if (sel != null)
+                PropertyInfo propSelected = null;
+                foreach (var entity in entities)
                 {
-                    var prop = sel.GetType().GetProperty("Selected", BindingFlags.Public | BindingFlags.Instance);
-                    prop?.SetValue(sel, true);
+                    if (entity == null || entity.Disposed) continue;
+                    object sel = _mGetEntitySel.Invoke(entity, null);
+                    if (sel == null) continue;
+                    if (propSelected == null)
+                        propSelected = sel.GetType().GetProperty("Selected", BindingFlags.Public | BindingFlags.Instance);
+                    propSelected?.SetValue(sel, true);
                 }
                 object levelSys = LevelSystemInstance;
                 _methodLevelSysMarkSelectionChanged?.Invoke(levelSys, null);

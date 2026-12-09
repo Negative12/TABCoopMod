@@ -507,6 +507,7 @@ namespace TABCoopMod.Determinism
             ZombieMidpointCanceller.Reset();
             SwarmAlgorithmicOptManager.Invalidate();
             FireOnUpdateDeterministicPatch.ResetFadeStates();
+            DXHelperTaskExecuteOnlyAfterTimePatch.ResetCache();
             Core.GameBridge.ResetDeterministicEnhancerCache();
             SyncedDynamicBodyCount = 0;
         }

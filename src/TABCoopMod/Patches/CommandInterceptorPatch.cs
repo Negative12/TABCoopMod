@@ -784,6 +784,7 @@ namespace TABCoopMod.Patches
             else
                 GameBridge.PlayUnitCommandVoice(executor, GameBridge.IsAttackCommand(__instance));
 
+            Patch_LevelSys_OnSceneRightClick.NoteCapturedExecutor(executor.ID);
             CommandInterceptor.OnLocalCommandCaptured?.Invoke(netCmd);
             return false;
         }
@@ -832,6 +833,7 @@ namespace TABCoopMod.Patches
         public static bool Prefix(out List<GameBridge.CommandableSnapshot> __state)
         {
             __state = null;
+            Testing.ControlServer.NotifySceneRightClick();
             if (TABCoopMod.Sync.CoopSessionManager.IsGameplayInputLocked)
                 return false;
             if (!CommandInterceptor.IsInterceptionEnabled || CommandExecutor.IsReplayingCommand || LockstepClock.IsSimulationThreadActive)
@@ -874,15 +876,99 @@ namespace TABCoopMod.Patches
 
             // Friendly CUnitsHolder / CInteractiveObject / PickableItem: let vanilla resolve the exact
             // per-unit command through Patch_ZXCommand_Execute, then restore local CCommandable state.
+            BeginPickableRightClickTrack(mouseEntity);
             __state = GameBridge.SnapshotSelectedCommandables();
             return true;
         }
 
-        [HarmonyFinalizer]
-        public static void Finalizer(List<GameBridge.CommandableSnapshot> __state)
+        [ThreadStatic] private static DXEntity _pendingPickableRightClick;
+        [ThreadStatic] private static HashSet<ulong> _capturedRightClickExecutors;
+
+        internal static void NoteCapturedExecutor(ulong executorId)
         {
-            if (__state != null)
-                GameBridge.RestoreSelectedCommandables(__state);
+            if (_pendingPickableRightClick == null || executorId == 0UL)
+                return;
+            if (_capturedRightClickExecutors == null)
+                _capturedRightClickExecutors = new HashSet<ulong>();
+            _capturedRightClickExecutors.Add(executorId);
+        }
+
+        private static void BeginPickableRightClickTrack(DXEntity mouseEntity)
+        {
+            _pendingPickableRightClick = GameBridge.IsPickableItemEntity(mouseEntity) ? mouseEntity : null;
+            _capturedRightClickExecutors?.Clear();
+        }
+
+        private static void DispatchInRangePickableRightClickIfNeeded(List<GameBridge.CommandableSnapshot> snaps)
+        {
+            DXEntity pickable = _pendingPickableRightClick;
+            if (pickable == null || pickable.Disposed || snaps == null || snaps.Count == 0)
+                return;
+            if (!CommandInterceptor.IsInterceptionEnabled || CommandExecutor.IsReplayingCommand || LockstepClock.IsSimulationThreadActive)
+                return;
+
+            // Vanilla's PickableItem right-click handler skips Travel.#=zfmgzkuw= for units already within
+            // 0.8f (leaving only a 0.6f..0.8f gap vs PickableItem.OnUpdate's 0.6f contact radius and setting
+            // CCommandable.Target.Entity directly without invoking Execute). Emit a synced Travel order for
+            // those skipped units so Finalizer can safely restore local state without losing the pickup.
+            List<ulong> inRangeIds = null;
+            for (int i = 0; i < snaps.Count; i++)
+            {
+                var s = snaps[i];
+                if (s.EntityId == 0UL || (_capturedRightClickExecutors != null && _capturedRightClickExecutors.Contains(s.EntityId)))
+                    continue;
+                if (GameBridge.GetCommandableTargetEntityId(s.Commandable) != pickable.ID)
+                    continue;
+                DXEntity unitEnt = DXGame.Current?.GetEntityByID(s.EntityId);
+                if (unitEnt == null || unitEnt.Disposed || !TABCoopMod.Sync.FactionOwnershipTracker.CanPlayerControl(CommandInterceptor.LocalPlayerId, unitEnt))
+                    continue;
+                if (inRangeIds == null)
+                    inRangeIds = new List<ulong>();
+                inRangeIds.Add(s.EntityId);
+            }
+
+            if (inRangeIds == null || inRangeIds.Count == 0)
+                return;
+
+            int travelCmdId = GameBridge.GetTravelCommandId();
+            if (travelCmdId == 0)
+                return;
+
+            int curTick = DXGame.Current?.IAIterationInt ?? 0;
+            PointF pickPos = pickable.Position;
+            var netCmd = new NetCommand
+            {
+                Type = NetCommandType.ExecuteCommand,
+                PlayerId = CommandInterceptor.LocalPlayerId,
+                TargetSimTick = curTick,
+                IsShiftQueued = DXInputState.Current?.IsKeyPressed(DXKeys.Shift, false) ?? false,
+                CommandId = travelCmdId,
+                ExecutorEntityIds = inRangeIds.ToArray(),
+                TargetEntityId = pickable.ID,
+                TargetPosition = pickPos
+            };
+            DXEntity voiceUnit = DXGame.Current?.GetEntityByID(inRangeIds[0]);
+            if (voiceUnit != null)
+                GameBridge.PlayUnitCommandVoice(voiceUnit, isAttack: false);
+            ModLogger.Info($"[CommandInterceptor] PickableRightClick fallback emitted Travel for {inRangeIds.Count} in-range unit(s) -> Pickable {pickable.ID} at ({pickPos.X:F2},{pickPos.Y:F2})");
+            CommandInterceptor.OnLocalCommandCaptured?.Invoke(netCmd);
+        }
+
+        [HarmonyFinalizer]
+        public static void Finalizer(List<GameBridge.CommandableSnapshot> __state, Exception __exception)
+        {
+            try
+            {
+                if (__exception == null && __state != null)
+                    DispatchInRangePickableRightClickIfNeeded(__state);
+            }
+            finally
+            {
+                _pendingPickableRightClick = null;
+                _capturedRightClickExecutors?.Clear();
+                if (__state != null)
+                    GameBridge.RestoreSelectedCommandables(__state);
+            }
         }
     }
 

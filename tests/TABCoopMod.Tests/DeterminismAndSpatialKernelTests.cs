@@ -1069,5 +1069,58 @@ namespace TABCoopMod.Tests
                 SwarmAlgorithmicOptManager.Invalidate();
             }
         }
+
+        private sealed class FakeInteractiveClosureOwner : DXVision.DXEntity
+        {
+            public FakeInteractiveClosureOwner(ulong id)
+            {
+                ID = id;
+            }
+        }
+
+        [Fact]
+        public void DXHelperTaskExecuteOnlyAfterTime_ThrottlesDeterministicallyBySimTimeAndEntity()
+        {
+            DXHelperTaskExecuteOnlyAfterTimePatch.ResetCache();
+            try
+            {
+                var entA = new FakeInteractiveClosureOwner(1001UL);
+                var entB = new FakeInteractiveClosureOwner(1002UL);
+                int countA = 0;
+                int countB = 0;
+
+                // Two distinct entities sharing identical closure MethodInfo must not block each other.
+                Action makeClosure(FakeInteractiveClosureOwner owner, Action onRun) => () =>
+                {
+                    if (owner.ID != 0UL) onRun();
+                };
+
+                Action actA = makeClosure(entA, () => countA++);
+                Action actB = makeClosure(entB, () => countB++);
+
+                Assert.Equal(actA.Method, actB.Method);
+                Assert.Equal(1001UL, DXHelperTaskExecuteOnlyAfterTimePatch.ResolveDeterministicTargetEntityId(actA.Target));
+                Assert.Equal(1002UL, DXHelperTaskExecuteOnlyAfterTimePatch.ResolveDeterministicTargetEntityId(actB.Target));
+
+                Assert.True(DXHelperTaskExecuteOnlyAfterTimePatch.ShouldExecuteAndRecordDeterministic(actA, 500, 1000));
+                Assert.True(DXHelperTaskExecuteOnlyAfterTimePatch.ShouldExecuteAndRecordDeterministic(actB, 500, 1033));
+
+                // Same entity within <= 500ms sim time is throttled; past 500ms executes again.
+                Assert.False(DXHelperTaskExecuteOnlyAfterTimePatch.ShouldExecuteAndRecordDeterministic(actA, 500, 1500));
+                Assert.True(DXHelperTaskExecuteOnlyAfterTimePatch.ShouldExecuteAndRecordDeterministic(actA, 500, 1501));
+
+                // Sim time going backwards (e.g. new level / snapshot reload) or ResetCache() clears block.
+                Assert.True(DXHelperTaskExecuteOnlyAfterTimePatch.ShouldExecuteAndRecordDeterministic(actA, 500, 100));
+                Assert.False(DXHelperTaskExecuteOnlyAfterTimePatch.ShouldExecuteAndRecordDeterministic(actA, 500, 300));
+                DXHelperTaskExecuteOnlyAfterTimePatch.ResetCache();
+                Assert.True(DXHelperTaskExecuteOnlyAfterTimePatch.ShouldExecuteAndRecordDeterministic(actA, 500, 300));
+
+                Assert.Equal(0, countA + countB);
+            }
+            finally
+            {
+                DXHelperTaskExecuteOnlyAfterTimePatch.ResetCache();
+            }
+        }
     }
 }

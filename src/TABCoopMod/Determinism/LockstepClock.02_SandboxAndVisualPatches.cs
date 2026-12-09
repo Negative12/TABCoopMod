@@ -2895,4 +2895,143 @@ namespace TABCoopMod.Determinism
             }
         }
     }
+
+    /// <summary>
+    /// Replaces wall-clock DXHelper_Environment.Ticks throttling inside
+    /// DXHelper_Task.ExecuteOnlyAfterTime with deterministic GameTimeInt tracking while
+    /// running on the deterministic simulation thread (notably CInteractiveObject and
+    /// FortressDoor 500ms interaction cooldowns).
+    /// </summary>
+    [HarmonyPatch]
+    public static class DXHelperTaskExecuteOnlyAfterTimePatch
+    {
+        private readonly struct ActionThrottleKey : IEquatable<ActionThrottleKey>
+        {
+            public readonly MethodInfo Method;
+            public readonly ulong EntityId;
+
+            public ActionThrottleKey(MethodInfo method, ulong entityId)
+            {
+                Method = method;
+                EntityId = entityId;
+            }
+
+            public bool Equals(ActionThrottleKey other) =>
+                ReferenceEquals(Method, other.Method) && EntityId == other.EntityId;
+
+            public override bool Equals(object obj) =>
+                obj is ActionThrottleKey other && Equals(other);
+
+            public override int GetHashCode()
+            {
+                unchecked
+                {
+                    int h = Method != null ? RuntimeHelpers.GetHashCode(Method) : 0;
+                    return (h * 397) ^ EntityId.GetHashCode();
+                }
+            }
+        }
+
+        private static readonly object _detSync = new object();
+        private static readonly Dictionary<ActionThrottleKey, int> _detLastExecSimMs =
+            new Dictionary<ActionThrottleKey, int>();
+        private static readonly Dictionary<Type, FieldInfo[]> _closureEntityFields =
+            new Dictionary<Type, FieldInfo[]>();
+
+        public static MethodBase TargetMethod() =>
+            AccessTools.Method(
+                typeof(DXHelper_Task),
+                nameof(DXHelper_Task.ExecuteOnlyAfterTime),
+                new[] { typeof(Action), typeof(int) });
+
+        internal static void ResetCache()
+        {
+            lock (_detSync)
+            {
+                _detLastExecSimMs.Clear();
+            }
+        }
+
+        internal static ulong ResolveDeterministicTargetEntityId(object target)
+        {
+            if (target == null)
+                return 0UL;
+            if (target is DXEntity directEnt)
+                return directEnt.ID;
+            if (target is DXComponent directComp)
+                return directComp.Entity?.ID ?? 0UL;
+
+            Type t = target.GetType();
+            if (!t.IsNested)
+                return 0UL;
+
+            FieldInfo[] fields;
+            lock (_closureEntityFields)
+            {
+                if (!_closureEntityFields.TryGetValue(t, out fields))
+                {
+                    var found = new List<FieldInfo>();
+                    foreach (var fi in t.GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance))
+                    {
+                        if (typeof(DXEntity).IsAssignableFrom(fi.FieldType)
+                            || typeof(DXComponent).IsAssignableFrom(fi.FieldType))
+                        {
+                            found.Add(fi);
+                        }
+                    }
+                    fields = found.ToArray();
+                    _closureEntityFields[t] = fields;
+                }
+            }
+
+            for (int i = 0; i < fields.Length; i++)
+            {
+                object val = fields[i].GetValue(target);
+                if (val is DXEntity e)
+                    return e.ID;
+                if (val is DXComponent c)
+                {
+                    ulong cid = c.Entity?.ID ?? 0UL;
+                    if (cid != 0UL)
+                        return cid;
+                }
+            }
+            return 0UL;
+        }
+
+        internal static bool ShouldExecuteAndRecordDeterministic(Action action, int minIntervalMs, int simTimeMs)
+        {
+            if (action == null)
+                return false;
+
+            var key = new ActionThrottleKey(action.Method, ResolveDeterministicTargetEntityId(action.Target));
+            lock (_detSync)
+            {
+                if (!_detLastExecSimMs.TryGetValue(key, out int prevMs)
+                    || simTimeMs < prevMs
+                    || (simTimeMs - prevMs) > minIntervalMs)
+                {
+                    _detLastExecSimMs[key] = simTimeMs;
+                    return true;
+                }
+                return false;
+            }
+        }
+
+        [HarmonyPrefix]
+        public static bool Prefix(Action __0, int __1)
+        {
+            if (!LockstepClock.IsDeterministicModeActive || !LockstepClock.IsSimulationThreadActive)
+                return true;
+
+            var game = DXGame.Current;
+            if (game == null || __0 == null)
+                return true;
+
+            if (ShouldExecuteAndRecordDeterministic(__0, __1, game.GameTimeInt))
+                __0();
+
+            return false;
+        }
+    }
 }

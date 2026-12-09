@@ -1165,8 +1165,51 @@ namespace TABCoopMod.Core
 
         public static bool IsStructureType(Type type) => type != null && TypeStructure != null && TypeStructure.IsAssignableFrom(type);
 
+        private static void ApplyImmediateCommandableState(object cmd, object executor, object target)
+        {
+            try
+            {
+                object cmdable = GetCommandableObject(executor);
+                if (cmdable == null)
+                    return;
+
+                // Mirror vanilla OnSceneRightClick ordering: assign CurrentCommand first (which cleanly cancels any
+                // previous continuous command and sets ShouldUpdateCommand=false), then write _Target so
+                // ZXBehaviour's Interact node sees both Target.Entity and Target.Position.
+                _mSetCurrentCmd?.Invoke(cmdable, new[] { cmd });
+
+                if (target != null && _fieldCmdTarget != null)
+                {
+                    if (TypeZXCommandTarget != null && target.GetType() == TypeZXCommandTarget)
+                    {
+                        UnpackCommandTarget(target, out ulong tgtId, out PointF pos, out SizeF size, out PointF origin);
+                        if (pos == PointF.Empty && tgtId != 0UL)
+                        {
+                            DXEntity tgtEnt = DXGame.Current?.GetEntityByID(tgtId);
+                            if (tgtEnt != null && !tgtEnt.Disposed)
+                            {
+                                pos = DXWorldGrid.PointFromCell_Center(tgtEnt.Cell);
+                                target = CreateCommandTarget(pos, size, origin, tgtId);
+                            }
+                        }
+                    }
+                    _fieldCmdTarget.SetValue(cmdable, target);
+                }
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[GameBridge] ApplyImmediateCommandableState failed: {ex.Message}");
+            }
+        }
+
         public static void ExecuteCommandOnEntity(object cmd, object executor, object target)
         {
+            // ZX.Commands.Interact inherits ProgressType=Inmediate (BuildingTime==0) so vanilla
+            // ZXCommand.Execute leaves CCommandable.Command and Target untouched, expecting
+            // OnSceneRightClick to have pre-assigned them. Restore them here before replay.
+            if (TypeInteract != null && cmd != null && TypeInteract.IsInstanceOfType(cmd) && executor != null)
+                ApplyImmediateCommandableState(cmd, executor, target);
+
             if (_fastCmdExec != null)
             {
                 _fastCmdExec(cmd, executor, target);

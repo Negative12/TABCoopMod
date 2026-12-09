@@ -32,6 +32,8 @@ namespace TABCoopMod.Tests
             Assert.NotNull(GameBridge.TypeStructure);
             Assert.NotNull(GameBridge.TypeBuilding);
             Assert.NotNull(GameBridge.TypeZombie);
+            Assert.NotNull(GameBridge.TypeInteract);
+            Assert.NotNull(GameBridge.TypePickableItem);
         }
 
         [Fact]

@@ -40,18 +40,43 @@ namespace TABCoopMod.Testing
             public string RequestJson;
             public string ResponseJson;
             public ManualResetEventSlim Done;
+            public long Id;
+            public string Tool;
+            public Dictionary<string, object> Args;
+            public int DeferFrames;
+            public Func<object> NextStage;
         }
 
         private static readonly ConcurrentQueue<PendingRequest> _queue = new ConcurrentQueue<PendingRequest>();
+        private static readonly List<PendingRequest> _deferredPending = new List<PendingRequest>(8);
         private static readonly JavaScriptSerializer _json = new JavaScriptSerializer { MaxJsonLength = 32 * 1024 * 1024 };
 
         private static TcpListener _listener;
         private static Thread _acceptThread;
         private static volatile bool _running;
         private static int _port;
+        private static PendingRequest _activePending;
+        private static Point? _syntheticMousePos;
+        private static long _observedSceneRightClickCount;
 
         public static bool IsRunning => _running;
         public static int Port => _port;
+
+        internal static Point? SyntheticMousePosition
+        {
+            get => _syntheticMousePos;
+            set
+            {
+                _syntheticMousePos = value;
+                if (value.HasValue && DXInputState.Current?.Mouse != null)
+                    DXInputState.Current.Mouse.Position = value.Value;
+            }
+        }
+
+        internal static void NotifySceneRightClick()
+        {
+            Interlocked.Increment(ref _observedSceneRightClickCount);
+        }
 
         /// <summary>Called every render frame from StartFrame. Starts the listener once and drains requests.</summary>
         public static void Tick()
@@ -142,30 +167,95 @@ namespace TABCoopMod.Testing
 
         private static void Drain()
         {
+            if (_deferredPending.Count > 0)
+            {
+                var ready = new List<PendingRequest>(_deferredPending.Count);
+                for (int i = 0; i < _deferredPending.Count; i++)
+                {
+                    var def = _deferredPending[i];
+                    if (--def.DeferFrames <= 0)
+                    {
+                        ready.Add(def);
+                        _deferredPending.RemoveAt(i--);
+                    }
+                }
+
+                for (int i = 0; i < ready.Count; i++)
+                {
+                    var def = ready[i];
+                    var stage = def.NextStage;
+                    def.NextStage = null;
+                    _activePending = def;
+                    try
+                    {
+                        object res = stage?.Invoke();
+                        if (def.NextStage != null && def.DeferFrames > 0)
+                        {
+                            _deferredPending.Add(def);
+                            continue;
+                        }
+                        AttachScreenshot(def.Tool, def.Args, res);
+                        def.ResponseJson = OkResponse(def.Id, res);
+                    }
+                    catch (Exception ex)
+                    {
+                        ModLogger.Warn($"[ControlServer] deferred tool '{def.Tool}' failed: {ex.Message}");
+                        def.ResponseJson = ErrorResponse(def.Id, ex.Message);
+                    }
+                    finally
+                    {
+                        _activePending = null;
+                    }
+                    def.Done.Set();
+                }
+            }
+
             while (_queue.TryDequeue(out var pending))
             {
                 Determinism.DeterministicSandboxPatches.FlushPendingAsyncTick(DXGame.Current);
-                try { pending.ResponseJson = HandleRequest(pending.RequestJson); }
+                _activePending = pending;
+                bool deferred = false;
+                try
+                {
+                    pending.ResponseJson = HandleRequest(pending);
+                    if (pending.NextStage != null && pending.DeferFrames > 0)
+                    {
+                        _deferredPending.Add(pending);
+                        deferred = true;
+                    }
+                }
                 catch (Exception ex)
                 {
                     ModLogger.Error("[ControlServer] handler failed", ex);
                     pending.ResponseJson = ErrorResponse(0, ex.Message);
                 }
-                finally { pending.Done.Set(); }
+                finally
+                {
+                    _activePending = null;
+                    if (!deferred) pending.Done.Set();
+                }
             }
+        }
+
+        private static void ScheduleDeferredStage(int frames, Func<object> nextStage)
+        {
+            if (_activePending == null)
+                throw new InvalidOperationException("ScheduleDeferredStage called outside active request");
+            _activePending.DeferFrames = Math.Max(1, frames);
+            _activePending.NextStage = nextStage;
         }
 
         // ====================================================================
         // Request dispatch (runs on the game main thread)
         // ====================================================================
 
-        private static string HandleRequest(string requestJson)
+        private static string HandleRequest(PendingRequest pending)
         {
             long id = 0;
             string tool = null;
             try
             {
-                Dictionary<string, object> req = _json.Deserialize<Dictionary<string, object>>(requestJson);
+                Dictionary<string, object> req = _json.Deserialize<Dictionary<string, object>>(pending.RequestJson);
                 if (req == null) return ErrorResponse(0, "empty request");
 
                 id = GetLong(req, "id", 0);
@@ -173,12 +263,21 @@ namespace TABCoopMod.Testing
                 var args = req.TryGetValue("args", out object a) ? a as Dictionary<string, object> : null;
                 if (args == null) args = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
 
+                pending.Id = id;
+                pending.Tool = tool;
+                pending.Args = args;
+
                 object result = Dispatch(tool, args);
+                if (pending.NextStage != null && pending.DeferFrames > 0)
+                    return null;
+
                 AttachScreenshot(tool, args, result);
                 return OkResponse(id, result);
             }
             catch (Exception ex)
             {
+                pending.NextStage = null;
+                pending.DeferFrames = 0;
                 ModLogger.Warn($"[ControlServer] tool '{tool}' failed: {ex.Message}");
                 return ErrorResponse(id, ex.Message);
             }
@@ -311,6 +410,12 @@ namespace TABCoopMod.Testing
                     return EconomyStateTool();
                 case "map_layout_probe":
                     return GameBridge.CollectLayoutProbeData();
+                case "ui_select_entities":
+                    return SelectEntitiesTool(args);
+                case "ui_hover":
+                    return RunWorldCursorInteraction(args, performRightClick: false);
+                case "ui_right_click_entity":
+                    return RunWorldCursorInteraction(args, performRightClick: true);
                 default: throw new InvalidOperationException($"unknown tool '{tool}'");
             }
         }
@@ -967,24 +1072,7 @@ namespace TABCoopMod.Testing
                     Sync.CoopSessionManager.DismissDisconnectAlert();
                     return new Dictionary<string, object> { ["ok"] = true };
                 case "test_select":
-                {
-                    ulong eid = GetULong(args, "entityId", 0);
-                    var ent = eid != 0UL ? DXGame.Current?.GetEntityByID(eid) : null;
-                    if (ent == null) return new Dictionary<string, object> { ["ok"] = false, ["selectedCount"] = 0 };
-                    GameBridge.SelectOnlyEntity(ent);
-                    var selIds = GameBridge.GetSelectedPlayerEntityIds();
-                    bool canSel = Sync.FactionOwnershipTracker.CanLocalPlayerSelect(ent);
-                    bool selected = GameBridge.IsEntitySelected(ent);
-                    return new Dictionary<string, object>
-                    {
-                        ["ok"] = true,
-                        ["canSelect"] = canSel,
-                        ["canControl"] = Sync.FactionOwnershipTracker.CanPlayerControl(Patches.CommandInterceptor.LocalPlayerId, ent),
-                        ["selectedCount"] = selIds.Length,
-                        ["isEntitySelected"] = selected,
-                        ["pendingGhosts"] = AllyOverlayRenderer.PendingBuildGhostCount
-                    };
-                }
+                    return SelectEntitiesTool(args);
                 case "ui_place_building":
                 {
                     string bTypeName = GetStr(args, "buildingType") ?? "ZX.Entities.TentHouse";
@@ -3531,6 +3619,186 @@ namespace TABCoopMod.Testing
                 ["negFoodTurns"] = eco.NegFoodTurns,
                 ["nMarkets"] = eco.NMarkets
             };
+        }
+
+        private static object SelectEntitiesTool(Dictionary<string, object> args)
+        {
+            ulong[] reqIds = GetULongArray(args, "entityIds");
+            if (reqIds.Length == 0)
+                reqIds = GetULongArray(args, "ids");
+            if (reqIds.Length == 0)
+            {
+                ulong singleId = GetULong(args, "entityId", 0);
+                if (singleId != 0UL) reqIds = new[] { singleId };
+            }
+
+            if (reqIds.Length == 0)
+            {
+                GameBridge.UnselectAllEntities();
+                return new Dictionary<string, object>
+                {
+                    ["ok"] = true,
+                    ["selectedCount"] = 0,
+                    ["selectedIds"] = Array.Empty<ulong>()
+                };
+            }
+
+            var resolved = new List<DXEntity>(reqIds.Length);
+            for (int i = 0; i < reqIds.Length; i++)
+            {
+                var e = DXGame.Current?.GetEntityByID(reqIds[i]);
+                if (e != null && !e.Disposed)
+                    resolved.Add(e);
+            }
+            if (resolved.Count == 0)
+                return new Dictionary<string, object> { ["ok"] = false, ["selectedCount"] = 0 };
+
+            GameBridge.SelectEntities(resolved);
+            var selIds = GameBridge.GetSelectedPlayerEntityIds();
+            DXEntity firstEnt = resolved[0];
+            return new Dictionary<string, object>
+            {
+                ["ok"] = true,
+                ["requestedCount"] = reqIds.Length,
+                ["resolvedCount"] = resolved.Count,
+                ["canSelect"] = Sync.FactionOwnershipTracker.CanLocalPlayerSelect(firstEnt),
+                ["canControl"] = Sync.FactionOwnershipTracker.CanPlayerControl(CommandInterceptor.LocalPlayerId, firstEnt),
+                ["selectedCount"] = selIds.Length,
+                ["selectedIds"] = selIds,
+                ["isEntitySelected"] = GameBridge.IsEntitySelected(firstEnt),
+                ["pendingGhosts"] = AllyOverlayRenderer.PendingBuildGhostCount
+            };
+        }
+
+        private static object RunWorldCursorInteraction(Dictionary<string, object> args, bool performRightClick)
+        {
+            bool clear = GetBool(args, "clear", false);
+            if (clear && !performRightClick)
+            {
+                SyntheticMousePosition = null;
+                return new Dictionary<string, object> { ["ok"] = true, ["cleared"] = true };
+            }
+
+            ulong entityId = GetULong(args, "entityId", 0UL);
+            bool hasXY = args.ContainsKey("x") && args.ContainsKey("y");
+            float worldX = GetFloat(args, "x", 0f);
+            float worldY = GetFloat(args, "y", 0f);
+            if (entityId == 0UL && !hasXY)
+                throw new ArgumentException("entityId or x/y is required");
+
+            DXEntity targetEnt = entityId != 0UL ? DXGame.Current?.GetEntityByID(entityId) : null;
+            if (entityId != 0UL && (targetEnt == null || targetEnt.Disposed))
+                throw new InvalidOperationException($"entity {entityId} not found or disposed");
+
+            PointF worldPos = targetEnt != null ? targetEnt.Position : new PointF(worldX, worldY);
+            bool centerCamera = GetBool(args, "centerCamera", true);
+            bool forceCenter = GetBool(args, "forceCenter", false);
+            bool keepHover = GetBool(args, "keepHover", !performRightClick);
+            bool useDirectMethod = GetBool(args, "useDirectMethod", false);
+
+            bool movedCamera = false;
+            if (centerCamera)
+            {
+                bool needsCenter = forceCenter
+                    || !GameBridge.TryWorldToViewerPixel(worldPos, out Point initPx)
+                    || !GameBridge.IsSafeWorldViewerPixel(initPx);
+                if (needsCenter)
+                {
+                    if (!GameBridge.SetCameraWorld(worldPos))
+                        throw new InvalidOperationException("failed to center camera on target");
+                    movedCamera = true;
+                }
+            }
+
+            Point chosenPx = Point.Empty;
+            string strategy = "none";
+            int retryAttempt = 0;
+
+            void ArmCursorStage(int skipMatches)
+            {
+                DXEntity ent = entityId != 0UL ? DXGame.Current?.GetEntityByID(entityId) : null;
+                if (entityId != 0UL && (ent == null || ent.Disposed))
+                    throw new InvalidOperationException($"entity {entityId} disappeared before hover");
+
+                PointF curWorld = ent != null ? ent.Position : worldPos;
+                bool okPx = ent != null
+                    ? GameBridge.TryFindEntityHoverPixel(ent, out chosenPx, out strategy, skipMatches)
+                    : GameBridge.TryWorldToViewerPixel(curWorld, out chosenPx);
+                if (!okPx)
+                    throw new InvalidOperationException("failed to project target world coordinate to viewer pixel");
+                if (ent == null)
+                    strategy = "world_pos";
+
+                SyntheticMousePosition = chosenPx;
+            }
+
+            object FinalizeStage()
+            {
+                var res = GameBridge.GetMouseHoverDiagnostics(chosenPx);
+                ulong hoveredId = res.TryGetValue("mouseEntityId", out object hid) && hid is ulong u ? u : 0UL;
+                string visHit = res.TryGetValue("visibleObjectHit", out object vh) ? vh as string : "null";
+
+                // If a floating top-level HUD/HP bar (e.g., OEntityMeter) occluded VisibleObjectFromMouse
+                // during RenderScene, step to the next candidate pixel on the target entity and wait 2 frames.
+                if (performRightClick && !useDirectMethod && string.Equals(visHit, "null", StringComparison.Ordinal) && retryAttempt < 4)
+                {
+                    retryAttempt++;
+                    ArmCursorStage(retryAttempt);
+                    ScheduleDeferredStage(2, FinalizeStage);
+                    return null;
+                }
+
+                res["pixelStrategy"] = strategy;
+                res["retryCount"] = retryAttempt;
+                res["cameraCentered"] = movedCamera;
+                res["targetEntityId"] = entityId;
+                res["matchedTarget"] = entityId == 0UL || hoveredId == entityId;
+
+                if (!performRightClick)
+                {
+                    res["ok"] = entityId == 0UL || hoveredId == entityId;
+                    if (!keepHover)
+                        SyntheticMousePosition = null;
+                    return res;
+                }
+
+                long hookBefore = Interlocked.Read(ref _observedSceneRightClickCount);
+                ulong[] selBefore = GameBridge.GetSelectedPlayerEntityIds();
+                bool dispatched = GameBridge.SimulateSceneRightClick(chosenPx, useDirectMethod, out string invokedVia, out string clickError);
+                long hookAfter = Interlocked.Read(ref _observedSceneRightClickCount);
+
+                if (!keepHover)
+                    SyntheticMousePosition = null;
+
+                res["ok"] = dispatched && (useDirectMethod || hookAfter > hookBefore);
+                res["invokedVia"] = invokedVia;
+                res["rightClickHookFired"] = hookAfter > hookBefore;
+                res["hookCountDelta"] = hookAfter - hookBefore;
+                res["selectedBeforeCount"] = selBefore?.Length ?? 0;
+                res["selectedBeforeIds"] = selBefore ?? Array.Empty<ulong>();
+                res["tick"] = CurrentTick();
+                if (!string.IsNullOrEmpty(clickError))
+                    res["error"] = clickError;
+                return res;
+            }
+
+            if (movedCamera)
+            {
+                // Frame 0->1: let DXScene update matrices and PixelArea after camera move;
+                // Frame 1->3: arm synthetic cursor and let DXScene + ZXSystemGameLevel run two hover cycles.
+                ScheduleDeferredStage(1, () =>
+                {
+                    ArmCursorStage(0);
+                    ScheduleDeferredStage(2, FinalizeStage);
+                    return null;
+                });
+            }
+            else
+            {
+                ArmCursorStage(0);
+                ScheduleDeferredStage(2, FinalizeStage);
+            }
+            return null;
         }
     }
 }
