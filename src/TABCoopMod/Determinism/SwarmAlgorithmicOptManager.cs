@@ -1693,6 +1693,40 @@ namespace TABCoopMod.Determinism
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static bool CanRunFlatZombieUpdate(
+            DXEntity entity,
+            int simTick,
+            bool skipLodStep,
+            bool showFullMap,
+            bool hideEnemies,
+            bool knownStdUpdate)
+        {
+            if (!knownStdUpdate || !OptFlatMarchActive || entity == null)
+                return false;
+            if (!_metaInit) EnsureMeta();
+            if (_fastFlatZombieStep == null)
+                return false;
+
+            int signedSum = simTick + entity.HashCode;
+            int cadenceDiv = skipLodStep ? 15 : 3;
+            if ((signedSum % cadenceDiv) == 0)
+                return false;
+            if ((signedSum % 2) == 0 && (!skipLodStep || (!showFullMap && hideEnemies)))
+                return false;
+            return true;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static bool RunFlatZombieStepDirect(DXEntity entity)
+        {
+            if (_fastFlatZombieStep == null || !_fastFlatZombieStep(entity))
+                return false;
+            if (DeterministicSandboxPatches.DiagPerfSamplingActive)
+                DiagFlatMarchHits++;
+            return true;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static bool TryRunFlatZombieUpdate(
             DXEntity entity,
             int simTick,
