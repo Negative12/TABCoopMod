@@ -119,6 +119,7 @@ namespace TABCoopMod.Determinism
             public byte Action;
             public byte TileFlags;
             public byte SkipLodStep;
+            public byte NeedKinUpdate;
             public int RawIdx;
             public int TileIdx;
             public int CellX;
@@ -1511,10 +1512,13 @@ namespace TABCoopMod.Determinism
                         ActiveUpdateEntityManager.DormantStreakBySlot[j] = 0;
                     }
 
-                    SwarmAlgorithmicOptManager.UpdateZombieKinematicEligibility(
-                        ent, s.RawIdx, s.TileIdx, s.TileFlags,
-                        (s.StateMask & (StateBit_UrgentActive | StateBit_Disabled)) != 0,
-                        (s.StateMask & StateBit_MovableMarchFar) != 0);
+                    if (s.NeedKinUpdate != 0)
+                    {
+                        SwarmAlgorithmicOptManager.UpdateZombieKinematicEligibility(
+                            ent, s.RawIdx, s.TileIdx, s.TileFlags,
+                            (s.StateMask & (StateBit_UrgentActive | StateBit_Disabled)) != 0,
+                            (s.StateMask & StateBit_MovableMarchFar) != 0);
+                    }
 
                     if (act == PreAct_Flat)
                     {
@@ -1747,6 +1751,10 @@ namespace TABCoopMod.Determinism
                 }
 
                 pre[j].SkipLodStep = skipLodStep ? (byte)1 : (byte)0;
+                pre[j].NeedKinUpdate = SwarmAlgorithmicOptManager.NeedsKinematicEligibilityUpdate(
+                    ent, rawIndex, tileIdx, flags,
+                    (stateMask & (StateBit_UrgentActive | StateBit_Disabled)) != 0,
+                    (stateMask & StateBit_MovableMarchFar) != 0) ? (byte)1 : (byte)0;
                 if ((stateMask & (StateBit_UrgentActive | StateBit_Disabled)) == 0
                     && SwarmAlgorithmicOptManager.CanRunFlatZombieUpdate(ent, simTick, skipLodStep, showFullMap, hideEnemies, isStdZombieUpdate))
                 {
