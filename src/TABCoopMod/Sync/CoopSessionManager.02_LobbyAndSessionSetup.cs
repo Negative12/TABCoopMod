@@ -905,6 +905,7 @@ namespace TABCoopMod.Sync
             LockstepClock.ResetBehaviourRandom(seed);
 
             LocalTcpLoopbackTransport.HostRoomPhaseProvider = () => (byte)RoomPhase;
+            LocalTcpLoopbackTransport.HostGameModeProvider = () => (byte)GameMode;
             Transport = lanPort > 0
                 ? (INetworkTransport)CreateLanTransport(host: true, port: lanPort)
                 : CreateTransport(useLoopback);
@@ -1005,6 +1006,7 @@ namespace TABCoopMod.Sync
             _suppressReturnNotice = false;
             _lobbyRoster.Clear();
             LocalTcpLoopbackTransport.HostRoomPhaseProvider = null;
+            LocalTcpLoopbackTransport.HostGameModeProvider = null;
             ResetSyncTrackingState();
             LockstepClock.DisableDeterministicSandbox();
             AllyStates.Clear();
@@ -1341,9 +1343,12 @@ namespace TABCoopMod.Sync
 
         private static INetworkTransport CreateLanTransport(bool host, int port)
         {
+            string localDisplay = ResolveLanDisplayName();
             INetworkTransport transport = new LocalTcpLoopbackTransport
             {
                 IsLanMode = true,
+                HostDisplayName = host ? localDisplay : string.Empty,
+                LocalDisplayName = localDisplay,
                 BindAddress = host ? "0.0.0.0" : "127.0.0.1",
                 ListenPort = (host && port > 0 && port <= 65535) ? port : LocalTcpLoopbackTransport.DefaultPort
             };
@@ -1359,6 +1364,22 @@ namespace TABCoopMod.Sync
                 ModLogger.Info($"[CoopSessionManager] Chaos injection active on LanTcp: {TestHarnessConfig.ChaosSpec}");
             }
             return transport;
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        private static string ResolveLanDisplayName()
+        {
+            try
+            {
+                if (Steamworks.SteamAPI.IsSteamRunning())
+                {
+                    string persona = Steamworks.SteamFriends.GetPersonaName();
+                    if (!string.IsNullOrWhiteSpace(persona))
+                        return persona.Trim();
+                }
+            }
+            catch { }
+            return !string.IsNullOrWhiteSpace(Environment.UserName) ? Environment.UserName.Trim() : "Player";
         }
 
         private static INetworkTransport CreateTransport(bool useLoopback)

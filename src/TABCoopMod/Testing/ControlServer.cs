@@ -1060,6 +1060,7 @@ namespace TABCoopMod.Testing
                 ["survivalGenOk"] = GameBridge.SurvivalGenLastOk,
                 ["survivalGenError"] = GameBridge.SurvivalGenLastError ?? "",
                 ["isLocalLoopback"] = Sync.CoopSessionManager.IsLocalLoopbackSession,
+                ["discoveredRoomCount"] = UI.CoopLobbyWindow.GetLastDiscoverySnapshot()?.Rooms?.Count ?? 0,
                 ["chaosEnabled"] = Sync.CoopSessionManager.LocalChaosEnabled,
                 ["chaosLatencyMs"] = Sync.CoopSessionManager.LocalChaosLatencyMs,
                 ["chaosJitterMs"] = Sync.CoopSessionManager.LocalChaosJitterMs,
@@ -1335,6 +1336,37 @@ namespace TABCoopMod.Testing
                         ["phase"] = res.RoomPhase,
                         ["hostName"] = res.HostName
                     };
+                case "discover_rooms":
+                {
+                    var disc = Networking.LanRoomDiscovery.DiscoverRooms();
+                    var list = new List<Dictionary<string, object>>();
+                    for (int i = 0; i < disc.Rooms.Count; i++)
+                    {
+                        var rm = disc.Rooms[i];
+                        list.Add(new Dictionary<string, object>
+                        {
+                            ["source"] = rm.Source.ToString(),
+                            ["target"] = rm.ConnectTarget,
+                            ["hostName"] = rm.HostName,
+                            ["players"] = rm.PlayerCount,
+                            ["max"] = rm.MaxPlayers,
+                            ["phase"] = rm.RoomPhase,
+                            ["gameMode"] = rm.GameMode,
+                            ["isLanMode"] = rm.IsLanMode,
+                            ["versionMatched"] = rm.VersionMatched,
+                            ["joinable"] = rm.IsJoinable,
+                            ["rttMs"] = Math.Round(rm.RttMs, 1)
+                        });
+                    }
+                    return new Dictionary<string, object>
+                    {
+                        ["ok"] = true,
+                        ["count"] = list.Count,
+                        ["savedProbed"] = disc.SavedEndpointsProbed,
+                        ["elapsedMs"] = Math.Round(disc.ElapsedMs, 1),
+                        ["rooms"] = list
+                    };
+                }
                 case "set_chaos":
                     Sync.CoopSessionManager.SetLocalChaosSettings(
                         GetBool(args, "enabled", Sync.CoopSessionManager.LocalChaosEnabled),

@@ -29,6 +29,15 @@ namespace TABCoopMod.UI
             public NativeUiToolkit.NativeActionButton SwapButton;
         }
 
+        private sealed class DiscoveredRoomRow
+        {
+            public DXObject Background;
+            public DXObject SourceStrip;
+            public DXTextObject TitleLabel;
+            public DXTextObject DetailLabel;
+            public NativeUiToolkit.NativeActionButton JoinButton;
+        }
+
         private sealed class ChaosPresetDef
         {
             public string Name;
@@ -70,10 +79,12 @@ namespace TABCoopMod.UI
         private static double _reopenCooldownUntilTicks;
         private static double _noModalSinceTicks = -1.0;
 
-        // Non-intrusive local loopback probe state
-        private static LocalProbeResult _lastProbe = new LocalProbeResult { IsOnline = false };
+        // Discovery & probe state (triggered only on lobby open, return to entry, or explicit refresh)
+        private const int DiscoveredRowsPerPage = 4;
+        private static DiscoveryPassResult _lastDiscovery = new DiscoveryPassResult();
         private static volatile bool _probeInFlight;
-        private static double _lastProbeSentTicks = -100000.0;
+        private static bool _hasRunDiscoveryOnce;
+        private static int _discoveryPage;
         private static string _entryStatusMessage = string.Empty;
 
         // Top identity & shared view containers
@@ -86,14 +97,20 @@ namespace TABCoopMod.UI
         // Entry View widgets
         private static DXButton _btnCreateSteam;
         private static DXButton _btnCreateLoopback;
-        private static DXObject _probeCardBg;
-        private static DXTextObject _probeCardText;
         private static DXButton _btnCreateLan;
         private static DXButton _btnJoinLan;
         private static DXButton _btnJoinLast;
         private static DXTextObject _lastLanAddressText;
-        private static DXButton _btnJoinLoopback;
+        private static NativeUiToolkit.NativeActionButton _btnPasteJoinLan;
+        private static NativeUiToolkit.NativeActionButton _btnManageLanHistory;
+        private static DXTextObject _discoverySummaryText;
+        private static DXObject _discoveryPanelBg;
+        private static readonly DiscoveredRoomRow[] _roomRows = new DiscoveredRoomRow[DiscoveredRowsPerPage];
+        private static DXTextObject _emptyDiscoveryText;
         private static DXButton _btnRefreshProbe;
+        private static NativeUiToolkit.NativeActionButton _btnPrevRoomsPage;
+        private static DXTextObject _lblRoomsPage;
+        private static NativeUiToolkit.NativeActionButton _btnNextRoomsPage;
         private static DXTextObject _entryMessageText;
 
         // Room View widgets
@@ -137,8 +154,12 @@ namespace TABCoopMod.UI
         private static DXTextObject _chaosClientNoteText;
         private static readonly List<NativeUiToolkit.NativeActionButton> _chaosAdjustButtons = new List<NativeUiToolkit.NativeActionButton>();
 
-        // LAN room recommendation notice (shown inside Room View when IsLanSession is active)
+        // LAN room recommendation notice & host share address (shown inside Room View when IsLanSession is active)
         private static DXObject _lanTipPanel;
+        private static DXTextObject _lanHostAddrText;
+        private static NativeUiToolkit.NativeActionButton _btnCopyLanAddr;
+        private static string _lanPrimaryCopyEndpoint = string.Empty;
+        private static double _lanCopiedHintUntilTicks = -1.0;
 
         public static bool IsOpen => _window != null && !_isClosing;
 
@@ -219,8 +240,11 @@ namespace TABCoopMod.UI
                     CycleChaosPresetClicked();
                     return true;
                 case "probe_now":
-                    TriggerLocalProbeIfDue(force: true);
+                    TriggerRoomDiscovery();
                     RefreshUI();
+                    return true;
+                case "join_discovered_0":
+                    JoinDiscoveredRoomAtRow(0);
                     return true;
                 default:
                     return false;
@@ -266,7 +290,8 @@ namespace TABCoopMod.UI
                 }
 
                 RefreshUI();
-                TriggerLocalProbeIfDue(force: true);
+                if (!CoopSessionManager.IsSessionActive)
+                    TriggerRoomDiscovery();
 
                 GameBridge.ShowZXWindow(win, null, animType: 0);
                 GameBridge.ClearWaitCursor();
@@ -339,11 +364,7 @@ namespace TABCoopMod.UI
                     {
                         GameBridge.ClearWaitCursor();
                     }
-                    if (!CoopSessionManager.IsSessionActive)
-                    {
-                        TriggerLocalProbeIfDue(force: false);
-                    }
-                    else
+                    if (CoopSessionManager.IsSessionActive)
                     {
                         double nowLobby = DXHelper_Environment.Ticks;
                         double refreshIntervalMs = CoopSessionManager.IsClientReceivingSnapshot ? 250.0 : 700.0;
@@ -575,7 +596,7 @@ namespace TABCoopMod.UI
             });
             _entryView.AddObject(_btnCreateSteam);
 
-            float secondBtnY = 40f * u + _btnCreateSteam.Height + 18f * u;
+            float secondBtnY = 40f * u + _btnCreateSteam.Height + 16f * u;
             _btnCreateLoopback = CreateNativeButton("创建本地测试房间", padLeft, secondBtnY, 0, () =>
             {
                 _entryStatusMessage = string.Empty;
@@ -593,13 +614,13 @@ namespace TABCoopMod.UI
             });
             _entryView.AddObject(_btnCreateLoopback);
 
-            // LAN / frp TCP room (same wire protocol, host listens on 0.0.0.0).
-            float lanBtnY = secondBtnY + _btnCreateLoopback.Height + 18f * u;
+            // LAN / frp TCP room (same wire protocol, host listens on 0.0.0.0 + UDP discovery responder).
+            float lanBtnY = secondBtnY + _btnCreateLoopback.Height + 16f * u;
             _btnCreateLan = CreateNativeButton("创建局域网房间", padLeft, lanBtnY, 0, CreateLanRoomClicked);
             _entryView.AddObject(_btnCreateLan);
 
-            float lanJoinY = lanBtnY + _btnCreateLan.Height + 22f * u;
-            _btnJoinLan = CreateNativeButton("加入局域网房间", padLeft, lanJoinY, -30, JoinLanRoomClicked);
+            float lanJoinY = lanBtnY + _btnCreateLan.Height + 20f * u;
+            _btnJoinLan = CreateNativeButton("手动填写地址加入", padLeft, lanJoinY, -30, JoinLanRoomClicked);
             _entryView.AddObject(_btnJoinLan);
 
             float lastBtnX = padLeft + Math.Max(190f * u, _btnJoinLan.Width + 8f * u);
@@ -609,53 +630,147 @@ namespace TABCoopMod.UI
             _btnJoinLast = CreateNativeButton("加入上次", lastBtnX, lanJoinY, 0, JoinLastLanRoomClicked, smallFont: true);
             _entryView.AddObject(_btnJoinLast);
 
-            _lastLanAddressText = CreateTextBox(padLeft, lanJoinY + _btnJoinLan.Height + 6f * u, leftW - padLeft * 2f, 18f * u,
-                9f * u, FontStyle.Regular, Color.Silver, ContentAlignment.MiddleLeft,
+            float histRowY = lanJoinY + _btnJoinLan.Height + 6f * u;
+            _lastLanAddressText = CreateTextBox(padLeft, histRowY, leftW - padLeft - 196f * u, 24f * u,
+                8.8f * u, FontStyle.Regular, Color.Silver, ContentAlignment.MiddleLeft,
                 Color.Transparent, Color.Transparent, 0f);
             _entryView.AddObject(_lastLanAddressText);
 
-            // Right column: Probe & Join
-            var rightTitle = CreateTextBox(rightX, 0f, rightW, 28f * u, 13.5f * u, FontStyle.Bold, Color.Gold,
+            _btnPasteJoinLan = NativeUiToolkit.CreateButton(
+                NativeButtonStyle.RectangularSmall,
+                leftW - 188f * u, histRowY, 88f * u, 24f * u,
+                Math.Max(8f, 8.8f * u), "粘贴加入", NativeUiToolkit.IvoryText,
+                PasteJoinLanClicked, z: 4, areaInPixels: false);
+            _entryView.AddObject(_btnPasteJoinLan);
+
+            _btnManageLanHistory = NativeUiToolkit.CreateButton(
+                NativeButtonStyle.RectangularSmall,
+                leftW - 94f * u, histRowY, 88f * u, 24f * u,
+                Math.Max(8f, 8.8f * u), "历史(0)", NativeUiToolkit.GoldText,
+                ManageLanHistoryClicked, z: 4, areaInPixels: false);
+            _entryView.AddObject(_btnManageLanHistory);
+
+            _entryMessageText = CreateTextBox(padLeft, histRowY + 30f * u, leftW - padLeft, 44f * u,
+                10f * u, FontStyle.Bold, Color.OrangeRed, ContentAlignment.TopLeft, Color.Transparent, Color.Transparent, 0f);
+            _entryView.AddObject(_entryMessageText);
+
+            // Right column: Auto-discovered rooms (Local loopback + LAN UDP broadcast + saved frp/remote endpoints)
+            var rightTitle = CreateTextBox(rightX, 0f, 180f * u, 26f * u, 13.5f * u, FontStyle.Bold, Color.Gold,
                 ContentAlignment.MiddleLeft, Color.Transparent, Color.Transparent, 0f);
-            rightTitle.Text = "加入已有房间（客机）";
+            rightTitle.Text = "发现的房间（客机）";
             _entryView.AddObject(rightTitle);
 
-            _probeCardBg = NativeUiToolkit.CreateCrystalBackdrop(
-                rightX, 40f * u, rightW, 96f * u, 0, areaInPixels: false,
-                tint: NativeUiToolkit.CrystalRowTint, borderColor: NativeUiToolkit.BrassBorder, borderPx: 1);
-            _entryView.AddObject(_probeCardBg);
+            _discoverySummaryText = CreateTextBox(rightX + 176f * u, 2f * u, rightW - 176f * u, 22f * u,
+                8.8f * u, FontStyle.Regular, Color.LightSteelBlue, ContentAlignment.MiddleRight,
+                Color.Transparent, Color.Transparent, 0f);
+            _entryView.AddObject(_discoverySummaryText);
 
-            _probeCardText = NativeUiToolkit.CreateTransparentLabel(rightX + 8f * u, 40f * u, rightW - 16f * u, 96f * u, 10.5f * u, FontStyle.Regular, NativeUiToolkit.IvoryText,
-                ContentAlignment.MiddleLeft, 2, areaInPixels: false);
-            _entryView.AddObject(_probeCardText);
+            float panelY = 30f * u;
+            float panelH = 222f * u;
+            _discoveryPanelBg = NativeUiToolkit.CreateCrystalBackdrop(
+                rightX, panelY, rightW, panelH, 0, areaInPixels: false,
+                tint: NativeUiToolkit.CrystalPanelTint, borderColor: NativeUiToolkit.BrassBorder, borderPx: 1);
+            _entryView.AddObject(_discoveryPanelBg);
 
-            float joinBtnY = _probeCardBg.Y + _probeCardBg.Height + 14f * u;
-            _btnJoinLoopback = CreateNativeButton("加入本地房间", rightX, joinBtnY, -30, JoinLocalRoomClicked);
-            _entryView.AddObject(_btnJoinLoopback);
+            float rowX = rightX + 6f * u;
+            float rowW = rightW - 12f * u;
+            float rowH = 50f * u;
+            float rowGap = 4f * u;
+            for (int i = 0; i < DiscoveredRowsPerPage; i++)
+            {
+                float ry = panelY + 5f * u + i * (rowH + rowGap);
+                var rowBg = NativeUiToolkit.CreateCrystalBackdrop(
+                    rowX, ry, rowW, rowH, 1, areaInPixels: false,
+                    tint: NativeUiToolkit.CrystalRowTint, borderColor: NativeUiToolkit.DimBrassBorder, borderPx: 1);
+                rowBg.Visible = false;
+                _entryView.AddObject(rowBg);
 
-            float refreshBtnY = joinBtnY + _btnJoinLoopback.Height + 10f * u;
-            _btnRefreshProbe = CreateNativeButton("刷新本地探测", rightX, refreshBtnY, 0, () =>
+                var strip = NativeUiToolkit.CreateSprite(
+                    2f * u, 4f * u, 6f * u, rowH - 8f * u,
+                    null, null, 2, areaInPixels: false,
+                    fallbackBg: Color.SpringGreen, fallbackBorder: null, fallbackBorderPx: 0);
+                rowBg.AddObject(strip);
+
+                var titleLbl = NativeUiToolkit.CreateTransparentLabel(
+                    14f * u, 4f * u, rowW - 88f * u, 21f * u,
+                    9.2f * u, FontStyle.Bold, NativeUiToolkit.IvoryText,
+                    ContentAlignment.MiddleLeft, 3, areaInPixels: false);
+                rowBg.AddObject(titleLbl);
+
+                var detailLbl = NativeUiToolkit.CreateTransparentLabel(
+                    14f * u, 25f * u, rowW - 92f * u, 21f * u,
+                    8.5f * u, FontStyle.Regular, Color.Silver,
+                    ContentAlignment.MiddleLeft, 3, areaInPixels: false);
+                rowBg.AddObject(detailLbl);
+
+                int capturedRowIdx = i;
+                var joinBtn = NativeUiToolkit.CreateButton(
+                    NativeButtonStyle.RectangularSmall,
+                    rowW - 72f * u, 9f * u, 64f * u, 32f * u,
+                    Math.Max(8f, 9.5f * u), "加入", NativeUiToolkit.IvoryText,
+                    () => JoinDiscoveredRoomAtRow(capturedRowIdx),
+                    z: 4, areaInPixels: false);
+                rowBg.AddObject(joinBtn);
+
+                _roomRows[i] = new DiscoveredRoomRow
+                {
+                    Background = rowBg,
+                    SourceStrip = strip,
+                    TitleLabel = titleLbl,
+                    DetailLabel = detailLbl,
+                    JoinButton = joinBtn
+                };
+            }
+
+            _emptyDiscoveryText = NativeUiToolkit.CreateTransparentLabel(
+                rightX + 12f * u, panelY + 10f * u, rightW - 24f * u, panelH - 20f * u,
+                9.5f * u, FontStyle.Regular, Color.Silver, ContentAlignment.MiddleLeft, 2, areaInPixels: false);
+            _entryView.AddObject(_emptyDiscoveryText);
+
+            float refreshBtnY = panelY + panelH + 4f * u;
+            _btnRefreshProbe = CreateNativeButton("刷新搜索", rightX, refreshBtnY, -30, () =>
             {
                 _entryStatusMessage = string.Empty;
-                TriggerLocalProbeIfDue(force: true);
+                TriggerRoomDiscovery();
                 RefreshUI();
-            }, smallFont: true);
+            });
             _entryView.AddObject(_btnRefreshProbe);
 
-            float tipY = refreshBtnY + _btnRefreshProbe.Height + 14f * u;
+            float pageAreaX = rightX + Math.Max(180f * u, _btnRefreshProbe.Width + 10f * u);
+            float pageBtnY = refreshBtnY + Math.Max(4f * u, (_btnRefreshProbe.Height - 28f * u) * 0.5f);
+            _btnPrevRoomsPage = NativeUiToolkit.CreateButton(
+                NativeButtonStyle.RectangularSmall,
+                pageAreaX, pageBtnY, 34f * u, 28f * u,
+                Math.Max(8f, 9.5f * u), "<", NativeUiToolkit.IvoryText,
+                () => ChangeDiscoveryPage(-1), z: 4, areaInPixels: false);
+            _btnPrevRoomsPage.Visible = false;
+            _entryView.AddObject(_btnPrevRoomsPage);
+
+            _lblRoomsPage = CreateTextBox(
+                pageAreaX + 38f * u, pageBtnY, 52f * u, 28f * u,
+                9.2f * u, FontStyle.Bold, Color.Khaki, ContentAlignment.MiddleCenter,
+                Color.Transparent, Color.Transparent, 0f);
+            _lblRoomsPage.Visible = false;
+            _entryView.AddObject(_lblRoomsPage);
+
+            _btnNextRoomsPage = NativeUiToolkit.CreateButton(
+                NativeButtonStyle.RectangularSmall,
+                pageAreaX + 94f * u, pageBtnY, 34f * u, 28f * u,
+                Math.Max(8f, 9.5f * u), ">", NativeUiToolkit.IvoryText,
+                () => ChangeDiscoveryPage(1), z: 4, areaInPixels: false);
+            _btnNextRoomsPage.Visible = false;
+            _entryView.AddObject(_btnNextRoomsPage);
+
+            float tipY = refreshBtnY + _btnRefreshProbe.Height + 2f * u;
             var joinTipBg = NativeUiToolkit.CreateCrystalBackdrop(
-                rightX, tipY, rightW, 46f * u, 0, areaInPixels: false,
+                rightX, tipY, rightW, 48f * u, 0, areaInPixels: false,
                 tint: NativeUiToolkit.CrystalPanelTint, borderColor: NativeUiToolkit.DimBrassBorder, borderPx: 1);
             _entryView.AddObject(joinTipBg);
 
-            var joinTip = NativeUiToolkit.CreateTransparentLabel(rightX + 8f * u, tipY, rightW - 16f * u, 46f * u, 10f * u, FontStyle.Regular, Color.LightSteelBlue,
+            var joinTip = NativeUiToolkit.CreateTransparentLabel(rightX + 8f * u, tipY, rightW - 16f * u, 48f * u, 8.8f * u, FontStyle.Regular, Color.LightSteelBlue,
                 ContentAlignment.MiddleLeft, 2, areaInPixels: false,
-                initialText: "Steam 好友联机：\n接受邀请后自动进入等候房间。");
+                initialText: "Steam 好友：接受邀请自动入房。\n局域网/frp：打开界面或点 [刷新搜索] 时探测；\nfrp 地址首次手动加入一次后，之后自动探测在线状态。");
             _entryView.AddObject(joinTip);
-
-            _entryMessageText = CreateTextBox(0f, bodyH - 32f * u, rightX + rightW, 28f * u,
-                10.5f * u, FontStyle.Bold, Color.OrangeRed, ContentAlignment.MiddleLeft, Color.Transparent, Color.Transparent, 0f);
-            _entryView.AddObject(_entryMessageText);
         }
 
         private static void BuildRoomView(float leftW, float rightX, float rightW, float bodyH, float u)
@@ -990,17 +1105,31 @@ namespace TABCoopMod.UI
             float padX = 11f * u;
             float textW = leftW - padX * 2f;
 
-            var titleLbl = NativeUiToolkit.CreateTransparentLabel(padX, 7f * u, textW, 20f * u, 9.8f * u, FontStyle.Bold, NativeUiToolkit.GoldText,
+            var titleLbl = NativeUiToolkit.CreateTransparentLabel(padX, 5f * u, textW, 19f * u, 9.5f * u, FontStyle.Bold, NativeUiToolkit.GoldText,
                 ContentAlignment.MiddleLeft, 2, areaInPixels: false, initialText: "联机通道建议：虚拟局域网推荐优先使用 Steam 房间");
             _lanTipPanel.AddObject(titleLbl);
 
-            var bodyLbl = NativeUiToolkit.CreateTransparentLabel(padX, 29f * u, textW, tipH - 35f * u, 9.2f * u, FontStyle.Regular, Color.LightSteelBlue,
+            float bodyH_tip = Math.Max(42f * u, tipH - 60f * u);
+            var bodyLbl = NativeUiToolkit.CreateTransparentLabel(padX, 24f * u, textW, bodyH_tip, 8.6f * u, FontStyle.Regular, Color.LightSteelBlue,
                 ContentAlignment.MiddleLeft, 2, areaInPixels: false,
                 initialText:
                 "除非为真实物理局域网连接，或完全无法访问 Steam 好友服务器，\n" +
                 "否则即便使用虚拟局域网，也建议通过 Steam 邀请通道建立房间：\n" +
                 "Steam 通道兼容虚拟局域网传输，且可借用更高带宽加快同步重载下载。");
             _lanTipPanel.AddObject(bodyLbl);
+
+            float addrY = Math.Max(68f * u, tipH - 32f * u);
+            _lanHostAddrText = NativeUiToolkit.CreateTransparentLabel(
+                padX, addrY, textW - 102f * u, 24f * u, 8.8f * u, FontStyle.Bold, NativeUiToolkit.MintText,
+                ContentAlignment.MiddleLeft, 2, areaInPixels: false);
+            _lanTipPanel.AddObject(_lanHostAddrText);
+
+            _btnCopyLanAddr = NativeUiToolkit.CreateButton(
+                NativeButtonStyle.RectangularSmall,
+                leftW - padX - 92f * u, addrY, 92f * u, 24f * u,
+                Math.Max(8f, 8.8f * u), "复制地址", NativeUiToolkit.IvoryText,
+                CopyHostLanAddressClicked, z: 4, areaInPixels: false);
+            _lanTipPanel.AddObject(_btnCopyLanAddr);
         }
 
         private static void AddChaosStepRow(
@@ -1047,8 +1176,11 @@ namespace TABCoopMod.UI
             GameBridge.SetZXButtonSteamText(_btnCreateSteam, "创建 Steam 房间");
             GameBridge.SetZXButtonSteamText(_btnCreateLoopback, "创建本地测试房间");
             GameBridge.SetZXButtonSteamText(_btnCreateLan, "创建局域网房间");
-            GameBridge.SetZXButtonSteamText(_btnJoinLan, "加入局域网房间");
+            GameBridge.SetZXButtonSteamText(_btnJoinLan, "手动填写地址加入");
             GameBridge.SetZXButtonSteamText(_btnJoinLast, "加入上次");
+            GameBridge.SetZXButtonSteamText(_btnRefreshProbe, _probeInFlight ? "搜索中..." : "刷新搜索");
+            if (_btnRefreshProbe != null)
+                _btnRefreshProbe.Enabled = !_probeInFlight;
 
             string lastAddress = LanEndpointStore.LastJoinAddress;
             bool hasLastAddress = !string.IsNullOrWhiteSpace(lastAddress);
@@ -1058,34 +1190,147 @@ namespace TABCoopMod.UI
                 hasLastAddress ? $"上次地址: {lastAddress}" : "上次地址: 无",
                 textColor: hasLastAddress ? Color.LightGreen : Color.Silver);
 
-            var probe = _lastProbe;
-            if (probe != null && probe.IsOnline)
+            int savedCount = LanEndpointStore.SavedJoinAddresses.Count;
+            if (_btnManageLanHistory != null)
             {
-                bool joinable = probe.PlayerCount < probe.MaxPlayers;
-                string phaseLabel = DescribePhase((LobbyRoomPhase)probe.RoomPhase);
-                SetBorder(_probeCardBg, joinable ? Color.SpringGreen : Color.OrangeRed, 1);
-                SetDynamicText(
-                    _probeCardText,
-                    $"检测到本地房主 (127.0.0.1:27099)\n" +
-                    $"房主: {probe.HostName}   |   人数: {probe.PlayerCount} / {probe.MaxPlayers}\n" +
-                    $"状态: {phaseLabel}",
-                    textColor: joinable ? Color.LightGreen : Color.Orange);
-                _btnJoinLoopback.Enabled = joinable;
-                GameBridge.SetZXButtonSteamText(_btnJoinLoopback, joinable ? "加入本地房间" : "本地房间已满");
-                GameBridge.SetZXButtonSteamHue(_btnJoinLoopback, joinable ? -30 : 0);
+                _btnManageLanHistory.Enabled = savedCount > 0;
+                _btnManageLanHistory.UpdateState(
+                    $"历史({savedCount})",
+                    savedCount > 0 ? NativeUiToolkit.GoldText : Color.Silver,
+                    hueRotation: 0f,
+                    colorHue: Color.White);
+            }
+
+            var rooms = _lastDiscovery?.Rooms ?? new List<DiscoveredRoomInfo>();
+            int totalRooms = rooms.Count;
+            int probedSaved = _lastDiscovery?.SavedEndpointsProbed ?? 0;
+
+            if (_probeInFlight)
+            {
+                SetDynamicText(_discoverySummaryText, "正在搜索...", textColor: Color.Gold);
+            }
+            else if (totalRooms > 0)
+            {
+                string savedHint = probedSaved > 0 ? $" · 含 {probedSaved} 个历史探测" : string.Empty;
+                SetDynamicText(_discoverySummaryText, $"发现 {totalRooms} 个房间{savedHint}", textColor: Color.SpringGreen);
+            }
+            else if (_hasRunDiscoveryOnce)
+            {
+                string savedHint = probedSaved > 0 ? $"（已查 {probedSaved} 个历史地址）" : string.Empty;
+                SetDynamicText(_discoverySummaryText, $"未发现房间{savedHint}", textColor: Color.Silver);
             }
             else
             {
-                SetBorder(_probeCardBg, NativeUiToolkit.DimBrassBorder, 1);
-                SetDynamicText(
-                    _probeCardText,
-                    "未检测到本地房主 (127.0.0.1:27099)\n" +
-                    "请先在另一窗口点击 [创建本地测试房间]，\n" +
-                    "或等待 1.5 秒自动探测。",
-                    textColor: Color.Silver);
-                _btnJoinLoopback.Enabled = false;
-                GameBridge.SetZXButtonSteamText(_btnJoinLoopback, "暂未检测到主机");
-                GameBridge.SetZXButtonSteamHue(_btnJoinLoopback, 0);
+                SetDynamicText(_discoverySummaryText, "点击下方刷新搜索", textColor: Color.Silver);
+            }
+
+            if (totalRooms == 0)
+            {
+                for (int i = 0; i < DiscoveredRowsPerPage; i++)
+                {
+                    if (_roomRows[i]?.Background != null)
+                        _roomRows[i].Background.Visible = false;
+                }
+
+                if (_emptyDiscoveryText != null)
+                {
+                    _emptyDiscoveryText.Visible = true;
+                    string emptyMsg = _probeInFlight
+                        ? "正在搜索本机、局域网房间及已保存的 frp 地址...\n请稍候（约 0.5 ~ 1 秒）。"
+                        : "暂未发现可用房间\n" +
+                          "• 本机/局域网：房主开启房间后，点击下方 [刷新搜索]\n" +
+                          "• frp/公网地址：点击左侧 [手动填写地址加入] 连过一次后，\n" +
+                          "  之后打开本窗口或点 [刷新搜索] 时会自动探测该地址";
+                    SetDynamicText(_emptyDiscoveryText, emptyMsg,
+                        textColor: _probeInFlight ? Color.Khaki : Color.Silver);
+                }
+                SetBorder(_discoveryPanelBg, _probeInFlight ? NativeUiToolkit.GoldBorder : NativeUiToolkit.BrassBorder, 1);
+
+                if (_btnPrevRoomsPage != null) _btnPrevRoomsPage.Visible = false;
+                if (_lblRoomsPage != null) _lblRoomsPage.Visible = false;
+                if (_btnNextRoomsPage != null) _btnNextRoomsPage.Visible = false;
+            }
+            else
+            {
+                if (_emptyDiscoveryText != null)
+                    _emptyDiscoveryText.Visible = false;
+                SetBorder(_discoveryPanelBg, NativeUiToolkit.GoldBorder, 1);
+
+                int totalPages = (totalRooms + DiscoveredRowsPerPage - 1) / DiscoveredRowsPerPage;
+                if (_discoveryPage >= totalPages) _discoveryPage = totalPages - 1;
+                if (_discoveryPage < 0) _discoveryPage = 0;
+
+                int startIdx = _discoveryPage * DiscoveredRowsPerPage;
+                for (int i = 0; i < DiscoveredRowsPerPage; i++)
+                {
+                    var row = _roomRows[i];
+                    if (row?.Background == null) continue;
+
+                    int idx = startIdx + i;
+                    if (idx >= totalRooms)
+                    {
+                        row.Background.Visible = false;
+                        continue;
+                    }
+
+                    var room = rooms[idx];
+                    row.Background.Visible = true;
+
+                    Color stripColor = room.Source == DiscoveredRoomSource.LocalLoopback
+                        ? Color.DeepSkyBlue
+                        : (room.Source == DiscoveredRoomSource.LanBroadcast ? Color.SpringGreen : Color.Gold);
+                    if (row.SourceStrip != null)
+                        row.SourceStrip.Image = DXImage.FromColor(stripColor);
+
+                    Color borderColor = !room.VersionMatched
+                        ? Color.OrangeRed
+                        : (room.IsJoinable ? Color.SpringGreen : Color.Orange);
+                    SetBorder(row.Background, borderColor, room.IsJoinable ? 1 : 2);
+
+                    string phaseLabel = DescribePhase((LobbyRoomPhase)room.RoomPhase);
+                    string shortHost = TruncateForRow(room.HostName, 14);
+                    string titleStr = $"{room.GetSourceLabel()} {shortHost} · {room.PlayerCount}/{room.MaxPlayers}人 · {phaseLabel}";
+                    SetDynamicText(row.TitleLabel, titleStr,
+                        textColor: room.IsJoinable ? NativeUiToolkit.IvoryText : Color.Orange);
+
+                    string modeTag = room.GameMode == 1 ? "独立基地" : "执政官";
+                    string rttStr = room.RttMs >= 0.0 ? $"{room.RttMs:F0}ms" : "--";
+                    string detailStr = room.VersionMatched
+                        ? $"{room.ConnectTarget}  |  {modeTag}  |  {rttStr}"
+                        : $"{room.ConnectTarget}  |  ⚠ 版本不符 ({room.VersionTag})";
+                    SetDynamicText(row.DetailLabel, detailStr,
+                        textColor: room.VersionMatched ? Color.Silver : Color.OrangeRed);
+
+                    if (row.JoinButton != null)
+                    {
+                        row.JoinButton.Enabled = room.IsJoinable;
+                        string btnText = !room.VersionMatched
+                            ? "版本不符"
+                            : (room.PlayerCount >= room.MaxPlayers ? "已满" : "加入");
+                        row.JoinButton.UpdateState(
+                            btnText,
+                            room.IsJoinable ? NativeUiToolkit.MintText : Color.Silver,
+                            hueRotation: 0f,
+                            colorHue: room.IsJoinable ? Color.FromArgb(255, 195, 255, 205) : Color.FromArgb(255, 150, 150, 150));
+                    }
+                }
+
+                bool multiPage = totalPages > 1;
+                if (_btnPrevRoomsPage != null)
+                {
+                    _btnPrevRoomsPage.Visible = multiPage;
+                    _btnPrevRoomsPage.Enabled = _discoveryPage > 0;
+                }
+                if (_lblRoomsPage != null)
+                {
+                    _lblRoomsPage.Visible = multiPage;
+                    SetDynamicText(_lblRoomsPage, $"{_discoveryPage + 1}/{totalPages}", textColor: Color.Khaki);
+                }
+                if (_btnNextRoomsPage != null)
+                {
+                    _btnNextRoomsPage.Visible = multiPage;
+                    _btnNextRoomsPage.Enabled = _discoveryPage + 1 < totalPages;
+                }
             }
 
             SetDynamicText(_entryMessageText, _entryStatusMessage ?? string.Empty);
@@ -1344,8 +1589,60 @@ namespace TABCoopMod.UI
             }
 
             RefreshLocalChaosPanel(isHost);
-            if (_lanTipPanel != null)
-                _lanTipPanel.Visible = CoopSessionManager.IsLanSession;
+            RefreshLanTipPanel(isHost);
+        }
+
+        private static void RefreshLanTipPanel(bool isHost)
+        {
+            if (_lanTipPanel == null) return;
+            bool isLan = CoopSessionManager.IsLanSession;
+            _lanTipPanel.Visible = isLan;
+            if (!isLan) return;
+
+            var lanTransport = CoopSessionManager.UnwrapTransport() as LocalTcpLoopbackTransport;
+            if (isHost && lanTransport != null)
+            {
+                int port = lanTransport.ListenPort > 0 ? lanTransport.ListenPort : LocalTcpLoopbackTransport.DefaultPort;
+                var eps = LanRoomDiscovery.EnumerateHostShareableEndpoints(port);
+                _lanPrimaryCopyEndpoint = eps.Count > 0 ? eps[0] : string.Empty;
+
+                if (_lanHostAddrText != null)
+                {
+                    _lanHostAddrText.Visible = true;
+                    string preview = eps.Count == 0
+                        ? $"监听端口: {port}（未检测到局域网网卡 IP，frp 请映射此端口）"
+                        : $"本机局域网地址: {string.Join(" / ", eps.GetRange(0, Math.Min(2, eps.Count)))}";
+                    SetDynamicText(_lanHostAddrText, preview, textColor: NativeUiToolkit.MintText);
+                }
+                if (_btnCopyLanAddr != null)
+                {
+                    bool hasAddr = !string.IsNullOrEmpty(_lanPrimaryCopyEndpoint);
+                    _btnCopyLanAddr.Visible = hasAddr;
+                    if (hasAddr)
+                    {
+                        bool copiedRecent = _lanCopiedHintUntilTicks > 0 && DXHelper_Environment.Ticks < _lanCopiedHintUntilTicks;
+                        _btnCopyLanAddr.UpdateState(
+                            copiedRecent ? "已复制!" : "复制地址",
+                            copiedRecent ? Color.SpringGreen : NativeUiToolkit.IvoryText,
+                            hueRotation: copiedRecent ? -30f : 0f,
+                            colorHue: Color.White);
+                    }
+                }
+            }
+            else
+            {
+                _lanPrimaryCopyEndpoint = string.Empty;
+                if (_lanHostAddrText != null)
+                {
+                    string connected = lanTransport != null && !string.IsNullOrEmpty(lanTransport.JoinAddress)
+                        ? $"已连接局域网/frp 地址: {lanTransport.JoinAddress}:{lanTransport.JoinPort}"
+                        : string.Empty;
+                    _lanHostAddrText.Visible = !string.IsNullOrEmpty(connected);
+                    SetDynamicText(_lanHostAddrText, connected, textColor: Color.LightSteelBlue);
+                }
+                if (_btnCopyLanAddr != null)
+                    _btnCopyLanAddr.Visible = false;
+            }
         }
 
         private static void RefreshLocalChaosPanel(bool isHost)
@@ -1916,28 +2213,220 @@ namespace TABCoopMod.UI
             _reopenAfterSingleplayerMenu = false;
             _entryStatusMessage = string.Empty;
             CoopSessionManager.StopSession();
-            TriggerLocalProbeIfDue(force: true);
+            TriggerRoomDiscovery();
             RefreshUI();
         }
 
-        private static void TriggerLocalProbeIfDue(bool force)
+        private static void ChangeDiscoveryPage(int delta)
+        {
+            int count = _lastDiscovery?.Rooms?.Count ?? 0;
+            int totalPages = Math.Max(1, (count + DiscoveredRowsPerPage - 1) / DiscoveredRowsPerPage);
+            _discoveryPage = Math.Max(0, Math.Min(totalPages - 1, _discoveryPage + delta));
+            RefreshUI();
+        }
+
+        private static void JoinDiscoveredRoomAtRow(int rowIdx)
+        {
+            var rooms = _lastDiscovery?.Rooms;
+            if (rooms == null) return;
+            int idx = _discoveryPage * DiscoveredRowsPerPage + rowIdx;
+            if (idx < 0 || idx >= rooms.Count) return;
+
+            var room = rooms[idx];
+            if (room == null || !room.IsJoinable) return;
+
+            _entryStatusMessage = string.Empty;
+            try
+            {
+                CoopSessionManager.JoinSession(
+                    useLoopback: true,
+                    targetAddressOrSteamId: room.ConnectTarget,
+                    lanMode: room.IsLanMode);
+                if (room.Source == DiscoveredRoomSource.SavedEndpoint)
+                    LanEndpointStore.SaveLastJoin(room.ConnectTarget);
+                RefreshUI();
+            }
+            catch (Exception ex)
+            {
+                _entryStatusMessage = $"连接房间 ({room.ConnectTarget}) 失败: {ex.Message}";
+                CoopSessionManager.StopSession();
+                RefreshUI();
+            }
+        }
+
+        private static void PasteJoinLanClicked()
+        {
+            _entryStatusMessage = string.Empty;
+            if (!TryGetClipboardText(out string clipText)
+                || !LanEndpointStore.TryParseEndpoint(clipText, out _, out _, out string normalized))
+            {
+                _entryStatusMessage = "剪贴板中没有有效的 IP:端口 或 域名:端口 地址。";
+                RefreshUI();
+                return;
+            }
+
+            try
+            {
+                CoopSessionManager.JoinSession(
+                    useLoopback: true,
+                    targetAddressOrSteamId: normalized,
+                    lanMode: true);
+                LanEndpointStore.SaveLastJoin(normalized);
+                RefreshUI();
+            }
+            catch (Exception ex)
+            {
+                _entryStatusMessage = $"连接剪贴板地址 ({normalized}) 失败: {ex.Message}";
+                CoopSessionManager.StopSession();
+                RefreshUI();
+            }
+        }
+
+        private static void ManageLanHistoryClicked()
+        {
+            _entryStatusMessage = string.Empty;
+            LanEndpointStore.EnsureLoaded();
+            var saved = LanEndpointStore.SavedJoinAddresses;
+            if (saved.Count == 0)
+            {
+                _entryStatusMessage = "暂无已保存的局域网 / frp 历史地址。";
+                RefreshUI();
+                return;
+            }
+
+            var options = new string[saved.Count + 1];
+            for (int i = 0; i < saved.Count; i++)
+                options[i] = $"{i + 1}. 立即加入  {saved[i]}";
+            options[saved.Count] = "[清空全部已保存历史地址]";
+
+            GameBridge.ShowListSelectorMessageBox(
+                "已保存的局域网 / frp 地址",
+                "点击地址可立即连接；打开大厅或点 [刷新搜索] 时也会自动探测这些地址：",
+                options,
+                idx =>
+                {
+                    if (idx == saved.Count)
+                    {
+                        LanEndpointStore.ClearSavedJoins();
+                        _lastDiscovery?.Rooms?.RemoveAll(r => r.Source == DiscoveredRoomSource.SavedEndpoint);
+                        _entryStatusMessage = "已清空保存的局域网 / frp 历史地址。";
+                        RefreshUI();
+                        return;
+                    }
+                    if (idx < 0 || idx >= saved.Count) return;
+                    string target = saved[idx];
+                    try
+                    {
+                        CoopSessionManager.JoinSession(
+                            useLoopback: true,
+                            targetAddressOrSteamId: target,
+                            lanMode: true);
+                        LanEndpointStore.SaveLastJoin(target);
+                        RefreshUI();
+                    }
+                    catch (Exception ex)
+                    {
+                        _entryStatusMessage = $"连接历史地址 ({target}) 失败: {ex.Message}";
+                        CoopSessionManager.StopSession();
+                        RefreshUI();
+                    }
+                });
+        }
+
+        private static void CopyHostLanAddressClicked()
+        {
+            if (string.IsNullOrEmpty(_lanPrimaryCopyEndpoint)) return;
+            if (TrySetClipboardText(_lanPrimaryCopyEndpoint))
+            {
+                _lanCopiedHintUntilTicks = DXHelper_Environment.Ticks + 2000.0;
+                RefreshUI();
+            }
+        }
+
+        private static bool TryGetClipboardText(out string text)
+        {
+            text = string.Empty;
+            try
+            {
+                if (System.Threading.Thread.CurrentThread.GetApartmentState() == System.Threading.ApartmentState.STA)
+                {
+                    if (System.Windows.Forms.Clipboard.ContainsText())
+                        text = System.Windows.Forms.Clipboard.GetText() ?? string.Empty;
+                    return !string.IsNullOrWhiteSpace(text);
+                }
+                string captured = string.Empty;
+                var t = new System.Threading.Thread(() =>
+                {
+                    try
+                    {
+                        if (System.Windows.Forms.Clipboard.ContainsText())
+                            captured = System.Windows.Forms.Clipboard.GetText() ?? string.Empty;
+                    }
+                    catch { }
+                });
+                t.SetApartmentState(System.Threading.ApartmentState.STA);
+                t.Start();
+                t.Join(400);
+                text = captured;
+                return !string.IsNullOrWhiteSpace(text);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool TrySetClipboardText(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return false;
+            try
+            {
+                if (System.Threading.Thread.CurrentThread.GetApartmentState() == System.Threading.ApartmentState.STA)
+                {
+                    System.Windows.Forms.Clipboard.SetText(text);
+                    return true;
+                }
+                bool ok = false;
+                var t = new System.Threading.Thread(() =>
+                {
+                    try { System.Windows.Forms.Clipboard.SetText(text); ok = true; } catch { }
+                });
+                t.SetApartmentState(System.Threading.ApartmentState.STA);
+                t.Start();
+                t.Join(400);
+                return ok;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static string TruncateForRow(string text, int maxChars)
+        {
+            if (string.IsNullOrEmpty(text)) return "Host";
+            return text.Length <= maxChars ? text : text.Substring(0, Math.Max(1, maxChars - 1)) + "…";
+        }
+
+        internal static DiscoveryPassResult GetLastDiscoverySnapshot() => _lastDiscovery;
+
+        private static void TriggerRoomDiscovery()
         {
             if (_probeInFlight) return;
-            double now = DXHelper_Environment.Ticks;
-            if (!force && now - _lastProbeSentTicks < 1500.0) return;
-
             _probeInFlight = true;
-            _lastProbeSentTicks = now;
+            _hasRunDiscoveryOnce = true;
+            _needsRefresh = true;
 
             Task.Run(() =>
             {
                 try
                 {
-                    _lastProbe = LocalTcpLoopbackTransport.ProbeLocalHost("127.0.0.1", LocalTcpLoopbackTransport.DefaultPort, 250);
+                    _lastDiscovery = LanRoomDiscovery.DiscoverRooms();
+                    _discoveryPage = 0;
                 }
                 catch
                 {
-                    _lastProbe = new LocalProbeResult { IsOnline = false };
+                    _lastDiscovery = new DiscoveryPassResult();
                 }
                 finally
                 {

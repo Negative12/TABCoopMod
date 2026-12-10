@@ -422,5 +422,261 @@ namespace TABCoopMod.Tests
                 Sync.MultiFactionSpawnMode.Separated, Sync.MultiFactionDefeatRule.AllBasesLost,
                 true, 7, 2500, 1000, 0b111));
         }
+
+        [Fact]
+        public void LanEndpointStore_ParsesNormalizesAndPersistsMultiHistoryAndLegacyFiles()
+        {
+            string tempFile = Path.Combine(Path.GetTempPath(), $"TABCoopMod_LanStore_{Guid.NewGuid():N}.txt");
+            try
+            {
+                Assert.True(LanEndpointStore.TryParseEndpoint("192.168.1.10:27099", out string h1, out int p1, out string n1));
+                Assert.Equal("192.168.1.10", h1);
+                Assert.Equal(27099, p1);
+                Assert.Equal("192.168.1.10:27099", n1);
+
+                Assert.True(LanEndpointStore.TryParseEndpoint("  node.sakurafrp.com:37099 ", out string h2, out int p2, out string n2));
+                Assert.Equal("node.sakurafrp.com", h2);
+                Assert.Equal(37099, p2);
+                Assert.Equal("node.sakurafrp.com:37099", n2);
+
+                Assert.True(LanEndpointStore.TryParseEndpoint("frp.example.org", out string h3, out int p3, out string n3));
+                Assert.Equal("frp.example.org", h3);
+                Assert.Equal(27099, p3);
+                Assert.Equal("frp.example.org:27099", n3);
+
+                Assert.True(LanEndpointStore.TryParseEndpoint("[2001:db8::1]:38000", out string h4, out int p4, out string n4));
+                Assert.Equal("2001:db8::1", h4);
+                Assert.Equal(38000, p4);
+                Assert.Equal("[2001:db8::1]:38000", n4);
+
+                Assert.False(LanEndpointStore.TryParseEndpoint("http://frp.example.org:27099", out _, out _, out _));
+                Assert.False(LanEndpointStore.TryParseEndpoint("192.168.1.10:99999", out _, out _, out _));
+                Assert.False(LanEndpointStore.TryParseEndpoint("bad host:27099", out _, out _, out _));
+
+                // Seed legacy single-entry format
+                File.WriteAllText(tempFile, "# legacy\nlast_join=legacy.frp.net:31000\nlast_host_port=27105\n");
+                LanEndpointStore.SetTestFilePath(tempFile);
+                Assert.Equal("legacy.frp.net:31000", LanEndpointStore.LastJoinAddress);
+                Assert.Equal(27105, LanEndpointStore.LastHostPort);
+                Assert.Single(LanEndpointStore.SavedJoinAddresses);
+
+                // Default 127.0.0.1:27099 is not added to auto-probe history, but custom tunnel port 127.0.0.1:27100 is.
+                LanEndpointStore.SaveLastJoin("127.0.0.1:27099");
+                Assert.Equal("127.0.0.1:27099", LanEndpointStore.LastJoinAddress);
+                Assert.Single(LanEndpointStore.SavedJoinAddresses);
+
+                LanEndpointStore.SaveLastJoin("127.0.0.1:27100");
+                for (int i = 1; i <= 10; i++)
+                    LanEndpointStore.SaveLastJoin($"tunnel{i}.sakurafrp.com:{37000 + i}");
+
+                Assert.Equal(LanEndpointStore.MaxHistoryCount, LanEndpointStore.SavedJoinAddresses.Count);
+                Assert.Equal("tunnel10.sakurafrp.com:37010", LanEndpointStore.SavedJoinAddresses[0]);
+
+                // Re-joining an older entry promotes it to MRU slot 0 without duplicating
+                LanEndpointStore.SaveLastJoin("tunnel5.sakurafrp.com:37005");
+                Assert.Equal(LanEndpointStore.MaxHistoryCount, LanEndpointStore.SavedJoinAddresses.Count);
+                Assert.Equal("tunnel5.sakurafrp.com:37005", LanEndpointStore.SavedJoinAddresses[0]);
+
+                // Reload from disk preserves history & MRU ordering
+                LanEndpointStore.SetTestFilePath(tempFile);
+                Assert.Equal("tunnel5.sakurafrp.com:37005", LanEndpointStore.LastJoinAddress);
+                Assert.Equal(LanEndpointStore.MaxHistoryCount, LanEndpointStore.SavedJoinAddresses.Count);
+
+                Assert.True(LanEndpointStore.RemoveSavedJoin("tunnel5.sakurafrp.com:37005"));
+                Assert.Equal("tunnel10.sakurafrp.com:37010", LanEndpointStore.LastJoinAddress);
+
+                LanEndpointStore.ClearSavedJoins();
+                Assert.Empty(LanEndpointStore.SavedJoinAddresses);
+                Assert.Equal(string.Empty, LanEndpointStore.LastJoinAddress);
+            }
+            finally
+            {
+                LanEndpointStore.SetTestFilePath(null);
+                try { if (File.Exists(tempFile)) File.Delete(tempFile); } catch { }
+            }
+        }
+
+        [Fact]
+        public async Task LanRoomDiscovery_DiscoversLoopbackLanUdpAndSavedEndpoints_AndDeduplicatesByRoomId()
+        {
+            int AllocateFreeTcpPort()
+            {
+                var l = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+                l.Start();
+                int p = ((System.Net.IPEndPoint)l.LocalEndpoint).Port;
+                l.Stop();
+                return p;
+            }
+
+            int AllocateFreeUdpPort()
+            {
+                using (var u = new System.Net.Sockets.UdpClient(0))
+                    return ((System.Net.IPEndPoint)u.Client.LocalEndPoint).Port;
+            }
+
+            int loopTcpPort = AllocateFreeTcpPort();
+            int lanTcpPort = AllocateFreeTcpPort();
+            int frpTcpPort = AllocateFreeTcpPort();
+            int lanUdpPort = AllocateFreeUdpPort();
+            int unusedUdpPort = AllocateFreeUdpPort();
+
+            using (var loopHost = new LocalTcpLoopbackTransport
+            {
+                IsLanMode = false,
+                ListenPort = loopTcpPort
+            })
+            using (var lanHost = new LocalTcpLoopbackTransport
+            {
+                IsLanMode = true,
+                BindAddress = "0.0.0.0",
+                HostDisplayName = "LanHostAlpha",
+                ListenPort = lanTcpPort,
+                DiscoveryUdpPortOverride = lanUdpPort
+            })
+            using (var frpHost = new LocalTcpLoopbackTransport
+            {
+                IsLanMode = true,
+                BindAddress = "0.0.0.0",
+                HostDisplayName = "FrpHostBeta",
+                ListenPort = frpTcpPort,
+                DiscoveryUdpPortOverride = unusedUdpPort // Not scanned by UDP; must be found via saved TCP probe
+            })
+            {
+                loopHost.StartHost(3);
+                lanHost.StartHost(3);
+                frpHost.StartHost(3);
+
+                var savedEndpoints = new[]
+                {
+                    $"127.0.0.1:{lanTcpPort}", // Also reachable by UDP; must deduplicate with LAN discovery
+                    $"127.0.0.1:{frpTcpPort}"  // Only reachable via TCP saved/frp probe
+                };
+
+                Task<DiscoveryPassResult> scanTask = Task.Run(() => LanRoomDiscovery.DiscoverRooms(
+                    savedEndpoints: savedEndpoints,
+                    probeLoopback: true,
+                    probeLanUdp: true,
+                    probeSavedTcp: true,
+                    loopbackPort: loopTcpPort,
+                    udpDiscoveryPort: lanUdpPort,
+                    loopbackTimeoutMs: 500,
+                    udpListenWindowMs: 400,
+                    savedTcpTimeoutMs: 900));
+
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                while (!scanTask.IsCompleted && sw.ElapsedMilliseconds < 5000)
+                {
+                    loopHost.PollEvents();
+                    lanHost.PollEvents();
+                    frpHost.PollEvents();
+                    await Task.Delay(5);
+                }
+
+                Assert.True(scanTask.IsCompleted, "Discovery scan did not finish within timeout.");
+                DiscoveryPassResult result = await scanTask;
+                Assert.Equal(2, result.SavedEndpointsProbed);
+
+                // Expect exactly 3 distinct rooms (lanHost deduplicated across UDP + saved TCP).
+                Assert.Equal(3, result.Rooms.Count);
+
+                var loopRoom = result.Rooms.Find(r => r.TcpPort == loopTcpPort);
+                Assert.NotNull(loopRoom);
+                Assert.Equal(DiscoveredRoomSource.LocalLoopback, loopRoom.Source);
+                Assert.False(loopRoom.IsLanMode);
+                Assert.True(loopRoom.IsJoinable);
+                Assert.Equal("[本机]", loopRoom.GetSourceLabel());
+
+                var lanRoom = result.Rooms.Find(r => r.TcpPort == lanTcpPort);
+                Assert.NotNull(lanRoom);
+                Assert.Equal("LanHostAlpha", lanRoom.HostName);
+                Assert.True(lanRoom.IsLanMode);
+                Assert.True(lanRoom.VersionMatched);
+                Assert.True(lanRoom.IsJoinable);
+
+                var frpRoom = result.Rooms.Find(r => r.TcpPort == frpTcpPort);
+                Assert.NotNull(frpRoom);
+                Assert.Equal(DiscoveredRoomSource.SavedEndpoint, frpRoom.Source);
+                Assert.Equal("FrpHostBeta", frpRoom.HostName);
+                Assert.True(frpRoom.IsLanMode);
+                Assert.True(frpRoom.VersionMatched);
+                Assert.True(frpRoom.IsJoinable);
+            }
+        }
+
+        [Fact]
+        public void LanRoomDiscovery_ReplyWireAndMergeSort_PrefersLanOverFrpAndFlagsVersionMismatch()
+        {
+            const uint nonce = 0x12345678u;
+            byte[] replyCurrent = LanRoomDiscovery.BuildDiscoveryReply(nonce, new LanDiscoveryHostSnapshot
+            {
+                RoomInstanceId = 999UL,
+                TcpPort = 27100,
+                PlayerCount = 1,
+                MaxPlayers = 3,
+                RoomPhase = 1,
+                GameMode = 1,
+                IsLanMode = true,
+                HostName = "Alice",
+                VersionTag = ModInfo.HandshakeVersionTag
+            });
+
+            Assert.True(LanRoomDiscovery.TryParseDiscoveryReply(
+                replyCurrent,
+                replyCurrent.Length,
+                nonce,
+                System.Net.IPAddress.Parse("192.168.1.42").MapToIPv6(),
+                2.5,
+                out var lanRoom));
+            Assert.Equal(DiscoveredRoomSource.LanBroadcast, lanRoom.Source);
+            Assert.Equal("192.168.1.42:27100", lanRoom.ConnectTarget);
+            Assert.Equal("[局域网]", lanRoom.GetSourceLabel());
+            Assert.True(lanRoom.VersionMatched);
+            Assert.True(lanRoom.IsJoinable);
+
+            // Wrong nonce must be ignored
+            Assert.False(LanRoomDiscovery.TryParseDiscoveryReply(
+                replyCurrent, replyCurrent.Length, nonce + 1,
+                System.Net.IPAddress.Parse("192.168.1.42"), 1.0, out _));
+
+            // Simulate same room also seen via saved frp endpoint + another mismatched version room
+            var frpDup = new DiscoveredRoomInfo
+            {
+                Source = DiscoveredRoomSource.SavedEndpoint,
+                ConnectTarget = "node.sakurafrp.com:37099",
+                HostAddress = "203.0.113.10",
+                TcpPort = 37099,
+                RoomInstanceId = 999UL,
+                HostName = "Alice",
+                PlayerCount = 1,
+                MaxPlayers = 3,
+                VersionTag = ModInfo.HandshakeVersionTag,
+                RttMs = 35.0,
+                IsLanMode = true
+            };
+            Assert.Equal("[frp/远程]", frpDup.GetSourceLabel());
+
+            var mismatchRoom = new DiscoveredRoomInfo
+            {
+                Source = DiscoveredRoomSource.LanBroadcast,
+                ConnectTarget = "192.168.1.88:27099",
+                HostAddress = "192.168.1.88",
+                TcpPort = 27099,
+                RoomInstanceId = 888UL,
+                HostName = "OldHost",
+                PlayerCount = 1,
+                MaxPlayers = 3,
+                VersionTag = "0.0.1-old",
+                RttMs = 1.0,
+                IsLanMode = true
+            };
+            Assert.False(mismatchRoom.VersionMatched);
+            Assert.False(mismatchRoom.IsJoinable);
+
+            var merged = new List<DiscoveredRoomInfo>();
+            LanRoomDiscovery.MergeAndSortRooms(new[] { frpDup, mismatchRoom, lanRoom }, merged);
+            Assert.Equal(2, merged.Count);
+            Assert.Equal("192.168.1.42:27100", merged[0].ConnectTarget); // Joinable LAN beat frp dup & mismatch
+            Assert.Equal("192.168.1.88:27099", merged[1].ConnectTarget);
+        }
     }
 }

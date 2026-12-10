@@ -115,6 +115,12 @@ namespace TABCoopMod.Networking
         public int MaxPlayers { get; set; }
         public byte RoomPhase { get; set; }
         public string HostName { get; set; } = string.Empty;
+        public string ConnectedAddress { get; set; } = string.Empty;
+        public string VersionTag { get; set; } = string.Empty;
+        public ulong RoomInstanceId { get; set; }
+        public bool IsLanMode { get; set; }
+        public byte GameMode { get; set; }
+        public double RttMs { get; set; } = -1.0;
     }
 
     public interface INetworkTransport : IDisposable
@@ -478,6 +484,9 @@ namespace TABCoopMod.Networking
         private static readonly byte[] SharedTcpProbePad = new byte[TcpBwProbePadBytes];
 
         private TcpListener _listener;
+        private LanRoomDiscovery.HostDiscoveryResponder _discoveryResponder;
+        private ulong _roomInstanceId;
+        private readonly object _discoverySnapshotLock = new object();
         private readonly List<(TcpClient Client, NetworkStream Stream, long AcceptedAtTicks)> _pendingAccepts = new List<(TcpClient, NetworkStream, long)>();
         private readonly List<TcpPeerSendWorker> _clients = new List<TcpPeerSendWorker>();
         private TcpClient _clientToHost;
@@ -501,11 +510,14 @@ namespace TABCoopMod.Networking
         /// instead of same-machine loopback testing. The wire protocol is identical.
         /// </summary>
         public bool IsLanMode { get; set; }
+        public string HostDisplayName { get; set; } = string.Empty;
+        public string LocalDisplayName { get; set; } = string.Empty;
         public string BindAddress { get; set; } = "127.0.0.1";
         public int ListenPort { get; set; } = DefaultPort;
         public string JoinAddress { get; set; } = "127.0.0.1";
         public int JoinPort { get; set; } = DefaultPort;
         public string ConnectedRemoteAddress { get; private set; } = string.Empty;
+        public int DiscoveryUdpPortOverride { get; set; }
 
         /// <summary>
         /// Client-side hint: target is loopback/private LAN, so the host should not
@@ -517,6 +529,11 @@ namespace TABCoopMod.Networking
         /// Optional callback returning current Host lobby phase byte for non-intrusive LobbyProbeAck replies.
         /// </summary>
         public static Func<byte> HostRoomPhaseProvider { get; set; }
+
+        /// <summary>
+        /// Optional callback returning current Host coop game mode byte for LAN discovery replies.
+        /// </summary>
+        public static Func<byte> HostGameModeProvider { get; set; }
 
         public bool IsActive { get; private set; }
         public bool IsHost { get; private set; }
@@ -666,8 +683,15 @@ namespace TABCoopMod.Networking
             IsHost = true;
             LocalPlayerId = 1;
             _maxPlayers = Math.Max(2, maxPlayers);
-            _peers.Clear();
-            _peers.Add(new PeerInfo { PlayerId = 1, PlayerName = "HostPlayer", IsReady = true });
+            _roomInstanceId = GenerateRoomInstanceId();
+            string hostName = !string.IsNullOrWhiteSpace(HostDisplayName)
+                ? HostDisplayName.Trim()
+                : "HostPlayer";
+            lock (_discoverySnapshotLock)
+            {
+                _peers.Clear();
+                _peers.Add(new PeerInfo { PlayerId = 1, PlayerName = hostName, IsReady = true });
+            }
 
             IPAddress bindAddr = IPAddress.Loopback;
             string bind = (BindAddress ?? string.Empty).Trim();
@@ -712,10 +736,71 @@ namespace TABCoopMod.Networking
                 _listener = new TcpListener(bindAddr, port);
                 _listener.Start();
             }
+            if (_listener.LocalEndpoint is IPEndPoint boundEp && boundEp.Port > 0)
+                ListenPort = boundEp.Port;
+
             IsActive = true;
+            if (IsLanMode)
+                TryStartDiscoveryResponder();
             if (ShouldEnableDirectSidecar)
                 InitializeDirectSidecar(isHost: true);
-            ModLogger.Info($"[LocalTcpLoopbackTransport] Host listening on {bindAddr}:{port} (LanMode={IsLanMode}, DirectSidecar={_direct != null})");
+            ModLogger.Info($"[LocalTcpLoopbackTransport] Host listening on {bindAddr}:{ListenPort} (LanMode={IsLanMode}, DirectSidecar={_direct != null}, DiscoveryUdp={_discoveryResponder?.BoundPort ?? 0})");
+        }
+
+        private static ulong GenerateRoomInstanceId()
+        {
+            byte[] bytes = Guid.NewGuid().ToByteArray();
+            ulong lo = BitConverter.ToUInt64(bytes, 0);
+            ulong hi = BitConverter.ToUInt64(bytes, 8);
+            ulong val = lo ^ hi ^ (ulong)Stopwatch.GetTimestamp();
+            return val != 0 ? val : 1UL;
+        }
+
+        private void TryStartDiscoveryResponder()
+        {
+            int primaryUdp = DiscoveryUdpPortOverride > 0 && DiscoveryUdpPortOverride <= 65535
+                ? DiscoveryUdpPortOverride
+                : LanRoomDiscovery.DiscoveryUdpPort;
+            try
+            {
+                _discoveryResponder = new LanRoomDiscovery.HostDiscoveryResponder(primaryUdp, BuildDiscoveryHostSnapshot);
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[LocalTcpLoopbackTransport] LAN UDP discovery bind failed on port {primaryUdp}: {ex.Message}");
+                if (DiscoveryUdpPortOverride == 0 && ListenPort > 0 && ListenPort != primaryUdp)
+                {
+                    try
+                    {
+                        _discoveryResponder = new LanRoomDiscovery.HostDiscoveryResponder(ListenPort, BuildDiscoveryHostSnapshot);
+                    }
+                    catch { }
+                }
+            }
+        }
+
+        private LanDiscoveryHostSnapshot BuildDiscoveryHostSnapshot()
+        {
+            byte phase = HostRoomPhaseProvider != null ? HostRoomPhaseProvider() : (byte)1;
+            byte gameMode = HostGameModeProvider != null ? HostGameModeProvider() : (byte)0;
+            lock (_discoverySnapshotLock)
+            {
+                string hostName = _peers.Count > 0 && !string.IsNullOrEmpty(_peers[0].PlayerName)
+                    ? _peers[0].PlayerName
+                    : "HostPlayer";
+                return new LanDiscoveryHostSnapshot
+                {
+                    RoomInstanceId = _roomInstanceId,
+                    TcpPort = ListenPort > 0 ? ListenPort : DefaultPort,
+                    PlayerCount = (byte)Math.Min(255, _peers.Count),
+                    MaxPlayers = (byte)Math.Min(255, _maxPlayers),
+                    RoomPhase = phase,
+                    GameMode = gameMode,
+                    IsLanMode = IsLanMode,
+                    HostName = hostName,
+                    VersionTag = ModInfo.HandshakeVersionTag
+                };
+            }
         }
 
         public void ConnectToHost(string targetAddressOrSteamId)
@@ -723,7 +808,7 @@ namespace TABCoopMod.Networking
             Dispose();
             IsHost = false;
             LocalPlayerId = 0; // Assigned by Host upon HandshakeAccept
-            _peers.Clear();
+            lock (_discoverySnapshotLock) { _peers.Clear(); }
 
             string host = string.IsNullOrWhiteSpace(JoinAddress) ? "127.0.0.1" : JoinAddress.Trim();
             int port = (JoinPort > 0 && JoinPort <= 65535) ? JoinPort : DefaultPort;
@@ -793,9 +878,12 @@ namespace TABCoopMod.Networking
                 InitializeDirectSidecar(isHost: false);
 
             ModLogger.Info($"[LocalTcpLoopbackTransport] Connected to Host at {host}:{port} ({ConnectedRemoteAddress}), sending HandshakeRequest...");
+            string localName = !string.IsNullOrWhiteSpace(LocalDisplayName)
+                ? LocalDisplayName.Trim()
+                : (Environment.UserName ?? "ClientPlayer");
             SendToPeer(1, SendChannel.ReliableCommand, PacketType.HandshakeRequest, w =>
             {
-                w.Write(Environment.UserName ?? "ClientPlayer");
+                w.Write(localName);
                 w.Write(ModInfo.HandshakeVersionTag);
                 w.Write(IsLoopbackOrPrivateLanTarget);
             });
@@ -1017,14 +1105,17 @@ namespace TABCoopMod.Networking
 
                         if (pktType == PacketType.LobbyProbe)
                         {
-                            byte phase = HostRoomPhaseProvider != null ? HostRoomPhaseProvider() : (byte)1;
-                            string hostName = _peers.Count > 0 ? (_peers[0].PlayerName ?? "HostPlayer") : "HostPlayer";
+                            var snap = BuildDiscoveryHostSnapshot();
                             byte[] ack = BuildFrame(1, PacketType.LobbyProbeAck, w =>
                             {
-                                w.Write((byte)_peers.Count);
-                                w.Write((byte)_maxPlayers);
-                                w.Write(phase);
-                                w.Write(hostName);
+                                w.Write(snap.PlayerCount);
+                                w.Write(snap.MaxPlayers);
+                                w.Write(snap.RoomPhase);
+                                w.Write(snap.HostName);
+                                w.Write(snap.VersionTag ?? string.Empty);
+                                w.Write(snap.RoomInstanceId);
+                                w.Write((byte)(snap.IsLanMode ? 1 : 0));
+                                w.Write(snap.GameMode);
                             });
                             TryWriteFrame(pending.Stream, ack);
                             ClosePending(i);
@@ -1089,7 +1180,7 @@ namespace TABCoopMod.Networking
                             _peerSupportsMultipath.Remove(deadId);
                             _mpCmd.ResetPeer(deadId, bumpTxGeneration: false);
                             _direct?.RemovePeer(deadId);
-                            _peers.RemoveAll(p => p.PlayerId == deadId);
+                            lock (_discoverySnapshotLock) { _peers.RemoveAll(p => p.PlayerId == deadId); }
                             OnPeerDisconnected?.Invoke(deadId);
                         }
                     }
@@ -1158,7 +1249,7 @@ namespace TABCoopMod.Networking
             _tcpPeerBw.Remove(playerId);
             _pinnedSnapshotUseSidecar.Remove(playerId);
             _direct?.RemovePeer(playerId);
-            _peers.RemoveAll(p => p.PlayerId == playerId);
+            lock (_discoverySnapshotLock) { _peers.RemoveAll(p => p.PlayerId == playerId); }
         }
 
         private void RemoveClientById(byte playerId)
@@ -1175,7 +1266,7 @@ namespace TABCoopMod.Networking
             _tcpPeerBw.Remove(playerId);
             _pinnedSnapshotUseSidecar.Remove(playerId);
             _direct?.RemovePeer(playerId);
-            _peers.RemoveAll(p => p.PlayerId == playerId);
+            lock (_discoverySnapshotLock) { _peers.RemoveAll(p => p.PlayerId == playerId); }
             OnPeerDisconnected?.Invoke(playerId);
         }
 
@@ -1184,17 +1275,24 @@ namespace TABCoopMod.Networking
         /// Connect to all resolved addresses in parallel and keep the first TCP handshake that
         /// succeeds, so a slow/bad A record cannot mask a nearby one.
         /// </summary>
-        private static TcpClient ConnectTcpFastest(string host, int port, int timeoutMs, out string connectedAddress)
+        internal static TcpClient ConnectTcpFastest(string host, int port, int timeoutMs, out string connectedAddress)
         {
             connectedAddress = string.Empty;
             IPAddress[] addresses;
-            try
+            if (IPAddress.TryParse(host, out IPAddress parsedIp))
             {
-                addresses = Dns.GetHostAddresses(host);
+                addresses = new[] { parsedIp };
             }
-            catch (Exception ex)
+            else
             {
-                throw new InvalidOperationException($"解析 {host} 失败。", ex);
+                try
+                {
+                    addresses = Dns.GetHostAddresses(host);
+                }
+                catch (Exception ex)
+                {
+                    throw new InvalidOperationException($"解析 {host} 失败。", ex);
+                }
             }
 
             const int maxWaitHandles = 64;
@@ -1319,50 +1417,10 @@ namespace TABCoopMod.Networking
 
         public static LocalProbeResult ProbeLocalHost(string host = "127.0.0.1", int port = DefaultPort, int timeoutMs = 250)
         {
-            var result = new LocalProbeResult { IsOnline = false };
-            TcpClient tcp = null;
-            try
-            {
-                tcp = new TcpClient { NoDelay = true, ReceiveTimeout = timeoutMs, SendTimeout = timeoutMs };
-                var iar = tcp.BeginConnect(host, port, null, null);
-                if (!iar.AsyncWaitHandle.WaitOne(timeoutMs))
-                    return result;
-                tcp.EndConnect(iar);
-
-                using (var stream = tcp.GetStream())
-                {
-                    stream.ReadTimeout = timeoutMs;
-                    stream.WriteTimeout = timeoutMs;
-                    byte[] probe = BuildFrame(0, PacketType.LobbyProbe, null);
-                    stream.Write(probe, 0, probe.Length);
-                    stream.Flush();
-
-                    if (TryReadSingleFrame(stream, out var pktType, out _, out byte[] payload) && pktType == PacketType.LobbyProbeAck)
-                    {
-                        using (var ms = new MemoryStream(payload, false))
-                        using (var reader = new BinaryReader(ms))
-                        {
-                            result.IsOnline = true;
-                            result.PlayerCount = reader.ReadByte();
-                            result.MaxPlayers = reader.ReadByte();
-                            result.RoomPhase = reader.ReadByte();
-                            result.HostName = reader.ReadString();
-                        }
-                    }
-                }
-            }
-            catch
-            {
-                // Host not listening or timed out; keep IsOnline = false quietly.
-            }
-            finally
-            {
-                try { tcp?.Close(); } catch { }
-            }
-            return result;
+            return LanRoomDiscovery.ProbeTcpEndpoint(host, port, timeoutMs);
         }
 
-        private static bool TryReadSingleFrame(NetworkStream stream, out PacketType pktType, out byte senderId, out byte[] payload)
+        internal static bool TryReadSingleFrame(NetworkStream stream, out PacketType pktType, out byte senderId, out byte[] payload)
         {
             pktType = 0;
             senderId = 0;
@@ -1473,8 +1531,13 @@ namespace TABCoopMod.Networking
                     IsReady = false,
                     IsLocalOrPrivateLan = clientLocalLan
                 };
-                _peers.RemoveAll(p => p.PlayerId == senderId);
-                _peers.Add(peer);
+                List<PeerInfo> peersSnapshot;
+                lock (_discoverySnapshotLock)
+                {
+                    _peers.RemoveAll(p => p.PlayerId == senderId);
+                    _peers.Add(peer);
+                    peersSnapshot = new List<PeerInfo>(_peers);
+                }
                 _tcpPeerBw[senderId] = new TcpPeerBwState { ConnectedTs = Stopwatch.GetTimestamp() };
                 _mpCmd.ResetPeer(senderId, bumpTxGeneration: true);
                 if (versionMatched) _peerSupportsMultipath.Add(senderId);
@@ -1483,16 +1546,16 @@ namespace TABCoopMod.Networking
                 SendToPeer(senderId, SendChannel.ReliableCommand, PacketType.HandshakeAccept, w =>
                 {
                     w.Write(senderId);
-                    w.Write((byte)_peers.Count);
-                    foreach (var p in _peers)
+                    w.Write((byte)peersSnapshot.Count);
+                    foreach (var p in peersSnapshot)
                     {
                         w.Write(p.PlayerId);
                         w.Write(p.PlayerName);
                         w.Write(p.IsReady);
                     }
                     w.Write(localVerTag);
-                    w.Write((byte)_peers.Count);
-                    foreach (var p in _peers)
+                    w.Write((byte)peersSnapshot.Count);
+                    foreach (var p in peersSnapshot)
                         w.Write(p.EffectiveFactionSlot);
                 });
 
@@ -1513,11 +1576,11 @@ namespace TABCoopMod.Networking
             {
                 LocalPlayerId = reader.ReadByte();
                 byte count = reader.ReadByte();
-                _peers.Clear();
+                var parsedPeers = new List<PeerInfo>(count);
                 for (int i = 0; i < count; i++)
                 {
                     byte pid = reader.ReadByte();
-                    _peers.Add(new PeerInfo
+                    parsedPeers.Add(new PeerInfo
                     {
                         PlayerId = pid,
                         FactionSlot = pid,
@@ -1534,9 +1597,20 @@ namespace TABCoopMod.Networking
                     for (int i = 0; i < slotCount && reader.BaseStream.Position < reader.BaseStream.Length; i++)
                     {
                         byte slot = reader.ReadByte();
-                        if (i < _peers.Count && slot >= 1 && slot <= 3)
-                            _peers[i].FactionSlot = slot;
+                        if (i < parsedPeers.Count && slot >= 1 && slot <= 3)
+                            parsedPeers[i].FactionSlot = slot;
                     }
+                }
+                PeerInfo localPeerInfo;
+                string hostNameForMismatch;
+                int peerCount;
+                lock (_discoverySnapshotLock)
+                {
+                    _peers.Clear();
+                    _peers.AddRange(parsedPeers);
+                    localPeerInfo = _peers.Find(p => p.PlayerId == LocalPlayerId);
+                    hostNameForMismatch = _peers.Find(p => p.PlayerId == 1)?.PlayerName ?? "Host";
+                    peerCount = _peers.Count;
                 }
                 string localVerTag = ModInfo.HandshakeVersionTag;
                 bool hostVerMatched = string.Equals(hostVersion, localVerTag, StringComparison.Ordinal);
@@ -1549,13 +1623,12 @@ namespace TABCoopMod.Networking
                     _direct.RefreshExternalCandidatesAsync();
                     SendDirectCandidatesOverTcp(1);
                 }
-                ModLogger.Info($"[LocalTcpLoopbackTransport] HandshakeAccepted! LocalPlayerId={LocalPlayerId}, Peers={_peers.Count}, HostVer={hostVersion}");
-                OnPeerConnected?.Invoke(_peers.Find(p => p.PlayerId == LocalPlayerId));
+                ModLogger.Info($"[LocalTcpLoopbackTransport] HandshakeAccepted! LocalPlayerId={LocalPlayerId}, Peers={peerCount}, HostVer={hostVersion}");
+                OnPeerConnected?.Invoke(localPeerInfo);
                 if (!hostVerMatched)
                 {
-                    string hostName = _peers.Find(p => p.PlayerId == 1)?.PlayerName ?? "Host";
-                    ModLogger.Warn($"[LocalTcpLoopbackTransport] Version mismatch! Client={localVerTag}, Host({hostName})={hostVersion}");
-                    OnVersionMismatch?.Invoke(hostName, localVerTag, hostVersion);
+                    ModLogger.Warn($"[LocalTcpLoopbackTransport] Version mismatch! Client={localVerTag}, Host({hostNameForMismatch})={hostVersion}");
+                    OnVersionMismatch?.Invoke(hostNameForMismatch, localVerTag, hostVersion);
                 }
                 return;
             }
@@ -1976,20 +2049,23 @@ namespace TABCoopMod.Networking
 
         public void SyncPeers(IEnumerable<PeerInfo> peers)
         {
-            _peers.Clear();
-            if (peers == null) return;
-            foreach (var p in peers)
+            lock (_discoverySnapshotLock)
             {
-                if (p == null) continue;
-                _peers.Add(new PeerInfo
+                _peers.Clear();
+                if (peers == null) return;
+                foreach (var p in peers)
                 {
-                    PlayerId = p.PlayerId,
-                    FactionSlot = p.EffectiveFactionSlot,
-                    PlayerName = p.PlayerName ?? string.Empty,
-                    SteamId64 = p.SteamId64,
-                    IsReady = p.IsReady,
-                    IsLocalOrPrivateLan = p.IsLocalOrPrivateLan
-                });
+                    if (p == null) continue;
+                    _peers.Add(new PeerInfo
+                    {
+                        PlayerId = p.PlayerId,
+                        FactionSlot = p.EffectiveFactionSlot,
+                        PlayerName = p.PlayerName ?? string.Empty,
+                        SteamId64 = p.SteamId64,
+                        IsReady = p.IsReady,
+                        IsLocalOrPrivateLan = p.IsLocalOrPrivateLan
+                    });
+                }
             }
         }
 
@@ -2032,6 +2108,9 @@ namespace TABCoopMod.Networking
         public void Dispose()
         {
             IsActive = false;
+            try { _discoveryResponder?.Dispose(); } catch { }
+            _discoveryResponder = null;
+            _roomInstanceId = 0;
             DisposeDirectSidecar();
             _mpCmd.ClearAll();
             _peerSupportsMultipath.Clear();
