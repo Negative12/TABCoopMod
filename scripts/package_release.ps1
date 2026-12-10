@@ -1,10 +1,10 @@
-# package_release.ps1
+﻿# package_release.ps1
 # Builds TABCoopMod (Release) and packages a drag-and-drop archive into dist/
 # containing ONLY runtime files + a plain-text user guide (no install scripts).
 
 param(
     [string]$WorkspaceDir = "",
-    [string]$Version = "v0.3.3"
+    [string]$Version = "v0.3.4"
 )
 
 $ErrorActionPreference = "Stop"
@@ -44,7 +44,7 @@ Copy-Item $workshopLevelPath (Join-Path $stageDir "CustomLevel.TABLevel") -Force
 
 [System.IO.File]::WriteAllText((Join-Path $stageDir "steam_appid.txt"), "644930")
 
-$asmVersion = "0.3.3.0"
+$asmVersion = "0.3.4.0"
 if ($Version -match '(\d+)\.(\d+)\.(\d+)') {
     $asmVersion = "$($Matches[1]).$($Matches[2]).$($Matches[3]).0"
 }
@@ -106,8 +106,9 @@ $guideText = @"
      - 自动直连加速：通过 Steam 大厅接头后，Mod 会自动尝试局域网/公网 IPv6/STUN UDP
        直连升级并在大厅顶部实时显示链路与 RTT；若双方网络受限无法直连，
        会自动通过隔离后的 Steam 多通道保底。
-     - 同机双开本地测试：房主点击【创建本地测试房间】（127.0.0.1:27099），
-       另一窗口点击【加入本地房间】即可。
+     - 同机双开/局域网/frp 自动搜房：房主点击【创建本地测试房间】或【创建局域网房间】后，
+       客机打开大厅或点击【刷新搜索】，即可在右侧【发现的房间】列表中直接点【加入】；
+       frp 公网穿透地址通过【手动填写地址加入】连过一次后，后续打开/刷新会自动探测其在线状态。
   4. 房间准备与开局：
      - 客机点击【进入准备状态】后，房主即可点击【读取存档...】、【新建生存游戏...】、
        【战役...】或【自定义地图...】开启对局（战役支持大地图同步与虫群/英雄关跳过）。
