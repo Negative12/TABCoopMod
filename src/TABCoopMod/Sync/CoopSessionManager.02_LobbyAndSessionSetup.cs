@@ -236,6 +236,42 @@ namespace TABCoopMod.Sync
             LobbyStateChanged?.Invoke();
         }
 
+        /// <summary>
+        /// Restores a Host's stale HostSelectingMenu phase back to InLobby when the Host is
+        /// back on the Main Menu with no active level, loading/fade transition, campaign
+        /// hub/cutscene, or blocking singleplayer modal. Prevents permanent lockup if the lobby
+        /// is reopened manually before CoopLobbyWindow's auto-reopen timer fires.
+        /// </summary>
+        public static bool TryRecoverHostSelectingMenuToLobby(
+            bool isInLevelOrLoading,
+            bool isInCampaignHubOrCutscene,
+            bool isAnyNonLobbyModalOpen,
+            bool isOnMainMenu)
+        {
+            if (!IsSessionActive || Transport == null || !Transport.IsHost)
+                return false;
+            if (RoomPhase != LobbyRoomPhase.HostSelectingMenu)
+                return false;
+            if (IsInSyncedLevel || IsInSyncBarrier || isInLevelOrLoading || isInCampaignHubOrCutscene || isAnyNonLobbyModalOpen || !isOnMainMenu)
+                return false;
+
+            ModLogger.Info("[CoopSessionManager] Recovered HostSelectingMenu -> InLobby on lobby return.");
+            SetHostRoomPhase(LobbyRoomPhase.InLobby, string.Empty);
+            return true;
+        }
+
+        public static bool TryRecoverHostSelectingMenuToLobby(bool isLobbyModalTopmost = false)
+        {
+            bool loadingOrLevel = LockstepClock.LoadingLevel
+                || GameBridge.IsGameLoading()
+                || GameBridge.IsStartupFadeActive()
+                || GameBridge.CurrentLevelState != null;
+            bool campaignBusy = GameBridge.IsInCampaignHub || CampaignHubSyncManager.HostInCutscene;
+            bool nonLobbyModalOpen = isLobbyModalTopmost ? false : GameBridge.IsAnyModalOpen();
+            bool onMainMenu = GameBridge.IsOnMainMenu();
+            return TryRecoverHostSelectingMenuToLobby(loadingOrLevel, campaignBusy, nonLobbyModalOpen, onMainMenu);
+        }
+
         public static void SetBalancePreset(CoopBalancePreset preset)
         {
             if (!IsSessionActive || !Transport.IsHost || AreLobbySettingsLocked) return;

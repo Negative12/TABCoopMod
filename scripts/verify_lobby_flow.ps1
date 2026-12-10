@@ -184,7 +184,7 @@ try {
     Invoke-Control 27901 "lobby_action" @{ action = "close_top_modal" } | Out-Null
     Wait-Until -TimeoutSec 10 -Description "Cancelling New Survival reopens lobby" -Condition {
         $s = Invoke-Control 27901 "lobby_state"
-        return ($s.lobbyWindowOpen -and $s.roomPhase -eq "InLobby")
+        return ($s.lobbyWindowOpen -and $s.roomPhase -eq "InLobby" -and $s.canStart -and -not $s.settingsLocked)
     } | Out-Null
     Start-Sleep -Milliseconds 350
     Invoke-Control 27901 "screenshot" @{ tag = "10_host_reopened" } | Out-Null
@@ -198,10 +198,45 @@ try {
     Write-Host "      Seed1=$sSeed1, Seed2=$sSeed2"
     Assert-True ($sSeed1 -ne 20261109 -and $sSeed2 -ne 20261109 -and $sSeed1 -ne $sSeed2) "Dynamic seeds should differ and not equal fixed test SyncSeed (seed1=$sSeed1, seed2=$sSeed2)"
 
+    # Simulate player manually clicking Co-op / pressing K immediately after cancelling New Survival
     Invoke-Control 27901 "lobby_action" @{ action = "close_top_modal" } | Out-Null
-    Wait-Until -TimeoutSec 10 -Description "Lobby reopens before LoadSave" -Condition {
+    Wait-Until -TimeoutSec 10 -IntervalMs 40 -Description "Modal closes after cancelling second New Survival" -Condition {
         $s = Invoke-Control 27901 "lobby_state"
-        return ($s.lobbyWindowOpen -and $s.roomPhase -eq "InLobby")
+        return (-not $s.anyModalOpen)
+    } | Out-Null
+    Invoke-Control 27901 "open_lobby" | Out-Null
+    Wait-Until -TimeoutSec 10 -Description "Immediate manual lobby reopen restores InLobby and unlocks mode/start" -Condition {
+        $s = Invoke-Control 27901 "lobby_state"
+        return ($s.lobbyWindowOpen -and $s.roomPhase -eq "InLobby" -and $s.canStart -and -not $s.settingsLocked)
+    } | Out-Null
+
+    Invoke-Control 27901 "lobby_action" @{ action = "toggle_game_mode" } | Out-Null
+    $sMode = Invoke-Control 27901 "lobby_state"
+    Assert-True ($sMode.coopGameMode -eq "MultiFaction") "Game mode should be selectable after cancelling New Survival (got $($sMode.coopGameMode))"
+    Invoke-Control 27901 "lobby_action" @{ action = "toggle_game_mode" } | Out-Null
+    $sModeBack = Invoke-Control 27901 "lobby_state"
+    Assert-True ($sModeBack.coopGameMode -eq "Archon") "Game mode should toggle back to Archon (got $($sModeBack.coopGameMode))"
+
+    # Verify New Survival can be opened again, proceed past Save Name InputBox to Config modal, cancel Config, and reopen cleanly
+    Invoke-Control 27901 "lobby_action" @{ action = "open_new_survival" } | Out-Null
+    Wait-Until -TimeoutSec 10 -Description "Third New Survival InputBox opens after cancel recovery" -Condition {
+        $s = Invoke-Control 27901 "lobby_state"
+        return ($s.anyModalOpen -and $s.modalHasEditBox -and -not $s.lobbyWindowOpen)
+    } | Out-Null
+    Invoke-Control 27901 "lobby_action" @{ action = "confirm_modal"; inputText = "CoopCancelTest99" } | Out-Null
+    Wait-Until -TimeoutSec 10 -Description "New Survival Config modal opens after Save Name InputBox" -Condition {
+        $s = Invoke-Control 27901 "lobby_state"
+        return ($s.anyModalOpen -and -not $s.modalHasEditBox -and -not $s.lobbyWindowOpen)
+    } | Out-Null
+    Invoke-Control 27901 "lobby_action" @{ action = "close_top_modal" } | Out-Null
+    Wait-Until -TimeoutSec 10 -IntervalMs 40 -Description "Config modal closes after cancel" -Condition {
+        $s = Invoke-Control 27901 "lobby_state"
+        return (-not $s.anyModalOpen)
+    } | Out-Null
+    Invoke-Control 27901 "open_lobby" | Out-Null
+    Wait-Until -TimeoutSec 10 -Description "Lobby reopens cleanly after cancelling New Survival Config" -Condition {
+        $s = Invoke-Control 27901 "lobby_state"
+        return ($s.lobbyWindowOpen -and $s.roomPhase -eq "InLobby" -and $s.canStart -and -not $s.settingsLocked)
     } | Out-Null
 
     Write-Host "[7/9] Host loading save '$SaveName' -> verifying synced live level on both..."

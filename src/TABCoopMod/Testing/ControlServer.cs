@@ -1047,6 +1047,7 @@ namespace TABCoopMod.Testing
                 ["disconnectAlertName"] = Sync.CoopSessionManager.DisconnectAlertPlayerName,
                 ["disconnectAlertVisible"] = UI.DisconnectNoticeOverlay.IsVisible,
                 ["roomPhase"] = Sync.CoopSessionManager.RoomPhase.ToString(),
+                ["settingsLocked"] = Sync.CoopSessionManager.AreLobbySettingsLocked,
                 ["canStart"] = Sync.CoopSessionManager.CanHostStartGame,
                 ["balancePreset"] = Sync.CoopSessionManager.BalancePreset.ToString(),
                 ["effectiveBalancePreset"] = Patches.MultiWaveSwarmContext.ResolveEffectiveBalancePreset().ToString(),

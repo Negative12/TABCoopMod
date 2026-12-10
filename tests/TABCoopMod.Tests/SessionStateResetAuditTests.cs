@@ -411,5 +411,93 @@ namespace TABCoopMod.Tests
             Assert.Equal("解锁后续关卡路径",
                 GameBridge.FormatCampaignSkipRewardsSummary(0, 0, 0, chinese: true));
         }
+
+        [Fact]
+        public void HostLobbyRecovery_ClearsHostSelectingMenuLockWhenReturningToIdleMainMenu()
+        {
+            TestRuntimeBootstrap.EnsureVanillaGameBridgeInitialized();
+            CoopSessionManager.StopSession();
+
+            const BindingFlags StaticAll = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+            var transport = new FakeHostTransport();
+            typeof(CoopSessionManager).GetProperty("Transport", StaticAll).SetValue(null, transport);
+
+            try
+            {
+                var roster = (IList)typeof(CoopSessionManager).GetField("_lobbyRoster", StaticAll).GetValue(null);
+                roster.Clear();
+                roster.Add(new PeerInfo { PlayerId = 1, FactionSlot = 1, PlayerName = "Host", IsReady = true });
+                roster.Add(new PeerInfo { PlayerId = 2, FactionSlot = 2, PlayerName = "Client", IsReady = true });
+
+                typeof(CoopSessionManager).GetProperty("RoomPhase", StaticAll).SetValue(null, LobbyRoomPhase.InLobby);
+                Assert.True(CoopSessionManager.CanHostStartGame);
+                Assert.False(CoopSessionManager.AreLobbySettingsLocked);
+
+                // Simulate entering New Survival menu from the lobby
+                CoopSessionManager.SetHostLaunchIntent(HostLaunchKind.NewSurvival);
+                CoopSessionManager.SetHostRoomPhase(LobbyRoomPhase.HostSelectingMenu, "房主正在配置新生存地图...");
+                Assert.True(CoopSessionManager.AreLobbySettingsLocked);
+                Assert.False(CoopSessionManager.CanHostStartGame);
+
+                // Mode changes must remain blocked while genuinely still selecting in external menus
+                CoopSessionManager.SetGameMode(CoopGameMode.MultiFaction);
+                Assert.Equal(CoopGameMode.Archon, CoopSessionManager.GameMode);
+
+                // Guard conditions: must NOT clear HostSelectingMenu while still in modal/loading/campaign/non-main-menu
+                Assert.False(CoopSessionManager.TryRecoverHostSelectingMenuToLobby(
+                    isInLevelOrLoading: true, isInCampaignHubOrCutscene: false, isAnyNonLobbyModalOpen: false, isOnMainMenu: true));
+                Assert.False(CoopSessionManager.TryRecoverHostSelectingMenuToLobby(
+                    isInLevelOrLoading: false, isInCampaignHubOrCutscene: true, isAnyNonLobbyModalOpen: false, isOnMainMenu: true));
+                Assert.False(CoopSessionManager.TryRecoverHostSelectingMenuToLobby(
+                    isInLevelOrLoading: false, isInCampaignHubOrCutscene: false, isAnyNonLobbyModalOpen: true, isOnMainMenu: true));
+                Assert.False(CoopSessionManager.TryRecoverHostSelectingMenuToLobby(
+                    isInLevelOrLoading: false, isInCampaignHubOrCutscene: false, isAnyNonLobbyModalOpen: false, isOnMainMenu: false));
+                Assert.Equal(LobbyRoomPhase.HostSelectingMenu, CoopSessionManager.RoomPhase);
+
+                // Once back on Main Menu with no active modal/loading/campaign, recovery restores InLobby & unlocks UI
+                Assert.True(CoopSessionManager.TryRecoverHostSelectingMenuToLobby(
+                    isInLevelOrLoading: false, isInCampaignHubOrCutscene: false, isAnyNonLobbyModalOpen: false, isOnMainMenu: true));
+                Assert.Equal(LobbyRoomPhase.InLobby, CoopSessionManager.RoomPhase);
+                Assert.Equal(HostLaunchKind.None, CoopSessionManager.HostLaunchIntent);
+                Assert.Equal(string.Empty, CoopSessionManager.HostActionHint);
+                Assert.False(CoopSessionManager.AreLobbySettingsLocked);
+                Assert.True(CoopSessionManager.CanHostStartGame);
+
+                CoopSessionManager.SetGameMode(CoopGameMode.MultiFaction);
+                Assert.Equal(CoopGameMode.MultiFaction, CoopSessionManager.GameMode);
+            }
+            finally
+            {
+                CoopSessionManager.StopSession();
+            }
+        }
+
+        private sealed class FakeHostTransport : INetworkTransport
+        {
+            private readonly List<PeerInfo> _peers = new List<PeerInfo>();
+
+            public bool IsActive { get; private set; } = true;
+            public bool IsHost => true;
+            public byte LocalPlayerId => 1;
+            public IReadOnlyList<PeerInfo> ConnectedPeers => _peers;
+
+            public event Action<byte, PacketType, BinaryReader> OnPacketReceived { add { } remove { } }
+            public event Action<PeerInfo> OnPeerConnected { add { } remove { } }
+            public event Action<byte> OnPeerDisconnected { add { } remove { } }
+            public event Action<string, string, string> OnVersionMismatch { add { } remove { } }
+
+            public void StartHost(int maxPlayers = 3) { }
+            public void ConnectToHost(string targetAddressOrSteamId) { }
+            public void SendToPeer(byte targetPlayerId, SendChannel channel, PacketType type, Action<BinaryWriter> writePayload) { }
+            public void Broadcast(SendChannel channel, PacketType type, Action<BinaryWriter> writePayload) { }
+            public void PollEvents() { }
+            public void SyncPeers(IEnumerable<PeerInfo> peers)
+            {
+                _peers.Clear();
+                if (peers != null) _peers.AddRange(peers);
+            }
+            public void DisconnectPeer(byte playerId) { }
+            public void Dispose() { IsActive = false; }
+        }
     }
 }

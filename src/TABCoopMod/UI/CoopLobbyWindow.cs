@@ -235,6 +235,8 @@ namespace TABCoopMod.UI
 
                 if (_window != null && !_isClosing && GameBridge.IsAnyModalOpen())
                 {
+                    bool lobbyTop = DXModalScreen.CurrentModalObject == _window;
+                    CoopSessionManager.TryRecoverHostSelectingMenuToLobby(isLobbyModalTopmost: lobbyTop);
                     RefreshUI();
                     return;
                 }
@@ -244,6 +246,8 @@ namespace TABCoopMod.UI
                 _reopenAfterSingleplayerMenu = false;
                 _noModalSinceTicks = -1.0;
                 _entryStatusMessage = string.Empty;
+
+                CoopSessionManager.TryRecoverHostSelectingMenuToLobby(isLobbyModalTopmost: false);
 
                 var win = GameBridge.CreateZXWindow($"多人合作等候大厅 {ModInfo.Tag}", bigWindow: true);
                 if (win == null)
@@ -326,6 +330,11 @@ namespace TABCoopMod.UI
             {
                 if (_window != null && !_isClosing)
                 {
+                    bool lobbyTop = DXModalScreen.IsInModal && DXModalScreen.CurrentModalObject == _window;
+                    if (lobbyTop && CoopSessionManager.TryRecoverHostSelectingMenuToLobby(isLobbyModalTopmost: true))
+                    {
+                        _needsRefresh = true;
+                    }
                     if (!GameBridge.IsGameLoading() && DXGame.Current != null && DXGame.Current.CursorLocked)
                     {
                         GameBridge.ClearWaitCursor();
@@ -354,7 +363,10 @@ namespace TABCoopMod.UI
 
                 if (_reopenAfterSingleplayerMenu)
                 {
-                    if (GameBridge.IsGameLoading() || GameBridge.CurrentLevelState != null || GameBridge.IsInCampaignHub)
+                    if (GameBridge.IsGameLoading()
+                        || GameBridge.IsStartupFadeActive()
+                        || GameBridge.CurrentLevelState != null
+                        || GameBridge.IsInCampaignHub)
                     {
                         _reopenAfterSingleplayerMenu = false;
                         _noModalSinceTicks = -1.0;
@@ -382,8 +394,9 @@ namespace TABCoopMod.UI
                         return;
                     }
 
-                    // Wait 950ms with no active modal (filters transition fade gaps between nested menus like SaveName InputBox -> New Survival Config).
-                    if (now - _noModalSinceTicks >= 950.0)
+                    // Short debounce after modal close so 1-2 frame nested dialog transitions do not flash the lobby,
+                    // while avoiding a ~1s bare Main Menu gap where the Host might manually click Co-op again.
+                    if (now - _noModalSinceTicks >= 180.0)
                     {
                         _reopenAfterSingleplayerMenu = false;
                         _noModalSinceTicks = -1.0;
@@ -1502,6 +1515,26 @@ namespace TABCoopMod.UI
 
             if (isHost)
             {
+                if (CoopSessionManager.RoomPhase == LobbyRoomPhase.HostSelectingMenu)
+                {
+                    SetBorder(_roomStatusBannerBg, Color.Cyan, 1);
+                    SetDynamicText(_roomStatusBanner,
+                        string.IsNullOrEmpty(CoopSessionManager.HostActionHint)
+                            ? "房主正在单人菜单配置中..."
+                            : CoopSessionManager.HostActionHint,
+                        textColor: Color.Cyan);
+                    return;
+                }
+                if (CoopSessionManager.RoomPhase == LobbyRoomPhase.HostLoadingLevel)
+                {
+                    SetBorder(_roomStatusBannerBg, Color.Cyan, 1);
+                    SetDynamicText(_roomStatusBanner,
+                        string.IsNullOrEmpty(CoopSessionManager.HostActionHint)
+                            ? "正在加载同步关卡..."
+                            : CoopSessionManager.HostActionHint,
+                        textColor: Color.Cyan);
+                    return;
+                }
                 if (!CoopSessionManager.HasJoinedClient)
                 {
                     SetBorder(_roomStatusBannerBg, Color.Orange, 1);
@@ -1709,7 +1742,7 @@ namespace TABCoopMod.UI
             CoopSessionManager.SetHostLaunchIntent(launchKind);
             CoopSessionManager.SetHostRoomPhase(LobbyRoomPhase.HostSelectingMenu, hostHint);
             _reopenAfterSingleplayerMenu = true;
-            _reopenCooldownUntilTicks = DXHelper_Environment.Ticks + 600.0;
+            _reopenCooldownUntilTicks = DXHelper_Environment.Ticks + 150.0;
             _noModalSinceTicks = -1.0;
 
             CloseLobbyModalOnly(() =>
