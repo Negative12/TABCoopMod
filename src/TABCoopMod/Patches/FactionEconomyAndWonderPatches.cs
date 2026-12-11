@@ -3077,4 +3077,231 @@ namespace TABCoopMod.Patches
                 RenderSortedOwnedPortraits(slots);
         }
     }
+
+    /// <summary>
+    /// Defensive guard on CResourceGenerator's EventOnUpdateSceneObject handler (resolved from
+    /// OnEntityAttached IL so it works identically on Vanilla and TABModLoader without obfuscated
+    /// method names). Lazily repairs CSelectable if missing from the cached field, and safely
+    /// hides the meter without throwing NullReferenceException or dividing by zero if CSelectable,
+    /// OEntityMeter, GenerationIntervalMs, or DXGame.Current is unavailable (e.g., corrupted saves
+    /// or reordered/detached components during DXEntity.SceneChanged).
+    /// </summary>
+    [HarmonyPatch]
+    public static class Patch_CResourceGenerator_UpdateSceneObject_Guard
+    {
+        private const int MaxLoggedEntities = 32;
+        private static readonly object BindSync = new object();
+        private static readonly HashSet<ulong> LoggedEntityIds = new HashSet<ulong>();
+
+        private static bool _bindAttempted;
+        private static bool _bindSucceeded;
+        private static Type _cachedResGenType;
+        private static Type _selectableType;
+        private static Func<object, DXComponent> _getSelectable;
+        private static Action<object, DXComponent> _setSelectable;
+        private static Func<object, DXObject> _getMeter;
+        private static Func<object, int> _getIntervalMs;
+        private static Func<DXEntity, List<DXComponent>> _getEntityComponents;
+
+        public static MethodBase TargetMethod()
+        {
+            Type tResGen = GameBridge.TypeCResourceGenerator ?? GameBridge.GameAssembly?.GetType(ObfuscatedSymbols.Type_CResourceGenerator);
+            if (tResGen == null)
+                return null;
+
+            MethodInfo onAttach = AccessTools.DeclaredMethod(tResGen, "OnEntityAttached", Type.EmptyTypes);
+            if (onAttach == null)
+                return null;
+
+            var instructions = PatchProcessor.GetOriginalInstructions(onAttach);
+            for (int i = 0; i < instructions.Count; i++)
+            {
+                var ins = instructions[i];
+                if ((ins.opcode == OpCodes.Callvirt || ins.opcode == OpCodes.Call) &&
+                    ins.operand is MethodInfo callTarget &&
+                    string.Equals(callTarget.Name, "add_EventOnUpdateSceneObject", StringComparison.Ordinal))
+                {
+                    for (int k = i - 1; k >= 0; k--)
+                    {
+                        if (instructions[k].opcode == OpCodes.Ldftn &&
+                            instructions[k].operand is MethodInfo handler &&
+                            handler.DeclaringType == tResGen &&
+                            handler.GetParameters().Length == 0 &&
+                            handler.ReturnType == typeof(void))
+                        {
+                            return handler;
+                        }
+                    }
+                }
+            }
+
+            return null;
+        }
+
+        internal static bool EnsureBound(Type tResGen)
+        {
+            if (_bindAttempted && ReferenceEquals(_cachedResGenType, tResGen))
+                return _bindSucceeded;
+
+            lock (BindSync)
+            {
+                if (_bindAttempted && ReferenceEquals(_cachedResGenType, tResGen))
+                    return _bindSucceeded;
+
+                _cachedResGenType = tResGen;
+                _bindAttempted = true;
+                _bindSucceeded = false;
+
+                if (tResGen == null)
+                    return false;
+
+                FieldInfo fSelectable = null;
+                FieldInfo fMeter = null;
+                foreach (FieldInfo f in tResGen.GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly))
+                {
+                    if (f.FieldType.FullName == "ZX.Components.CSelectable")
+                        fSelectable = f;
+                    else if (f.FieldType.FullName == ObfuscatedSymbols.Type_OEntityMeter ||
+                             string.Equals(f.FieldType.Name, "OEntityMeter", StringComparison.Ordinal))
+                        fMeter = f;
+                }
+
+                PropertyInfo propInterval = tResGen.GetProperty("GenerationIntervalMs", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                MethodInfo getInterval = propInterval?.GetGetMethod(nonPublic: true);
+                FieldInfo fEntityComponents = AccessTools.Field(typeof(DXEntity), "_Components");
+
+                if (fSelectable == null || fMeter == null || getInterval == null || fEntityComponents == null)
+                {
+                    ModLogger.Warn($"[CResourceGeneratorGuard] Missing bindings: sel={fSelectable != null}, meter={fMeter != null}, interval={getInterval != null}, comps={fEntityComponents != null}");
+                    return false;
+                }
+
+                _selectableType = fSelectable.FieldType;
+
+                var dmGetSel = new DynamicMethod(
+                    "TABCoop_CResGen_GetSelectable",
+                    typeof(DXComponent),
+                    new[] { typeof(object) },
+                    typeof(Patch_CResourceGenerator_UpdateSceneObject_Guard).Module,
+                    skipVisibility: true);
+                ILGenerator ilGetSel = dmGetSel.GetILGenerator();
+                ilGetSel.Emit(OpCodes.Ldarg_0);
+                ilGetSel.Emit(OpCodes.Castclass, tResGen);
+                ilGetSel.Emit(OpCodes.Ldfld, fSelectable);
+                ilGetSel.Emit(OpCodes.Ret);
+                _getSelectable = (Func<object, DXComponent>)dmGetSel.CreateDelegate(typeof(Func<object, DXComponent>));
+
+                var dmSetSel = new DynamicMethod(
+                    "TABCoop_CResGen_SetSelectable",
+                    typeof(void),
+                    new[] { typeof(object), typeof(DXComponent) },
+                    typeof(Patch_CResourceGenerator_UpdateSceneObject_Guard).Module,
+                    skipVisibility: true);
+                ILGenerator ilSetSel = dmSetSel.GetILGenerator();
+                ilSetSel.Emit(OpCodes.Ldarg_0);
+                ilSetSel.Emit(OpCodes.Castclass, tResGen);
+                ilSetSel.Emit(OpCodes.Ldarg_1);
+                ilSetSel.Emit(OpCodes.Castclass, fSelectable.FieldType);
+                ilSetSel.Emit(OpCodes.Stfld, fSelectable);
+                ilSetSel.Emit(OpCodes.Ret);
+                _setSelectable = (Action<object, DXComponent>)dmSetSel.CreateDelegate(typeof(Action<object, DXComponent>));
+
+                var dmGetMeter = new DynamicMethod(
+                    "TABCoop_CResGen_GetMeter",
+                    typeof(DXObject),
+                    new[] { typeof(object) },
+                    typeof(Patch_CResourceGenerator_UpdateSceneObject_Guard).Module,
+                    skipVisibility: true);
+                ILGenerator ilGetMeter = dmGetMeter.GetILGenerator();
+                ilGetMeter.Emit(OpCodes.Ldarg_0);
+                ilGetMeter.Emit(OpCodes.Castclass, tResGen);
+                ilGetMeter.Emit(OpCodes.Ldfld, fMeter);
+                ilGetMeter.Emit(OpCodes.Ret);
+                _getMeter = (Func<object, DXObject>)dmGetMeter.CreateDelegate(typeof(Func<object, DXObject>));
+
+                var dmGetInterval = new DynamicMethod(
+                    "TABCoop_CResGen_GetIntervalMs",
+                    typeof(int),
+                    new[] { typeof(object) },
+                    typeof(Patch_CResourceGenerator_UpdateSceneObject_Guard).Module,
+                    skipVisibility: true);
+                ILGenerator ilGetInterval = dmGetInterval.GetILGenerator();
+                ilGetInterval.Emit(OpCodes.Ldarg_0);
+                ilGetInterval.Emit(OpCodes.Castclass, tResGen);
+                ilGetInterval.Emit(OpCodes.Callvirt, getInterval);
+                ilGetInterval.Emit(OpCodes.Ret);
+                _getIntervalMs = (Func<object, int>)dmGetInterval.CreateDelegate(typeof(Func<object, int>));
+
+                var dmGetComps = new DynamicMethod(
+                    "TABCoop_CResGen_GetEntityComponents",
+                    typeof(List<DXComponent>),
+                    new[] { typeof(DXEntity) },
+                    typeof(Patch_CResourceGenerator_UpdateSceneObject_Guard).Module,
+                    skipVisibility: true);
+                ILGenerator ilGetComps = dmGetComps.GetILGenerator();
+                ilGetComps.Emit(OpCodes.Ldarg_0);
+                ilGetComps.Emit(OpCodes.Ldfld, fEntityComponents);
+                ilGetComps.Emit(OpCodes.Ret);
+                _getEntityComponents = (Func<DXEntity, List<DXComponent>>)dmGetComps.CreateDelegate(typeof(Func<DXEntity, List<DXComponent>>));
+
+                _bindSucceeded = true;
+                return true;
+            }
+        }
+
+        [HarmonyPrefix]
+        public static bool Prefix(DXComponent __instance)
+        {
+            if (__instance == null)
+                return false;
+
+            if (!EnsureBound(__instance.GetType()))
+                return true;
+
+            DXEntity ent = __instance.Entity;
+            DXComponent sel = _getSelectable(__instance);
+            if (sel == null && ent != null && !ent.Disposed && _selectableType != null)
+            {
+                List<DXComponent> comps = _getEntityComponents(ent);
+                if (comps != null)
+                {
+                    for (int i = 0; i < comps.Count; i++)
+                    {
+                        DXComponent comp = comps[i];
+                        if (comp != null && _selectableType.IsInstanceOfType(comp))
+                        {
+                            sel = comp;
+                            _setSelectable(__instance, sel);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            DXObject meter = _getMeter(__instance);
+            int intervalMs = _getIntervalMs(__instance);
+            if (sel == null || meter == null || intervalMs <= 0 || DXGame.Current == null)
+            {
+                if (meter != null && meter.Scene != null)
+                    meter.RemoveFromScene();
+
+                ulong id = ent != null ? ent.ID : 0UL;
+                bool shouldLog = false;
+                lock (BindSync)
+                {
+                    if (LoggedEntityIds.Count < MaxLoggedEntities && LoggedEntityIds.Add(id))
+                        shouldLog = true;
+                }
+                if (shouldLog)
+                {
+                    ModLogger.Warn(
+                        $"[CResourceGeneratorGuard] Guarded incomplete UpdateSceneObject on Entity ID={id} ({ent?.GetType().Name ?? "null"}): " +
+                        $"sel={(sel != null)}, meter={(meter != null)}, intervalMs={intervalMs}, game={(DXGame.Current != null)}");
+                }
+                return false;
+            }
+
+            return true;
+        }
+    }
 }

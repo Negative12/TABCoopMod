@@ -2868,4 +2868,224 @@ namespace TABCoopMod.Determinism
             DeterministicSpatialSortTranspilerHelper.InsertSortPickableAfterGetEntitiesInCircle(
                 instructions, label: "PickableItem.OnUpdate");
     }
+
+    /// <summary>
+    /// Replaces DXEntity.SceneChanged(DXScene)'s raw index loop over _Components with a
+    /// reentrancy-safe snapshot dispatcher. When a component's OnSceneAdded/OnSceneRemoved
+    /// mutates or reorders _Components mid-loop (e.g. CInfected calling RemoveComponent or
+    /// CGeologyStyleThemed calling AddComponent which runs List.Sort), raw index iteration
+    /// skips subsequent components such as CResourceGenerator.OnSceneAdded() — leaving
+    /// CResourceGenerator's cached CSelectable null and crashing in UpdateSceneObject() — or
+    /// throws NullReferenceException if RemoveComponent empties and nulls _Components.
+    /// </summary>
+    [HarmonyPatch]
+    public static class DXEntitySceneChangedMutationSafePatch
+    {
+        private static readonly MethodInfo MethodHasComponents =
+            AccessTools.PropertyGetter(typeof(DXEntity), "HasComponents");
+
+        private static readonly FieldInfo FieldComponents =
+            AccessTools.Field(typeof(DXEntity), "_Components");
+
+        private static readonly MethodInfo MethodCompSceneChanged =
+            AccessTools.DeclaredMethod(typeof(DXComponent), "SceneChanged", new[] { typeof(DXScene) });
+
+        private static readonly MethodInfo MethodDispatch =
+            AccessTools.DeclaredMethod(
+                typeof(DXEntitySceneChangedMutationSafePatch),
+                nameof(DispatchComponentsSceneChanged),
+                new[] { typeof(DXEntity), typeof(DXScene) });
+
+        private static Func<DXEntity, List<DXComponent>> _getComponents;
+        private static Action<DXComponent, DXScene> _invokeCompSceneChanged;
+
+        [ThreadStatic]
+        private static Stack<List<DXComponent>> _snapshotPool;
+
+        public static MethodBase TargetMethod() =>
+            AccessTools.DeclaredMethod(typeof(DXEntity), "SceneChanged", new[] { typeof(DXScene) });
+
+        private static Func<DXEntity, List<DXComponent>> GetComponentsAccessor()
+        {
+            if (_getComponents != null || FieldComponents == null)
+                return _getComponents;
+
+            var dm = new DynamicMethod(
+                "TABCoop_DXEntity_GetComponents",
+                typeof(List<DXComponent>),
+                new[] { typeof(DXEntity) },
+                typeof(DXEntitySceneChangedMutationSafePatch).Module,
+                skipVisibility: true);
+            ILGenerator il = dm.GetILGenerator();
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldfld, FieldComponents);
+            il.Emit(OpCodes.Ret);
+            _getComponents = (Func<DXEntity, List<DXComponent>>)dm.CreateDelegate(typeof(Func<DXEntity, List<DXComponent>>));
+            return _getComponents;
+        }
+
+        private static Action<DXComponent, DXScene> GetComponentSceneChangedInvoker()
+        {
+            if (_invokeCompSceneChanged != null || MethodCompSceneChanged == null)
+                return _invokeCompSceneChanged;
+
+            var dm = new DynamicMethod(
+                "TABCoop_DXComponent_SceneChanged",
+                typeof(void),
+                new[] { typeof(DXComponent), typeof(DXScene) },
+                typeof(DXEntitySceneChangedMutationSafePatch).Module,
+                skipVisibility: true);
+            ILGenerator il = dm.GetILGenerator();
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldarg_1);
+            il.Emit(OpCodes.Callvirt, MethodCompSceneChanged);
+            il.Emit(OpCodes.Ret);
+            _invokeCompSceneChanged = (Action<DXComponent, DXScene>)dm.CreateDelegate(typeof(Action<DXComponent, DXScene>));
+            return _invokeCompSceneChanged;
+        }
+
+        public static void DispatchComponentsSceneChanged(DXEntity entity, DXScene scene)
+        {
+            if (entity == null)
+                return;
+
+            var getComps = GetComponentsAccessor();
+            var invokeSceneChanged = GetComponentSceneChangedInvoker();
+            if (getComps == null || invokeSceneChanged == null)
+                return;
+
+            List<DXComponent> live = getComps(entity);
+            if (live == null || live.Count == 0)
+                return;
+
+            var pool = _snapshotPool ?? (_snapshotPool = new Stack<List<DXComponent>>());
+            List<DXComponent> snapshot = pool.Count > 0 ? pool.Pop() : new List<DXComponent>(live.Count);
+            try
+            {
+                for (int i = 0; i < live.Count; i++)
+                {
+                    DXComponent c = live[i];
+                    if (c != null)
+                        snapshot.Add(c);
+                }
+
+                for (int i = 0; i < snapshot.Count; i++)
+                {
+                    DXComponent comp = snapshot[i];
+                    List<DXComponent> currentLive = getComps(entity);
+                    if (currentLive == null || !ReferenceEquals(comp.Entity, entity) || !currentLive.Contains(comp))
+                        continue;
+
+                    invokeSceneChanged(comp, scene);
+                }
+            }
+            finally
+            {
+                snapshot.Clear();
+                if (pool.Count < 16)
+                    pool.Push(snapshot);
+            }
+        }
+
+        [HarmonyTranspiler]
+        public static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
+        {
+            var original = new List<CodeInstruction>(instructions);
+            if (MethodHasComponents == null || FieldComponents == null || MethodCompSceneChanged == null || MethodDispatch == null)
+            {
+                ModLogger.Warn("[DXEntitySceneChanged] Missing reflection targets; skipping transpiler.");
+                return original;
+            }
+
+            var patched = new List<CodeInstruction>(original.Count);
+            int replacedLoops = 0;
+
+            for (int i = 0; i < original.Count; i++)
+            {
+                if (i + 7 < original.Count &&
+                    original[i].opcode == OpCodes.Ldarg_0 &&
+                    original[i + 1].opcode == OpCodes.Call && Equals(original[i + 1].operand, MethodHasComponents) &&
+                    (original[i + 2].opcode == OpCodes.Brfalse || original[i + 2].opcode == OpCodes.Brfalse_S) &&
+                    original[i + 2].operand is Label afterLoopLabel)
+                {
+                    int loopEnd = -1;
+                    bool sawSceneChangedCall = false;
+                    int limit = Math.Min(original.Count - 1, i + 32);
+                    for (int k = i + 3; k < limit; k++)
+                    {
+                        if ((original[k].opcode == OpCodes.Callvirt || original[k].opcode == OpCodes.Call) &&
+                            Equals(original[k].operand, MethodCompSceneChanged))
+                        {
+                            sawSceneChangedCall = true;
+                        }
+
+                        if (sawSceneChangedCall &&
+                            (original[k].opcode == OpCodes.Blt || original[k].opcode == OpCodes.Blt_S) &&
+                            original[k + 1].labels != null &&
+                            original[k + 1].labels.Contains(afterLoopLabel))
+                        {
+                            loopEnd = k;
+                            break;
+                        }
+                    }
+
+                    if (loopEnd > i + 3 && !HasExternalBranchIntoRange(original, i + 1, loopEnd))
+                    {
+                        patched.Add(original[i]);
+                        patched.Add(new CodeInstruction(OpCodes.Ldarg_1));
+                        patched.Add(new CodeInstruction(OpCodes.Call, MethodDispatch));
+                        replacedLoops++;
+                        i = loopEnd;
+                        continue;
+                    }
+                }
+
+                patched.Add(original[i]);
+            }
+
+            if (replacedLoops != 2)
+            {
+                ModLogger.Warn($"[DXEntitySceneChanged] Unexpected component-loop match count={replacedLoops} (expected 2); leaving original IL untouched.");
+                return original;
+            }
+
+            return patched;
+        }
+
+        private static bool HasExternalBranchIntoRange(List<CodeInstruction> code, int startInclusive, int endInclusive)
+        {
+            var internalLabels = new HashSet<Label>();
+            for (int m = startInclusive; m <= endInclusive; m++)
+            {
+                var labels = code[m].labels;
+                if (labels == null) continue;
+                for (int l = 0; l < labels.Count; l++)
+                    internalLabels.Add(labels[l]);
+            }
+
+            if (internalLabels.Count == 0)
+                return false;
+
+            for (int m = 0; m < code.Count; m++)
+            {
+                if (m >= startInclusive && m <= endInclusive)
+                    continue;
+
+                object op = code[m].operand;
+                if (op is Label target && internalLabels.Contains(target))
+                    return true;
+
+                if (op is Label[] targets)
+                {
+                    for (int t = 0; t < targets.Length; t++)
+                    {
+                        if (internalLabels.Contains(targets[t]))
+                            return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+    }
 }

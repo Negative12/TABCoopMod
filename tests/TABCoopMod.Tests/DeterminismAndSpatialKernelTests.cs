@@ -2,7 +2,13 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Reflection;
+using System.Reflection.Emit;
+using System.Runtime.CompilerServices;
+using DXVision;
+using HarmonyLib;
+using TABCoopMod.Core;
 using TABCoopMod.Determinism;
+using TABCoopMod.Patches;
 using Xunit;
 
 namespace TABCoopMod.Tests
@@ -1279,6 +1285,208 @@ namespace TABCoopMod.Tests
             {
                 mClearBuckets.Invoke(null, new object[] { false });
                 SwarmAlgorithmicOptManager.Invalidate();
+            }
+        }
+
+        private abstract class MutationProbeComponent : DXComponent
+        {
+            private readonly Action<MutationProbeComponent> _onSceneRemoved;
+
+            protected MutationProbeComponent(Action<MutationProbeComponent> onSceneRemoved)
+            {
+                _onSceneRemoved = onSceneRemoved;
+            }
+
+            protected override void OnSceneRemoved()
+            {
+                _onSceneRemoved?.Invoke(this);
+            }
+        }
+
+        private sealed class ProbeComp<TTag> : MutationProbeComponent
+        {
+            public ProbeComp(Action<MutationProbeComponent> onSceneRemoved) : base(onSceneRemoved) { }
+        }
+
+        private sealed class DummyDXGame : DXGame
+        {
+            protected override void OnLoad() { }
+        }
+
+        private struct Tag01 { }
+        private struct Tag02 { }
+        private struct Tag03 { }
+        private struct Tag04 { }
+        private struct Tag05 { }
+        private struct Tag06 { }
+        private struct Tag07 { }
+        private struct Tag08 { }
+        private struct Tag09 { }
+        private struct Tag10 { }
+        private struct Tag11 { }
+        private struct Tag12 { }
+        private struct Tag13 { }
+        private struct Tag14 { }
+        private struct Tag15 { }
+        private struct Tag16 { }
+        private struct Tag17 { }
+        private struct Tag18 { }
+        private struct TagExtra { }
+
+        [Fact]
+        public void DXEntitySceneChangedMutationSafePatch_TranspilesAndDispatchesAcrossMutationAndSort()
+        {
+            TestRuntimeBootstrap.EnsureVanillaGameBridgeInitialized();
+
+            MethodBase target = DXEntitySceneChangedMutationSafePatch.TargetMethod();
+            Assert.NotNull(target);
+
+            // 1. Verify the Transpiler replaces both raw _Components loops cleanly and Harmony compiles valid IL.
+            var orig = PatchProcessor.GetOriginalInstructions(target);
+            var transpiled = new List<CodeInstruction>(DXEntitySceneChangedMutationSafePatch.Transpiler(orig));
+            int dispatchCalls = 0;
+            MethodInfo mCompSceneChanged = AccessTools.DeclaredMethod(typeof(DXComponent), "SceneChanged", new[] { typeof(DXScene) });
+            for (int i = 0; i < transpiled.Count; i++)
+            {
+                if (transpiled[i].opcode == OpCodes.Call &&
+                    transpiled[i].operand is MethodInfo mi &&
+                    mi.Name == nameof(DXEntitySceneChangedMutationSafePatch.DispatchComponentsSceneChanged))
+                {
+                    dispatchCalls++;
+                }
+                Assert.False(Equals(transpiled[i].operand, mCompSceneChanged),
+                    "DXEntity.SceneChanged should no longer directly invoke DXComponent.SceneChanged in raw index loops.");
+            }
+            Assert.Equal(2, dispatchCalls);
+
+            string harmonyId = "TABCoopMod.Tests.DXEntitySceneChanged." + Guid.NewGuid().ToString("N");
+            var harmony = new Harmony(harmonyId);
+            try
+            {
+                harmony.CreateClassProcessor(typeof(DXEntitySceneChangedMutationSafePatch)).Patch();
+                RuntimeHelpers.PrepareMethod(target.MethodHandle);
+            }
+            finally
+            {
+                harmony.UnpatchAll(harmonyId);
+            }
+
+            // 2. RemoveComponent mid-loop must neither skip the shifted neighbor nor throw NRE when _Components becomes null,
+            //    and a component removed before its turn must be skipped cleanly.
+            DXGame prevGame = DXGame.Current;
+            DXGame.Current = (DXGame)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(DummyDXGame));
+            try
+            {
+                var entRemove = new FakeInteractiveClosureOwner(9001UL);
+                var firedRemove = new List<string>();
+                MutationProbeComponent compB = null;
+                MutationProbeComponent compD = null;
+                var compA = new ProbeComp<Tag01>(self =>
+                {
+                    firedRemove.Add("A");
+                    entRemove.RemoveComponent(self);      // Shifts B..D left
+                    entRemove.RemoveComponent(compD);     // Detached before reaching D
+                });
+                compB = new ProbeComp<Tag02>(self =>
+                {
+                    firedRemove.Add("B");
+                    entRemove.RemoveComponent(self);      // Leaves only C
+                });
+                var compC = new ProbeComp<Tag03>(self =>
+                {
+                    firedRemove.Add("C");
+                    entRemove.RemoveComponent(self);      // Empties and nulls DXEntity._Components mid-loop
+                });
+                compD = new ProbeComp<Tag04>(_ => firedRemove.Add("D"));
+
+                entRemove.AddComponent(compA);
+                entRemove.AddComponent(compB);
+                entRemove.AddComponent(compC);
+                entRemove.AddComponent(compD);
+
+                DXEntitySceneChangedMutationSafePatch.DispatchComponentsSceneChanged(entRemove, null);
+                Assert.Equal(new[] { "A", "B", "C" }, firedRemove);
+
+                // 3. AddComponent (>16 Order=0 components -> List.Sort unstable Quicksort) + reentrant dispatch on nested entity.
+                var entSort = new FakeInteractiveClosureOwner(9002UL);
+                var entInner = new FakeInteractiveClosureOwner(9003UL);
+                var firedSort = new List<int>();
+                var firedInner = new List<string>();
+                int extraCalls = 0;
+
+                entInner.AddComponent(new ProbeComp<Tag01>(_ => firedInner.Add("Inner1")));
+                entInner.AddComponent(new ProbeComp<Tag02>(_ => firedInner.Add("Inner2")));
+
+                entSort.AddComponent(new ProbeComp<Tag01>(_ =>
+                {
+                    firedSort.Add(1);
+                    // Crosses the .NET 4.6 IntrospectiveSort threshold (16 -> 17+) mid-dispatch,
+                    // triggering unstable Quicksort across equal Order=0 components.
+                    entSort.AddComponent(new ProbeComp<Tag17>(_ => extraCalls++));
+                    entSort.AddComponent(new ProbeComp<Tag18>(_ => extraCalls++));
+                    entSort.AddComponent(new ProbeComp<TagExtra>(_ => extraCalls++));
+                    DXEntitySceneChangedMutationSafePatch.DispatchComponentsSceneChanged(entInner, null);
+                }));
+                entSort.AddComponent(new ProbeComp<Tag02>(_ => firedSort.Add(2)));
+                entSort.AddComponent(new ProbeComp<Tag03>(_ => firedSort.Add(3)));
+                entSort.AddComponent(new ProbeComp<Tag04>(_ => firedSort.Add(4)));
+                entSort.AddComponent(new ProbeComp<Tag05>(_ => firedSort.Add(5)));
+                entSort.AddComponent(new ProbeComp<Tag06>(_ => firedSort.Add(6)));
+                entSort.AddComponent(new ProbeComp<Tag07>(_ => firedSort.Add(7)));
+                entSort.AddComponent(new ProbeComp<Tag08>(_ => firedSort.Add(8)));
+                entSort.AddComponent(new ProbeComp<Tag09>(_ => firedSort.Add(9)));
+                entSort.AddComponent(new ProbeComp<Tag10>(_ => firedSort.Add(10)));
+                entSort.AddComponent(new ProbeComp<Tag11>(_ => firedSort.Add(11)));
+                entSort.AddComponent(new ProbeComp<Tag12>(_ => firedSort.Add(12)));
+                entSort.AddComponent(new ProbeComp<Tag13>(_ => firedSort.Add(13)));
+                entSort.AddComponent(new ProbeComp<Tag14>(_ => firedSort.Add(14)));
+                entSort.AddComponent(new ProbeComp<Tag15>(_ => firedSort.Add(15)));
+                entSort.AddComponent(new ProbeComp<Tag16>(_ => firedSort.Add(16)));
+
+                DXEntitySceneChangedMutationSafePatch.DispatchComponentsSceneChanged(entSort, null);
+                Assert.Equal(new[] { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 }, firedSort);
+                Assert.Equal(new[] { "Inner1", "Inner2" }, firedInner);
+                Assert.Equal(0, extraCalls);
+            }
+            finally
+            {
+                DXGame.Current = prevGame;
+            }
+        }
+
+        [Fact]
+        public void Patch_CResourceGenerator_UpdateSceneObject_Guard_BlocksNullSelectableCrash()
+        {
+            TestRuntimeBootstrap.EnsureVanillaGameBridgeInitialized();
+
+            MethodBase target = Patch_CResourceGenerator_UpdateSceneObject_Guard.TargetMethod();
+            Assert.NotNull(target);
+            Assert.Empty(target.GetParameters());
+            Assert.Equal(GameBridge.TypeCResourceGenerator, target.DeclaringType);
+            Assert.True(Patch_CResourceGenerator_UpdateSceneObject_Guard.EnsureBound(GameBridge.TypeCResourceGenerator));
+
+            var owner = new FakeInteractiveClosureOwner(9004UL);
+            var resGen = (DXComponent)Activator.CreateInstance(GameBridge.TypeCResourceGenerator, nonPublic: true);
+            owner.AddComponent(resGen);
+
+            // Direct Prefix check when CSelectable / OEntityMeter / GenerationIntervalMs are uninitialized
+            bool allowOriginal = Patch_CResourceGenerator_UpdateSceneObject_Guard.Prefix(resGen);
+            Assert.False(allowOriginal);
+
+            // Live Harmony patch check: invoking the UpdateSceneObject handler directly must not throw NRE
+            string harmonyId = "TABCoopMod.Tests.ResGenGuard." + Guid.NewGuid().ToString("N");
+            var harmony = new Harmony(harmonyId);
+            try
+            {
+                harmony.CreateClassProcessor(typeof(Patch_CResourceGenerator_UpdateSceneObject_Guard)).Patch();
+                RuntimeHelpers.PrepareMethod(target.MethodHandle);
+
+                Exception ex = Record.Exception(() => target.Invoke(resGen, null));
+                Assert.Null(ex);
+            }
+            finally
+            {
+                harmony.UnpatchAll(harmonyId);
             }
         }
     }
