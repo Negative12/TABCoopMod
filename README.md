@@ -4,17 +4,18 @@
 
 ## 联机特性
 
-- **局域网 TCP 联机**：不依赖 Steam 大厅；房主监听端口（默认 `27099`），客机直接输入 `IP:端口` 或 `域名:端口`，支持 SakuraFRP / frp 等 TCP 内网穿透。
+- **局域网 UDP 自动搜房 & TCP 直连**：不依赖 Steam 大厅；房主监听端口（默认 `27099`）并自动应答多网卡广播发现，客机打开大厅或点击【刷新搜索】即可自动探测局域网房间与历史 `frp` 地址，也支持手动输入 `IP:端口` 或 `域名:端口`（如 SakuraFRP / frp）。
 - **执政官模式中途加入**：房主已在关卡内时，新客机仍可连接；加入时会全员短暂暂停并重新同步快照。独立基地模式暂不支持中途加入；房间满 3 人时会提示“房间已满”。
 - **多地址自动优选**：域名解析到多个 IP 时并行尝试，自动选择握手最快的地址；链路信息会显示实际连接 IP。
-- **记住上次地址**：成功加入/开房后保存上次 `IP/域名:端口` 与端口，下次可点【加入上次】直接重连。
+- **记住上次地址与历史管理**：成功加入/开房后保存上次及最多 8 条 `IP/域名:端口` 历史，下次可一键探测、点击【加入上次】或【粘贴加入】。
 - **手动同步**：局内顶部提供【手动同步 (F9)】按钮；房主触发重新导出快照，客机触发请求房主同步。
 - **主机卡顿提示**：主机 tick 超过 500ms 未推进时，在底部状态栏显示正在等待哪个客机（落后 tick / 无上报）。
 - **菜单同步暂停**：联机中按 ESC 或点击菜单按钮会先同步暂停，再打开游戏菜单，避免客机单方面冻结。
 - **性能 HUD**：局内左上角显示 MSPT / TPS / 主机延迟，并提示算力 / 网络 / 队友慢瓶颈。
 - **逐客机链路**：大厅显示每位客机到房主的链路类型与推算实际延迟。
 - **本地快速路径**：本地回环 / 私网 LAN 且未开启网络波动模拟时，输入延迟固定为 1 tick；公网 frp / 公网 LAN 仍按真实 RTT 自适应，并支持 Steam P2P + `DirectFastPath` + `LanTcp` 多路包序号去重（`MultipathCmdSequencer`）。
-- 当前文档基线已对齐 `v0.3.0+` 源码，涵盖双模式（执政官 / 独立基地）、`1/1024` 定点物理量化与确定性四倍速、Stage 4/5 与 M1~M6 尸潮优化、`TABModLoader` 双运行时兼容与子模组审计、原生一键上塔与 `tests/TABCoopMod.Tests` 离线单测。
+- **自定义规则地图与 50 日挑战自动兼容（`v0.3.5`）**：自动锁步同步自定义脚本事件、`ZXMessageBox` 5 类弹窗与主城第 15 槽自定义指令，支持房主自动向缺图客机同步 `Strings.csv` 与小资源；兼容 **50 日挑战（`1559552741`）** 等随机规则图开启多阵营独立基地（按独立 `PerPlayer` / 共享 `SharedVote` AST 自动分流、三玩家独立佣兵酒馆 `CoopSharedInnStore`），并提供原生编辑器零改包接入的 `TABCoop Map Author SDK v1`。
+- 当前文档基线已对齐 `v0.3.5` 源码，涵盖双模式（执政官 / 独立基地）、`1/1024` 定点物理量化与确定性四倍速、Stage 4/5 与 M1~M6 尸潮优化、`TABModLoader` 双运行时兼容与子模组审计、原生一键上塔、战役全流程同步、自定义关卡兼容引擎与 `tests/TABCoopMod.Tests` 离线单测（`68/68`）。
 - 使用 `pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/package_release.ps1` 构建并输出纯解压 zip 发行包。
 
 > **注意**
@@ -52,9 +53,9 @@
 
 ## 联机大厅与游戏内特性
 
-- **主菜单直接开房**：主菜单新增【多人合作模式】入口（快捷键 `K`），支持 Steam 好友邀请直接入房，也支持**局域网 TCP 房间**（房主监听端口，客机输入 `IP/域名:端口`）与 `127.0.0.1:27099` 本地双开测试。
+- **主菜单直接开房**：主菜单新增【多人合作模式】入口（快捷键 `K`），支持 Steam 好友邀请直接入房，也支持**局域网 TCP 房间**（支持多网卡自动搜房、`frp` 历史地址自动探测、`127.0.0.1:27099` 本地双开与手动 `IP/域名:端口` 加入）。
 - **自动直连加速 + Steam 保底**：进入大厅后自动尝试局域网/虚拟组网/IPv6/UPnP/STUN UDP 直连与 `LanTcp` 辅助加速以降低操作延迟，大厅顶部实时显示逐客机链路与延迟；网络受限时自动无缝回落到 Steam P2P 通道。
-- **版本校验、换位与准备门控**：联机双方 Mod 版本不一致时自动弹出告警提示；大厅支持**房间换位**（切换玩家槽位/颜色）并展示当前生效子模组同步审计状态；所有客机点击准备后房主即可使用原版【新建生存游戏 / 读取存档 / 自定义地图】界面开局，也支持全队重返大厅。
+- **版本校验、换位与准备门控**：联机双方 Mod 版本不一致时自动弹出告警提示；大厅支持**房间换位**（切换玩家槽位/颜色）并展示当前生效子模组同步审计状态；所有客机点击准备后房主即可使用原版【新建生存游戏 / 读取存档 / 战役 / 自定义地图】界面开局（战役支持大地图枢纽同步、虫群部署锁步及虫群/英雄关跳过），也支持全队重返大厅。
 - **战局协同体验**：
   - 小地图实时显示队友的彩色视野框；
   - **`Alt + 左键`** 可在地面与小地图同步发送战术信号标记（Ping）；
@@ -154,6 +155,30 @@
 
 ---
 
+## 多人自定义地图开发与编辑指引（`TABCoop Map Author SDK v1`）
+
+`TABCoopMod` 内置**原版编辑器零改包通信协议**：地图作者无需使用修改版编辑器或编写外部 DLL，直接在《They Are Billions》**原版自带地图编辑器**（主菜单 → 更多 → 地图编辑器）中即可制作同时支持**执政官模式**、**独立基地（多阵营）模式**与**单人回退**的联机自定义地图，并可正常发布至 Steam 创意工坊。
+
+### 完整接入文档与可编辑示例工程（GitHub 仓库路径）
+> 创意工坊订阅包仅包含 Mod 运行必需文件，地图作者指南与示范工程请直接在 GitHub 仓库查看或下载：
+
+- **作者接入指南全文**：[`examples/TABCoop_MapAuthor_SDK_v1/README_多人地图开发者接入指南.md`](examples/TABCoop_MapAuthor_SDK_v1/README_多人地图开发者接入指南.md)
+- **示例 1（随机规则地图 + 联机弹窗/变量对齐 + 主城第 15 格按钮）**：
+  - 编辑器工程（`.TABProject` + `Strings.csv`）：[`examples/TABCoop_MapAuthor_SDK_v1/01_RandomRules_ModeSelect_CommDemo/Projects/TABCoop_SDK_Demo1_RandomRules/`](examples/TABCoop_MapAuthor_SDK_v1/01_RandomRules_ModeSelect_CommDemo/Projects/TABCoop_SDK_Demo1_RandomRules/)
+  - 可直接游玩关卡（`.TABLevel` + `Strings.csv`）：[`examples/TABCoop_MapAuthor_SDK_v1/01_RandomRules_ModeSelect_CommDemo/CustomLevels/TABCoop_SDK_Demo1_RandomRules/`](examples/TABCoop_MapAuthor_SDK_v1/01_RandomRules_ModeSelect_CommDemo/CustomLevels/TABCoop_SDK_Demo1_RandomRules/)
+- **示例 2（预设多基地固定地形地图）**：
+  - 编辑器工程（`.TABProject` + `Strings.csv`）：[`examples/TABCoop_MapAuthor_SDK_v1/02_PresetMultiBase_FixedMap_Demo/Projects/TABCoop_SDK_Demo2_PresetMultiBase/`](examples/TABCoop_MapAuthor_SDK_v1/02_PresetMultiBase_FixedMap_Demo/Projects/TABCoop_SDK_Demo2_PresetMultiBase/)
+  - 可直接游玩关卡（`.TABLevel` + `Strings.csv`）：[`examples/TABCoop_MapAuthor_SDK_v1/02_PresetMultiBase_FixedMap_Demo/CustomLevels/TABCoop_SDK_Demo2_PresetMultiBase/`](examples/TABCoop_MapAuthor_SDK_v1/02_PresetMultiBase_FixedMap_Demo/CustomLevels/TABCoop_SDK_Demo2_PresetMultiBase/)
+- **底层 L1~L3 自动兼容与协议设计文档**：[`docs/30_50_DAYS_CHALLENGE_COMPAT_AND_BALANCE_DESIGN.md`](docs/30_50_DAYS_CHALLENGE_COMPAT_AND_BALANCE_DESIGN.md)（第 6~7 章）
+
+### 核心能力速览
+1. **`TABCoopConfig` 模式与缩放声明**：在 `UserVariables` 新建 `TABCoopConfig` 并在 `Comments` 中填写 `allowMultiFaction`、`forceMultiFaction`、`forceSpawnMode`、`startGridMobility`、`waveScale2P/3P`、`goalColonistsScale` 等键值对；填入 `waveScale2P=1.0; waveScale3P=1.0; startGridMobility=0` 可关闭自动平衡缩放、严格保留作者原设计。
+2. **`UserVariables` 环境探针**：声明 `TABCoopActive`、`TABCoopMultiFaction`、`TABCoopPlayerCount`、`TABCoopInvokerPid` 后，联机加载与脚本执行前由 Mod 自动注入实时状态，原版单人游玩则保持作者设定的默认值。
+3. **`Log("TABCOOP:...")` 运行期指令总线**：在 `ZXAction_GenericCode` 中通过原生 `Log(...)` 语法（不触发编辑器白名单报错、单机无害）调用 `NextChoiceMode(PerPlayer|SharedVote)`、`PerPlayerVar(变量名)`、`GiveGold/Wood/Stone/Iron/Oil(TARGET, 数量)`、`GiveBonus(...)`、`GrantCoopTech(...)` 与 `Banner(...)`，配合 `CustomCommandCenterCommand` 实现玩家隔离的独立商店或自定义按钮。
+4. **固定多基地占位命名（`CNameID -> NameID`）**：保留 1 座原版 `CommandCenter` 作为 P1 基地，分别用普通建筑标记 `TABCOOP_CC_P2` / `TABCOOP_CC_P3` 作为 P2 / P3 底座（单人或 2P 下未使用占位会自动清理），用 `TABCOOP_OWNER_P1..P3` 绑定初始单位/建筑归属，用 `SPAWN_P1..P3` 指定各玩家独立分流刷怪点；同目录 `Strings.csv` 与小资源会由房主自动同步给未订阅客机。
+
+---
+
 ## 开发者构建与文档索引
 
 <details>
@@ -181,8 +206,10 @@ pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/uninstall_
 ### 目录结构
 ```text
 TABCoopMod/
-├── README.md                           # 项目简介、玩法特性与玩家使用指南
-├── docs/                               # 工程规范、架构设计、协议与验收报告（00~27 + archive）
+├── README.md                           # 项目简介、玩法特性、玩家指南与地图开发指引入口
+├── docs/                               # 工程规范、架构设计、协议与验收报告（00~31 + archive）
+├── examples/
+│   └── TABCoop_MapAuthor_SDK_v1/       # 多人自定义地图作者接入指南与 .TABProject/.TABLevel 示例包
 ├── scripts/                            # SDK 提取、构建部署、打包与回归/压测脚本
 ├── lib/                                # 本地提取的只读引用程序集（由 extract_sdk.ps1 生成，已 gitignore）
 ├── tests/
@@ -223,6 +250,11 @@ TABCoopMod/
 | [`docs/25_COOP_TECH_MOBILITY_AND_AOE_BALANCE_DESIGN.md`](docs/25_COOP_TECH_MOBILITY_AND_AOE_BALANCE_DESIGN.md) | 联机扩展科技树：大图机动性与升格环境 AOE 平衡设计及技术实施方案 |
 | [`docs/26_SWARM_ALGORITHMIC_OPT_AB_BENCHMARK.md`](docs/26_SWARM_ALGORITHMIC_OPT_AB_BENCHMARK.md) | 后期极限尸潮可开关算法替换模块设计与对比实测报告 |
 | [`docs/27_MODLOADER_COMPAT_SUBMOD_AUDITOR_AND_NATIVE_GARRISON.md`](docs/27_MODLOADER_COMPAT_SUBMOD_AUDITOR_AND_NATIVE_GARRISON.md) | `TABModLoader` 双运行时兼容、子模组同步安全自动审计与原生一键上塔技术文档 |
+| [`docs/28_FULL_NATURAL_MATCH_STRESS_AND_DRIFT_AUDIT.md`](docs/28_FULL_NATURAL_MATCH_STRESS_AND_DRIFT_AUDIT.md) | 全自然长局高密指令压测方法、工具留档与 2P 执政官漂移基线报告 |
+| [`docs/29_SYNC_DETERMINISM_GAP_AUDIT_AND_ROADMAP.md`](docs/29_SYNC_DETERMINISM_GAP_AUDIT_AND_ROADMAP.md) | 帧同步确定性漏洞全量审计（85 项基线核对）与后续推进计划 |
+| [`docs/30_50_DAYS_CHALLENGE_COMPAT_AND_BALANCE_DESIGN.md`](docs/30_50_DAYS_CHALLENGE_COMPAT_AND_BALANCE_DESIGN.md) | 50 日挑战（1559552741）及通用随机规则地图 L1~L3 兼容、平衡与 `Author SDK v1` 协议文档 |
+| [`docs/31_VIRTUAL_DISPLAY_FOR_AUTOMATED_TESTS.md`](docs/31_VIRTUAL_DISPLAY_FOR_AUTOMATED_TESTS.md) | 自动化测试用 Parsec 虚拟显示器方案、可复用工具与避坑记录 |
+| [`examples/TABCoop_MapAuthor_SDK_v1/README_多人地图开发者接入指南.md`](examples/TABCoop_MapAuthor_SDK_v1/README_多人地图开发者接入指南.md) | 原版地图编辑器零改包接入联机/多阵营的作者指南与两套完整工程示例 |
 | [`docs/archive/`](docs/archive/SESSION_CHANGELOG_S1_TO_S6.md) | 早期深度根因复盘与会话 1~6 历史演进日志 |
 
 </details>
