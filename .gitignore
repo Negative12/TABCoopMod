@@ -41,6 +41,7 @@ coop_replay_result.txt
 coop_cam_*.json
 *.zxsav
 *.zxcheck
+examples/TABCoop_MapAuthor_SDK_v1.zip
 
 # Local notes & video showcase workspace
 .notes/
