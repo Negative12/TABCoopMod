@@ -1606,6 +1606,9 @@ namespace TABCoopMod.Determinism
                     && DXScene.Current.RootObject is DXIsometricGridObject)
                 {
                     game.PostMethods_OnStartFrame?.ExecuteAll();
+                    // Foreground OnStartFrame invokes ZXLevelState.#=zgW9mPqUC4s5b() before UpdateGameLogic;
+                    // invoke it here too so resource stats/caps stay synced during throttled background pumping.
+                    Core.GameBridge.RecalcLevelStateResources();
                     _mUpdateGameLogic?.Invoke(game, null);
                     FinishFrame_FlushAsyncTick(game);
                     game.PostMethods_OnFinishFrame?.ExecuteAll();

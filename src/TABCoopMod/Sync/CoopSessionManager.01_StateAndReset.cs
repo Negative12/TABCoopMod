@@ -257,6 +257,7 @@ namespace TABCoopMod.Sync
         public const int OwnershipIdleGraceTicks = 90;            // 3s idle grace after last order
         public const float SelfOwnedHostOverrideThreshold = 1.50f; // Converge smoothly before units run away >= 3.5 cells
         public const float ReverseAlignMinThreshold = 0.25f;      // Keep Host/Client owned squad within ~0.2-0.3 cells
+        public const float IdleSelfOwnedOverrideThreshold = ReverseAlignMinThreshold; // Gently converge idle self-owned units
         public const int MaxReverseAlignUnitsPerReport = 64;
         private const int MaxFavorKillsPerEpoch = 1024;
         private const int MaxFavorKeepFarPerEpoch = 512;
@@ -740,6 +741,10 @@ namespace TABCoopMod.Sync
         private static int _lastAssembledSeed;
         private static long _lastAssembledIdCounter;
         private static double _lastAssembledAtTicks = -1.0;
+        private static int _hostSnapshotTokenSeq;
+        private static int _activeSnapshotToken;
+        private static int _incomingSnapshotToken;
+        private static int _lastAssembledSnapshotToken;
 
         private static double SnapshotAckPostTransferTimeoutMs => 90000.0 * Testing.TestHarnessConfig.TimeoutScale;
         private static int _snapshotTxTotalBytes;

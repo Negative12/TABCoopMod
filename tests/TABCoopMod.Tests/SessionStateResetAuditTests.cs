@@ -40,6 +40,13 @@ namespace TABCoopMod.Tests
 
             var incomingChunks = (IDictionary)typeof(CoopSessionManager).GetField("_incomingChunks", StaticAll).GetValue(null);
             incomingChunks[0] = new byte[] { 1, 2, 3 };
+            typeof(CoopSessionManager).GetField("_hostSnapshotTokenSeq", StaticAll).SetValue(null, 7);
+            typeof(CoopSessionManager).GetField("_activeSnapshotToken", StaticAll).SetValue(null, 7);
+            typeof(CoopSessionManager).GetField("_incomingSnapshotToken", StaticAll).SetValue(null, 9);
+            typeof(CoopSessionManager).GetField("_lastAssembledSnapshotToken", StaticAll).SetValue(null, 5);
+
+            var stagedOccupants = (IDictionary)typeof(SwarmAlgorithmicOptManager).GetField("_stagedDesiredRawIdxOccupants", StaticAll).GetValue(null);
+            stagedOccupants[42] = 2;
 
             FactionOwnershipTracker.SetOwner(999123UL, 2);
             var bursts = (ICollection<ulong>)typeof(WorldSpawnScheduler).GetField("_scheduledBuildingBursts", StaticAll).GetValue(null);
@@ -49,6 +56,7 @@ namespace TABCoopMod.Tests
 
             // Execute unified session stop/reset
             CoopSessionManager.StopSession();
+            SwarmAlgorithmicOptManager.Invalidate();
 
             Assert.False(CoopSessionManager.IsSessionActive);
             Assert.False(CoopSessionManager.IsInSyncedLevel);
@@ -62,6 +70,11 @@ namespace TABCoopMod.Tests
             Assert.Empty(ackPeers);
             Assert.Empty(rttMap);
             Assert.Empty(incomingChunks);
+            Assert.Equal(0, (int)typeof(CoopSessionManager).GetField("_hostSnapshotTokenSeq", StaticAll).GetValue(null));
+            Assert.Equal(0, (int)typeof(CoopSessionManager).GetField("_activeSnapshotToken", StaticAll).GetValue(null));
+            Assert.Equal(0, (int)typeof(CoopSessionManager).GetField("_incomingSnapshotToken", StaticAll).GetValue(null));
+            Assert.Equal(0, (int)typeof(CoopSessionManager).GetField("_lastAssembledSnapshotToken", StaticAll).GetValue(null));
+            Assert.Empty(stagedOccupants);
             Assert.Equal((byte)0, FactionOwnershipTracker.GetOwner(999123UL));
             Assert.Empty(bursts);
         }

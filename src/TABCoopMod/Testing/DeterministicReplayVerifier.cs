@@ -213,7 +213,7 @@ namespace TABCoopMod.Testing
             else
                 _driver = string.IsNullOrEmpty(_scenarioPath)
                     ? ScriptedCommandDriver.CreateDefault(_baselineTick)
-                    : ScriptedCommandDriver.FromFile(_scenarioPath);
+                    : ScriptedCommandDriver.FromFile(_scenarioPath, _baselineTick);
 
             int players = GameBridge.GetPlayerEntities().Count;
             var cc = GameBridge.GetCommandCenterEntity();
@@ -408,6 +408,12 @@ namespace TABCoopMod.Testing
                 if (TestHarnessConfig.PosDump && _records.Count == 1)
                     DumpSnapshot();
 
+                int relTick = d.SimTick - _baselineTick;
+                if (TestHarnessConfig.PosDumpEvery > 0 && relTick > 0 && relTick % TestHarnessConfig.PosDumpEvery == 0)
+                    DumpPositions($"t{relTick}");
+                if (TestHarnessConfig.TargetAudit && relTick > 0 && relTick % 30 == 0)
+                    AuditLocalRangeTargets(d.SimTick, relTick);
+
                 MaybeCaptureDeferredShot();
 
                 if (d.SimTick >= _baselineTick + _ticks)
@@ -416,6 +422,59 @@ namespace TABCoopMod.Testing
             catch (Exception ex)
             {
                 ModLogger.Error("[ReplayVerifier] hash/record failed", ex);
+            }
+        }
+
+        private static int _targetAuditExamplesLogged;
+
+        /// <summary>
+        /// Test-only probe: counts dynamic entities whose combat target lives in the local 0x8000 ID range
+        /// (IDs allocated by NextLocalUiGuid, which differ across peers) and logs holder -> target type pairs.
+        /// </summary>
+        private static void AuditLocalRangeTargets(int simTick, int relTick)
+        {
+            try
+            {
+                var game = DXGame.Current;
+                if (game?.Entities == null) return;
+                int withTarget = 0, localRange = 0, localRangeEntities = 0;
+                Dictionary<string, int> pairs = null;
+                Dictionary<string, int> localTypes = null;
+                foreach (var e in game.Entities)
+                {
+                    if (e == null || e.Disposed) continue;
+                    if ((e.ID & 0x8000000000000000UL) != 0UL)
+                    {
+                        localRangeEntities++;
+                        string ln = e.GetType().Name;
+                        if (localTypes == null) localTypes = new Dictionary<string, int>();
+                        localTypes.TryGetValue(ln, out int lc);
+                        localTypes[ln] = lc + 1;
+                    }
+                    if (e.PhysicalType != DXBodyType.Dynamic) continue;
+                    GameBridge.GetEntityCombatAndMoveTargets(e, out ulong tgt, out _, out _);
+                    if (tgt == 0UL) continue;
+                    withTarget++;
+                    if ((tgt & 0x8000000000000000UL) == 0UL) continue;
+                    localRange++;
+                    DXEntity t = game.GetEntityByID(tgt);
+                    string key = $"{e.GetType().Name}->{(t == null ? "<missing>" : t.GetType().Name)}";
+                    if (pairs == null) pairs = new Dictionary<string, int>();
+                    pairs.TryGetValue(key, out int c);
+                    pairs[key] = c + 1;
+                    if (_targetAuditExamplesLogged < 20)
+                    {
+                        _targetAuditExamplesLogged++;
+                        ModLogger.Info($"[TargetAudit] example tick={simTick} holder={e.GetType().Name}#{e.ID} at ({e.Position.X:F2},{e.Position.Y:F2}) -> target=0x{tgt:X16} {(t == null ? "<missing>" : t.GetType().Name + $" at ({t.Position.X:F2},{t.Position.Y:F2})")}");
+                    }
+                }
+                string pairStr = pairs == null ? "none" : string.Join(", ", System.Linq.Enumerable.Select(pairs, kv => $"{kv.Key}={kv.Value}"));
+                string localStr = localTypes == null ? "none" : string.Join(", ", System.Linq.Enumerable.Select(localTypes, kv => $"{kv.Key}={kv.Value}"));
+                ModLogger.Info($"[TargetAudit] tick={simTick} (+{relTick}) dynWithTarget={withTarget} localRangeTargets={localRange} [{pairStr}] localRangeEntities={localRangeEntities} [{localStr}]");
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Error("[TargetAudit] audit failed", ex);
             }
         }
 

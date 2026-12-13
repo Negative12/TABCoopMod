@@ -363,6 +363,7 @@ namespace TABCoopMod.Sync
             _activeSnapshotFileStem = string.Empty;
             _activeSnapshotSeed = 0;
             _activeSnapshotIdCounter = 0;
+            _activeSnapshotToken = 0;
             _snapshotTxTotalBytes = 0;
             _hostPeerLastPendingBytes.Clear();
             _hostPeerMinPendingBytes.Clear();
@@ -382,6 +383,9 @@ namespace TABCoopMod.Sync
                 : savStem;
             _activeSnapshotSeed = syncSeed;
             _activeSnapshotIdCounter = idCounter;
+            _activeSnapshotToken = unchecked(++_hostSnapshotTokenSeq);
+            if (_activeSnapshotToken == 0) _activeSnapshotToken = ++_hostSnapshotTokenSeq;
+            int txToken = _activeSnapshotToken;
             _snapshotTxTotalBytes = savBytes.Length;
             _hostPeerLastPendingBytes.Clear();
             _hostPeerMinPendingBytes.Clear();
@@ -392,7 +396,7 @@ namespace TABCoopMod.Sync
             _awaitingClientSnapshotAck = true;
             double startTicks = DXHelper_Environment.Ticks;
             _awaitingClientAckStartTicks = startTicks;
-            ModLogger.InfoImmediate($"[CoopSessionManager] Broadcasting Snapshot ({savBytes.Length:N0} bytes in {totalChunks} chunks, stem={_activeSnapshotFileStem}, seed={syncSeed}, idCounter={idCounter})...");
+            ModLogger.InfoImmediate($"[CoopSessionManager] Broadcasting Snapshot ({savBytes.Length:N0} bytes in {totalChunks} chunks, stem={_activeSnapshotFileStem}, seed={syncSeed}, idCounter={idCounter}, token={txToken})...");
             GameBridge.ShowTopBanner("Waiting for Client to finish loading...", Color.Cyan, 4000);
             string txStem = _activeSnapshotFileStem ?? string.Empty;
             Transport.Broadcast(SendChannel.ReliableOrdered, PacketType.SnapshotBegin, w =>
@@ -403,6 +407,7 @@ namespace TABCoopMod.Sync
                 w.Write(syncSeed);
                 w.Write(idCounter);
                 w.Write(txStem);
+                w.Write(txToken);
             });
             for (int i = 0; i < totalChunks; i++)
             {
@@ -414,6 +419,7 @@ namespace TABCoopMod.Sync
                     w.Write(chunkIndex);
                     w.Write(len);
                     w.Write(savBytes, offset, len);
+                    w.Write(txToken);
                 });
             }
 

@@ -97,8 +97,8 @@ namespace TABCoopMod.Determinism
         private static int _curTickNonSkippedWatchCalls;
         private static int _prevTickNonSkippedWatchCalls;
         private static bool _demandPrecomputeActive;
-        private const int DemandActivateThreshold = 128;
-        private const int DemandDeactivateThreshold = 64;
+        private const int DemandActivateThreshold = 512;
+        private const int DemandDeactivateThreshold = 256;
 
         internal static bool InWatchWindow
         {
@@ -1167,6 +1167,20 @@ namespace TABCoopMod.Determinism
             if (PrecomputedPerceptionManager.InWatchWindow)
                 PrecomputedPerceptionManager.NotifyEntityGridOrMaskMutated(__0);
             SwarmAlgorithmicOptManager.NotifyEnemyAddedMidTick(__0);
+        }
+    }
+
+    [HarmonyPatch]
+    public static class PerceptionEntitySceneChangedPatch
+    {
+        public static MethodBase TargetMethod() =>
+            AccessTools.DeclaredMethod(typeof(DXEntity), "SceneChanged", new[] { typeof(DXScene) });
+
+        [HarmonyPrefix]
+        public static void Prefix(DXEntity __instance)
+        {
+            if (PrecomputedPerceptionManager.InWatchWindow)
+                PrecomputedPerceptionManager.NotifyEntityGridOrMaskMutated(__instance);
         }
     }
 

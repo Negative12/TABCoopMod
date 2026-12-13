@@ -205,8 +205,12 @@ namespace TABCoopMod.Sync
                     int newRandomSeed = r.ReadInt32();
                     long newEntityIdCounter = r.ReadInt64();
                     string newStem = r.BaseStream.Position < r.BaseStream.Length ? r.ReadString() : string.Empty;
+                    int newToken = r.BaseStream.Position + 4 <= r.BaseStream.Length ? r.ReadInt32() : 0;
 
-                    bool isDuplicateOfAssembled = _expectedChunks <= 0
+                    bool tokenAlreadyAssembled = newToken != 0
+                        && _lastAssembledSnapshotToken != 0
+                        && newToken <= _lastAssembledSnapshotToken;
+                    bool isDuplicateOfAssembled = tokenAlreadyAssembled || (_expectedChunks <= 0
                         && _lastAssembledChunks > 0
                         && _lastAssembledSaveBytes == newSaveBytes
                         && _lastAssembledChunks == newExpectedChunks
@@ -218,19 +222,28 @@ namespace TABCoopMod.Sync
                             || !string.IsNullOrEmpty(_pendingClientSnapshotLoadPath)
                             || _clientWaitingSessionStartAfterAck
                             || LockstepClock.LoadingLevel
-                            || (IsInSyncedLevel && _lastAssembledAtTicks > 0.0 && DXHelper_Environment.Ticks - _lastAssembledAtTicks < 30000.0));
+                            || (IsInSyncedLevel && _lastAssembledAtTicks > 0.0 && DXHelper_Environment.Ticks - _lastAssembledAtTicks < 30000.0)));
                     if (isDuplicateOfAssembled)
                     {
-                        ModLogger.Info($"[CoopSessionManager] Ignored late duplicate SnapshotBegin ({newSaveBytes:N0} bytes, {newExpectedChunks} chunks, seed={newRandomSeed}) for already-assembled snapshot.");
+                        if (_expectedChunks <= 0 && _incomingChunks.Count > 0)
+                        {
+                            _incomingChunks.Clear();
+                            _clientReceivedSnapshotBytes = 0;
+                            _firstUnheadedChunkRxTicks = -1.0;
+                            _lastSnapshotRxTicks = -1.0;
+                            _incomingSnapshotToken = 0;
+                        }
+                        ModLogger.Info($"[CoopSessionManager] Ignored late duplicate SnapshotBegin ({newSaveBytes:N0} bytes, {newExpectedChunks} chunks, seed={newRandomSeed}, token={newToken}) for already-assembled snapshot.");
                         break;
                     }
 
-                    bool isDuplicateOfActive = _expectedChunks > 0
+                    bool tokenChanged = newToken != 0 && _incomingSnapshotToken != 0 && newToken != _incomingSnapshotToken;
+                    bool isDuplicateOfActive = !tokenChanged && _expectedChunks > 0
                         && _expectedSaveBytes == newSaveBytes
                         && _expectedChunks == newExpectedChunks
                         && _incomingRandomSeed == newRandomSeed
                         && _incomingEntityIdCounter == newEntityIdCounter;
-                    if (_expectedChunks > 0 && !isDuplicateOfActive)
+                    if ((_expectedChunks > 0 && !isDuplicateOfActive) || (_expectedChunks <= 0 && tokenChanged))
                     {
                         _incomingChunks.Clear();
                         _clientReceivedSnapshotBytes = 0;
@@ -243,6 +256,7 @@ namespace TABCoopMod.Sync
                     _incomingSnapshotStem = newStem;
                     _incomingRandomSeed = newRandomSeed;
                     _incomingEntityIdCounter = newEntityIdCounter;
+                    _incomingSnapshotToken = newToken;
                     _firstUnheadedChunkRxTicks = -1.0;
                     _clientHostLoadingPhaseSinceTicks = -1.0;
                     _lastSnapshotRxTicks = DXHelper_Environment.Ticks;
@@ -271,6 +285,33 @@ namespace TABCoopMod.Sync
                     int chunkIdx = r.ReadInt32();
                     int len = r.ReadInt32();
                     byte[] data = r.ReadBytes(len);
+                    int chunkToken = r.BaseStream.Position + 4 <= r.BaseStream.Length ? r.ReadInt32() : 0;
+                    if (chunkToken != 0)
+                    {
+                        if (_lastAssembledSnapshotToken != 0 && chunkToken <= _lastAssembledSnapshotToken)
+                            break;
+                        if (_incomingSnapshotToken != 0 && chunkToken < _incomingSnapshotToken)
+                            break;
+                        if (_expectedChunks > 0 && _incomingSnapshotToken != 0 && chunkToken != _incomingSnapshotToken)
+                            break;
+                        if (_expectedChunks <= 0 && _incomingSnapshotToken != 0 && chunkToken > _incomingSnapshotToken && _incomingChunks.Count > 0)
+                        {
+                            _incomingChunks.Clear();
+                            _clientReceivedSnapshotBytes = 0;
+                            _firstUnheadedChunkRxTicks = -1.0;
+                        }
+                        if (_incomingSnapshotToken == 0 || (_expectedChunks <= 0 && chunkToken > _incomingSnapshotToken))
+                            _incomingSnapshotToken = chunkToken;
+                    }
+                    else if (_expectedChunks <= 0 && _lastAssembledChunks > 0 && chunkIdx >= 0 && chunkIdx < _lastAssembledChunks
+                        && (_awaitingSnapshotLoad
+                            || !string.IsNullOrEmpty(_pendingClientSnapshotLoadPath)
+                            || _clientWaitingSessionStartAfterAck
+                            || LockstepClock.LoadingLevel
+                            || (_lastAssembledAtTicks > 0.0 && DXHelper_Environment.Ticks - _lastAssembledAtTicks < 10000.0)))
+                    {
+                        break;
+                    }
                     // Chunks may arrive before SnapshotBegin and out of order (ChaosTransport jitter
                     // reorders even ReliableOrdered). Buffer by index; assemble once complete.
                     if (chunkIdx >= 0)
@@ -311,6 +352,7 @@ namespace TABCoopMod.Sync
                         if (idx >= 0 && idx < _activeSnapshotTotalChunks && requested.Count < 64)
                             requested.Add(idx);
                     }
+                    int txToken = _activeSnapshotToken;
                     if (needBegin)
                     {
                         byte[] savCopy = _activeSnapshotSavBytes;
@@ -327,6 +369,7 @@ namespace TABCoopMod.Sync
                             w.Write(seed);
                             w.Write(idc);
                             w.Write(stem);
+                            w.Write(txToken);
                         });
                     }
                     for (int i = 0; i < requested.Count; i++)
@@ -341,6 +384,7 @@ namespace TABCoopMod.Sync
                             w.Write(idx);
                             w.Write(len);
                             w.Write(savRef, off, len);
+                            w.Write(txToken);
                         });
                     }
                     ModLogger.Info($"[CoopSessionManager] Retransmitted {requested.Count} missing snapshot chunk(s) to Client({senderId}) (needBegin={needBegin}).");

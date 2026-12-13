@@ -21,6 +21,8 @@ namespace TABCoopMod.Testing
             public int SimTick;
             public string Label;
             public Func<NetCommand> Build;
+            /// <summary>Optional direct test-harness action (replay-only), executed instead of a NetCommand.</summary>
+            public Action Apply;
         }
 
         private readonly List<Operation> _ops = new List<Operation>();
@@ -42,6 +44,18 @@ namespace TABCoopMod.Testing
             while (_nextIndex < _ops.Count && _ops[_nextIndex].SimTick <= nextSimTick)
             {
                 var op = _ops[_nextIndex++];
+                if (op.Apply != null)
+                {
+                    try
+                    {
+                        op.Apply();
+                        ExecutedCount++;
+                        ModLogger.Info($"[ScriptDriver] tick {nextSimTick} apply '{op.Label}'");
+                    }
+                    catch (Exception ex) { ModLogger.Error($"[ScriptDriver] apply failed for '{op.Label}'", ex); }
+                    continue;
+                }
+
                 NetCommand cmd = null;
                 try { cmd = op.Build?.Invoke(); }
                 catch (Exception ex) { ModLogger.Error($"[ScriptDriver] build failed for '{op.Label}'", ex); }
@@ -84,7 +98,7 @@ namespace TABCoopMod.Testing
             return driver;
         }
 
-        public static ScriptedCommandDriver FromFile(string path)
+        public static ScriptedCommandDriver FromFile(string path, int baseTick = 0)
         {
             var driver = new ScriptedCommandDriver();
             if (string.IsNullOrEmpty(path) || !File.Exists(path)) return driver;
@@ -95,7 +109,11 @@ namespace TABCoopMod.Testing
                 if (line.Length == 0 || line.StartsWith("#")) continue;
 
                 var kv = ParseKeyValues(line);
-                if (!kv.TryGetValue("tick", out string tickStr) || !int.TryParse(tickStr, out int tick)) continue;
+                if (!kv.TryGetValue("tick", out string tickStr)) continue;
+                // "tick=+N" is relative to the replay baseline tick; plain "tick=N" stays absolute.
+                bool relative = tickStr.StartsWith("+");
+                if (!int.TryParse(relative ? tickStr.Substring(1) : tickStr, out int tick)) continue;
+                if (relative) tick += baseTick;
                 kv.TryGetValue("op", out string opKind);
 
                 switch ((opKind ?? string.Empty).ToLowerInvariant())
@@ -117,6 +135,30 @@ namespace TABCoopMod.Testing
                     case "pause":
                         bool state = kv.TryGetValue("state", out string s) && s == "1";
                         driver.Add(new Operation { SimTick = tick, Label = line, Build = () => SetPaused(state) });
+                        break;
+                    case "final_swarm":
+                        driver.Add(new Operation
+                        {
+                            SimTick = tick,
+                            Label = line,
+                            Build = () => new NetCommand { Type = NetCommandType.TestTriggerFinalSwarm, PlayerId = 1 }
+                        });
+                        break;
+                    case "m6":
+                        // Test-only Module M6 override: state=on|off|auto (emulates peers toggling M6 on different ticks).
+                        string m6 = kv.TryGetValue("state", out string ms) ? ms.ToLowerInvariant() : "auto";
+                        int forced = m6 == "on" || m6 == "1" ? 1 : (m6 == "off" || m6 == "0" ? 0 : -1);
+                        driver.Add(new Operation
+                        {
+                            SimTick = tick,
+                            Label = line,
+                            Apply = () => Determinism.SwarmAlgorithmicOptManager.TestForcedFarKinematicState = forced
+                        });
+                        break;
+                    case "kill_zombies":
+                        // Kills the N highest-ID live zombies exactly like an async ClientZombieKill batch would.
+                        int killCount = kv.TryGetValue("count", out string kc) && int.TryParse(kc, out int kn) ? Math.Max(1, kn) : 1;
+                        driver.Add(new Operation { SimTick = tick, Label = line, Apply = () => KillHighestIdZombies(killCount) });
                         break;
                 }
             }
@@ -228,6 +270,30 @@ namespace TABCoopMod.Testing
                 PlayerId = 1,
                 TargetPausedState = paused
             };
+        }
+
+        private static void KillHighestIdZombies(int count)
+        {
+            var game = DXGame.Current;
+            if (game?.Entities == null) return;
+            var live = new List<DXEntity>();
+            foreach (var e in game.Entities)
+            {
+                if (e == null || e.Disposed || (e.ID & 0x8000000000000000UL) != 0UL) continue;
+                if (!GameBridge.IsZombieType(e.GetType()) || GameBridge.GetLifeValue(e) <= 0) continue;
+                live.Add(e);
+            }
+            live.Sort((a, b) => b.ID.CompareTo(a.ID));
+            int killed = 0;
+            Determinism.LockstepClock.RunInDeterministicContext(() =>
+            {
+                for (int i = 0; i < live.Count && killed < count; i++)
+                {
+                    if (GameBridge.TryCorrectLife(live[i], 0, forceKill: true))
+                        killed++;
+                }
+            });
+            ModLogger.Info($"[ScriptDriver] kill_zombies killed {killed}/{count} (liveZombies={live.Count}).");
         }
 
         private static Dictionary<string, string> ParseKeyValues(string line)

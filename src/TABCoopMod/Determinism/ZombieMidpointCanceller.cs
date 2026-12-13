@@ -383,6 +383,21 @@ namespace TABCoopMod.Determinism
             return (ushort)((1 | (lsb << 1) | (up << 2)) << shift);
         }
 
+        private static void CompactCollidedEntriesToMaxCap(
+            List<HostCollidedPosEntry> entries,
+            int maxCap)
+        {
+            if (entries == null || maxCap <= 0 || entries.Count <= maxCap)
+                return;
+            int total = entries.Count;
+            for (int i = 0; i < maxCap; i++)
+            {
+                int srcIdx = (int)(((long)i * total) / maxCap);
+                entries[i] = entries[srcIdx];
+            }
+            entries.RemoveRange(maxCap, total - maxCap);
+        }
+
         /// <summary>
         /// Host: merges worker midpoint hits, packs 1..3 <=1050B unreliable UDP datagrams,
         /// and enqueues them for MainThread broadcast in CoopSessionManager.DrainAsyncQueues().
@@ -392,7 +407,6 @@ namespace TABCoopMod.Determinism
             int wc = workerCount < 1 ? 1 : (workerCount > MaxWorkers ? MaxWorkers : workerCount);
             _mergedHostHits.Clear();
             _mergedHostCollided.Clear();
-            bool collidedOverflow = false;
             for (int w = 0; w < wc; w++)
             {
                 var list = _workerHostHits[w];
@@ -404,15 +418,14 @@ namespace TABCoopMod.Determinism
                 var col = _workerHostCollided[w];
                 if (col.Count > 0)
                 {
-                    if (!collidedOverflow && (_mergedHostCollided.Count + col.Count) <= MaxExactCollidedBodiesPerStep)
-                        _mergedHostCollided.AddRange(col);
-                    else
-                        collidedOverflow = true;
+                    _mergedHostCollided.AddRange(col);
                     col.Clear();
                 }
             }
-            if (collidedOverflow)
-                _mergedHostCollided.Clear();
+            if (_mergedHostCollided.Count > 1)
+                _mergedHostCollided.Sort((a, b) => a.EntityId.CompareTo(b.EntityId));
+            if (_mergedHostCollided.Count > MaxExactCollidedBodiesPerStep)
+                CompactCollidedEntriesToMaxCap(_mergedHostCollided, MaxExactCollidedBodiesPerStep);
 
             if (_mergedHostHits.Count == 0 && _mergedHostCollided.Count == 0)
                 return;
@@ -472,13 +485,10 @@ namespace TABCoopMod.Determinism
                 }
             }
 
-            // Emit small-batch collided body exact quantized positions (<= 192 bodies, 5B packed XY)
+            // Emit bounded batch collided body exact quantized positions (<= 192 bodies, 5B packed XY)
             // so pipelined Clients overwrite CP_HASH_PAIR pointer-order divergence BEFORE UpdateGameLogic runs.
             if (_mergedHostCollided.Count > 0 && scaleInt > 0 && scaleInt <= 2048)
             {
-                if (_mergedHostCollided.Count > 1)
-                    _mergedHostCollided.Sort((a, b) => a.EntityId.CompareTo(b.EntityId));
-
                 int cIdx = 0;
                 int cTotal = _mergedHostCollided.Count;
                 int cPkts = 0;

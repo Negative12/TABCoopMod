@@ -44,6 +44,15 @@ namespace TABCoopMod.Testing
         /// <summary>Reveal the whole map before replay screenshots (TABCOOP_REVEAL_MAP=1).</summary>
         public static bool RevealMap { get; private set; }
 
+        /// <summary>Replay-only: dump entity positions every N ticks after the baseline (TABCOOP_POS_DUMP_EVERY, 0 = off).</summary>
+        public static int PosDumpEvery { get; private set; }
+
+        /// <summary>Test-only bisection knob: run M6 AdvanceKinematicCrowdPostPhysicsStep with a single worker (TABCOOP_TEST_M6_SERIAL_ADVANCE=1).</summary>
+        public static bool TestM6SerialAdvance { get; private set; }
+
+        /// <summary>Replay-only: audit dynamic entities every 30 ticks for combat targets in the local 0x8000 ID range (TABCOOP_TARGET_AUDIT=1).</summary>
+        public static bool TargetAudit { get; private set; }
+
         /// <summary>Optional resync policy override: "strict" | "tolerant" | "async_align" (default: "async_align").</summary>
         public static string ResyncMode { get; private set; }
 
@@ -197,6 +206,9 @@ namespace TABCoopMod.Testing
             Role = Env("TABCOOP_ROLE") ?? string.Empty;
             ChaosSpec = Env("TABCOOP_CHAOS");
             PosDump = Env("TABCOOP_POS_DUMP") == "1";
+            PosDumpEvery = Math.Max(0, ParseInt(Env("TABCOOP_POS_DUMP_EVERY"), 0));
+            TargetAudit = Env("TABCOOP_TARGET_AUDIT") == "1";
+            TestM6SerialAdvance = Env("TABCOOP_TEST_M6_SERIAL_ADVANCE") == "1";
             ControlPort = ParseInt(Env("TABCOOP_CONTROL_PORT"), 0);
             AutoShot = Env("TABCOOP_AUTO_SHOT") != "0";
             ShotDir = Env("TABCOOP_SHOT_DIR");

@@ -678,5 +678,84 @@ namespace TABCoopMod.Tests
             Assert.Equal("192.168.1.42:27100", merged[0].ConnectTarget); // Joinable LAN beat frp dup & mismatch
             Assert.Equal("192.168.1.88:27099", merged[1].ConnectTarget);
         }
+
+        [Fact]
+        public void CoopSessionManager_SnapshotChunk_StaleTokenAndDuplicateBeginAreIgnoredCleanly()
+        {
+            TestRuntimeBootstrap.EnsureVanillaGameBridgeInitialized();
+
+            const System.Reflection.BindingFlags StaticAll =
+                System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+            var mOnPacket = typeof(TABCoopMod.Sync.CoopSessionManager).GetMethod("OnPacketReceived", StaticAll);
+            var fIncoming = typeof(TABCoopMod.Sync.CoopSessionManager).GetField("_incomingChunks", StaticAll);
+            var fExpected = typeof(TABCoopMod.Sync.CoopSessionManager).GetField("_expectedChunks", StaticAll);
+            var fLastAssemToken = typeof(TABCoopMod.Sync.CoopSessionManager).GetField("_lastAssembledSnapshotToken", StaticAll);
+            var fLastAssemChunks = typeof(TABCoopMod.Sync.CoopSessionManager).GetField("_lastAssembledChunks", StaticAll);
+            var fIncomingToken = typeof(TABCoopMod.Sync.CoopSessionManager).GetField("_incomingSnapshotToken", StaticAll);
+
+            Assert.NotNull(mOnPacket);
+            Assert.NotNull(fIncoming);
+            Assert.NotNull(fExpected);
+            Assert.NotNull(fLastAssemToken);
+            Assert.NotNull(fLastAssemChunks);
+            Assert.NotNull(fIncomingToken);
+
+            TABCoopMod.Sync.CoopSessionManager.StopSession();
+            try
+            {
+                fLastAssemToken.SetValue(null, 5);
+                fLastAssemChunks.SetValue(null, 3);
+                fExpected.SetValue(null, 0);
+                fIncomingToken.SetValue(null, 0);
+
+                var incoming = (System.Collections.IDictionary)fIncoming.GetValue(null);
+                Assert.Empty(incoming);
+
+                void Deliver(PacketType pt, Action<System.IO.BinaryWriter> write)
+                {
+                    using (var ms = new System.IO.MemoryStream())
+                    using (var bw = new System.IO.BinaryWriter(ms))
+                    {
+                        write(bw);
+                        bw.Flush();
+                        ms.Position = 0;
+                        using (var br = new System.IO.BinaryReader(ms))
+                        {
+                            mOnPacket.Invoke(null, new object[] { (byte)1, pt, br });
+                        }
+                    }
+                }
+
+                // Retransmitted chunk from already-assembled token=5 or older token=4 must NOT enter _incomingChunks.
+                byte[] dummy = { 1, 2, 3, 4 };
+                Deliver(PacketType.SnapshotChunk, w => { w.Write(1); w.Write(dummy.Length); w.Write(dummy); w.Write(5); });
+                Deliver(PacketType.SnapshotChunk, w => { w.Write(2); w.Write(dummy.Length); w.Write(dummy); w.Write(4); });
+                Assert.Empty(incoming);
+                Assert.Equal(0, (int)fIncomingToken.GetValue(null));
+
+                // Duplicate SnapshotBegin from assembled token=5 must stay ignored without buffering anything.
+                Deliver(PacketType.SnapshotBegin, w =>
+                {
+                    w.Write(12);
+                    w.Write(3);
+                    w.Write("chk");
+                    w.Write(99);
+                    w.Write(1000L);
+                    w.Write("stem");
+                    w.Write(5);
+                });
+                Assert.Empty(incoming);
+                Assert.Equal(0, (int)fExpected.GetValue(null));
+
+                // Newer snapshot token=6 arriving ahead of SnapshotBegin is buffered properly.
+                Deliver(PacketType.SnapshotChunk, w => { w.Write(0); w.Write(dummy.Length); w.Write(dummy); w.Write(6); });
+                Assert.Single(incoming);
+                Assert.Equal(6, (int)fIncomingToken.GetValue(null));
+            }
+            finally
+            {
+                TABCoopMod.Sync.CoopSessionManager.StopSession();
+            }
+        }
     }
 }

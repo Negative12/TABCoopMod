@@ -1489,5 +1489,151 @@ namespace TABCoopMod.Tests
                 harmony.UnpatchAll(harmonyId);
             }
         }
+
+        [Fact]
+        public void M6StagedDesiredRawIdx_ResistsDuplicateEntityIndexBit63AndClearedPoolIndex()
+        {
+            TestRuntimeBootstrap.EnsureVanillaGameBridgeInitialized();
+
+            const BindingFlags StaticNonPub = BindingFlags.NonPublic | BindingFlags.Static;
+            const BindingFlags InstAll = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+
+            FieldInfo fIndex = typeof(DXVision.DXEntity).GetField("_Index", InstAll);
+            Assert.NotNull(fIndex);
+
+            SwarmAlgorithmicOptManager.EnsureInitialized();
+            MethodInfo mTryFastDesired = typeof(SwarmAlgorithmicOptManager).GetMethod("TryReadFastDesiredPark", StaticNonPub);
+            MethodInfo mRegDesired = typeof(SwarmAlgorithmicOptManager).GetMethod("RegisterStagedDesiredRawIdxLocked", StaticNonPub);
+            MethodInfo mUnregDesired = typeof(SwarmAlgorithmicOptManager).GetMethod("UnregisterStagedDesiredRawIdxLocked", StaticNonPub);
+            FieldInfo fStagedIds = typeof(SwarmAlgorithmicOptManager).GetField("_stagedDesiredIdByRawIdx", StaticNonPub);
+            FieldInfo fStagedOccupants = typeof(SwarmAlgorithmicOptManager).GetField("_stagedDesiredRawIdxOccupants", StaticNonPub);
+            FieldInfo fMultiSentinel = typeof(SwarmAlgorithmicOptManager).GetField("MultiOccupantSentinel", StaticNonPub);
+
+            Assert.NotNull(mTryFastDesired);
+            Assert.NotNull(mRegDesired);
+            Assert.NotNull(mUnregDesired);
+            Assert.NotNull(fStagedIds);
+            Assert.NotNull(fStagedOccupants);
+            Assert.NotNull(fMultiSentinel);
+
+            IntPtr sentinel = (IntPtr)fMultiSentinel.GetValue(null);
+            SwarmAlgorithmicOptManager.Invalidate();
+            try
+            {
+                var entA = new FakeInteractiveClosureOwner(1001UL);
+                var entB = new FakeInteractiveClosureOwner(2002UL);
+                var entC = new FakeInteractiveClosureOwner(3003UL);
+                var entBit63 = new FakeInteractiveClosureOwner(0x8000000000000001UL);
+                fIndex.SetValue(entA, 42);
+                fIndex.SetValue(entB, 42);
+                fIndex.SetValue(entC, 42);
+                fIndex.SetValue(entBit63, 42);
+
+                int rawA = (int)mRegDesired.Invoke(null, new object[] { entA, 42 });
+                Assert.Equal(42, rawA);
+
+                object[] argsA = { entA, 42, false };
+                Assert.True((bool)mTryFastDesired.Invoke(null, argsA));
+                Assert.True((bool)argsA[2]);
+
+                // Non-parked entity B colliding on _Index=42 reads desired=false without clobbering A.
+                object[] argsB = { entB, 42, false };
+                Assert.True((bool)mTryFastDesired.Invoke(null, argsB));
+                Assert.False((bool)argsB[2]);
+
+                // Bit-63 local UI/VFX entity must be ignored by M6 staging and fast checks.
+                Assert.Equal(-1, (int)mRegDesired.Invoke(null, new object[] { entBit63, 42 }));
+                object[] argsBit63 = { entBit63, 42, false };
+                Assert.False((bool)mTryFastDesired.Invoke(null, argsBit63));
+                Assert.False(SwarmAlgorithmicOptManager.NeedsKinematicEligibilityUpdate(entBit63, 42, 0, 0, false, true));
+
+                // Second staged occupant on _Index=42 triggers MultiOccupantSentinel so fast path falls back to lock/dict.
+                int rawB = (int)mRegDesired.Invoke(null, new object[] { entB, 42 });
+                Assert.Equal(42, rawB);
+                var ids = (IntPtr[])fStagedIds.GetValue(null);
+                Assert.Equal(sentinel, ids[42]);
+                Assert.False((bool)mTryFastDesired.Invoke(null, new object[] { entA, 42, false }));
+                Assert.False((bool)mTryFastDesired.Invoke(null, new object[] { entB, 42, false }));
+                Assert.False((bool)mTryFastDesired.Invoke(null, new object[] { entC, 42, false }));
+
+                // Simulate OnPoolFree clearing entA._Index = -1: unregistering via cached rawIdx preserves sentinel for entB.
+                fIndex.SetValue(entA, -1);
+                mUnregDesired.Invoke(null, new object[] { entA, rawA });
+                Assert.Equal(sentinel, ids[42]);
+
+                mUnregDesired.Invoke(null, new object[] { entB, rawB });
+                Assert.Equal(IntPtr.Zero, ids[42]);
+                var occ = (System.Collections.IDictionary)fStagedOccupants.GetValue(null);
+                Assert.Empty(occ);
+            }
+            finally
+            {
+                SwarmAlgorithmicOptManager.Invalidate();
+            }
+        }
+
+        [Fact]
+        public void ZombieMidpointCanceller_CollidedOverflowCompactsDeterministicallyInsteadOfDroppingAll()
+        {
+            const BindingFlags StaticNonPub = BindingFlags.NonPublic | BindingFlags.Static;
+            FieldInfo fWorkerCollided = typeof(ZombieMidpointCanceller).GetField("_workerHostCollided", StaticNonPub);
+            FieldInfo fMergedCollided = typeof(ZombieMidpointCanceller).GetField("_mergedHostCollided", StaticNonPub);
+            FieldInfo fMaxCollided = typeof(ZombieMidpointCanceller).GetField("MaxExactCollidedBodiesPerStep", StaticNonPub);
+
+            Assert.NotNull(fWorkerCollided);
+            Assert.NotNull(fMergedCollided);
+            Assert.NotNull(fMaxCollided);
+
+            int maxCap = (int)fMaxCollided.GetValue(null);
+            Assert.Equal(192, maxCap);
+
+            Type entryType = typeof(ZombieMidpointCanceller).GetNestedType("HostCollidedPosEntry", BindingFlags.NonPublic);
+            FieldInfo fEid = entryType.GetField("EntityId");
+            FieldInfo fQx = entryType.GetField("QuantizedX");
+            FieldInfo fQy = entryType.GetField("QuantizedY");
+            Assert.NotNull(entryType);
+
+            ZombieMidpointCanceller.Reset();
+            try
+            {
+                var workerArr = (System.Collections.IList[])fWorkerCollided.GetValue(null);
+                // Populate 400 collided entries across 2 workers (> MaxExactCollidedBodiesPerStep=192).
+                for (int i = 0; i < 400; i++)
+                {
+                    object e = Activator.CreateInstance(entryType);
+                    fEid.SetValue(e, (ulong)(2000 - i));
+                    fQx.SetValue(e, (uint)(10000 + i));
+                    fQy.SetValue(e, (uint)(20000 + i));
+                    workerArr[i & 1].Add(e);
+                }
+
+                ZombieMidpointCanceller.FinishHostPhysicsStep(simTick: 777, scaleInt: 1024, workerCount: 2);
+
+                int totalEmittedBodies = 0;
+                int pktCount = 0;
+                while (ZombieMidpointCanceller.TryDequeueHostOutgoingPacket(out byte[] pkt))
+                {
+                    pktCount++;
+                    using (var ms = new System.IO.MemoryStream(pkt))
+                    using (var br = new System.IO.BinaryReader(ms))
+                    {
+                        int tick = br.ReadInt32();
+                        ushort flagsAndScale = br.ReadUInt16();
+                        ushort count = br.ReadUInt16();
+                        Assert.Equal(777, tick);
+                        Assert.True((flagsAndScale & 0x8000) != 0);
+                        totalEmittedBodies += count;
+                    }
+                }
+
+                Assert.InRange(pktCount, 1, 2);
+                Assert.Equal(maxCap, totalEmittedBodies);
+                Assert.Empty((System.Collections.IList)fMergedCollided.GetValue(null));
+            }
+            finally
+            {
+                ZombieMidpointCanceller.Reset();
+            }
+        }
     }
 }

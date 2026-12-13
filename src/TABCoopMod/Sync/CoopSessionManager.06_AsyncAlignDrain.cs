@@ -402,33 +402,53 @@ namespace TABCoopMod.Sync
                             protectedSelfOwned++;
                             continue;
                         }
-                        if (!isZombie && IsControllerUnitPosSyncActive)
+                        if (!isZombie)
                         {
-                            byte ctrlOwner = ResolveEffectiveControllerOwner(e, out _);
-                            bool allyStreamFresh = ctrlOwner > 1
-                                && ctrlOwner < _lastPeerFactionUnitPosRecvTick.Length
-                                && IsFactionSlotOnline(ctrlOwner)
-                                && _lastPeerFactionUnitPosRecvTick[ctrlOwner] >= 0
-                                && (liveSimTick - _lastPeerFactionUnitPosRecvTick[ctrlOwner]) <= 180;
-                            if ((ctrlOwner == localPid || allyStreamFresh)
-                                && dist < SelfOwnedHostOverrideThreshold)
+                            bool hasActiveMotion = GameBridge.IsEntityActivelyMoving(e)
+                                || GameBridge.HasActiveUnitMoveOrActionOrder(e);
+                            if (IsControllerUnitPosSyncActive)
                             {
-                                protectedSelfOwned++;
-                                continue;
+                                byte ctrlOwner = ResolveEffectiveControllerOwner(e, out int ctrlLastOrderTick);
+                                bool allyStreamFresh = ctrlOwner > 1
+                                    && ctrlOwner < _lastPeerFactionUnitPosRecvTick.Length
+                                    && IsFactionSlotOnline(ctrlOwner)
+                                    && _lastPeerFactionUnitPosRecvTick[ctrlOwner] >= 0
+                                    && (liveSimTick - _lastPeerFactionUnitPosRecvTick[ctrlOwner]) <= 180;
+                                bool hasRecentCtrlOrder = ctrlLastOrderTick >= 0
+                                    && liveSimTick >= ctrlLastOrderTick
+                                    && (liveSimTick - ctrlLastOrderTick) <= OwnershipIdleGraceTicks;
+                                bool activeControlled = hasActiveMotion
+                                    || hasRecentCtrlOrder
+                                    || (TryGetActiveUnitOwner(e.ID, liveSimTick, e, out byte activeOwnerId)
+                                        && activeOwnerId == ctrlOwner);
+                                float ownerOverrideThreshold = activeControlled
+                                    ? SelfOwnedHostOverrideThreshold
+                                    : IdleSelfOwnedOverrideThreshold;
+                                if ((ctrlOwner == localPid || allyStreamFresh)
+                                    && dist < ownerOverrideThreshold)
+                                {
+                                    protectedSelfOwned++;
+                                    continue;
+                                }
+                                if (ctrlOwner > 0
+                                    && _lastFactionPosSyncedTick.TryGetValue(e.ID, out int lastFacTick)
+                                    && item.Tick <= lastFacTick)
+                                {
+                                    continue;
+                                }
                             }
-                            if (ctrlOwner > 0
-                                && _lastFactionPosSyncedTick.TryGetValue(e.ID, out int lastFacTick)
-                                && item.Tick <= lastFacTick)
+                            if (TryGetActiveUnitOwner(e.ID, liveSimTick, e, out byte ownerId)
+                                && ownerId == localPid)
                             {
-                                continue;
+                                float selfThreshold = hasActiveMotion
+                                    ? SelfOwnedHostOverrideThreshold
+                                    : IdleSelfOwnedOverrideThreshold;
+                                if (dist < selfThreshold)
+                                {
+                                    protectedSelfOwned++;
+                                    continue;
+                                }
                             }
-                        }
-                        if (TryGetActiveUnitOwner(e.ID, liveSimTick, e, out byte ownerId)
-                            && ownerId == localPid
-                            && dist < SelfOwnedHostOverrideThreshold)
-                        {
-                            protectedSelfOwned++;
-                            continue;
                         }
 
                         float minThreshold = GameBridge.GetEntityPositionSnapThreshold(e, out float damping);

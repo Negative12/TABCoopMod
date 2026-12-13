@@ -1093,6 +1093,9 @@ namespace TABCoopMod.Sync
             _lastAssembledSeed = 0;
             _lastAssembledIdCounter = 0;
             _lastAssembledAtTicks = -1.0;
+            _hostSnapshotTokenSeq = 0;
+            _incomingSnapshotToken = 0;
+            _lastAssembledSnapshotToken = 0;
             _lastSnapshotRxTicks = -1.0;
             _lastSnapshotChunkRequestTicks = -1.0;
             _firstUnheadedChunkRxTicks = -1.0;
@@ -1225,6 +1228,9 @@ namespace TABCoopMod.Sync
             _lastAssembledSeed = 0;
             _lastAssembledIdCounter = 0;
             _lastAssembledAtTicks = -1.0;
+            _hostSnapshotTokenSeq = 0;
+            _incomingSnapshotToken = 0;
+            _lastAssembledSnapshotToken = 0;
             _lastSnapshotRxTicks = -1.0;
             _lastSnapshotChunkRequestTicks = -1.0;
             _firstUnheadedChunkRxTicks = -1.0;
@@ -1325,6 +1331,8 @@ namespace TABCoopMod.Sync
             _expectedChunks = 0;
             _expectedSaveBytes = 0;
             _clientReceivedSnapshotBytes = 0;
+            _incomingSnapshotToken = 0;
+            _lastAssembledSnapshotToken = 0;
             _levelEndedSynced = false;
             PauseSyncController.CancelCountdown(broadcastToPeers: false);
             LockstepClock.SetSessionPause(false);

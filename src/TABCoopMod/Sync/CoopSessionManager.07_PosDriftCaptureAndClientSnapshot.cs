@@ -1852,7 +1852,7 @@ namespace TABCoopMod.Sync
                 }
                 return;
             }
-            if (_awaitingSnapshotLoad || _pendingClientSnapshotLoadPath != null) return;
+            if (_awaitingSnapshotLoad || _pendingClientSnapshotLoadPath != null || LockstepClock.LoadingLevel) return;
 
             // Case 1: SnapshotChunks arrived (or Host announced HostLoadingLevel) without SnapshotBegin.
             if (_expectedChunks <= 0)
@@ -1951,6 +1951,8 @@ namespace TABCoopMod.Sync
             _lastAssembledSeed = _incomingRandomSeed;
             _lastAssembledIdCounter = _incomingEntityIdCounter;
             _lastAssembledAtTicks = DXHelper_Environment.Ticks;
+            _lastAssembledSnapshotToken = _incomingSnapshotToken;
+            _incomingSnapshotToken = 0;
             _incomingChunks.Clear();
             _expectedChunks = 0;
             _expectedSaveBytes = 0;
