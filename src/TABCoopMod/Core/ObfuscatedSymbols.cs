@@ -1049,9 +1049,9 @@ namespace TABCoopMod.Core
             Method_LevelState_RecordEntityDead     = "AddEntityDead";
             Field_ZXBehaviour_PickRoamingCell      = "GetRandomRoamingPosition";
             Field_ZXBehaviour_AttackCCCheck        = "UnitShouldAttackCommandCenter";
-            Field_ZXBehaviour_SetInfectedDestiny   = "UpdateActivityCell";
-            Field_ZXBehaviour_SetInfectedDestiny2  = "GetActivityCellPosition";
-            Field_ZXBehaviour_TargetCurrentCC      = "GetCommandCenterPosition";
+            Field_ZXBehaviour_SetInfectedDestiny   = "GetClosestCommandCenterPosition";
+            Field_ZXBehaviour_SetInfectedDestiny2  = "GetCommandCenterPosition";
+            Field_ZXBehaviour_TargetCurrentCC      = "GetCommandCenterAsTarget";
             Method_ZXBehaviour_FindBuildingOrCC    = "GetNearestBuilding";
             Method_ZXBehaviour_FindEnabledBldgOrCC = "GetNearestEnabledBuilding";
 

@@ -36,29 +36,51 @@ namespace TABCoopMod.Tests
             Assert.NotNull(GameBridge.TypePickableItem);
         }
 
-        [Fact]
-        public void ObfuscatedSymbols_DualRuntimeProfiles_HaveNoNullOrEmptyEntries()
+        private static FieldInfo[] GetRuntimeSwitchableSymbolFields()
         {
-            FieldInfo[] symbolFields = typeof(ObfuscatedSymbols)
+            return typeof(ObfuscatedSymbols)
                 .GetFields(BindingFlags.Public | BindingFlags.Static)
                 .Where(f => f.FieldType == typeof(string) && !f.IsLiteral)
                 .ToArray();
+        }
 
+        private static Dictionary<string, string> CaptureSymbolValues(FieldInfo[] symbolFields)
+        {
+            var values = new Dictionary<string, string>(symbolFields.Length, StringComparer.Ordinal);
+            foreach (FieldInfo f in symbolFields)
+                values[f.Name] = f.GetValue(null) as string;
+            return values;
+        }
+
+        private static void RestoreSymbolValues(FieldInfo[] symbolFields, IReadOnlyDictionary<string, string> vanillaValues)
+        {
+            // ApplyRuntimeProfile(true) is a one-way startup switch; restore vanilla field values & flag for subsequent tests.
+            foreach (FieldInfo f in symbolFields)
+            {
+                if (vanillaValues.TryGetValue(f.Name, out string orig))
+                    f.SetValue(null, orig);
+            }
+            PropertyInfo pApplied = typeof(ObfuscatedSymbols).GetProperty("IsModLoaderProfileApplied", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+            pApplied?.GetSetMethod(nonPublic: true)?.Invoke(null, new object[] { false });
+            FieldInfo fApplied = typeof(ObfuscatedSymbols).GetField("IsModLoaderProfileApplied", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+            fApplied?.SetValue(null, false);
+        }
+
+        [Fact]
+        public void ObfuscatedSymbols_DualRuntimeProfiles_HaveNoNullOrEmptyEntries()
+        {
+            FieldInfo[] symbolFields = GetRuntimeSwitchableSymbolFields();
             Assert.True(symbolFields.Length >= 350, $"Expected >=350 runtime-switchable symbol fields, got {symbolFields.Length}.");
 
-            var vanillaValues = new Dictionary<string, string>(symbolFields.Length, StringComparer.Ordinal);
+            ObfuscatedSymbols.ApplyRuntimeProfile(false);
+            var vanillaValues = CaptureSymbolValues(symbolFields);
+            foreach (FieldInfo f in symbolFields)
+                Assert.False(string.IsNullOrWhiteSpace(vanillaValues[f.Name]), $"Vanilla symbol '{f.Name}' is null or empty.");
+
             var modLoaderValues = new Dictionary<string, string>(symbolFields.Length, StringComparer.Ordinal);
 
             try
             {
-                ObfuscatedSymbols.ApplyRuntimeProfile(false);
-                foreach (FieldInfo f in symbolFields)
-                {
-                    string val = f.GetValue(null) as string;
-                    Assert.False(string.IsNullOrWhiteSpace(val), $"Vanilla symbol '{f.Name}' is null or empty.");
-                    vanillaValues[f.Name] = val;
-                }
-
                 ObfuscatedSymbols.ApplyRuntimeProfile(true);
                 int switchedCount = 0;
                 foreach (FieldInfo f in symbolFields)
@@ -117,25 +139,71 @@ namespace TABCoopMod.Tests
                 Assert.Equal("UnlockPerk", ObfuscatedSymbols.Method_CampaignState_BuyHeroPerk);
                 Assert.Equal("UndoPerkTaken", ObfuscatedSymbols.Method_CampaignState_RefundHeroPerk);
                 Assert.Equal("set_LastMissionPlayed", ObfuscatedSymbols.Method_CampaignState_SetLastMission);
+                Assert.Equal("GetRandomRoamingPosition", ObfuscatedSymbols.Field_ZXBehaviour_PickRoamingCell);
+                Assert.Equal("UnitShouldAttackCommandCenter", ObfuscatedSymbols.Field_ZXBehaviour_AttackCCCheck);
+                Assert.Equal("GetClosestCommandCenterPosition", ObfuscatedSymbols.Field_ZXBehaviour_SetInfectedDestiny);
+                Assert.Equal("GetCommandCenterPosition", ObfuscatedSymbols.Field_ZXBehaviour_SetInfectedDestiny2);
+                Assert.Equal("GetCommandCenterAsTarget", ObfuscatedSymbols.Field_ZXBehaviour_TargetCurrentCC);
+                Assert.Equal("GetNearestBuilding", ObfuscatedSymbols.Method_ZXBehaviour_FindBuildingOrCC);
+                Assert.Equal("GetNearestEnabledBuilding", ObfuscatedSymbols.Method_ZXBehaviour_FindEnabledBldgOrCC);
+                Assert.Equal("ColonistGetRandomFarmPosition", ObfuscatedSymbols.Field_ZXBehaviour_PickFarmCell);
+                Assert.Equal("WatchForEnemies", ObfuscatedSymbols.Method_ZXBehaviour_WatchIntervalGate);
             }
             finally
             {
-                // ApplyRuntimeProfile(true) is a one-way startup switch; restore vanilla field values & flag for subsequent tests.
-                foreach (FieldInfo f in symbolFields)
-                {
-                    if (vanillaValues.TryGetValue(f.Name, out string orig))
-                        f.SetValue(null, orig);
-                }
-                PropertyInfo pApplied = typeof(ObfuscatedSymbols).GetProperty("IsModLoaderProfileApplied", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
-                pApplied?.GetSetMethod(nonPublic: true)?.Invoke(null, new object[] { false });
-                FieldInfo fApplied = typeof(ObfuscatedSymbols).GetField("IsModLoaderProfileApplied", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
-                fApplied?.SetValue(null, false);
+                RestoreSymbolValues(symbolFields, vanillaValues);
             }
 
             foreach (FieldInfo f in symbolFields)
             {
                 string restored = f.GetValue(null) as string;
                 Assert.Equal(vanillaValues[f.Name], restored);
+            }
+        }
+
+        [Fact]
+        public void ObfuscatedSymbols_ModLoaderZXBehaviourFields_MatchVanillaNodeNames()
+        {
+            TestRuntimeBootstrap.EnsureVanillaGameBridgeInitialized();
+
+            FieldInfo[] symbolFields = GetRuntimeSwitchableSymbolFields();
+            var vanillaValues = CaptureSymbolValues(symbolFields);
+
+            Type tBeh = GameBridge.GameAssembly?.GetType(ObfuscatedSymbols.Type_ZXBehaviour);
+            Assert.NotNull(tBeh);
+
+            FieldInfo[] zxBehaviourFields = symbolFields
+                .Where(f => f.Name.StartsWith("Field_ZXBehaviour_", StringComparison.Ordinal))
+                .ToArray();
+            Assert.NotEmpty(zxBehaviourFields);
+
+            var expectedNodeNames = new Dictionary<string, string>(zxBehaviourFields.Length, StringComparer.Ordinal);
+            foreach (FieldInfo symField in zxBehaviourFields)
+            {
+                string vanillaFieldName = vanillaValues[symField.Name];
+                FieldInfo behField = tBeh.GetField(vanillaFieldName, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+                Assert.NotNull(behField);
+
+                object node = behField.GetValue(null);
+                Assert.NotNull(node);
+
+                string nodeName = AccessTools.Property(node.GetType(), "Name")?.GetValue(node) as string;
+                Assert.False(string.IsNullOrWhiteSpace(nodeName), $"ZXBehaviour.{vanillaFieldName} returned empty DXNode.Name.");
+                expectedNodeNames[symField.Name] = nodeName;
+            }
+
+            try
+            {
+                ObfuscatedSymbols.ApplyRuntimeProfile(true);
+                foreach (FieldInfo symField in zxBehaviourFields)
+                {
+                    string modLoaderFieldName = symField.GetValue(null) as string;
+                    Assert.Equal(expectedNodeNames[symField.Name], modLoaderFieldName);
+                }
+            }
+            finally
+            {
+                RestoreSymbolValues(symbolFields, vanillaValues);
             }
         }
 
