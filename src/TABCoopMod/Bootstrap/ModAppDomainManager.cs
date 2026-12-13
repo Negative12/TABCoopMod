@@ -133,6 +133,7 @@ namespace TABCoopMod.Bootstrap
                 if (!GameBridge.InitializeAndValidate())
                 {
                     ModLogger.Error("GameBridge validation failed! Aborting Harmony patching.");
+                    TABCoopMod.Patches.MainMenuDiagnosticFallback.TryApply();
                     return;
                 }
 

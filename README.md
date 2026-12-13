@@ -15,7 +15,7 @@
 - **逐客机链路**：大厅显示每位客机到房主的链路类型与推算实际延迟。
 - **本地快速路径**：本地回环 / 私网 LAN 且未开启网络波动模拟时，输入延迟固定为 1 tick；公网 frp / 公网 LAN 仍按真实 RTT 自适应，并支持 Steam P2P + `DirectFastPath` + `LanTcp` 多路包序号去重（`MultipathCmdSequencer`）。
 - **自定义规则地图与 50 日挑战自动兼容（`v0.3.5`）**：自动锁步同步自定义脚本事件、`ZXMessageBox` 5 类弹窗与主城第 15 槽自定义指令，支持房主自动向缺图客机同步 `Strings.csv` 与小资源；兼容 **50 日挑战（`1559552741`）** 等随机规则图开启多阵营独立基地（按独立 `PerPlayer` / 共享 `SharedVote` AST 自动分流、三玩家独立佣兵酒馆 `CoopSharedInnStore`），并提供原生编辑器零改包接入的 `TABCoop Map Author SDK v1`。
-- 当前文档基线已对齐 `v0.3.5` 源码，涵盖双模式（执政官 / 独立基地）、`1/1024` 定点物理量化与确定性四倍速、Stage 4/5 与 M1~M6 尸潮优化、`TABModLoader` 双运行时兼容与子模组审计、原生一键上塔、战役全流程同步、自定义关卡兼容引擎与 `tests/TABCoopMod.Tests` 离线单测（`68/68`）。
+- 当前文档基线已对齐 `v0.3.6` 源码，涵盖双模式（执政官 / 独立基地）、`1/1024` 定点物理量化与确定性四倍速、Stage 4/5 与 M1~M6 尸潮优化、`TABModLoader` 双运行时兼容与子模组审计、原生一键上塔、战役全流程同步、自定义关卡兼容引擎与 `tests/TABCoopMod.Tests` 离线单测（`71/71`）。
 - 使用 `pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/package_release.ps1` 构建并输出纯解压 zip 发行包。
 
 > **注意**

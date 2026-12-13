@@ -4,7 +4,7 @@
 
 param(
     [string]$WorkspaceDir = "",
-    [string]$Version = "v0.3.5"
+    [string]$Version = "v0.3.6"
 )
 
 $ErrorActionPreference = "Stop"
@@ -44,7 +44,7 @@ Copy-Item $workshopLevelPath (Join-Path $stageDir "CustomLevel.TABLevel") -Force
 
 [System.IO.File]::WriteAllText((Join-Path $stageDir "steam_appid.txt"), "644930")
 
-$asmVersion = "0.3.5.0"
+$asmVersion = "0.3.6.0"
 if ($Version -match '(\d+)\.(\d+)\.(\d+)') {
     $asmVersion = "$($Matches[1]).$($Matches[2]).$($Matches[3]).0"
 }
@@ -153,10 +153,19 @@ $guideText = @"
 
 【四、常见问题与排查】
   1. 启动游戏后主菜单没有【多人合作模式】按钮：
-     - 请确认解压目标目录正确（必须与 TheyAreBillions.exe 在同一层，
-       不要多套一层子文件夹）。
-     - 请确认 TheyAreBillions.exe.config 已被成功覆盖，且与 TABCoopMod.dll、
-       0Harmony.dll 位于同一目录。
+     - 确认解压位置正确：必须放在与 TheyAreBillions.exe 同级的【游戏根目录】，
+       切勿放进 Mods\ 子目录或多套一层压缩包文件夹。
+     - 确认 TheyAreBillions.exe.config 已被覆盖替换，且与 TABCoopMod.dll、
+       0Harmony.dll 处于同一目录（游戏根目录）。
+     - 若使用 TABModLoader 客户端：
+       * 请检查启动的 exe 文件名是否为 TheyAreBillions.exe。部分 ModLoader 更新包
+         默认名称为 TheyAreBillions_ModLoaderUpdate.exe 或 TheyAreBillions_ModLoader.exe，
+         必须重命名为 TheyAreBillions.exe 后再启动（或将 TheyAreBillions.exe.config
+         同目录复制一份改名为 <启动文件名>.exe.config），否则 Mod 不会加载。
+       * 请使用 TABModLoader v1.1.8 及以上版本（推荐 v1.1.9+）；若游戏根目录残留
+         旧版 DXVision.dll，请先清理后再启动。
+       * 启动游戏后查看根目录是否生成了 TABCoopMod.log；若未生成则说明 .exe.config
+         未生效，若提示“多人合作模式 (环境不兼容)”则按弹窗提示更新 ModLoader。
   2. 启动无反应或闪退：
      - 本 Mod 仅适配 64 位版本 TheyAreBillions.exe（不要运行 _x86.exe）。
      - 若发生异常，请查看游戏根目录生成的 TABCoopMod.log（以及 TABCoopMod_Logs\ 下按版本归档的历史日志）定位原因。

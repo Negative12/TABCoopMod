@@ -1465,10 +1465,9 @@ namespace TABCoopMod.Core
                     ? AccessTools.Property(TypeCInfected, "ZombiesRaised")
                     : null;
                 TypeRepair = GameAssembly.GetType(ObfuscatedSymbols.Type_Repair);
-                MethodDXComponentSetEntityDetachLambda = AccessTools.Method(typeof(DXComponent), "<set_Entity>b__40_0", Type.EmptyTypes)
-                    ?? AccessTools.Method(typeof(DXComponent), "<set_Entity>b__39_0", Type.EmptyTypes);
-                MethodDXComponentSetEntityAttachLambda = AccessTools.Method(typeof(DXComponent), "<set_Entity>b__40_1", Type.EmptyTypes)
-                    ?? AccessTools.Method(typeof(DXComponent), "<set_Entity>b__39_1", Type.EmptyTypes);
+                ResolveDXComponentSetEntityLambdas(out var resolvedSetEntityDetach, out var resolvedSetEntityAttach);
+                MethodDXComponentSetEntityDetachLambda = resolvedSetEntityDetach;
+                MethodDXComponentSetEntityAttachLambda = resolvedSetEntityAttach;
                 FieldDXComponentEntity = AccessTools.Field(typeof(DXComponent), "_Entity");
                 MethodDXGameRemoveComponentFromList = AccessTools.Method(typeof(DXGame), "RemoveComponentFromList", new[] { typeof(DXComponent) });
                 var tCmdComp = GameAssembly.GetType("ZX.Components.CCommandable");
@@ -1809,8 +1808,8 @@ namespace TABCoopMod.Core
                 Check(_pDefCanBeRepaired, "ZXEntityDefaultParams.CanBeRepaired");
                 Check(_pDefBuildingTimeFactor, "ZXEntityDefaultParams.BuildingTimeFactor");
                 Check(_pDefLife, "ZXEntityDefaultParams.Life");
-                Check(MethodDXComponentSetEntityDetachLambda, "DXComponent.<set_Entity>b__40_0");
-                Check(MethodDXComponentSetEntityAttachLambda, "DXComponent.<set_Entity>b__40_1");
+                Check(MethodDXComponentSetEntityDetachLambda, "DXComponent.<set_Entity> detach lambda");
+                Check(MethodDXComponentSetEntityAttachLambda, "DXComponent.<set_Entity> attach lambda");
                 Check(FieldDXComponentEntity, "DXComponent._Entity");
                 Check(MethodDXGameRemoveComponentFromList, "DXGame.RemoveComponentFromList");
 
@@ -2013,6 +2012,7 @@ namespace TABCoopMod.Core
                 // 32. Universal Custom Level Scripts, Popups & Author SDK Bindings
                 ResolveAndCheckCustomLevelBindings(Check);
 
+                RecordValidationSummary(missingCount, verifiedCount);
                 if (missingCount == 0)
                 {
                     TryCompileFastCommandDelegates();

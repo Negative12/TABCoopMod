@@ -1300,8 +1300,72 @@ namespace TABCoopMod.Core
             return (DXTextRenderer)_methodGetPlainTextRenderer.Invoke(null, null);
         }
 
+        public static bool CanShowAlertMessageBox => _methodShowAlert != null;
+        public static int LastMissingBindingCount { get; private set; }
+        public static int LastVerifiedBindingCount { get; private set; }
+
+        internal static void RecordValidationSummary(int missingCount, int verifiedCount)
+        {
+            LastMissingBindingCount = missingCount;
+            LastVerifiedBindingCount = verifiedCount;
+        }
+
+        public static void ResolveDXComponentSetEntityLambdas(out MethodInfo detachLambda, out MethodInfo attachLambda)
+        {
+            detachLambda = null;
+            attachLambda = null;
+            try
+            {
+                MethodInfo setEntity = AccessTools.PropertySetter(typeof(DXComponent), "Entity");
+                if (setEntity != null)
+                {
+                    var instructions = PatchProcessor.GetOriginalInstructions(setEntity);
+                    var candidates = new List<MethodInfo>(2);
+                    foreach (var ins in instructions)
+                    {
+                        if (ins.opcode == OpCodes.Ldftn &&
+                            ins.operand is MethodInfo mi &&
+                            mi.DeclaringType == typeof(DXComponent) &&
+                            !mi.IsStatic &&
+                            mi.GetParameters().Length == 0 &&
+                            mi.ReturnType == typeof(void) &&
+                            mi.Name.IndexOf("set_Entity", StringComparison.Ordinal) >= 0)
+                        {
+                            candidates.Add(mi);
+                        }
+                    }
+                    if (candidates.Count >= 2)
+                    {
+                        // First branch (value == null) is detach, second branch (value != null) is attach.
+                        detachLambda = candidates[0];
+                        attachLambda = candidates[1];
+                        return;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Verbose($"[GameBridge] IL scan for DXComponent.set_Entity lambdas fell back: {ex.Message}");
+            }
+
+            // Fallback by compiler-generated lambda suffix (<set_Entity>b__36_0/b__39_0/b__40_0, ...).
+            foreach (MethodInfo m in typeof(DXComponent).GetMethods(
+                BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
+            {
+                if (m.GetParameters().Length != 0 || m.ReturnType != typeof(void))
+                    continue;
+                if (!m.Name.StartsWith("<set_Entity>b__", StringComparison.Ordinal))
+                    continue;
+                if (m.Name.EndsWith("_0", StringComparison.Ordinal) && detachLambda == null)
+                    detachLambda = m;
+                else if (m.Name.EndsWith("_1", StringComparison.Ordinal) && attachLambda == null)
+                    attachLambda = m;
+            }
+        }
+
         public static object ShowAlertMessageBox(string title, string message, Action onOk = null)
         {
+            if (_methodShowAlert == null) return null;
             return _methodShowAlert.Invoke(null, new object[] { title, message, onOk });
         }
 
