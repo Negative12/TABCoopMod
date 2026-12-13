@@ -4,7 +4,7 @@
 
 param(
     [string]$WorkspaceDir = "",
-    [string]$Version = "v0.3.4"
+    [string]$Version = "v0.3.5"
 )
 
 $ErrorActionPreference = "Stop"
@@ -44,7 +44,7 @@ Copy-Item $workshopLevelPath (Join-Path $stageDir "CustomLevel.TABLevel") -Force
 
 [System.IO.File]::WriteAllText((Join-Path $stageDir "steam_appid.txt"), "644930")
 
-$asmVersion = "0.3.4.0"
+$asmVersion = "0.3.5.0"
 if ($Version -match '(\d+)\.(\d+)\.(\d+)') {
     $asmVersion = "$($Matches[1]).$($Matches[2]).$($Matches[3]).0"
 }
@@ -111,7 +111,8 @@ $guideText = @"
        frp 公网穿透地址通过【手动填写地址加入】连过一次后，后续打开/刷新会自动探测其在线状态。
   4. 房间准备与开局：
      - 客机点击【进入准备状态】后，房主即可点击【读取存档...】、【新建生存游戏...】、
-       【战役...】或【自定义地图...】开启对局（战役支持大地图同步与虫群/英雄关跳过）。
+       【战役...】或【自定义地图...】开启对局（战役支持大地图同步与虫群/英雄关跳过，
+       自定义地图支持随机规则脚本/弹窗锁步及 50 日挑战多阵营）。
      - 房主可在房间右侧切换新局预设：【联机均衡】（2P/3P 扩图与资源/尸潮配平）
        或【原版】。
   5. 局内协同功能：
