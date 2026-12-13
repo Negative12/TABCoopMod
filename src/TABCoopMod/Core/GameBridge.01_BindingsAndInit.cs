@@ -842,6 +842,7 @@ namespace TABCoopMod.Core
                 Check(_windowAddBottomBtnMethod, "ZXWindow.AddBottomButton");
                 Check(_methodReturnToMainMenu, "ZXGame.ReturnToMainMenu");
                 Check(_methodMainMenuLoadSave, "ZXSystemMainMenu.LoadSave");
+                Check(_methodMainMenuNewCampaign, "ZXSystemMainMenu.NewCampaign");
                 Check(_methodMainMenuNewSurvival, "ZXSystemMainMenu.NewSurvival");
                 Check(_methodMainMenuCustomMap, "ZXSystemMainMenu.CustomMap");
                 Check(_fieldMainMenuContinueBtn, "ZXSystemMainMenu.ContinueButton");

@@ -71,6 +71,52 @@ namespace TABCoopMod.Tests
                 }
 
                 Assert.True(switchedCount >= 200, $"Expected TABModLoader profile to remap >=200 obfuscated symbols, but only {switchedCount} changed.");
+
+                // Guard against adding new vanilla #=z... symbols without mapping them in ApplyRuntimeProfile(true).
+                var unmappedObfuscated = symbolFields
+                    .Where(f => !string.Equals(f.Name, nameof(ObfuscatedSymbols.Type_ZXSteamManager), StringComparison.Ordinal)
+                             && !string.Equals(f.Name, nameof(ObfuscatedSymbols.Method_SteamMgr_RunCallbacks), StringComparison.Ordinal))
+                    .Where(f => (modLoaderValues[f.Name] ?? string.Empty).Contains("#="))
+                    .Select(f => $"{f.Name}={modLoaderValues[f.Name]}")
+                    .ToArray();
+                Assert.True(unmappedObfuscated.Length == 0,
+                    "Found unmapped obfuscated symbol(s) under ApplyRuntimeProfile(true):\n" + string.Join("\n", unmappedObfuscated));
+
+                // Guard critical MainMenu & CampaignHub deobfuscated mappings (verified against TABModLoader v1.1.9).
+                Assert.Equal("BCampaign_Activated", ObfuscatedSymbols.Method_MainMenu_OnNewCampaign);
+                Assert.Equal("GetEntitiesInEffectAreaFromActor", ObfuscatedSymbols.Method_ZXCommand_GetTargetsInAttackArea);
+                Assert.Equal("UpdateByBeingAttacked", ObfuscatedSymbols.Method_CEntityWatcher_AlertOnAttack);
+                Assert.Equal("ActionTarget", ObfuscatedSymbols.Field_BData_ActionTarget);
+                Assert.Equal("EntityRef", ObfuscatedSymbols.Field_ZXCommandTarget_EntityRef);
+                Assert.Equal("ShowCampaignDashboard", ObfuscatedSymbols.Method_ZXGame_ExitLevelToCampaign);
+                Assert.Equal("ShowVideo", ObfuscatedSymbols.Method_ZXGame_PlayVideo);
+                Assert.Equal("ShowCreditsScreen", ObfuscatedSymbols.Method_ZXGame_ShowCampaignCompleted);
+                Assert.Equal("UpdateSection", ObfuscatedSymbols.Method_CampaignSys_SetSection);
+                Assert.Equal("ChangeDifficulty", ObfuscatedSymbols.Method_CampaignSys_ShowDifficultyDlg);
+                Assert.Equal("CheckHeroSelection", ObfuscatedSymbols.Method_CampaignSys_ShowHeroChooseDlg);
+                Assert.Equal("ShowGameNews", ObfuscatedSymbols.Method_CampaignSys_ShowNewsDlg);
+                Assert.Equal("ShowEndMissionWindow", ObfuscatedSymbols.Method_CampaignSys_ShowMissionEndStats);
+                Assert.Equal("ShowMissionInfoWindow", ObfuscatedSymbols.Method_CampaignSys_ShowMissionInLevelDlg);
+                Assert.Equal("ShowCampaignStatsWindow", ObfuscatedSymbols.Method_CampaignSys_ShowCampaignScoreDlg);
+                Assert.Equal("UpdateTreeResearch", ObfuscatedSymbols.Method_CampaignSys_RefreshResearchTree);
+                Assert.Equal("LoadPageHero", ObfuscatedSymbols.Method_CampaignSys_RefreshHeroPanel);
+                Assert.Equal("UpdatePageHero", ObfuscatedSymbols.Method_CampaignSys_RefreshHeroPerks);
+                Assert.Equal("PlaceCameraOnWorldMap", ObfuscatedSymbols.Method_CampaignSys_PanToWorldPoint);
+                Assert.Equal("CreateMissionInfoWindow", ObfuscatedSymbols.Method_CampaignSys_OpenMissionWindow);
+                Assert.Equal("LoadPageMissions", ObfuscatedSymbols.Method_CampaignSys_InitWorldMap);
+                Assert.Equal("_AllowInteraction", ObfuscatedSymbols.Field_CampaignSys_InputEnabled);
+                Assert.Equal("_OMissionSection", ObfuscatedSymbols.Field_CampaignSys_WorldMapObj);
+                Assert.Equal("_CameraScalingTarget", ObfuscatedSymbols.Field_CampaignSys_WorldMapZoom);
+                Assert.Equal("_OTreeResearch", ObfuscatedSymbols.Field_CampaignSys_TechTreeCtrl);
+                Assert.Equal("_OHeroSection", ObfuscatedSymbols.Field_CampaignSys_HeroPanelObj);
+                Assert.Equal("_ODashboard", ObfuscatedSymbols.Field_CampaignSys_RootHudObj);
+                Assert.Equal("_OMissions", ObfuscatedSymbols.Field_CampaignSys_MissionObjList);
+                Assert.Equal("_ORowContent", ObfuscatedSymbols.Field_CampaignSys_HudStripObj);
+                Assert.Equal("UpdateAvailableMissions", ObfuscatedSymbols.Method_CampaignState_UnlockRefresh);
+                Assert.Equal("UndoUnlockResearch", ObfuscatedSymbols.Method_CampaignState_RefundResearch);
+                Assert.Equal("UnlockPerk", ObfuscatedSymbols.Method_CampaignState_BuyHeroPerk);
+                Assert.Equal("UndoPerkTaken", ObfuscatedSymbols.Method_CampaignState_RefundHeroPerk);
+                Assert.Equal("set_LastMissionPlayed", ObfuscatedSymbols.Method_CampaignState_SetLastMission);
             }
             finally
             {

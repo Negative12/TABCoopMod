@@ -742,7 +742,7 @@ namespace TABCoopMod.Core
             Method_MainMenu_SwitchCategory     = "UpdateMenu";
             Method_MainMenu_OnLoadComplete     = "ShowScene";
             Method_MainMenu_OnContinueLoad     = "bContinue_Activated";
-            Method_MainMenu_OnNewCampaign    = "bNewCampaign_Activated";
+            Method_MainMenu_OnNewCampaign    = "BCampaign_Activated";
             Method_MainMenu_OnNewSurvival      = "bNewSurvivalGame_Activated";
             Method_MainMenu_OnCustomMap        = "_BCustomLevels_Activated";
 
@@ -817,7 +817,7 @@ namespace TABCoopMod.Core
             Method_CUnitsHolder_LayoutUnits        = "DistributeUnits";
             Method_LevelState_SpawnOverflowPickable = "AddPickableItemToCommandCenter";
             Method_ZXCommand_ApplyDamageToTarget   = "PerformAttackEffectOnTarget";
-            Method_ZXCommand_GetTargetsInAttackArea = "GetTargetsInAttackArea";
+            Method_ZXCommand_GetTargetsInAttackArea = "GetEntitiesInEffectAreaFromActor";
             Method_ZXEntity_GetLife                = "get_CLife";
             Method_ZXEntity_GetMovable             = "get_CMovable";
             Method_ZXEntity_GetDefaultParams       = "get_Params";
@@ -825,7 +825,7 @@ namespace TABCoopMod.Core
             Method_Zombie_OnAttacked               = "OnAttackedBy";
             Method_CEntityWatcher_UpdateWatch      = "UpdateNearestEnemy";
             Method_CEntityWatcher_GetWallInRoute   = "GetWallInRoute";
-            Method_CEntityWatcher_AlertOnAttack    = "AlertOnAttack";
+            Method_CEntityWatcher_AlertOnAttack    = "UpdateByBeingAttacked";
             Field_CEntityWatcher_TargetMask        = "_EnemyMask";
             Field_CEntityWatcher_TargetEntity      = "_NearestEntityEnemy";
 
@@ -1191,46 +1191,46 @@ namespace TABCoopMod.Core
 
             // 30. Stage C Save/Load Precision & Target Normalization
             Field_CEntityWatcher_TargetId          = "_IDNearestEntityEnemy";
-            Field_BData_ActionTarget               = "_SerialActionTarget";
-            Field_ZXCommandTarget_EntityRef        = "_SerEntityRef";
+            Field_BData_ActionTarget               = "ActionTarget";
+            Field_ZXCommandTarget_EntityRef        = "EntityRef";
 
             // 31. Campaign Hub (Out-of-Match Co-op Sync)
-            Method_ZXGame_ExitLevelToCampaign      = "ExitToCampaign";
+            Method_ZXGame_ExitLevelToCampaign      = "ShowCampaignDashboard";
             Method_ZXGame_PlayTextClip             = "ShowTextClip";
-            Method_ZXGame_PlayVideo                = "PlayVideo";
-            Method_ZXGame_ShowCampaignCompleted    = "ShowCampaignCompleted";
+            Method_ZXGame_PlayVideo                = "ShowVideo";
+            Method_ZXGame_ShowCampaignCompleted    = "ShowCreditsScreen";
             Method_CampaignSys_OnLoadComplete      = "ShowScene";
-            Method_CampaignSys_SetSection          = "SetSection";
+            Method_CampaignSys_SetSection          = "UpdateSection";
             Method_CampaignSys_OpenGameMenu        = "ShowGameMenu";
-            Method_CampaignSys_ShowDifficultyDlg   = "ShowDifficultyWindow";
-            Method_CampaignSys_ShowHeroChooseDlg   = "ShowHeroSelectionWindow";
-            Method_CampaignSys_ShowNewsDlg         = "ShowNewsWindow";
-            Method_CampaignSys_ShowMissionEndStats = "ShowMissionEndWindow";
-            Method_CampaignSys_ShowMissionInLevelDlg = "ShowCurrentMissionWindow";
-            Method_CampaignSys_ShowCampaignScoreDlg = "ShowScoreWindow";
-            Method_CampaignSys_RefreshResearchTree = "UpdateResearchTree";
-            Method_CampaignSys_RefreshHeroPanel    = "UpdateHeroSection";
-            Method_CampaignSys_RefreshHeroPerks    = "UpdateHeroPerks";
+            Method_CampaignSys_ShowDifficultyDlg   = "ChangeDifficulty";
+            Method_CampaignSys_ShowHeroChooseDlg   = "CheckHeroSelection";
+            Method_CampaignSys_ShowNewsDlg         = "ShowGameNews";
+            Method_CampaignSys_ShowMissionEndStats = "ShowEndMissionWindow";
+            Method_CampaignSys_ShowMissionInLevelDlg = "ShowMissionInfoWindow";
+            Method_CampaignSys_ShowCampaignScoreDlg = "ShowCampaignStatsWindow";
+            Method_CampaignSys_RefreshResearchTree = "UpdateTreeResearch";
+            Method_CampaignSys_RefreshHeroPanel    = "LoadPageHero";
+            Method_CampaignSys_RefreshHeroPerks    = "UpdatePageHero";
             Method_CampaignSys_OnMissionClicked    = "OMission_MouseLeftDown";
-            Method_CampaignSys_PanToWorldPoint     = "MoveWorldMapTo";
-            Method_CampaignSys_OpenMissionWindow   = "CreateMissionWindow";
-            Method_CampaignSys_InitWorldMap        = "CreateWorldMap";
+            Method_CampaignSys_PanToWorldPoint     = "PlaceCameraOnWorldMap";
+            Method_CampaignSys_OpenMissionWindow   = "CreateMissionInfoWindow";
+            Method_CampaignSys_InitWorldMap        = "LoadPageMissions";
             Field_CampaignSys_CurrentSection       = "_CurrentSection";
-            Field_CampaignSys_InputEnabled         = "_InputEnabled";
-            Field_CampaignSys_WorldMapObj          = "_OWorldMap";
-            Field_CampaignSys_WorldMapZoom         = "_TargetZoom";
-            Field_CampaignSys_TechTreeCtrl         = "_OTechTree";
-            Field_CampaignSys_HeroPanelObj         = "_OHeroPanel";
-            Field_CampaignSys_RootHudObj           = "_OGUI";
-            Field_CampaignSys_MissionObjList       = "_Missions";
-            Field_CampaignSys_HudStripObj          = "_OSectionsContainer";
-            Method_CampaignState_UnlockRefresh     = "UpdateUnlockedMissions";
+            Field_CampaignSys_InputEnabled         = "_AllowInteraction";
+            Field_CampaignSys_WorldMapObj          = "_OMissionSection";
+            Field_CampaignSys_WorldMapZoom         = "_CameraScalingTarget";
+            Field_CampaignSys_TechTreeCtrl         = "_OTreeResearch";
+            Field_CampaignSys_HeroPanelObj         = "_OHeroSection";
+            Field_CampaignSys_RootHudObj           = "_ODashboard";
+            Field_CampaignSys_MissionObjList       = "_OMissions";
+            Field_CampaignSys_HudStripObj          = "_ORowContent";
+            Method_CampaignState_UnlockRefresh     = "UpdateAvailableMissions";
             Method_CampaignState_EntitiesRefresh   = "UpdateAvailableEntities";
             Method_CampaignState_BuyResearch       = "UnlockResearch";
-            Method_CampaignState_RefundResearch    = "RemoveResearch";
-            Method_CampaignState_BuyHeroPerk       = "AddHeroPerk";
-            Method_CampaignState_RefundHeroPerk    = "RemoveHeroPerk";
-            Method_CampaignState_SetLastMission    = "SetLastMissionPlayed";
+            Method_CampaignState_RefundResearch    = "UndoUnlockResearch";
+            Method_CampaignState_BuyHeroPerk       = "UnlockPerk";
+            Method_CampaignState_RefundHeroPerk    = "UndoPerkTaken";
+            Method_CampaignState_SetLastMission    = "set_LastMissionPlayed";
             Field_CustomCommandCategory_Current    = "Current";
         }
     }

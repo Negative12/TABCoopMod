@@ -3010,6 +3010,7 @@ namespace TABCoopMod.Core
                 if (direct != null && ((flags & BindingFlags.Static) != 0 ? direct.IsStatic : !direct.IsStatic))
                     return direct;
             }
+            MethodInfo unique = null;
             foreach (var m in type.GetMethods(flags | BindingFlags.DeclaredOnly))
             {
                 if (m.IsSpecialName) continue;
@@ -3021,9 +3022,14 @@ namespace TABCoopMod.Core
                 {
                     if (ps[i].ParameterType != paramTypes[i]) { match = false; break; }
                 }
-                if (match) return m;
+                if (match)
+                {
+                    if (unique != null)
+                        return null;
+                    unique = m;
+                }
             }
-            return null;
+            return unique;
         }
 
         private static FieldInfo ResolveUniqueFieldByType(Type type, string primaryName, BindingFlags flags, Type fieldType)
@@ -3082,7 +3088,7 @@ namespace TABCoopMod.Core
                     ? ResolveMethodWithSigFallback(TypeZXSystemCampaign, ObfuscatedSymbols.Method_CampaignSys_OpenMissionWindow, Stat, _typeZXWindow, tZXMission)
                     : AccessTools.Method(TypeZXSystemCampaign, ObfuscatedSymbols.Method_CampaignSys_OpenMissionWindow);
                 _methodCampaignOnMissionClicked = ResolveMethodWithSigFallback(TypeZXSystemCampaign, ObfuscatedSymbols.Method_CampaignSys_OnMissionClicked, Inst, typeof(void), typeof(DXObject));
-                _methodCampaignPanToWorldPoint = ResolveMethodWithSigFallback(TypeZXSystemCampaign, ObfuscatedSymbols.Method_CampaignSys_PanToWorldPoint, Inst, typeof(void), typeof(PointF), typeof(float), typeof(Action), typeof(int));
+                _methodCampaignPanToWorldPoint = ResolveMethodWithSigFallback(TypeZXSystemCampaign, ObfuscatedSymbols.Method_CampaignSys_PanToWorldPoint, Inst, typeof(void), typeof(PointF), typeof(float), typeof(Action), typeof(int?));
 
                 _fieldCampaignSection = ResolveUniqueFieldByType(TypeZXSystemCampaign, ObfuscatedSymbols.Field_CampaignSys_CurrentSection, Inst, _typeCampaignSectionEnum);
                 _fieldCampaignInputEnabled = ResolveUniqueFieldByType(TypeZXSystemCampaign, ObfuscatedSymbols.Field_CampaignSys_InputEnabled, Inst, typeof(bool));
@@ -3121,17 +3127,35 @@ namespace TABCoopMod.Core
             check(_methodZXGameShowCampaignCompleted, "ZXGame.ShowCampaignCompleted");
             check(_typeCampaignSectionEnum, "ZXSystemCampaign.SectionType");
             check(_methodCampaignSetSection, "ZXSystemCampaign.SetSection");
+            check(_methodCampaignOpenGameMenu, "ZXSystemCampaign.OpenGameMenu");
+            check(_methodCampaignShowDifficultyDlg, "ZXSystemCampaign.ShowDifficultyDlg");
+            check(_methodCampaignShowHeroChooseDlg, "ZXSystemCampaign.ShowHeroChooseDlg");
+            check(_methodCampaignShowNewsDlg, "ZXSystemCampaign.ShowNewsDlg");
             check(_methodCampaignShowMissionEndStats, "ZXSystemCampaign.ShowMissionEndStats");
+            check(_methodCampaignShowMissionInLevelDlg, "ZXSystemCampaign.ShowMissionInLevelDlg");
             check(_methodCampaignShowCampaignScoreDlg, "ZXSystemCampaign.ShowCampaignScoreDlg");
+            check(_methodCampaignRefreshResearchTree, "ZXSystemCampaign.RefreshResearchTree");
+            check(_methodCampaignRefreshHeroPanel, "ZXSystemCampaign.RefreshHeroPanel");
+            check(_methodCampaignRefreshHeroPerks, "ZXSystemCampaign.RefreshHeroPerks");
             check(_methodCampaignOpenMissionWindow, "ZXSystemCampaign.OpenMissionWindow");
+            check(_methodCampaignOnMissionClicked, "ZXSystemCampaign.OnMissionClicked");
+            check(_methodCampaignPanToWorldPoint, "ZXSystemCampaign.PanToWorldPoint");
             check(_fieldCampaignSection, "ZXSystemCampaign.CurrentSection");
+            check(_fieldCampaignInputEnabled, "ZXSystemCampaign.InputEnabled");
+            check(_fieldCampaignWorldMapObj, "ZXSystemCampaign.WorldMapObj");
+            check(_fieldCampaignWorldMapZoom, "ZXSystemCampaign.WorldMapZoom");
             check(_fieldCampaignTechTreeCtrl, "ZXSystemCampaign.TechTreeCtrl");
+            check(_fieldCampaignHeroPanelObj, "ZXSystemCampaign.HeroPanelObj");
+            check(_fieldCampaignRootHudObj, "ZXSystemCampaign.RootHudObj");
+            check(_fieldCampaignHudStripObj, "ZXSystemCampaign.HudStripObj");
             check(_fieldCampaignMissionObjList, "ZXSystemCampaign.MissionObjList");
+            check(_methodCampaignStateUnlockRefresh, "ZXCampaignState.UnlockRefresh");
+            check(_methodCampaignStateEntitiesRefresh, "ZXCampaignState.EntitiesRefresh");
             check(_methodCampaignStateBuyResearch, "ZXCampaignState.BuyResearch");
             check(_methodCampaignStateRefundResearch, "ZXCampaignState.RefundResearch");
             check(_methodCampaignStateBuyHeroPerk, "ZXCampaignState.BuyHeroPerk");
             check(_methodCampaignStateRefundHeroPerk, "ZXCampaignState.RefundHeroPerk");
-            check(_methodCampaignOnMissionClicked, "ZXSystemCampaign.OnMissionClicked");
+            check(_methodCampaignStateSetLastMission, "ZXCampaignState.SetLastMission");
             check(_propZXLevelStateInSwarmDeploy, "ZXLevelState.InCampaignSwarmMissionDeploymentMode");
             ResolveAndCheckCampaignSkipBindings(check);
         }
