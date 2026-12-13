@@ -13,7 +13,9 @@ param(
     [string]$ShotCam = "",
     [switch]$RevealMap,
     [string]$GameDir = "",
-    [int]$TimeoutSeconds = 180
+    [int]$TimeoutSeconds = 180,
+    [switch]$VirtualDisplay,
+    [string]$VirtualDisplayMode = "1920x1080"
 )
 
 $ErrorActionPreference = "Stop"
@@ -28,6 +30,11 @@ $exe = Join-Path $GameDir "TheyAreBillions.exe"
 $log = Join-Path $GameDir "TABCoopMod.log"
 if (-not (Test-Path $exe)) { Write-Error "Game exe not found: $exe"; exit 2 }
 if (-not (Test-Path $SavePath)) { Write-Error "Save not found: $SavePath"; exit 2 }
+
+$useVdd = ($VirtualDisplay -or $env:TABCOOP_VIRTUAL_DISPLAY -eq "1") -and ($env:TABCOOP_VIRTUAL_DISPLAY_ACTIVE -ne "1")
+if ($useVdd) {
+    & pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "virtual_display.ps1") -Action Ensure -Mode $VirtualDisplayMode | Out-Null
+}
 
 function Stop-Game { Get-Process *TheyAreBillions* -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep -Milliseconds 500 }
 
@@ -48,6 +55,9 @@ function Run-Pass([int]$runIdx) {
 
     Write-Host "[replay] pass $runIdx launching..."
     $proc = Start-Process -FilePath $exe -WorkingDirectory $GameDir -PassThru
+    if ($useVdd -and $proc) {
+        & pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "move_game_window.ps1") -ProcessId @($proc.Id) -Mode $VirtualDisplayMode -TimeoutSeconds 60 | Out-Host
+    }
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
     $verdict = "TIMEOUT"
     while ((Get-Date) -lt $deadline) {
@@ -86,7 +96,11 @@ else {
     Remove-Item $log -Force -ErrorAction SilentlyContinue
     $env:TABCOOP_TEST = "1"; $env:TABCOOP_AUTO_LOAD_SAVE = $SavePath; $env:TABCOOP_REPLAY_SAVE = $SavePath
     $env:TABCOOP_REPLAY_TICKS = "$Ticks"; $env:TABCOOP_REPLAY_RUN = "0"; $env:TABCOOP_TICK_GATE = "always"
+    Write-Host "[replay] inproc launching..."
     $proc = Start-Process -FilePath $exe -WorkingDirectory $GameDir -PassThru
+    if ($useVdd -and $proc) {
+        & pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "move_game_window.ps1") -ProcessId @($proc.Id) -Mode $VirtualDisplayMode -TimeoutSeconds 60 | Out-Host
+    }
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds * 2)
     $verdict = "TIMEOUT"
     while ((Get-Date) -lt $deadline) {

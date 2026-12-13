@@ -20,7 +20,9 @@ param(
     [int]$ClientMinFrameMs = 0,
     [int]$ClientExtraTickMs = 0,
     [int]$HostMinFrameMs = 0,
-    [int]$HostExtraTickMs = 0
+    [int]$HostExtraTickMs = 0,
+    [switch]$VirtualDisplay,
+    [string]$VirtualDisplayMode = "1920x1080"
 )
 
 $ErrorActionPreference = "Stop"
@@ -32,6 +34,11 @@ if (-not (Test-Path $SavePath)) { Write-Error "Save not found: $SavePath"; exit 
 
 $hostLog = Join-Path $GameDir "TABCoopMod.host.log"
 $clientLog = Join-Path $GameDir "TABCoopMod.client.log"
+
+$useVdd = ($VirtualDisplay -or $env:TABCOOP_VIRTUAL_DISPLAY -eq "1") -and ($env:TABCOOP_VIRTUAL_DISPLAY_ACTIVE -ne "1")
+if ($useVdd) {
+    & pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "virtual_display.ps1") -Action Ensure -Mode $VirtualDisplayMode | Out-Null
+}
 
 Get-Process *TheyAreBillions* -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Milliseconds 500
@@ -66,6 +73,10 @@ $env:TABCOOP_SIM_MIN_FRAME_MS = "$ClientMinFrameMs"
 $env:TABCOOP_SIM_EXTRA_TICK_MS = "$ClientExtraTickMs"
 Write-Host "[chaos] launching CLIENT (minFrame=${ClientMinFrameMs}ms, extraTick=${ClientExtraTickMs}ms)..."
 $clientProc = Start-Process -FilePath $exe -WorkingDirectory $GameDir -PassThru
+
+if ($useVdd -and $hostProc -and $clientProc) {
+    & pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "move_game_window.ps1") -ProcessId @($hostProc.Id, $clientProc.Id) -ExpectedCount 2 -Mode $VirtualDisplayMode -TimeoutSeconds 60 | Out-Host
+}
 
 $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
 $hostOk = $false; $clientOk = $false

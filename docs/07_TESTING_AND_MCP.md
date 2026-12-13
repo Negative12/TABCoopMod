@@ -70,7 +70,7 @@ pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/run_game_w
 pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/control_smoke.ps1 -Port 27901
 ```
 
-> 控制通道通过 `TABCOOP_CONTROL_PORT=27901` 开启，默认不触发回放验证器；关闭自动截图可传 `-AutoShotOff`（`TABCOOP_AUTO_SHOT=0`）。
+> 控制通道通过 `TABCOOP_CONTROL_PORT=27901` 开启，默认不触发回放验证器；关闭自动截图可传 `-AutoShotOff`（`TABCOOP_AUTO_SHOT=0`）。若不希望测试窗口占用物理主屏，加 `-VirtualDisplay` 即可自动迁移至 Parsec 虚拟扩展屏（详见 [`docs/31_VIRTUAL_DISPLAY_FOR_AUTOMATED_TESTS.md`](31_VIRTUAL_DISPLAY_FOR_AUTOMATED_TESTS.md) 与通用包装器 `scripts/run_on_virtual_display.ps1`）。
 
 ---
 

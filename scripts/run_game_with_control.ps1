@@ -12,7 +12,9 @@ param(
     [string]$GameDir = "",
     [string]$ShotDir = "",
     [switch]$NoAutoLoad,
-    [switch]$AutoShotOff
+    [switch]$AutoShotOff,
+    [switch]$VirtualDisplay,
+    [string]$VirtualDisplayMode = "1920x1080"
 )
 
 $ErrorActionPreference = "Stop"
@@ -43,6 +45,14 @@ if (-not $NoAutoLoad -and $SavePath) {
     Remove-Item Env:TABCOOP_AUTO_LOAD_SAVE -ErrorAction SilentlyContinue
 }
 
-Start-Process -FilePath $exe -WorkingDirectory $GameDir
+$useVdd = ($VirtualDisplay -or $env:TABCOOP_VIRTUAL_DISPLAY -eq "1") -and ($env:TABCOOP_VIRTUAL_DISPLAY_ACTIVE -ne "1")
+if ($useVdd) {
+    & pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "virtual_display.ps1") -Action Ensure -Mode $VirtualDisplayMode | Out-Null
+}
+
+$proc = Start-Process -FilePath $exe -WorkingDirectory $GameDir -PassThru
+if ($useVdd -and $proc) {
+    & pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "move_game_window.ps1") -ProcessId @($proc.Id) -Mode $VirtualDisplayMode -TimeoutSeconds 60 | Out-Host
+}
 $auto = if ($SavePath -and -not $NoAutoLoad) { $SavePath } else { "no" }
-Write-Host "Launched TheyAreBillions. Control port=$ControlPort  autoLoad=$auto  autoShot=$($env:TABCOOP_AUTO_SHOT)  shotDir=$ShotDir"
+Write-Host "Launched TheyAreBillions (pid=$($proc.Id)). Control port=$ControlPort  autoLoad=$auto  autoShot=$($env:TABCOOP_AUTO_SHOT)  shotDir=$ShotDir  virtualDisplay=$useVdd"
