@@ -546,6 +546,8 @@ namespace TABCoopMod.Patches
             if (levelEvent == null || beforeCounts == null) return;
             if (ResolveEffectiveBalancePreset() != CoopBalancePreset.Balanced)
                 return;
+            if (TABCoopMod.Sync.CustomMapAnalyzer.IsActive50DaysChallenge)
+                return;
             if (!IsWaveEligibleForCompression(levelEvent, out bool isFinalSwarm))
                 return;
 
@@ -1505,13 +1507,19 @@ namespace TABCoopMod.Patches
                 if (allEdgeGens == null || allEdgeGens.Count == 0) return;
 
                 var byDir = new Dictionary<string, object>(StringComparer.Ordinal);
+                var taggedBySlot = new Dictionary<byte, object>(3);
                 foreach (object g in allEdgeGens)
                 {
                     string name = GameBridge.GetUnitGeneratorName(g);
                     if (name == "N" || name == "S" || name == "E" || name == "W")
                         byDir[name] = g;
+
+                    string entityNameId = GameBridge.GetEntityNameId((g as DXComponent)?.Entity);
+                    string tag = !string.IsNullOrEmpty(entityNameId) ? entityNameId : name;
+                    if (string.Equals(tag, "SPAWN_P1", StringComparison.OrdinalIgnoreCase)) taggedBySlot[1] = g;
+                    else if (string.Equals(tag, "SPAWN_P2", StringComparison.OrdinalIgnoreCase)) taggedBySlot[2] = g;
+                    else if (string.Equals(tag, "SPAWN_P3", StringComparison.OrdinalIgnoreCase)) taggedBySlot[3] = g;
                 }
-                if (byDir.Count == 0) return;
 
                 var alivePids = MultiWaveSwarmContext.CollectAlivePlayerSlots(out byte aliveMask);
 
@@ -1520,6 +1528,41 @@ namespace TABCoopMod.Patches
                     ? Math.Max(0, rawTriggered - 1)
                     : rawTriggered;
                 int eventId = MultiWaveSwarmContext.GetLevelEventId(__instance);
+
+                if (TABCoopMod.Sync.CustomMapAnalyzer.ActiveProfile?.HasHandCraftedMultiFactionPlaceholders == true
+                    && taggedBySlot.Count > 0
+                    && alivePids.Count > 0)
+                {
+                    var customPlan = new MultiWaveSwarmContext.PlannedDispatch { AlivePidMask = aliveMask };
+                    var customOrdered = new List<object>(alivePids.Count);
+                    object fallbackGen = null;
+                    foreach (var kv in taggedBySlot) { fallbackGen = kv.Value; break; }
+
+                    for (int i = 0; i < alivePids.Count; i++)
+                    {
+                        byte pid = alivePids[i];
+                        if (!taggedBySlot.TryGetValue(pid, out object g))
+                            g = fallbackGen;
+                        if (g == null) continue;
+                        customOrdered.Add(g);
+                        customPlan.Generators.Add(g);
+                        customPlan.TargetPids.Add(pid);
+                        customPlan.EdgeDirs.Add($"SPAWN_P{pid}");
+                    }
+                    if (customOrdered.Count > 0)
+                    {
+                        IList customTyped = GameBridge.CreateTypedUnitGeneratorList(customOrdered);
+                        if (customTyped != null && customTyped.Count > 0)
+                        {
+                            __result = customTyped;
+                            MultiWaveSwarmContext.SetPlannedDispatch(__instance, customPlan);
+                            ModLogger.Verbose($"[M4Swarm] HandCrafted Event#{eventId} waveIdx={nTriggered}: pids=[{string.Join(",", customPlan.TargetPids)}] via SPAWN_P* tags.");
+                            return;
+                        }
+                    }
+                }
+
+                if (byDir.Count == 0) return;
                 int mapNCells = GameBridge.GridNCells > 0 ? GameBridge.GridNCells : 360;
 
                 var plan = MultiWaveSwarmContext.BuildDispatchPlan(

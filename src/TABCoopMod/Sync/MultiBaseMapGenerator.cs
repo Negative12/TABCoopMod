@@ -1687,6 +1687,13 @@ namespace TABCoopMod.Sync
 
             int prePromotionCount = 0;
             double midPromoBudget = 0.0;
+            bool isLowPopCustom = string.Equals(GameBridge.GetGameStateProperty("GameMode")?.ToString(), "CustomLevel", StringComparison.Ordinal)
+                && CustomMapAnalyzer.ActiveProfile != null
+                && CustomMapAnalyzer.ActiveProfile.InfectedPopulation <= 105;
+            CoopBalancePreset effPreset = CoopSessionManager.BalancePreset;
+            bool skipLowPopPromo = isLowPopCustom && effPreset == CoopBalancePreset.Balanced;
+            bool lightLowPopPromo = isLowPopCustom && effPreset == CoopBalancePreset.BalancedPlus;
+
             double outerBtkBudget = 0.0;
             int t3Emitted = 0;
             int condensedGiants = 0;
@@ -1801,7 +1808,8 @@ namespace TABCoopMod.Sync
                     // Mid ring [minMed .. effOuterStart): promote 40% of T1 at 2.5:1 into Strong (70%) / Medium (30%).
                     if (dMin < effOuterStart)
                     {
-                        if (isT1 && drawRoll < 40)
+                        int midThreshold = skipLowPopPromo ? 0 : (lightLowPopPromo ? 20 : 40);
+                        if (isT1 && drawRoll < midThreshold)
                         {
                             midPromoBudget += cellCount;
                             if (midPromoBudget >= 2.5)
@@ -1840,7 +1848,9 @@ namespace TABCoopMod.Sync
                         continue;
                     }
 
-                    bool promoteOuter = (isT1 && drawRoll < 70) || (isT2 && drawRoll < 50);
+                    int t1OuterThresh = skipLowPopPromo ? 0 : (lightLowPopPromo ? 35 : 70);
+                    int t2OuterThresh = skipLowPopPromo ? 0 : (lightLowPopPromo ? 25 : 50);
+                    bool promoteOuter = (isT1 && drawRoll < t1OuterThresh) || (isT2 && drawRoll < t2OuterThresh);
                     if (!promoteOuter)
                     {
                         layerZombies[x, y] = baseCell;

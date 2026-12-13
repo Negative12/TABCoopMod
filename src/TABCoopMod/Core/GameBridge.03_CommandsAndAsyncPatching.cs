@@ -239,6 +239,11 @@ namespace TABCoopMod.Core
             }
         }
 
+        public static bool IsContractMercenaryCommand(object command)
+        {
+            return command != null && _typeContractMercenary != null && _typeContractMercenary.IsInstanceOfType(command);
+        }
+
         public static bool TryGetContractMercenaryInfo(object command, object executor, out int slot, out Type entityType, out DXEntityTemplate template, out int innMercCount)
         {
             slot = 0;
@@ -631,6 +636,20 @@ namespace TABCoopMod.Core
                 }
 
                 ModLogger.Warn($"[GameBridge] ResolveReplayCommand({typeOrSlotTag}, slot={slotIndex}) unavailable on {(executor as DXEntity)?.ID ?? 0UL}.");
+                return null;
+            }
+
+            if (string.Equals(typeOrSlotTag, "ZX.Commands.ZXCustomCommand", StringComparison.Ordinal))
+            {
+                IList avail = GetAvailableCommandsForExecutor(executor);
+                if (avail != null)
+                {
+                    foreach (object c in avail)
+                    {
+                        if (IsCustomCommand(c))
+                            return c;
+                    }
+                }
                 return null;
             }
 

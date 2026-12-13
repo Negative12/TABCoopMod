@@ -396,6 +396,7 @@ namespace TABCoopMod.Sync
             if (!Transport.IsHost)
                 FlushOutgoingClientCommands();
             Transport.PollEvents();
+            CustomLevelRuntimeManager.TickDisconnectFailSafe();
             ProbeNetworkRtt();
         }
 

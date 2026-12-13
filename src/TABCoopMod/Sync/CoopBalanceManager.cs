@@ -203,22 +203,26 @@ namespace TABCoopMod.Sync
             if (TestHarnessConfig.Enabled)
                 return false;
 
-            if (CoopSessionManager.HostLaunchIntent != HostLaunchKind.NewSurvival)
-                return false;
-
             string gameMode = GameBridge.GetGameStateProperty("GameMode")?.ToString();
             string challengeType = GameBridge.GetGameStateProperty("ChallengeType")?.ToString();
-            if (!string.Equals(gameMode, "Survival", StringComparison.Ordinal) ||
-                !string.Equals(challengeType, "Default", StringComparison.Ordinal))
-            {
+            bool isSurvival = CoopSessionManager.HostLaunchIntent == HostLaunchKind.NewSurvival
+                && string.Equals(gameMode, "Survival", StringComparison.Ordinal)
+                && string.Equals(challengeType, "Default", StringComparison.Ordinal);
+
+            var customProfile = CustomMapAnalyzer.ActiveProfile;
+            bool isCustomRandom = CoopSessionManager.HostLaunchIntent == HostLaunchKind.CustomMap
+                && string.Equals(gameMode, "CustomLevel", StringComparison.Ordinal)
+                && customProfile != null
+                && customProfile.ForceRandomGeneration;
+
+            if (!isSurvival && !isCustomRandom)
                 return false;
-            }
 
             int players = CoopSessionManager.GetEffectivePeers().Count;
             if (players < 2)
                 return false;
 
-            if (CoopSessionManager.IsMultiFactionActive)
+            if (CoopSessionManager.IsMultiFactionActive && (!isCustomRandom || customProfile.AllowMultiFactionRandomGen))
             {
                 FactionOwnershipTracker.MarkPendingModCreatedGeneration(CoopGameMode.MultiFaction, CoopSessionManager.BalancePreset);
                 profile = GetMultiFactionProfileForPlayerCount(players, CoopSessionManager.BalancePreset);
@@ -340,7 +344,8 @@ namespace TABCoopMod.Sync
                         return;
                     }
 
-                    scaledEvents = ScaleLevelEvents(levelEvents, randomLevelParams, profile);
+                    bool isCustomMode = string.Equals(GameBridge.GetGameStateProperty("GameMode")?.ToString(), "CustomLevel", StringComparison.Ordinal);
+                    scaledEvents = isCustomMode ? 0 : ScaleLevelEvents(levelEvents, randomLevelParams, profile);
                     if (IsMultiFactionGenerationActive)
                     {
                         var spawnMode = TestOverrideSpawnMode ?? CoopSessionManager.SpawnMode;

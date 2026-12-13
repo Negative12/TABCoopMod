@@ -1416,6 +1416,10 @@ namespace TABCoopMod.Sync
                     CampaignHubSyncManager.HandleCampaignHubCameraPacket(senderId, r);
                     break;
 
+                case PacketType.CustomLevelAssetBundle:
+                    CustomLevelAssetSync.HandleAssetBundlePacket(senderId, r);
+                    break;
+
                 case PacketType.TacticalPing:
                 {
                     byte pid = r.ReadByte();

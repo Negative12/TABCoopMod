@@ -1027,6 +1027,10 @@ namespace TABCoopMod.Sync
             _allowDirectGameMenuOpenOnce = false;
             _coopGameMenuModalOpened = false;
             CampaignHubSyncManager.Reset();
+            CustomLevelRuntimeManager.Reset();
+            CustomMapAnalyzer.Reset();
+            CustomLevelAssetSync.Reset();
+            CoopSharedInnStore.Reset();
             CleanupActiveLevelTempSnapshotPaths();
             _lastManualResyncRequestTicks = -100000.0;
             _peerLastManualResyncRequestTicks.Clear();
@@ -1166,6 +1170,10 @@ namespace TABCoopMod.Sync
             _allowDirectGameMenuOpenOnce = false;
             _coopGameMenuModalOpened = false;
             CampaignHubSyncManager.Reset();
+            CustomLevelRuntimeManager.Reset();
+            CustomMapAnalyzer.Reset();
+            CustomLevelAssetSync.Reset();
+            CoopSharedInnStore.Reset();
             CleanupActiveLevelTempSnapshotPaths();
             _lastManualResyncRequestTicks = -100000.0;
             _peerLastManualResyncRequestTicks.Clear();
@@ -1287,6 +1295,10 @@ namespace TABCoopMod.Sync
                 }
             }
             CampaignHubSyncManager.Reset();
+            CustomLevelRuntimeManager.Reset();
+            CustomMapAnalyzer.Reset();
+            CustomLevelAssetSync.Reset();
+            CoopSharedInnStore.Reset();
             CleanupActiveLevelTempSnapshotPaths();
             LobbyStateChanged?.Invoke();
         }

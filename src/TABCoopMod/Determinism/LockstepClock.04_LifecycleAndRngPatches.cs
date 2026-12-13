@@ -2375,14 +2375,29 @@ namespace TABCoopMod.Determinism
             else if (_propEventId != null)
                 evtId = (int)_propEventId.GetValue(__instance);
 
-            ulong scopeId = 0x4C45565400000000UL | unchecked((uint)evtId);
+            int evtIndex = -1;
+            var events = Core.GameBridge.GetCurrentLevelStateEvents();
+            if (events != null)
+            {
+                for (int i = 0; i < events.Count; i++)
+                {
+                    if (object.ReferenceEquals(events[i], __instance))
+                    {
+                        evtIndex = i;
+                        break;
+                    }
+                }
+            }
+            int foldedEvtKey = evtIndex >= 0 ? ((evtId * 397) ^ (evtIndex + 1)) : evtId;
+
+            ulong scopeId = 0x4C45565400000000UL | unchecked((uint)foldedEvtKey);
             LockstepClock.PushRngScope(scopeId, LockstepClock.RngDomainTag.SystemUpdate);
             __state |= 1;
 
             if (!LockstepClock.LoadingLevel
                 && (Sync.CoopSessionManager.IsInSyncedLevel || Testing.DeterministicReplayVerifier.IsRunning))
             {
-                LockstepClock.PushSpawnerGuidBucket(LockstepClock.FoldLevelEventGuidBucket(evtId, LockstepClock.CurrentSimTick));
+                LockstepClock.PushSpawnerGuidBucket(LockstepClock.FoldLevelEventGuidBucket(foldedEvtKey, LockstepClock.CurrentSimTick));
                 LockstepClock.EnterSyncedGuidGrant();
                 __state |= 2;
             }

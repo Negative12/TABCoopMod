@@ -133,6 +133,21 @@ namespace TABCoopMod.Sync
             return false;
         }
 
+        public static int GetTotalTeamColonists()
+        {
+            if (!IsInitialized)
+                return GameBridge.ReadRawLevelEconomyState(out var s) ? s.Colonists : 0;
+
+            FlushActiveOwnerFromLevelState();
+            int total = 0;
+            for (byte p = 1; p <= 3; p++)
+            {
+                if (_factions[p] != null)
+                    total += _factions[p].Economy.Colonists;
+            }
+            return total;
+        }
+
         public static int GetTotalMarketCount()
         {
             if (!IsInitialized) return GameBridge.ReadRawLevelEconomyState(out var s) ? s.NMarkets : 0;
@@ -303,6 +318,7 @@ namespace TABCoopMod.Sync
                 LoadOwnerIntoLevelState(playerId);
             }
             _contextStack.Push(playerId);
+            CustomLevelRuntimeManager.PushPerPlayerVarsForContext(playerId);
         }
 
         public static void PopContext()
@@ -313,6 +329,7 @@ namespace TABCoopMod.Sync
             if (_contextStack.Count == 0)
                 return;
 
+            CustomLevelRuntimeManager.PopPerPlayerVarsForContext();
             _contextStack.Pop();
             byte target = _contextStack.Count > 0 ? _contextStack.Peek() : GetRestingPlayerId();
             if (_activeLevelStateOwner != target)

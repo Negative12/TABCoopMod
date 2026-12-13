@@ -41,7 +41,7 @@ namespace TABCoopMod.Patches
                 return true;
             }
 
-            if (CoopSessionManager.IsReceivingRemoteLevelEnd)
+            if (CoopSessionManager.IsReceivingRemoteLevelEnd || CoopSessionManager.IsLevelEndedSynced)
                 return true;
 
             ModLogger.Info($"[LevelEndSyncPatch] Suppressed premature Client TriggerGameEnd(won={won}) while awaiting Host end state.");
@@ -77,7 +77,7 @@ namespace TABCoopMod.Patches
                 return true;
             }
 
-            if (CoopSessionManager.IsReceivingRemoteLevelEnd)
+            if (CoopSessionManager.IsReceivingRemoteLevelEnd || CoopSessionManager.IsLevelEndedSynced)
                 return true;
 
             ModLogger.Info($"[LevelEndSyncPatch] Suppressed premature Client {source}(won={won}) while awaiting Host end state.");

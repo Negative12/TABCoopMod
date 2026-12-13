@@ -33,7 +33,8 @@ namespace TABCoopMod.Commands
         ScheduledWorldSpawn = 18,     // Host-scheduled planned-tick deterministic world spawn (nests, holes, infected buildings)
         ScheduledBossIntent = 19,     // Host-scheduled planned-tick Boss wake/retarget/melee-engage alignment
         TestSpawnUnits = 20,          // Test-harness synced batch unit spawn on walkable cells
-        StartSwarmWave = 21           // Campaign Swarm deployment complete -> start wave & unpause deterministically
+        StartSwarmWave = 21,          // Campaign Swarm deployment complete -> start wave & unpause deterministically
+        CustomEventChoice = 22        // Custom level modal choice/confirm (AskForOption, ShowWindow, GiveResources, etc.)
     }
 
     /// <summary>
@@ -502,7 +503,8 @@ namespace TABCoopMod.Commands
             }
 
             bool swappedContext = false;
-            if (TABCoopMod.Sync.CoopSessionManager.IsMultiFactionActive
+            if (netCmd.Type != NetCommandType.CustomEventChoice
+                && TABCoopMod.Sync.CoopSessionManager.IsMultiFactionActive
                 && TABCoopMod.Sync.FactionContextManager.IsInitialized
                 && netCmd.PlayerId >= 1 && netCmd.PlayerId <= 3)
             {
@@ -515,7 +517,21 @@ namespace TABCoopMod.Commands
                 switch (netCmd.Type)
                 {
                     case NetCommandType.ExecuteCommand:
-                        ExecuteSingleOrBatchCommand(netCmd);
+                        bool isCustomCmd = string.Equals(netCmd.BuildingTypeName, "ZX.Commands.ZXCustomCommand", StringComparison.Ordinal);
+                        if (isCustomCmd)
+                        {
+                            TABCoopMod.Sync.CustomLevelRuntimeManager.SetInvokerPidInScriptVariables(netCmd.PlayerId);
+                            TABCoopMod.Sync.CustomLevelRuntimeManager.EnterExplicitPerPlayerContext();
+                        }
+                        try
+                        {
+                            ExecuteSingleOrBatchCommand(netCmd);
+                        }
+                        finally
+                        {
+                            if (isCustomCmd)
+                                TABCoopMod.Sync.CustomLevelRuntimeManager.ExitExplicitPerPlayerContext();
+                        }
                         if (swappedContext) TABCoopMod.Sync.FactionContextManager.RecalculateAllFactions();
                         break;
 
@@ -708,6 +724,10 @@ namespace TABCoopMod.Commands
                             (int)netCmd.TargetSize.Height,
                             netCmd.PlayerId);
                         break;
+
+                    case NetCommandType.CustomEventChoice:
+                        TABCoopMod.Sync.CustomLevelRuntimeManager.ApplySyncedChoiceCommand(netCmd);
+                        break;
                 }
             }
             catch (Exception ex)
@@ -786,12 +806,18 @@ namespace TABCoopMod.Commands
                     bool isSlotExtract = slotSensitive
                         && (string.Equals(netCmd.BuildingTypeName, "ZX.Commands.ExtractFromUnitHolderSlot", StringComparison.Ordinal)
                             || netCmd.BuildingTypeName.StartsWith("ZX.Commands.ExtractFromUnitHolderSlot|", StringComparison.Ordinal));
+                    bool isSharedMercShop = slotSensitive
+                        && netCmd.BuildingTypeName != null
+                        && (string.Equals(netCmd.BuildingTypeName, ObfuscatedSymbols.Type_ContractMercenary, StringComparison.Ordinal)
+                            || netCmd.BuildingTypeName.StartsWith("ZX.Commands.ContractMercenary|", StringComparison.Ordinal))
+                        && IsLiveExecutableEntity(executor)
+                        && TABCoopMod.Sync.CoopSharedInnStore.CanPlayerAccessMercenaryShop(netCmd.PlayerId, executor as DXEntity);
                     if (isSlotExtract)
                     {
                         if (!CanPlayerExecuteSlotExtraction(executor, netCmd.PlayerId, netCmd.BuildingTypeName, netCmd.QueueSlotIndex))
                             continue;
                     }
-                    else if (!IsLiveExecutableEntityForPlayer(executor, netCmd.PlayerId))
+                    else if (!isSharedMercShop && !IsLiveExecutableEntityForPlayer(executor, netCmd.PlayerId))
                     {
                         continue;
                     }

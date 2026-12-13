@@ -26,6 +26,9 @@ namespace TABCoopMod.Patches
         [ThreadStatic]
         public static int ActiveDyingLifeSimTick;
 
+        [ThreadStatic]
+        public static DXEntity PendingHiredMercenaryUnit;
+
         private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<DXEntity, System.Runtime.CompilerServices.StrongBox<byte>> _archonPendingSpawnOwners
             = new System.Runtime.CompilerServices.ConditionalWeakTable<DXEntity, System.Runtime.CompilerServices.StrongBox<byte>>();
 
@@ -480,6 +483,7 @@ namespace TABCoopMod.Patches
         public static void Prefix(object __0, out byte __state)
         {
             __state = FactionSpawnContext.ActiveSpawningOwner;
+            FactionSpawnContext.PendingHiredMercenaryUnit = null;
             if (!CoopSessionManager.IsMultiFactionActive)
             {
                 if (CoopSessionManager.IsArchonStickyOwnerSyncActive)
@@ -495,6 +499,22 @@ namespace TABCoopMod.Patches
             if (owner == 0) owner = FactionOwnershipTracker.ResolveOrAssignOwner(__0 as DXEntity);
             if (owner != 0)
                 FactionSpawnContext.ActiveSpawningOwner = owner;
+        }
+
+        [HarmonyPostfix]
+        public static void Postfix(object __0)
+        {
+            DXEntity unit = FactionSpawnContext.PendingHiredMercenaryUnit;
+            FactionSpawnContext.PendingHiredMercenaryUnit = null;
+            if (unit != null
+                && CoopSessionManager.IsMultiFactionActive
+                && __0 is DXEntity innEnt
+                && CoopSharedInnStore.IsSharedInn(innEnt.ID))
+            {
+                byte buyer = FactionOwnershipTracker.GetOwner(unit.ID);
+                if (buyer != 0)
+                    CoopSharedInnStore.RelocateRemoteHiredMercenary(unit, innEnt, buyer);
+            }
         }
 
         [HarmonyFinalizer]
@@ -583,6 +603,14 @@ namespace TABCoopMod.Patches
             {
                 FactionOwnershipTracker.SetOwner(__instance.ID, owner);
                 GameBridge.RefreshEntityFactionColor(__instance, FactionOwnershipTracker.GetPlayerColor(owner));
+                if (GameBridge.IsTheInnEntity(__instance) && CoopSharedInnStore.ConsumeArmedSharedInnFlag(owner))
+                    CoopSharedInnStore.RegisterSharedInn(__instance);
+                if (__instance.PhysicalType == DXBodyType.Dynamic
+                    && GameBridge.ActiveContractMercenaryInn != null
+                    && CoopSharedInnStore.IsSharedInn(GameBridge.ActiveContractMercenaryInn.ID))
+                {
+                    FactionSpawnContext.PendingHiredMercenaryUnit = __instance;
+                }
             }
             else if (LockstepClock.IsSimulationThreadActive || CommandExecutor.IsReplayingCommand)
             {

@@ -361,6 +361,21 @@ namespace TABCoopMod.Patches
             Patch_ZXCommand_Execute.ConfirmPendingOrder(executorId, commandId, playerId, slotIndex);
         }
 
+        public static void DispatchCustomEventChoice(int choiceEpochId, byte optionIndex, bool isCancel, byte choiceKindTag)
+        {
+            var cmd = new NetCommand
+            {
+                Type = NetCommandType.CustomEventChoice,
+                PlayerId = LocalPlayerId,
+                TargetSimTick = DXGame.Current?.IAIterationInt ?? 0,
+                CommandId = choiceEpochId,
+                MayorOptionIndex = optionIndex,
+                IsMayorFinalDecision = isCancel,
+                QueueSlotIndex = choiceKindTag
+            };
+            Dispatch(cmd);
+        }
+
         public static void ClearPendingLocalBuilds()
         {
             Patch_ZXCommand_Execute.ClearPendingBuilds();
@@ -552,7 +567,10 @@ namespace TABCoopMod.Patches
             if (GameBridge.IsLocalUiNavigationCommand(__instance))
                 return true;
 
-            if (!TABCoopMod.Sync.FactionOwnershipTracker.CanPlayerControl(CommandInterceptor.LocalPlayerId, executor))
+            bool isSharedMercShop = !TABCoopMod.Sync.FactionOwnershipTracker.CanPlayerControl(CommandInterceptor.LocalPlayerId, executor)
+                && GameBridge.TryGetContractMercenaryInfo(__instance, executor, out _, out _, out _, out _)
+                && TABCoopMod.Sync.CoopSharedInnStore.CanPlayerAccessMercenaryShop(CommandInterceptor.LocalPlayerId, executor);
+            if (!isSharedMercShop && !TABCoopMod.Sync.FactionOwnershipTracker.CanPlayerControl(CommandInterceptor.LocalPlayerId, executor))
                 return false;
 
             // Swallow all per-unit CurrentCommand follow-up executions right after GroupMoveSelected
@@ -574,6 +592,7 @@ namespace TABCoopMod.Patches
                 if (buildingType != null)
                 {
                     if (TABCoopMod.Sync.CoopSessionManager.IsMultiFactionActive
+                        && !isBonus
                         && TABCoopMod.Sync.WonderCrowdfundManager.TryClassifyEntityType(buildingType, out var fBuildKind)
                         && !TABCoopMod.Sync.WonderCrowdfundManager.CanPlaceBuildVoucher(fBuildKind))
                     {
@@ -796,6 +815,11 @@ namespace TABCoopMod.Patches
                 extraSlotIndex = (byte)Math.Max(0, Math.Min(255, mercSlot));
                 isMercenary = true;
                 resolvedOrderEntityType = mercEntityType;
+            }
+            else if (GameBridge.IsCustomCommand(__instance))
+            {
+                extraTypeOrSlotTag = "ZX.Commands.ZXCustomCommand";
+                TABCoopMod.Sync.CustomLevelRuntimeManager.SetInvokerPidInScriptVariables(CommandInterceptor.LocalPlayerId);
             }
 
             if (GameBridge.IsRepairCommand(__instance) && TABCoopMod.Sync.CoopSessionManager.IsSessionActive && TABCoopMod.Sync.CoopSessionManager.IsInSyncedLevel)

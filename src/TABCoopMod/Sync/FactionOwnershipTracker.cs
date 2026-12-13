@@ -131,6 +131,11 @@ namespace TABCoopMod.Sync
             get { lock (_sync) return _pendingCcOwners.Count > 0; }
         }
 
+        public static bool HasPendingModCreatedGeneration
+        {
+            get { lock (_sync) return _pendingModCreatedGeneration || _pendingCcOwners.Count > 0; }
+        }
+
         public static void MarkPendingModCreatedGeneration(CoopGameMode mode, CoopBalancePreset preset)
         {
             lock (_sync)
@@ -917,7 +922,9 @@ namespace TABCoopMod.Sync
                 return false;
 
             byte owner = GetOwner(entity.ID);
-            return owner == localId;
+            if (owner == localId)
+                return true;
+            return CoopSharedInnStore.CanPlayerAccessMercenaryShop(localId, entity);
         }
 
         public static int CountAliveCommandCenters()
@@ -1067,6 +1074,24 @@ namespace TABCoopMod.Sync
                     }
                 }
 
+                // Apply explicit TABCOOP_OWNER_P1/P2/P3 overrides if tagged by a hand-crafted map author
+                IEnumerable<DXEntity> scanList = entities != null ? (IEnumerable<DXEntity>)entities : game?.Entities;
+                if (scanList != null)
+                {
+                    foreach (var ent in scanList)
+                    {
+                        if (ent == null || ent.Disposed) continue;
+                        string nid = GameBridge.GetEntityNameId(ent);
+                        if (string.IsNullOrEmpty(nid)) continue;
+                        byte explicitSlot = 0;
+                        if (string.Equals(nid, "TABCOOP_OWNER_P1", StringComparison.OrdinalIgnoreCase)) explicitSlot = 1;
+                        else if (string.Equals(nid, "TABCOOP_OWNER_P2", StringComparison.OrdinalIgnoreCase)) explicitSlot = 2;
+                        else if (string.Equals(nid, "TABCOOP_OWNER_P3", StringComparison.OrdinalIgnoreCase)) explicitSlot = 3;
+                        if (explicitSlot != 0 && usedPids.Contains(explicitSlot))
+                            _entityOwners[ent.ID] = explicitSlot;
+                    }
+                }
+
                 IsInitialized = true;
             }
 
@@ -1074,6 +1099,7 @@ namespace TABCoopMod.Sync
             CaptureCurrentLobbySlotBindings(clearExisting: true);
             FactionContextManager.InitializeFromCurrentLevelState(ActivePlayerCount);
             WonderCrowdfundManager.Initialize(ActivePlayerCount);
+            CustomMapAnalyzer.ApplyStartupGridMobilityIfEligible();
             GameBridge.SetZeroFeeMayorActive(CoopSessionManager.IsMultiFactionActive && !FactionContextManager.ZeroTransferFeeActive);
             RefreshAllTrackedEntityColors();
             ModLogger.Info($"[FactionOwnership] Initialized ownership for {count} players across {ccOwners.Count} CCs (tracked={TrackedEntityCount}).");
@@ -2273,6 +2299,7 @@ namespace TABCoopMod.Sync
                 CaptureCurrentLobbySlotBindings(clearExisting: false);
             byte[] bytes = SerializeToBytes();
             vars[ScriptVarKey] = Convert.ToBase64String(bytes);
+            CoopSharedInnStore.SaveToScriptVariables();
         }
 
         public static bool TryLoadFromLevelScriptVariables()
@@ -2290,6 +2317,7 @@ namespace TABCoopMod.Sync
                 if (ok)
                 {
                     CoopTechManager.TryLoadFromLevelScriptVariables();
+                    CoopSharedInnStore.LoadFromScriptVariables();
                     ModLogger.Info($"[FactionOwnership] Restored {TrackedEntityCount} owner entries from ScriptVariables (mode={CoopSessionManager.GameMode}, defeat={CoopSessionManager.DefeatRule}).");
                 }
                 return ok;

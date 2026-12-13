@@ -52,6 +52,12 @@ namespace TABCoopMod.Tests
             var bursts = (ICollection<ulong>)typeof(WorldSpawnScheduler).GetField("_scheduledBuildingBursts", StaticAll).GetValue(null);
             bursts.Add(777888UL);
 
+            CustomMapAnalyzer.SetActiveProfile(new CustomMapProfile { Title = "DirtyCustom", Is50DaysChallenge = true });
+            CoopSharedInnStore.ArmNextPlacedInnAsShared(2);
+            CustomLevelRuntimeManager.TryExecuteAuthorSdkLogSyscall("TABCOOP:PerPlayerVar(TestVar)");
+            var cachedPayloadField = typeof(CustomLevelAssetSync).GetField("_lastBroadcastBundleKey", StaticAll);
+            cachedPayloadField?.SetValue(null, "dirty-bundle-key");
+
             CoopSessionManager.SetHostLaunchIntent(HostLaunchKind.NewSurvival);
 
             // Execute unified session stop/reset
@@ -77,6 +83,10 @@ namespace TABCoopMod.Tests
             Assert.Empty(stagedOccupants);
             Assert.Equal((byte)0, FactionOwnershipTracker.GetOwner(999123UL));
             Assert.Empty(bursts);
+            Assert.Null(CustomMapAnalyzer.ActiveProfile);
+            Assert.False(CoopSharedInnStore.ConsumeArmedSharedInnFlag(2));
+            Assert.Empty(CustomLevelRuntimeManager.GetRegisteredPerPlayerVarSnapshot());
+            Assert.Null(cachedPayloadField?.GetValue(null));
         }
 
         [Fact]

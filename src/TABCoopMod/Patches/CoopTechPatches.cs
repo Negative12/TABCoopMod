@@ -604,7 +604,7 @@ namespace TABCoopMod.Patches
             if (defaultRatio <= 0f)
                 return; // TMovementMode.Jump
 
-            float bonus = CoopTechManager.AcademyEverCompleted
+            float bonus = (CoopTechManager.AcademyEverCompleted || CoopTechManager.ForceFullGridMobilityBonus)
                 ? CoopTechManager.GridSpeedBonusAcademy
                 : CoopTechManager.GridSpeedBonusBase;
 

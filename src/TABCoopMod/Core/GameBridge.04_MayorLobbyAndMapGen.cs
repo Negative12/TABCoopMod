@@ -2336,6 +2336,222 @@ namespace TABCoopMod.Core
             }
         }
 
+        public static bool StartCustomLevelAsync(
+            string filePath,
+            int seed = 12345,
+            string themeName = "BR")
+        {
+            if (string.IsNullOrWhiteSpace(filePath) || !System.IO.File.Exists(filePath))
+            {
+                SurvivalGenLastError = "CustomLevel file not found";
+                return false;
+            }
+            if (SurvivalGenInProgress)
+            {
+                ModLogger.Warn("[GameBridge] StartCustomLevelAsync: generation already in progress.");
+                return false;
+            }
+
+            try
+            {
+                if (TypeZXGame == null || TypeZXSystemGameLevel == null || _typeZXGameState == null
+                    || _typeZXRandomLevelParams == null || _methodMapGeneratorGenerate == null || _mInitLevel == null
+                    || _methodZXFileInfoRead == null || _methodZXFileRead == null || TypeZXModFileCustomLevel == null)
+                {
+                    SurvivalGenLastError = "missing required CustomLevel bindings";
+                    return false;
+                }
+
+                SurvivalGenInProgress = true;
+                SurvivalGenLastOk = false;
+                SurvivalGenLastError = null;
+
+                if (DXModalScreen.IsInModal && DXModalScreen.CurrentModalObject != null)
+                {
+                    DXModalScreen.RemoveModal(DXModalScreen.CurrentModalObject);
+                }
+                PrepareForProgrammaticLoad();
+
+                if (Sync.CoopSessionManager.IsSessionActive && Sync.CoopSessionManager.Transport != null && Sync.CoopSessionManager.Transport.IsHost)
+                {
+                    Sync.CoopSessionManager.SetHostLaunchIntent(Sync.HostLaunchKind.CustomMap);
+                    Sync.CoopSessionManager.SetHostRoomPhase(Sync.LobbyRoomPhase.HostLoadingLevel, "房主正在加载自定义地图...");
+                }
+
+                var game = ZXGameInstance;
+                var asyncTransitionMethod = AccessTools.Method(
+                    TypeZXGame,
+                    ObfuscatedSymbols.Method_ZXGame_AsyncTransition,
+                    new[] { typeof(int), typeof(Action), typeof(Action), typeof(List<string>), typeof(bool) });
+                if (asyncTransitionMethod == null)
+                {
+                    SurvivalGenLastError = "missing ZXGame.AsyncTransition method";
+                    SurvivalGenInProgress = false;
+                    return false;
+                }
+
+                if (!Enum.TryParse<ZXMapThemeType>(themeName ?? "BR", true, out var themeType))
+                    themeType = ZXMapThemeType.BR;
+
+                object fileInfo = _methodZXFileInfoRead.Invoke(null, new object[] { filePath });
+                if (fileInfo != null)
+                    AccessTools.Property(TypeZXFileInfo, "FileName")?.SetValue(fileInfo, filePath, null);
+                object modFile = _methodZXFileRead.Invoke(null, new object[] { filePath });
+                if (fileInfo == null || modFile == null || !TypeZXModFileCustomLevel.IsInstanceOfType(modFile))
+                {
+                    SurvivalGenLastError = "failed reading ZXModFileCustomLevel";
+                    SurvivalGenInProgress = false;
+                    return false;
+                }
+
+                Sync.CustomMapAnalyzer.AnalyzeLoadedCustomLevel(modFile);
+
+                DXLevel loadedLevel = AccessTools.Property(TypeZXModFileCustomLevel, "Level")?.GetValue(modFile, null) as DXLevel;
+                if (loadedLevel == null || loadedLevel.Extension == null)
+                {
+                    SurvivalGenLastError = "custom level has null Level/Extension";
+                    SurvivalGenInProgress = false;
+                    return false;
+                }
+
+                var resetMethod = AccessTools.Method(TypeZXGame, ObfuscatedSymbols.Method_ZXGame_ResetWorldState, Type.EmptyTypes);
+                var lsType = LevelStateType ?? GameAssembly.GetType("ZX.ZXLevelState");
+                MethodInfo loadGeneric = null;
+                foreach (var m in typeof(DXSystem).GetMethods(BindingFlags.Public | BindingFlags.Static))
+                {
+                    if (m.Name == "Load" && m.IsGenericMethodDefinition && m.GetParameters().Length == 1)
+                    {
+                        loadGeneric = m.MakeGenericMethod(TypeZXSystemGameLevel);
+                        break;
+                    }
+                }
+
+                object newSys = null;
+                DXLevel finalLevel = loadedLevel;
+                string workerErr = null;
+                string title = AccessTools.Property(TypeZXFileInfo, "Title")?.GetValue(fileInfo, null) as string ?? "CustomLevel";
+                int infectedPop = 100;
+                try { infectedPop = Convert.ToInt32(AccessTools.Property(TypeZXModFileCustomLevel, "InfectedPopulation")?.GetValue(modFile, null) ?? 100); } catch { }
+
+                Action workerAction = () =>
+                {
+                    try
+                    {
+                        resetMethod?.Invoke(game, null);
+
+                        object gameState = Activator.CreateInstance(_typeZXGameState, title);
+                        AccessTools.Property(_typeZXGameState, "GameMode")?.SetValue(gameState, ZXGameModeType.CustomLevel);
+                        AccessTools.Property(_typeZXGameState, "ChallengeType")?.SetValue(gameState, ZXGameChallengeType.Default);
+
+                        object randParams = Activator.CreateInstance(_typeZXRandomLevelParams);
+                        AccessTools.Property(_typeZXRandomLevelParams, "Seed")?.SetValue(randParams, seed);
+                        AccessTools.Property(_typeZXRandomLevelParams, "NCells")?.SetValue(randParams, 256);
+                        AccessTools.Property(_typeZXRandomLevelParams, "ThemeType")?.SetValue(randParams, themeType);
+                        AccessTools.Property(_typeZXRandomLevelParams, "Name")?.SetValue(randParams, title);
+                        AccessTools.Property(_typeZXGameState, "SurvivalModeParams")?.SetValue(gameState, randParams);
+
+                        AccessTools.Method(_typeZXGameState, ObfuscatedSymbols.Method_ZXGameState_SetCurrent, new[] { _typeZXGameState })
+                            ?.Invoke(null, new object[] { gameState });
+
+                        object levelState = Activator.CreateInstance(lsType);
+                        AccessTools.Property(lsType, "CustomLevelFileInfo")?.SetValue(levelState, fileInfo, null);
+                        AccessTools.Method(lsType, ObfuscatedSymbols.Method_ZXLevelState_SetCurrent, new[] { lsType })
+                            ?.Invoke(null, new object[] { levelState });
+                        AccessTools.Method(lsType, ObfuscatedSymbols.Method_ZXLevelState_PreInit, Type.EmptyTypes)
+                            ?.Invoke(levelState, null);
+
+                        newSys = loadGeneric?.Invoke(null, new object[] { false });
+                        AccessTools.Property(TypeZXGame, "CurrentGameSystem")?.SetValue(game, newSys);
+
+                        object origExt = finalLevel.Extension;
+                        bool forceRand = IsForceRandomGeneration(origExt);
+                        if (forceRand)
+                        {
+                            AccessTools.Property(_typeZXRandomLevelParams, "FactorZombiePopulation")?.SetValue(randParams, infectedPop / 100f);
+                            DXLevel genLevel = _methodMapGeneratorGenerate.Invoke(null, new[] { randParams }) as DXLevel;
+                            if (genLevel == null)
+                            {
+                                workerErr = "MapGenerator returned null for CustomLevel";
+                                return;
+                            }
+                            object origExtObj = origExt;
+                            object genExt = genLevel.Extension;
+                            object genDrawer = genExt != null ? _propLevelExtMapDrawer?.GetValue(genExt, null) : null;
+                            genLevel.Extension = origExtObj as DXLevelExtension;
+                            AccessTools.Property(_typeZXLevelExtension, "Level")?.SetValue(origExtObj, genLevel, null);
+                            if (genDrawer != null)
+                                _propLevelExtMapDrawer?.SetValue(origExtObj, genDrawer, null);
+                            finalLevel = genLevel;
+                        }
+                        else
+                        {
+                            object drawer = _propLevelExtMapDrawer?.GetValue(origExt, null);
+                            if (drawer != null)
+                                AccessTools.Property(_typeZXMapDrawer, "ThemeType")?.SetValue(drawer, themeType, null);
+                        }
+
+                        _mInitLevel.Invoke(newSys, new object[] { finalLevel });
+                    }
+                    catch (Exception ex)
+                    {
+                        workerErr = ex.InnerException?.Message ?? ex.Message;
+                        ModLogger.Error("[GameBridge] StartCustomLevelAsync worker failed", ex);
+                    }
+                };
+
+                Action finishAction = () =>
+                {
+                    try
+                    {
+                        if (workerErr == null && finalLevel != null && newSys != null)
+                        {
+                            _methodLevelSysEnterGameView?.Invoke(newSys, Type.EmptyTypes);
+                            ClearLoadingFadeOverlay();
+                            ClearWaitCursor();
+                            if (game != null) game.Paused = true;
+                            SurvivalGenLastOk = DXLevel.Current != null && CurrentLevelState != null;
+                            if (!SurvivalGenLastOk)
+                                SurvivalGenLastError = "DXLevel or LevelState null after EnterGameView";
+                        }
+                        else
+                        {
+                            SurvivalGenLastOk = false;
+                            SurvivalGenLastError = workerErr ?? "unknown worker failure";
+                        }
+                    }
+                    catch (Exception ex2)
+                    {
+                        SurvivalGenLastOk = false;
+                        SurvivalGenLastError = ex2.Message;
+                        ModLogger.Error("[GameBridge] StartCustomLevelAsync completion failed", ex2);
+                    }
+                    finally
+                    {
+                        SurvivalGenInProgress = false;
+                    }
+                };
+
+                asyncTransitionMethod.Invoke(game, new object[]
+                {
+                    20,
+                    workerAction,
+                    finishAction,
+                    new List<string> { "Loading custom level..." },
+                    true
+                });
+
+                return true;
+            }
+            catch (Exception ex)
+            {
+                SurvivalGenLastOk = false;
+                SurvivalGenLastError = ex.Message;
+                SurvivalGenInProgress = false;
+                ModLogger.Error("[GameBridge] StartCustomLevelAsync failed", ex);
+                return false;
+            }
+        }
+
         public static volatile bool CampaignStartInProgress;
         public static volatile bool CampaignStartLastOk;
         public static volatile string CampaignStartLastError;

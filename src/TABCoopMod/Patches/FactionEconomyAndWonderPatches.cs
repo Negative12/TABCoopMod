@@ -836,6 +836,22 @@ namespace TABCoopMod.Patches
             return owner != 0 ? owner : (byte)1;
         }
 
+        public static byte ResolveActivePlayerForCommand(object cmd, object executor)
+        {
+            if (cmd != null
+                && executor is DXEntity execEnt
+                && CoopSharedInnStore.IsSharedInn(execEnt.ID)
+                && GameBridge.IsContractMercenaryCommand(cmd))
+            {
+                byte buyer = (CommandExecutor.IsReplayingCommand && CommandExecutor.ActiveCommandPlayerId != 0)
+                    ? CommandExecutor.ActiveCommandPlayerId
+                    : CommandInterceptor.LocalPlayerId;
+                if (CoopSharedInnStore.CanPlayerAccessMercenaryShop(buyer, execEnt))
+                    return buyer;
+            }
+            return ResolveActivePlayer(executor);
+        }
+
         public static int CountOwnedEntitiesOfType(Type entType, byte owner)
         {
             var game = DXGame.Current;
@@ -1278,13 +1294,13 @@ namespace TABCoopMod.Patches
         }
 
         [HarmonyPrefix]
-        public static void Prefix(object __0, out bool __state)
+        public static void Prefix(object __instance, object __0, out bool __state)
         {
             __state = false;
             if (!CoopSessionManager.IsMultiFactionActive || !FactionContextManager.IsInitialized)
                 return;
 
-            byte owner = MultiFactionTechAndLimitHelpers.ResolveActivePlayer(__0);
+            byte owner = MultiFactionTechAndLimitHelpers.ResolveActivePlayerForCommand(__instance, __0);
             if (owner != 0)
             {
                 if (!Determinism.DeterministicSandboxPatches.IsAsyncTickInFlight
@@ -1452,11 +1468,26 @@ namespace TABCoopMod.Patches
             if (!CoopSessionManager.IsMultiFactionActive || !FactionContextManager.IsInitialized || __instance == null)
                 return true;
 
-            byte owner = MultiFactionTechAndLimitHelpers.ResolveActivePlayer(__0);
+            byte owner = MultiFactionTechAndLimitHelpers.ResolveActivePlayerForCommand(__instance, __0);
             if (owner != 0)
             {
                 FactionContextManager.PushContext(owner);
                 __state = true;
+            }
+
+            if (GameBridge.IsBuildOrBonusCommand(__instance, out bool isBonus) && isBonus)
+            {
+                Type bonusBuildingType = GameBridge.GetBuildingTypeFromCommand(__instance);
+                if (bonusBuildingType != null
+                    && WonderCrowdfundManager.IsInitialized
+                    && WonderCrowdfundManager.TryClassifyEntityType(bonusBuildingType, out var fBonusKind)
+                    && WonderCrowdfundManager.IsWonderBlockedGlobally(fBonusKind))
+                {
+                    GameBridge.SetCommandErrorMessage(__instance, MultiFactionTechAndLimitHelpers.GetAllInstancesBuiltError(__instance));
+                    __result = false;
+                    return false;
+                }
+                return true;
             }
 
             Type buildingReq = GameBridge.GetCommandBuildingRequisite(__instance);
@@ -1730,14 +1761,15 @@ namespace TABCoopMod.Patches
             if (placerPid == 0) placerPid = FactionOwnershipTracker.GetOwner(__0 as DXEntity);
             if (placerPid == 0) placerPid = FactionOwnershipTracker.LocalPlayerId;
 
-            if (fKind == FunctionalWonderType.Telescope)
+            if (fKind == FunctionalWonderType.Telescope && __0 is DXEntity cc && GameBridge.GetCommandCenterTelescopeEnabled(cc))
             {
-                if (__0 is DXEntity cc && GameBridge.GetCommandCenterTelescopeEnabled(cc))
-                    WonderCrowdfundManager.ConsumeBuildVoucher(FunctionalWonderType.Telescope, placerPid, cc.ID);
+                if (!WonderCrowdfundManager.ConsumeBuildVoucher(FunctionalWonderType.Telescope, placerPid, cc.ID))
+                    WonderCrowdfundManager.MarkBonusConstructionStarted(FunctionalWonderType.Telescope, placerPid, cc.ID);
             }
             else if (__result != null)
             {
-                WonderCrowdfundManager.ConsumeBuildVoucher(fKind, placerPid, __result.ID);
+                if (!WonderCrowdfundManager.ConsumeBuildVoucher(fKind, placerPid, __result.ID) && GameBridge.IsPlayerEntity(__result))
+                    WonderCrowdfundManager.MarkBonusConstructionStarted(fKind, placerPid, __result.ID);
             }
         }
     }
@@ -1830,7 +1862,7 @@ namespace TABCoopMod.Patches
                 var st = WonderCrowdfundManager.GetState(fKind);
                 if (!GameBridge.IsBuildingBeingBuilt(ent) && !GameBridge.IsLoadingSaveLevel())
                 {
-                    if (st != null && st.Phase == WonderPhase.Building)
+                    if (st != null && st.Phase != WonderPhase.Completed && GameBridge.IsPlayerEntity(ent))
                         WonderCrowdfundManager.HandleConstructionCompleted(fKind, ent);
                     if (fKind == FunctionalWonderType.Academy && GameBridge.IsPlayerEntity(ent))
                         CoopTechManager.MarkAcademyCompletedPermanently(notifyBanner: true);

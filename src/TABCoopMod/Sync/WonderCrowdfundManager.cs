@@ -633,6 +633,18 @@ namespace TABCoopMod.Sync
             return true;
         }
 
+        public static void MarkBonusConstructionStarted(FunctionalWonderType kind, byte placerPid, ulong entityId)
+        {
+            if (!IsInitialized) return;
+            var st = _wonders[(int)kind];
+            if (st == null || st.Phase == WonderPhase.Completed) return;
+
+            st.Phase = WonderPhase.Building;
+            st.BuilderPlayerId = placerPid;
+            st.BuildingEntityId = entityId;
+            ModLogger.Info($"[WonderCrowdfund] {kind} BONUS placement started by P{placerPid} (ent={entityId}). Phase -> Building.");
+        }
+
         public static void SetBuildingEntityId(FunctionalWonderType kind, ulong entityId)
         {
             if (!IsInitialized) return;

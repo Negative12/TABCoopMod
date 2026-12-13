@@ -145,6 +145,7 @@ namespace TABCoopMod.Testing
                         var pending = new PendingRequest { RequestJson = line, Done = new ManualResetEventSlim(false) };
                         _queue.Enqueue(pending);
                         int waitMs = (line.IndexOf("start_survival_gen", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                      line.IndexOf("start_custom_level", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                       line.IndexOf("capture_panorama", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                       line.IndexOf("trigger_final_swarm", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                       line.IndexOf("test_vlan_multipath", StringComparison.OrdinalIgnoreCase) >= 0)
@@ -325,6 +326,12 @@ namespace TABCoopMod.Testing
                     return RunLobbyAction(args);
                 case "start_survival_gen":
                     return StartSurvivalGen(args);
+                case "start_custom_level":
+                    return StartCustomLevelTool(args);
+                case "get_custom_popup_state":
+                    return Sync.CustomLevelRuntimeManager.GetActivePopupSnapshot();
+                case "submit_custom_popup_choice":
+                    return SubmitCustomPopupChoiceTool(args);
                 case "capture_panorama":
                     return CapturePanoramaTool(args);
                 case "map_metrics":
@@ -361,6 +368,8 @@ namespace TABCoopMod.Testing
                     return ProbeWonderBuildTool(args);
                 case "generate_workshop_level":
                     return GameBridge.GenerateWorkshopPlaceholderLevel(GetStr(args, "path"));
+                case "generate_author_sdk_examples":
+                    return AuthorSdkExampleMapGenerator.GenerateAllExamples(GetStr(args, "outputRoot"));
                 case "verify_custom_level":
                     return GameBridge.VerifyCustomLevelAndPasswordGuard(GetStr(args, "path"));
                 case "coop_tech_diag":
@@ -1487,6 +1496,33 @@ namespace TABCoopMod.Testing
                 ["started"] = started,
                 ["mode"] = mode,
                 ["spawnMode"] = spawnMode?.ToString() ?? Sync.CoopSessionManager.SpawnMode.ToString()
+            };
+        }
+
+        private static object StartCustomLevelTool(Dictionary<string, object> args)
+        {
+            string path = GetStr(args, "path");
+            int seed = GetInt(args, "seed", 12345);
+            string theme = GetStr(args, "theme") ?? "BR";
+            bool started = GameBridge.StartCustomLevelAsync(path, seed, theme);
+            return new Dictionary<string, object>
+            {
+                ["ok"] = started,
+                ["started"] = started,
+                ["path"] = path ?? string.Empty
+            };
+        }
+
+        private static object SubmitCustomPopupChoiceTool(Dictionary<string, object> args)
+        {
+            int optionIndex = GetInt(args, "optionIndex", 0);
+            bool isCancel = GetBool(args, "isCancel", false);
+            bool ok = Sync.CustomLevelRuntimeManager.TrySubmitActivePopupChoice((byte)Math.Max(0, Math.Min(255, optionIndex)), isCancel);
+            return new Dictionary<string, object>
+            {
+                ["ok"] = ok,
+                ["optionIndex"] = optionIndex,
+                ["isCancel"] = isCancel
             };
         }
 

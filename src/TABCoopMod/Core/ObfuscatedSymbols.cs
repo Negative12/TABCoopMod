@@ -684,6 +684,31 @@ namespace TABCoopMod.Core
         public static string Method_CampaignState_SetLastMission   = "#=zKCoKYUasWZjk3rBl0nkgrU3hMML5";
         public static string Field_CustomCommandCategory_Current   = "#=zQFWYIvs=";
 
+        // ====================================================================
+        // 32. Universal Custom Level Scripts, Popups & Author SDK Symbols
+        // ====================================================================
+        public static string Method_ZXGame_GetCustomLevelString      = "#=zocz6W6JZ1GcB";
+        public static string Field_ZXGame_LastCustomStringsFile      = "#=zSnj5KSQqqJuTlIezQQ==";
+        public static string Method_LevelSys_ProcessLevelEvents      = "#=zYLKxXgACiNx8";
+        public static string Method_MsgBox_AskForOption              = "#=zClgjGPK5QiQu";
+        public static string Method_MsgBox_ShowWindowMsg             = "#=zhWLC3K8=";
+        public static string Method_MsgBox_GiveResources             = "#=zEzHDQrd18Wje";
+        public static string Method_MsgBox_GiveBonusEntities         = "#=zsniPXnW6YfJ9XsBSaQ==";
+        public static string Method_MsgBox_GiveBonusTechs            = "#=zR5C0hjM_jdnS2ki7w4E_kriDNZtn";
+        public static string Method_ZXWindow_Hide                    = "#=zePbLN$s=";
+        public static string Method_ZXWindow_Show                    = "#=zyruJg$0=";
+        public static string Method_ZXScript_Execute                 = "#=zfmgzkuw=";
+        public static string Field_ZXScript_Current                  = "#=zQFWYIvs=";
+        public static string Method_ZXAction_Execute                 = "#=zfmgzkuw=";
+        public static string Method_ZXAction_OnExecute               = "#=zfMM7feQ=";
+        public static string Method_ZXAction_ToOptionString          = "#=zpMICrbDDifrq";
+        public static string Method_ZXAction_GetParentData           = "#=zu8wr$Mg=";
+        public static string Method_ZXCompiler_ExecuteCode           = "#=z5rGFcls=";
+        public static string Method_ZXCompiler_EvaluateCondition     = "#=zSS$rH0MZbZWv";
+        public static string Method_ZXCompiler_ProcessText           = "#=zFWurNQs=";
+        public static string Method_ResourcesPack_AddToColony        = "#=zm6khxjKKe8jNioM4Lw==";
+        public static string Method_EntityBonusPack_AddToColony      = "#=zm6khxjKKe8jNioM4Lw==";
+
         /// <summary>
         /// Switches symbol bindings at startup when running inside JKstring's TABModLoader
         /// deobfuscated TheyAreBillions.exe runtime. No-op on vanilla Steam executable.
@@ -1232,6 +1257,29 @@ namespace TABCoopMod.Core
             Method_CampaignState_RefundHeroPerk    = "UndoPerkTaken";
             Method_CampaignState_SetLastMission    = "set_LastMissionPlayed";
             Field_CustomCommandCategory_Current    = "Current";
+
+            // 32. Universal Custom Level Scripts, Popups & Author SDK
+            Method_ZXGame_GetCustomLevelString     = "GetCustomLevelString";
+            Field_ZXGame_LastCustomStringsFile     = "_LastCustomLevelStringsFile";
+            Method_LevelSys_ProcessLevelEvents     = "ProcessLevelEvents";
+            Method_MsgBox_AskForOption             = "AskForOption";
+            Method_MsgBox_ShowWindowMsg            = "ShowMessage";
+            Method_MsgBox_GiveResources            = "GiveResources";
+            Method_MsgBox_GiveBonusEntities        = "GiveBonusEntities";
+            Method_MsgBox_GiveBonusTechs           = "GiveBonusTechnologies";
+            Method_ZXWindow_Hide                   = "Hide";
+            Method_ZXWindow_Show                   = "Show";
+            Method_ZXScript_Execute                = "Execute";
+            Field_ZXScript_Current                 = "Current";
+            Method_ZXAction_Execute                = "Execute";
+            Method_ZXAction_OnExecute              = "OnExecute";
+            Method_ZXAction_ToOptionString         = "ToOptionString";
+            Method_ZXAction_GetParentData          = "GetParentData";
+            Method_ZXCompiler_ExecuteCode          = "ExecuteCode";
+            Method_ZXCompiler_EvaluateCondition    = "EvaluateCondition";
+            Method_ZXCompiler_ProcessText          = "ProcessText";
+            Method_ResourcesPack_AddToColony       = "AddToColony";
+            Method_EntityBonusPack_AddToColony     = "AddToColony";
         }
     }
 }

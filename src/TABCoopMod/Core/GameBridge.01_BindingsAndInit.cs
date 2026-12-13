@@ -2010,6 +2010,9 @@ namespace TABCoopMod.Core
                 // 31. Campaign Hub (Out-of-Match Co-op Sync) Bindings
                 ResolveAndCheckCampaignHubBindings(Check);
 
+                // 32. Universal Custom Level Scripts, Popups & Author SDK Bindings
+                ResolveAndCheckCustomLevelBindings(Check);
+
                 if (missingCount == 0)
                 {
                     TryCompileFastCommandDelegates();

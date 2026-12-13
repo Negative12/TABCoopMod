@@ -527,6 +527,7 @@ namespace TABCoopMod.Determinism
                 Mix(unchecked((long)TABCoopMod.Sync.FactionOwnershipTracker.ComputeOwnershipHash()));
                 Mix(unchecked((long)mfEconHash));
                 Mix(unchecked((long)TABCoopMod.Sync.WonderCrowdfundManager.ComputeHash()));
+                Mix(unchecked((long)TABCoopMod.Sync.CoopSharedInnStore.ComputeHash()));
             }
             if (TABCoopMod.Sync.CoopTechManager.IsFeatureEnabled)
             {

@@ -194,6 +194,7 @@ namespace TABCoopMod.Sync
         private static readonly byte[] _unlockedMask = new byte[4]; // index 1..3 (Archon uses index 1)
         public static bool AcademyEverCompleted { get; private set; }
         public static bool SpireEverCompleted { get; private set; }
+        public static bool ForceFullGridMobilityBonus { get; set; }
 
         // ShockingTower slow-attack debuff table (simulation-thread owned; EntityId -> ExpireSimTick)
         private static readonly Dictionary<ulong, int> _shockSlowExpireTicks = new Dictionary<ulong, int>(256);
@@ -220,6 +221,8 @@ namespace TABCoopMod.Sync
         {
             get
             {
+                if (ForceFullGridMobilityBonus || (_unlockedMask[1] | _unlockedMask[2] | _unlockedMask[3]) != 0)
+                    return true;
                 if (!FactionOwnershipTracker.IsModCreatedLevel)
                     return false;
 
@@ -384,6 +387,7 @@ namespace TABCoopMod.Sync
             Array.Clear(_unlockedMask, 0, _unlockedMask.Length);
             AcademyEverCompleted = false;
             SpireEverCompleted = false;
+            ForceFullGridMobilityBonus = false;
             _shockSlowExpireTicks.Clear();
             _lastShockPruneTick = 0;
             ClearDeterministicEnergyGrid();
@@ -974,7 +978,7 @@ namespace TABCoopMod.Sync
 
         public static void SaveToLevelScriptVariables()
         {
-            if (!FactionOwnershipTracker.IsModCreatedLevel)
+            if (!FactionOwnershipTracker.IsModCreatedLevel && !IsFeatureEnabled)
                 return;
             var vars = GameBridge.GetLevelScriptVariables();
             if (vars == null) return;
@@ -986,7 +990,7 @@ namespace TABCoopMod.Sync
             using (var w = new BinaryWriter(ms))
             {
                 w.Write(StateFormatVersion);
-                byte wonderFlags = (byte)((AcademyEverCompleted ? 1 : 0) | (SpireEverCompleted ? 2 : 0));
+                byte wonderFlags = (byte)((AcademyEverCompleted ? 1 : 0) | (SpireEverCompleted ? 2 : 0) | (ForceFullGridMobilityBonus ? 4 : 0));
                 w.Write(wonderFlags);
                 w.Write(_unlockedMask[1]);
                 w.Write(_unlockedMask[2]);
@@ -1018,6 +1022,7 @@ namespace TABCoopMod.Sync
             Array.Clear(_unlockedMask, 0, _unlockedMask.Length);
             AcademyEverCompleted = false;
             SpireEverCompleted = false;
+            ForceFullGridMobilityBonus = false;
             _shockSlowExpireTicks.Clear();
             _lastShockPruneTick = 0;
 
@@ -1036,6 +1041,7 @@ namespace TABCoopMod.Sync
                             byte wonderFlags = r.ReadByte();
                             AcademyEverCompleted = (wonderFlags & 1) != 0;
                             SpireEverCompleted = (wonderFlags & 2) != 0;
+                            ForceFullGridMobilityBonus = (wonderFlags & 4) != 0;
                             _unlockedMask[1] = r.ReadByte();
                             _unlockedMask[2] = r.ReadByte();
                             _unlockedMask[3] = r.ReadByte();
@@ -1079,7 +1085,7 @@ namespace TABCoopMod.Sync
 
             int curTick = DXGame.Current?.IAIterationInt ?? 0;
             ulong h = 0x7F4A7C159E3779B9UL;
-            h = Mix(h, (ulong)((AcademyEverCompleted ? 1 : 0) | (SpireEverCompleted ? 2 : 0)));
+            h = Mix(h, (ulong)((AcademyEverCompleted ? 1 : 0) | (SpireEverCompleted ? 2 : 0) | (ForceFullGridMobilityBonus ? 4 : 0)));
             h = Mix(h, _unlockedMask[1]);
             h = Mix(h, _unlockedMask[2]);
             h = Mix(h, _unlockedMask[3]);
@@ -1105,7 +1111,7 @@ namespace TABCoopMod.Sync
 
         public static void GetAuthorityState(out byte wonderFlags, out byte m1, out byte m2, out byte m3)
         {
-            wonderFlags = (byte)((AcademyEverCompleted ? 1 : 0) | (SpireEverCompleted ? 2 : 0));
+            wonderFlags = (byte)((AcademyEverCompleted ? 1 : 0) | (SpireEverCompleted ? 2 : 0) | (ForceFullGridMobilityBonus ? 4 : 0));
             m1 = _unlockedMask[1];
             m2 = _unlockedMask[2];
             m3 = _unlockedMask[3];
@@ -1113,7 +1119,7 @@ namespace TABCoopMod.Sync
 
         public static ulong GetAuthorityDigestU64()
         {
-            uint wf = (uint)((AcademyEverCompleted ? 1 : 0) | (SpireEverCompleted ? 2 : 0));
+            uint wf = (uint)((AcademyEverCompleted ? 1 : 0) | (SpireEverCompleted ? 2 : 0) | (ForceFullGridMobilityBonus ? 4 : 0));
             return (ulong)wf
                 | ((ulong)_unlockedMask[1] << 8)
                 | ((ulong)_unlockedMask[2] << 16)
@@ -1126,8 +1132,10 @@ namespace TABCoopMod.Sync
 
             bool targetAcademy = (wonderFlags & 1) != 0;
             bool targetSpire = (wonderFlags & 2) != 0;
+            bool targetForceFullMob = (wonderFlags & 4) != 0;
             bool changed = AcademyEverCompleted != targetAcademy
                 || SpireEverCompleted != targetSpire
+                || ForceFullGridMobilityBonus != targetForceFullMob
                 || _unlockedMask[1] != m1
                 || _unlockedMask[2] != m2
                 || _unlockedMask[3] != m3;
@@ -1136,6 +1144,7 @@ namespace TABCoopMod.Sync
 
             AcademyEverCompleted = targetAcademy;
             SpireEverCompleted = targetSpire;
+            ForceFullGridMobilityBonus = targetForceFullMob;
             _unlockedMask[1] = m1;
             _unlockedMask[2] = m2;
             _unlockedMask[3] = m3;

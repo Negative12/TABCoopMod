@@ -1,9 +1,9 @@
 # 30 — 50 日挑战（`1559552741`）联机兼容方案与机制/平衡性研究
 
-> **整理日期**: 2026-12-10（增补：实体/僵尸规模与合并升格评估、执政官兵力折算、多阵营独立并行礼物、共享 `TheInn` 独立商店、开局满级 `电网机动` 及三人限时波次模型）
+> **整理日期**: 2026-12-13（增补：第 6~7 章 **通用随机规则地图三层自动兼容架构（L1~L3）**、**`ApplyRules` 全队共享策略** 与 **原版编辑器零侵入通信协议 `TABCoop Map Author SDK v1`**，并同步推进主工程落地开发）
 > **参考基线**: `TABCoopMod` `v0.3.4`（`be5fed3`，编译 0 警告 0 错误，离线单测 `55/55` 通过，`GameBridge 0 missing (verified=491)`，Harmony `Classes OK=258`）
 > **参考工坊包**: Steam 创意工坊 `1559552741`（《The 50 Days Challenge / 50日挑战》，本机实测目录 `D:\Program Files (x86)\Steam\steamapps\workshop\content\644930\1559552741`）
-> **性质与状态**: **只读逆向调研与架构/策划方案定稿**（尚未对主工程源码进行修改）
+> **性质与状态**: **方案定稿与主工程实施推进中**（通用自定义关卡锁步引擎 + 50 日标杆配置 + Author SDK v1）
 > **关联文档**: [`06_PROJECT_STATUS.md`](06_PROJECT_STATUS.md)、[`09_MULTIPLAYER_BALANCE_DESIGN.md`](09_MULTIPLAYER_BALANCE_DESIGN.md)、[`14_MULTI_FACTION_MODE_DESIGN_AND_ROADMAP.md`](14_MULTI_FACTION_MODE_DESIGN_AND_ROADMAP.md)、[`25_COOP_TECH_MOBILITY_AND_AOE_BALANCE_DESIGN.md`](25_COOP_TECH_MOBILITY_AND_AOE_BALANCE_DESIGN.md)、[`26_SWARM_ALGORITHMIC_OPT_AB_BENCHMARK.md`](26_SWARM_ALGORITHMIC_OPT_AB_BENCHMARK.md)、[`31_SWARM_PERF_OPTIMIZATION_AND_PROFILING_20261209.md`](其他研究记录/31_SWARM_PERF_OPTIMIZATION_AND_PROFILING_20261209.md)
 
 ---
@@ -310,3 +310,110 @@
 | **野区游荡僵尸** | `Medium (1.0×)` | 含三环高阶升格 | **保持 `1.0×` 密度，仅在 `>=85` 格保底 `3~5` 只外圈巨人** | 轻度升格（`50%` 常规强度） | 同 3P `Balanced`（`>=85` 格保底 `2~3` 只巨人） |
 
 > **一言以蔽之**：在技术实现上，50 日挑战是验证 `TABCoopMod` **“通用自定义关卡脚本/弹窗同步框架”** 的最佳试金石（9 个事件、5 种 Action、含随机+选择+资源+实体+开局/结局窗）；在策划平衡上，**执政官模式建议原味优先（可选 `256` 原图不扩图下的 `+2R/+2R1S` 与 `+15%/+25%~30%` 微调），独立基地模式则建议采用“各自独立选 `Low/Med` + 统一选 `High` + 共享 `TheInn` 独立商店 + 自带满档 `电网机动` + `2.00×~2.10×` 终波总量”的 50 日专属体系**。
+
+---
+
+## 第 6 章：通用随机规则地图三层自动兼容架构（L1~L3）与载体分类学
+
+在落地 50 日挑战时，如果把拦截器与平衡推导抽象成 **“通用自定义关卡与随机规则图兼容引擎”**，则工坊内海量同类竞速图（30/40/60 日）、肉鸽抽卡图与随机词条突变图均可自动受益，而无需为每张图硬编码专图补丁。
+
+### 6.1 三类自定义内容载体边界
+
+| 载体分类 | 典型代表 | 底层技术本质 | 兼容与平衡策略 |
+| :--- | :--- | :--- | :--- |
+| **载体 A：随机地形 + 脚本规则 `.TABLevel`** | **50 日挑战**、30/40/60 日竞速、肉鸽抽卡图、词条突变图、自定义波次生存 | **`ForceRandomGeneration == true`**；地形走原生生存生成器，规则全在 `ZXLevelExtension`（事件表、16 种固定 `ZXAction`、`ZXCode` 与主城第 15 格按钮） | **L1 + L2 + L3 全自动兼容**：执政官默认开箱直通；满足四边刷怪与无定点 `StringID` 条件时自动开放多基地扩图、礼物分流与连续波次启发式推导 |
+| **载体 B：手绘地形 + 定点剧情 `.TABLevel`** | **《28 年后》系列**、RPG 闯关、塔防图、定点战役 | **`ForceRandomGeneration == false`**；含手绘迷宫地形及绑定 `CNameID` (`StringID`) 的定点实体 | **默认锁定执政官 L1 自动同步**：严禁对纯手绘单城图强行扩图；仅当作者通过第 7 章 `TABCOOP_CC_P2/P3` 显式埋点占位时，自动开放手绘多基地 |
+| **载体 C：`TABModLoader` C# DLL + `ZXRules.dat` 大修 Mod** | **`16200` 整合包**（`16200Core.dll` + `ZXRules.dat` + 独立科技点/主动 Buff UI） | 替换底层参数表并由第三方 DLL 直接改写运行时内存与新增自定义 UI | **必须定向兼容（独立专项）**：需在 `ModLoaderSubModAuditor` 支持双端同版本 `SyncAffecting` 哈希一致放行，并定向逆向桥接其技能/科技点到 `NetCommand` |
+
+### 6.2 原版编辑器封闭原语全集核查
+
+反编译 `TheyAreBillions.exe` 的 `ZX.Editor` 命名空间确认，任何 `.TABLevel` 作者可使用的原生脚本原语是完全封闭的集合：
+
+1. **5 类阻塞模态弹窗（全收敛于 `ZX.GUI.ZXMessageBox` / `#=zzi2cl4h1HYA5cX8aaw==`）**：
+   - `AskForOption`（`ZXAction_ChooseOption` 多选一）；
+   - `ShowMessage`（`ZXAction_ShowWindow` 信息/剧情确认框）；
+   - `GiveResources`（`ZXAction_GiveResources` `ShowWindow=true` 资源奖励窗）；
+   - `GiveBonusEntities`（`ZXAction_GiveEnitiesAsBonus` `ShowWindow=true` 免费建筑/单位弹窗）；
+   - `GiveBonusTechnologies`（`ZXAction_GrantTechnology` `ShowWindow=true` 赠送科技弹窗）。
+2. **4 类直接世界状态变更动作**：
+   - `ZXAction_GiveEnitiesAsBonus`、`ZXAction_GenerateUnits`、`ZXAction_InfectRandomHouses`（随机挑未感染 `Dwelling` 挂 `CInfected`，需在确定性模式下按 `Entity.ID` 升序排列候选列表再抽样）、`ZXAction_GenericCode`（执行 `ZXCode`）。
+3. **`ZXCode` 动态词条引擎与主城第 15 格按钮**：
+   - `ZXCodeVariablesAndFunctions.ApplyRules("WallStone Life +20%; Sniper Damage +15%;")` 通过 `ZXParameterModificator` 直接改写全局静态 `ZXDefaultParams` 并记录到 `ZXLevelState.ModsApplied`；
+   - `ZXLevelExtension.CustomCommandCenterCommand` 会在每座 `CommandCenter` 面板第 15 格生成 `ZXCustomCommand`，可配资源消耗、启用/可见条件表达式、计数表达式与点击执行的 `ZXScript`。
+
+### 6.3 L1 ~ L3 通用自动兼容三层架构
+
+1. **L1 层（执政官 100% 通用锁步兼容层）**：
+   - 统一拦截上述全部 **5 类 `ZXMessageBox` 脚本弹窗**（仅当处于活跃联机对局且 `ZXScript.Current != null` 或脚本执行栈深度 `> 0` 时生效，绝不误拦大厅或系统报错框），剥离 `150ms` `Blend` 动画回调与本地 `Paused` 直写，统一经 `NetCommandType.CustomEventChoice (22)` 在目标 `SimTick` 同拍同步关窗并执行回调；
+   - 拦截 `ZXCustomCommand` 走 `NetCommandType.ExecuteCommand`（`BuildingTypeName = "ZX.Commands.ZXCustomCommand"`），在回放作用域内重放；
+   - 补齐 `ScriptOnGameStart` 与 `ScriptOnGameWon/Lost` 双段同步生命周期，通过 `PacketType.CustomLevelAssetBundle (0x1D)` 同步未订阅客机的 `Strings.csv` 与小型提示图片/音效，并以 `(eventListIndex, evt.ID)` 隔离 `ZXLevelEvent` / `ZXScript` / `InfectRandomHouses` RNG 与 GUID 桶。
+
+2. **L2 层（多基地静态 AST 自动准入与 `PerPlayer` / `SharedVote` 自动分流）**：
+   - **自动准入判定 (`CustomMapAnalyzer`)**：当 `ForceRandomGeneration == true`、无 `IsDead`/`IsInfected` 定点 `StringID` 引用、且刷怪器仅使用标准四边（`N`/`S`/`E`/`W`）时（除非作者配置显式关闭），允许在大厅直接开启 **独立基地多阵营模式**；
+   - **`ChooseOption` / `Random` 自动分类算法**：
+     - **`SharedVote`（全队共享、市长式统一决策）**：只要任一候选分支的后代节点或 `Source_ZXCode` 含 **`ApplyRules(...)`**（改写全局 `ZXDefaultParams` 词条，**按玩家决策拍板采用全队共享策略，避免全局参数按阵营隔离引发状态漂移**）、写非 `PerPlayerVar` 的全局 `@UserVariables`、包含功能/共享奇观（`TheAcademy` / `TheSpire` / `TheGreatTelescope` / `TheInn`）或包含 `GenerateUnits` / `EndGame*`，整包自动判为 **`SharedVote`**——全队同看同题，先点/裁决定案后全端同步关闭并统一执行（多阵营下功能奇观豁免众筹门禁且防重校验，产出奇观每位存活玩家各自发 1 座，赠送科技则遍历所有存活阵营解锁）；
+     - **`PerPlayer`（每人独立随机 + 并行选择）**：当分支仅由纯 `GiveResources` 与常规 `GiveEnitiesAsBonus`（单位/常规建筑/独立产出奇观）构成且无全局副作用时，自动按 `Mix64(Seed, SimTick, EpochId, pid)` 为各存活玩家 `pid` 独立抽支、各自仅显示本机窗口并并行提交，待全员提交（含掉线/灭国兜底）后同拍按 `pid` 分别写入各自 `FactionLedger[pid]` 并锚定各自 `CommandCenter` 掉落超仓拾取物；
+   - **主城第 15 格 `ZXCustomCommand` 隔离**：回放时自动推入点击者 `PlayerId` 的账本上下文，确保谁点击就在谁的基地扣费发奖。
+
+3. **L3 层（$(\tau, \beta_{\text{gift}})$ 启发式自动平衡与 `KnownCustomMapOverrides` 插件式微调）**：
+   - 静态提取 **终局时长压缩比** $\tau = \text{Clamp}(T_{\text{end}} / 2400\text{h}, 0.35, 1.50)$ 与 **脚本空投经济对冲率** $\beta_{\text{gift}} \in [0, 1]$（累计终波前 `GiveResources` + `GiveEnitiesAsBonus` 期望等效金币价值）；
+   - 当 $\tau \le 0.65$ 时多基地扩图开局自动授予满档 `电网机动 (+30%)`（$0.65 < \tau \le 0.85$ 自动授予 `+15%`）；
+   - 多基地 `Balanced` / `BalancedPlus` 下按 $(\tau, \beta_{\text{gift}})$ 连续插值生成早/中/终波倍率，并保留 `MultiWaveSwarmPatches` 单股数量软顶安全阀（`850` / `1400`）防极端海量手写波次炸帧；若遇到特殊规则图，玩家切回 `Vanilla` 预设即可获得 `1/N` 原版总波次安全兜底；
+   - 知名地图（如 `50 Days Challenge`，`Level.ID = 2163367970851403214`）挂载于 `KnownCustomMapOverrides` 提供精确到档的波次表与共享 `TheInn` 三人独立商店精修。
+
+---
+
+## 第 7 章：原版地图编辑器零侵入通信协议（`TABCoop Map Author SDK v1`）
+
+### 7.1 设计原则：为什么不发布魔改版地图编辑器？
+1. 遵守 `AGENTS.md` 铁律 1，绝不篡改磁盘 `TheyAreBillions.exe`；
+2. 原版 `.TABLevel` 使用 `SharpSerializer` 强类型 XML 序列化，若写入自定义 C# 类型，未安装 `TABCoopMod` 的单机玩家与原版编辑器都会在反序列化阶段直接崩溃；
+3. 反编译 `ZX.Editor.FMain` 与 `ZXCompiler` 确认两项原版硬限制：① 编辑器禁止放置超过 1 座 `CommandCenter`（勾选 `ForceRandomGeneration` 保存时还会删除除主城外的所有实体）；② 保存前 `ZXCompiler` 会以 `DryRun` 模式校验脚本，所有未收录在 `ZXCodeVariablesAndFunctions` 内的函数名均会报错，且 `UserVariables` 变量名须为字母数字、仅支持 `Number`/`Boolean`。
+
+基于上述事实，本 Mod 采用 **100% 原版兼容的带内通信协议（In-Band SDK）**：地图作者只需在**纯原版地图编辑器**内按约定命名变量、实体 `NameID` 与 `Log(...)` 语句即可完成多阵营与联机规则注册，保存与发布创意工坊零障碍，且单机打开依然完全合法。
+
+### 7.2 四大固定通信接口规范
+
+#### 接口 1：`UserVariables` 双向探针与 `Comments` 配置槽
+1. **Mod 自动注入的环境探针变量**（作者在编辑器 `User Variables` 中按默认单机值建表即可，联机进局后由 `TABCoopMod` 在逻辑线程自动刷新）：
+   - `TABCoopActive` (`Boolean`，默认 `false`)：联机局置 `true`（可用于单机/联机双栖分支判断）；
+   - `TABCoopPlayerCount` (`Number`，默认 `1`)：当前有效玩家数（`1~3`）；
+   - `TABCoopMultiFaction` (`Boolean`，默认 `false`)：当前是否为独立基地多阵营模式；
+   - `TABCoopInvokerPid` (`Number`，默认 `1`)：触发当前 `ZXCustomCommand` 按钮的阵营槽位（`1~3`）。
+2. **作者声明变量 `TABCoopConfig`**（任意类型，推荐 `Boolean = true`）：利用原版无长度/字符限制的 **`Comments`（备注框）** 写入分号分隔键值对覆盖默认识别结果：
+   ```text
+   allowMultiFaction=true; startGridMobility=2; waveScale2P=1.50; waveScale3P=2.05; goalColonistsScale=1.80
+   ```
+
+#### 接口 2：手绘固定地形多阵营占位符（`NameID` / `CNameID` 协议）
+在 `ForceRandomGeneration = false` 的手绘地图中，作者使用原版编辑器右侧实体属性栏的 `ID`（底层序列化为 `CNameID.NameID`）标记占位实体，由 `TABCoopMod` 房主端在 `LoadLevel` 前期自动转换：
+
+| 原版编辑器摆放实体 | `ID` (`NameID`) 约定值 | 联机加载期自动转换行为 |
+| :--- | :--- | :--- |
+| 任意建筑占位（推荐 `TentHouse`） | **`TABCOOP_CC_P2`** / **`TABCOOP_CC_P3`** | 存在对应玩家时原地替换为真实 `CommandCenter` 并绑定归属与初始视野/电网；2P 游玩 3P 图时自动移除未用 `P3` 占位 |
+| 预摆单位、矿场、塔、城墙 | **`TABCOOP_OWNER_P2`** / **`TABCOOP_OWNER_P3`** | 初始所有权与资源归属自动划归 P2 / P3（2P 局多余 `P3` 预设实体按规则清理或转为可占领） |
+| 边缘或据点刷怪器 (`UnitGenerator`) | **`SPAWN_P1`** / **`SPAWN_P2`** / **`SPAWN_P3`** | `MultiWaveSwarmPatches` 与脚本刷波时自动将对应刷怪器生成的尸潮定向绑定至对应玩家基地 |
+
+#### 接口 3：借道 `Log("TABCOOP:...")` 的运行期扩展指令总线
+利用 `ZXCode` 原生内置且支持 `{@Var}` 插值的 `Log(string message)` 函数，通过 Harmony `Prefix` 拦截 `"TABCOOP:"` 前缀调用，在当前确定性 `SimTick` 内同步执行扩展指令（单机未装 Mod 时仅写一行无害日志，100% 过编辑器语法校验）：
+
+```text
+// 1. 显式覆写下一级 ChooseOption/Random 的联机分发模式（覆盖 AST 自动判定）
+Log("TABCOOP:NextChoiceMode(PerPlayer)");
+Log("TABCOOP:NextChoiceMode(SharedVote)");
+
+// 2. 向指定玩家或全队发放资源 / 奖励实体（支持 P1/P2/P3/ALL/INVOKER 与 {@Var} 插值）
+Log("TABCOOP:GiveGold(P2, {@BountyAmount})");
+Log("TABCOOP:GiveWood(ALL, 50)");
+Log("TABCOOP:GiveBonus(INVOKER, Sniper, 2)");
+
+// 3. 在多阵营模式下将指定 UserVariable 注册为按阵营隔离的独立变量（如每人商店刷新次数）
+Log("TABCOOP:PerPlayerVar(ShopRefreshLeft)");
+
+// 4. 直接解锁联机扩展科技或发送联机顶部横幅提示
+Log("TABCOOP:GrantCoopTech(GridMobility)");
+Log("TABCOOP:Banner(警告：P2 方向即将出现变异体突袭！)");
+```
+
+#### 接口 4：主城第 15 格 `ZXCustomCommand` 按点击者隔离
+在多阵营模式下，任何玩家点击自家主城的第 15 格自定义按钮时，`CommandExecutor` 自动推入该玩家 `FactionContextManager` 上下文并写入 `TABCoopInvokerPid`，配合 `PerPlayerVar(...)` 即可无需任何外部 DLL 在纯原版编辑器内实现“每人独立抽卡商店 / 独立赏金任务”。

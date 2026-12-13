@@ -187,6 +187,7 @@ namespace TABCoopMod.Sync
             {
                 Determinism.DeterministicSandboxPatches.FlushPendingAsyncTick(DXGame.Current);
                 Determinism.DeterministicSandboxPatches.ResetAsyncTickState();
+                CustomLevelAssetSync.HostBroadcastIfNeeded();
                 CaptureLocalControlGroupsForMidGameReload();
                 DXGame.Current.Paused = true;
 
@@ -2015,7 +2016,8 @@ namespace TABCoopMod.Sync
 
                     // Only preserve pending generated bases/origin if Host explicitly launched New Survival;
                     // Load Save and Custom Map never inherit pending generation state.
-                    bool allowPendingGen = HostLaunchIntent == HostLaunchKind.NewSurvival;
+                    bool allowPendingGen = HostLaunchIntent == HostLaunchKind.NewSurvival
+                        || (HostLaunchIntent == HostLaunchKind.CustomMap && FactionOwnershipTracker.HasPendingModCreatedGeneration);
                     HostLaunchIntent = HostLaunchKind.None;
                     FactionOwnershipTracker.Reset(preservePendingGeneration: allowPendingGen);
                     FactionContextManager.Reset();
