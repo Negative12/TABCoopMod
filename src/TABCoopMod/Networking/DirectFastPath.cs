@@ -155,6 +155,7 @@ namespace TABCoopMod.Networking
             public readonly List<CandidateProbeState> Candidates = new List<CandidateProbeState>();
             public CandidateProbeState ActiveCandidate;
             public CandidateProbeState BulkCandidate;
+            public IPEndPoint LastCmdRecvEp;
             public IPEndPoint LastBulkRecvEp;
             public long LastAnyPacketRecvTs;
             public long LastDataProgressTs;
@@ -471,6 +472,7 @@ namespace TABCoopMod.Networking
 
                 lock (peer.Sync)
                 {
+                    bool addedOrUpgraded = false;
                     foreach (var cand in candidates)
                     {
                         if (cand?.Address == null || cand.Port <= 0 || cand.Port > 65535) continue;
@@ -483,7 +485,10 @@ namespace TABCoopMod.Networking
                             if (ex.Port == cand.Port && ex.Address.Equals(cand.Address))
                             {
                                 if (GetPriorityScore(cand.Kind) < GetPriorityScore(ex.Kind))
+                                {
                                     ex.Kind = cand.Kind;
+                                    addedOrUpgraded = true;
+                                }
                                 exists = true;
                                 break;
                             }
@@ -496,9 +501,11 @@ namespace TABCoopMod.Networking
                                 Candidate = cand,
                                 SocketTarget = ToSocketEndPoint(cand.Address, cand.Port)
                             });
+                            addedOrUpgraded = true;
                         }
                     }
-                    ModLogger.Info($"[DirectFastPath] Registered {peer.Candidates.Count} candidate(s) for P{peerPlayerId}: {string.Join(", ", candidates)}");
+                    if (addedOrUpgraded)
+                        ModLogger.Info($"[DirectFastPath] Registered {peer.Candidates.Count} candidate(s) for P{peerPlayerId}: {string.Join(", ", candidates)}");
                 }
             }
 
@@ -686,6 +693,67 @@ namespace TABCoopMod.Networking
             {
                 _peers.Remove(playerId);
             }
+        }
+
+        public bool IsPeerCircuitBroken(byte playerId)
+        {
+            PeerDirectState peer;
+            lock (_stateLock)
+            {
+                if (!_peers.TryGetValue(playerId, out peer))
+                    return false;
+            }
+            lock (peer.Sync)
+            {
+                return peer.CircuitBroken;
+            }
+        }
+
+        public void ResetCircuitBreakersAndProbesForLobby(byte onlyPeerId = 0)
+        {
+            var peers = new List<PeerDirectState>(4);
+            lock (_stateLock)
+            {
+                if (onlyPeerId != 0)
+                {
+                    if (_peers.TryGetValue(onlyPeerId, out var p))
+                        peers.Add(p);
+                }
+                else
+                {
+                    peers.AddRange(_peers.Values);
+                }
+            }
+
+            bool clearedBreaker = false;
+            for (int i = 0; i < peers.Count; i++)
+            {
+                var peer = peers[i];
+                lock (peer.Sync)
+                {
+                    if (peer.CircuitBroken || peer.ConsecutiveDataStalls > 0)
+                        clearedBreaker = true;
+                    peer.CircuitBroken = false;
+                    peer.ConsecutiveDataStalls = 0;
+                    peer.FallbackCooldownUntilTs = 0;
+                    peer.LastPeerBwProbeSentTs = 0;
+                    peer.BulkSampleStartTs = 0;
+                    for (int c = 0; c < peer.Candidates.Count; c++)
+                    {
+                        var cs = peer.Candidates[c];
+                        cs.ProbeSeq = 0;
+                        cs.LastBwProbeSentTs = 0;
+                        // Clear degraded in-game bulk samples so settled Lobby probes can re-measure cleanly.
+                        if (cs.MeasuredBulkKbps > 0 && cs.MeasuredBulkKbps < 1024)
+                            cs.MeasuredBulkKbps = 0;
+                    }
+                    bool avoidVlan = ShouldAvoidVirtualLanForPrimary != null && ShouldAvoidVirtualLanForPrimary(peer.PlayerId);
+                    peer.BulkCandidate = SelectBestBulkCandidate(peer, Stopwatch.GetTimestamp(), avoidVlan);
+                }
+            }
+            if (clearedBreaker)
+                ModLogger.Info("[DirectFastPath] Reset circuit-breakers and stall cooldowns on return to Lobby/reconnect.");
+            _pumpWake.Set();
         }
 
         /// <summary>
@@ -1082,6 +1150,7 @@ namespace TABCoopMod.Networking
             {
                 foreach (var p in _peers.Values)
                 {
+                    if (p.CircuitBroken) continue;
                     if (!p.TxEnabled || !p.VerifiedBidirectional)
                         return true;
                 }
@@ -1511,13 +1580,22 @@ namespace TABCoopMod.Networking
             if (kind == KindProbePing)
             {
                 if (len < 28) return;
-                // Reflect ProbePong immediately with identical payload tag
-                byte[] pong = new byte[28];
-                Buffer.BlockCopy(buf, 0, pong, 0, 28);
-                pong[12] = KindProbePong;
-                pong[13] = _localPlayerId;
-                pong[14] = senderId;
-                SendRaw(remoteEp, pong, 28);
+                bool isCircuitBroken;
+                lock (peer.Sync)
+                {
+                    isCircuitBroken = peer.CircuitBroken;
+                }
+                // Do not reply ProbePong while locally circuit-broken so the remote side does not cut over
+                // into a session whose return/data path has been torn down.
+                if (!isCircuitBroken)
+                {
+                    byte[] pong = new byte[28];
+                    Buffer.BlockCopy(buf, 0, pong, 0, 28);
+                    pong[12] = KindProbePong;
+                    pong[13] = _localPlayerId;
+                    pong[14] = senderId;
+                    SendRaw(remoteEp, pong, 28);
+                }
 
                 // Also ensure senderEp is tracked so simultaneous-open hole-punch learns peer-reflexive NAT ports!
                 RegisterDynamicOrHeartbeatCandidate(peer, remoteEp, (DirectCandidateKind)buf[15], nowTs, isPong: false, echoTs: 0);
@@ -1667,7 +1745,9 @@ namespace TABCoopMod.Networking
                     ushort plen = BitConverter.ToUInt16(buf, 37);
                     if (39 + plen > len) return;
 
-                    if (kind == KindBulk)
+                    if (kind == KindCommand)
+                        peer.LastCmdRecvEp = remoteEp;
+                    else if (kind == KindBulk)
                         peer.LastBulkRecvEp = remoteEp;
 
                     // Process piggybacked ACK for our outbound stream on the matching channel
@@ -2290,6 +2370,7 @@ namespace TABCoopMod.Networking
                         if (_isHost && _sessionToken != 0 && !peer.CircuitBroken && peer.VerifiedBidirectional
                             && !Sync.CoopSessionManager.IsInSyncedLevel
                             && !Sync.CoopSessionManager.IsSnapshotReloadOrBarrierInProgress
+                            && Sync.CoopSessionManager.IsLobbySettledForBandwidthProbe
                             && peer.CmdTx.InFlight.Count == 0 && peer.CmdTx.PendingChunks.Count == 0
                             && peer.BulkTx.InFlight.Count == 0 && peer.BulkTx.PendingChunks.Count == 0)
                         {
@@ -2327,10 +2408,11 @@ namespace TABCoopMod.Networking
                             }
                         }
 
-                        // 3. Transmit/retransmit ReliableCommand on lowest-RTT ActiveCandidate, ReliableBulk on highest-BW BulkCandidate, then ACKs
+                        // 3. Transmit/retransmit ReliableCommand on lowest-RTT ActiveCandidate, ReliableBulk on highest-BW BulkCandidate
+                        IPEndPoint cmdDest = null;
                         if (peer.TxEnabled && peer.ActiveCandidate != null)
                         {
-                            var cmdDest = peer.ActiveCandidate.SocketTarget;
+                            cmdDest = peer.ActiveCandidate.SocketTarget;
                             double cmdRtt = peer.ActiveCandidate.SmoothedRttMs > 0 ? peer.ActiveCandidate.SmoothedRttMs : 40.0;
                             double cmdRtoMs = Math.Max(45.0, Math.Min(450.0, cmdRtt * 1.6 + 15.0));
 
@@ -2343,11 +2425,17 @@ namespace TABCoopMod.Networking
                             PumpReliableChannel(peer, peer.BulkTx, KindBulk, bulkDest, BulkWindowChunks, nowTs, swToMs, bulkRtoMs, out bool moreBulk);
                             if (moreBulk)
                                 hasMoreBulkReadyToSend = true;
+                        }
 
-                            if (peer.CmdRx.AckDirty || peer.BulkRx.AckDirty)
+                        // Always flush pending RX ACKs regardless of whether local TX is currently enabled or in cooldown,
+                        // preventing asymmetric one-way TX starvation and false 1500ms stall trips on the remote sender.
+                        if (peer.CmdRx.AckDirty || peer.BulkRx.AckDirty)
+                        {
+                            IPEndPoint ackDest = ResolveAckEndPointLocked(peer, cmdDest);
+                            bool alsoBulkEp = peer.BulkRx.AckDirty && peer.LastBulkRecvEp != null && !peer.LastBulkRecvEp.Equals(ackDest);
+                            if (ackDest != null)
                             {
-                                bool alsoBulkEp = peer.BulkRx.AckDirty && peer.LastBulkRecvEp != null && !peer.LastBulkRecvEp.Equals(cmdDest);
-                                SendAckOnlyDatagram(cmdDest, peer);
+                                SendAckOnlyDatagram(ackDest, peer);
                                 if (alsoBulkEp)
                                     SendAckOnlyDatagram(peer.LastBulkRecvEp, peer);
                                 peer.CmdRx.AckDirty = false;
@@ -2504,6 +2592,21 @@ namespace TABCoopMod.Networking
             Buffer.BlockCopy(BitConverter.GetBytes((ushort)plen), 0, pkt, 20, 2);
             if (plen > 0) Buffer.BlockCopy(payload, 0, pkt, 22, plen);
             SendRaw(dest, pkt, pkt.Length);
+        }
+
+        private static IPEndPoint ResolveAckEndPointLocked(PeerDirectState peer, IPEndPoint cmdDest)
+        {
+            if (cmdDest != null) return cmdDest;
+            if (peer.ActiveCandidate?.SocketTarget != null) return peer.ActiveCandidate.SocketTarget;
+            if (peer.LastCmdRecvEp != null) return peer.LastCmdRecvEp;
+            for (int i = 0; i < peer.Candidates.Count; i++)
+            {
+                var c = peer.Candidates[i];
+                if (c.PongCount > 0 && c.SocketTarget != null)
+                    return c.SocketTarget;
+            }
+            if (peer.LastBulkRecvEp != null) return peer.LastBulkRecvEp;
+            return peer.Candidates.Count > 0 ? peer.Candidates[0].SocketTarget : null;
         }
 
         private void SendAckOnlyDatagram(IPEndPoint dest, PeerDirectState peer)

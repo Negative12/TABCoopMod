@@ -730,6 +730,7 @@ namespace TABCoopMod.Networking
                 if (peer.FirstCandidatesRecvTs == 0 && candidates.Count > 0)
                     peer.FirstCandidatesRecvTs = nowTs;
 
+                bool addedOrUpgraded = false;
                 for (int i = 0; i < candidates.Count; i++)
                 {
                     var cand = candidates[i];
@@ -744,16 +745,22 @@ namespace TABCoopMod.Networking
                         if (ex.Port == cand.Port && ex.Address.Equals(cand.Address))
                         {
                             if (cand.Kind == DirectCandidateKind.VirtualLan && ex.Kind != DirectCandidateKind.LanIPv4)
+                            {
                                 ex.Kind = cand.Kind;
+                                addedOrUpgraded = true;
+                            }
                             exists = true;
                             break;
                         }
                     }
                     if (!exists)
+                    {
                         peer.RemoteCandidates.Add(cand);
+                        addedOrUpgraded = true;
+                    }
                 }
 
-                if (peer.RemoteCandidates.Count > 0)
+                if (addedOrUpgraded && peer.RemoteCandidates.Count > 0)
                 {
                     ModLogger.Info($"[LanTcpUpgrade] Registered {peer.RemoteCandidates.Count} LAN/Virtual-LAN TCP candidate(s) for P{peerPlayerId}: {string.Join(", ", peer.RemoteCandidates)}");
                 }
@@ -792,8 +799,26 @@ namespace TABCoopMod.Networking
                     old = p.Session;
                     _peers.Remove(peerId);
                 }
+                _lastProbeFailLogTs.Remove(peerId);
             }
             try { old?.Dispose(); } catch { }
+        }
+
+        public void ResetCircuitBreakersForLobby(byte onlyPeerId = 0)
+        {
+            lock (_stateLock)
+            {
+                foreach (var kv in _peers)
+                {
+                    if (onlyPeerId != 0 && kv.Key != onlyPeerId) continue;
+                    var p = kv.Value;
+                    p.VirtualLanCircuitBroken = false;
+                    p.VirtualLanCircuitBrokenTs = 0;
+                    p.ConsecutiveDegradations = 0;
+                    p.RetryCooldownUntilTs = 0;
+                    _lastProbeFailLogTs.Remove(kv.Key);
+                }
+            }
         }
 
         private void StartListenerAndEnumerate()

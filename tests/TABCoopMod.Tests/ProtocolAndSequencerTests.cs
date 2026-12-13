@@ -757,5 +757,125 @@ namespace TABCoopMod.Tests
                 TABCoopMod.Sync.CoopSessionManager.StopSession();
             }
         }
+
+        [Fact]
+        public void DirectFastPath_AsymmetricTx_StillFlushesAcks_AndLobbyResetClearsBreaker()
+        {
+            using (var host = new DirectFastPathManager(isHost: true))
+            using (var client = new DirectFastPathManager(isHost: false))
+            {
+                host.SetLocalPlayerId(1);
+                client.SetLocalPlayerId(2);
+
+                int hostCutovers = 0;
+                host.PeerDirectCutoverNeeded += (pid, _) => System.Threading.Interlocked.Increment(ref hostCutovers);
+
+                host.SetRemotePeerCandidates(2, host.SessionToken, new[]
+                {
+                    new DirectEndpointCandidate
+                    {
+                        Kind = DirectCandidateKind.LanIPv4,
+                        Address = System.Net.IPAddress.Loopback,
+                        Port = client.LocalUdpPort
+                    }
+                });
+                client.SetRemotePeerCandidates(1, host.SessionToken, new[]
+                {
+                    new DirectEndpointCandidate
+                    {
+                        Kind = DirectCandidateKind.LanIPv4,
+                        Address = System.Net.IPAddress.Loopback,
+                        Port = host.LocalUdpPort
+                    }
+                });
+
+                // Wait for ProbePing / ProbePong handshake in both directions
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                while (sw.ElapsedMilliseconds < 2500 && System.Threading.Volatile.Read(ref hostCutovers) == 0)
+                    System.Threading.Thread.Sleep(10);
+                Assert.True(System.Threading.Volatile.Read(ref hostCutovers) > 0, "DirectFastPath did not verify bidirectional probe in time.");
+
+                // Enable TX ONLY on Host (asymmetric state: Client TX remains false!)
+                host.EnableDirectTxAfterBarrier(2, peerSide: true);
+                Assert.True(host.IsPeerDirectActive(2));
+                Assert.False(client.IsPeerDirectActive(1));
+
+                byte[] received = null;
+                byte[] sample = new byte[512];
+                for (int i = 0; i < sample.Length; i++) sample[i] = (byte)(i & 0xFF);
+                Assert.True(host.TrySendPacket(2, SendChannel.ReliableCommand, PacketType.SessionStart, sample));
+
+                sw.Restart();
+                bool ackedOnHost = false;
+                while (sw.ElapsedMilliseconds < 2000)
+                {
+                    while (client.TryDequeueIncoming(out var pkt))
+                    {
+                        if (pkt.Type == PacketType.SessionStart)
+                            received = pkt.Payload;
+                    }
+                    // Verify Host TX drained its unacked message (proving Client sent KindAckOnly despite TxEnabled==false)
+                    const System.Reflection.BindingFlags InstAll =
+                        System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance;
+                    var peersMap = (System.Collections.IDictionary)typeof(DirectFastPathManager).GetField("_peers", InstAll).GetValue(host);
+                    object peer2 = peersMap[(byte)2];
+                    object cmdTx = peer2.GetType().GetField("CmdTx", InstAll).GetValue(peer2);
+                    var unacked = (System.Collections.ICollection)cmdTx.GetType().GetField("UnackedMessages", InstAll).GetValue(cmdTx);
+                    if (received != null && unacked.Count == 0)
+                    {
+                        ackedOnHost = true;
+                        break;
+                    }
+                    System.Threading.Thread.Sleep(10);
+                }
+
+                Assert.NotNull(received);
+                Assert.Equal(sample, received);
+                Assert.True(ackedOnHost, "Host CmdTx did not receive KindAckOnly from Client while Client TxEnabled == false.");
+                Assert.False(host.IsPeerCircuitBroken(2));
+
+                // Simulate a tripped circuit breaker on Host and verify Return-to-Lobby reset clears it cleanly
+                const System.Reflection.BindingFlags Any =
+                    System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance;
+                var hPeers = (System.Collections.IDictionary)typeof(DirectFastPathManager).GetField("_peers", Any).GetValue(host);
+                object hp2 = hPeers[(byte)2];
+                hp2.GetType().GetField("CircuitBroken", Any).SetValue(hp2, true);
+                hp2.GetType().GetField("ConsecutiveDataStalls", Any).SetValue(hp2, 3);
+                Assert.True(host.IsPeerCircuitBroken(2));
+
+                host.ResetCircuitBreakersAndProbesForLobby();
+                Assert.False(host.IsPeerCircuitBroken(2));
+                Assert.Equal(0, (int)hp2.GetType().GetField("ConsecutiveDataStalls", Any).GetValue(hp2));
+            }
+        }
+
+        [Fact]
+        public void CoopSessionManager_AdaptiveSnapshotBackoffAndOrderedRetransmitDedup()
+        {
+            double scale = TABCoopMod.Testing.TestHarnessConfig.TimeoutScale;
+            // Unmeasured / fast links start at >= 5s and request up to 64 chunks
+            Assert.True(Sync.CoopSessionManager.ComputeAdaptiveSnapshotStallThresholdMs(0.0, 0) >= 5000.0 * scale);
+            Assert.Equal(64, Sync.CoopSessionManager.ComputeAdaptiveSnapshotRequestBatchCap(1024.0 * 1024.0));
+
+            // Slow 15 KB/s link (~2.13s/chunk): wait > 6.5s so normal streaming does not retransmit, and cap batch at 16
+            double slowWait0 = Sync.CoopSessionManager.ComputeAdaptiveSnapshotStallThresholdMs(15.0 * 1024.0, 0);
+            double slowWait2 = Sync.CoopSessionManager.ComputeAdaptiveSnapshotStallThresholdMs(15.0 * 1024.0, 2);
+            Assert.True(slowWait0 > 6500.0 * scale, $"Expected >{6500.0 * scale}ms on 15 KB/s link, got {slowWait0}");
+            Assert.True(slowWait2 > slowWait0, "Expected exponential backoff across stall streaks");
+            Assert.True(slowWait2 <= 22000.0 * scale);
+            Assert.Equal(16, Sync.CoopSessionManager.ComputeAdaptiveSnapshotRequestBatchCap(15.0 * 1024.0));
+
+            // Ordered retransmit dedup:
+            // 1) Never sent via ordered stream -> do not skip (DirectUDP fallback recovery)
+            Assert.False(Sync.CoopSessionManager.ShouldSkipOrderedSnapshotRetransmit(0.0, 50000.0, 200000, 1.0));
+            // 2) Sent 4s ago -> skip regardless of queue bytes
+            Assert.True(Sync.CoopSessionManager.ShouldSkipOrderedSnapshotRetransmit(10000.0, 14000.0, 0, 1.0));
+            // 3) Sent 20s ago while queue still has backlog -> skip duplicate re-enqueue
+            Assert.True(Sync.CoopSessionManager.ShouldSkipOrderedSnapshotRetransmit(10000.0, 30000.0, 128000, 1.0));
+            // 4) Sent 10s ago and queue has drained -> allow retransmit
+            Assert.False(Sync.CoopSessionManager.ShouldSkipOrderedSnapshotRetransmit(10000.0, 20000.0, 0, 1.0));
+            // 5) Sent 50s ago even with backlog -> allow fallback retransmit
+            Assert.False(Sync.CoopSessionManager.ShouldSkipOrderedSnapshotRetransmit(10000.0, 60000.0, 128000, 1.0));
+        }
     }
 }

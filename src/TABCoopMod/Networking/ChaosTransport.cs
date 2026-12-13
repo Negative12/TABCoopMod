@@ -234,6 +234,11 @@ namespace TABCoopMod.Networking
             return true;
         }
 
+        public bool IsSnapshotPeerOrderedStream(byte peerPlayerId)
+        {
+            return (_inner as ITransportDiagnostics)?.IsSnapshotPeerOrderedStream(peerPlayerId) ?? false;
+        }
+
         public event Action<byte, PacketType, BinaryReader> OnPacketReceived;
         public event Action<PeerInfo> OnPeerConnected;
         public event Action<byte> OnPeerDisconnected;
@@ -242,6 +247,7 @@ namespace TABCoopMod.Networking
         public void StartHost(int maxPlayers = 3) => _inner.StartHost(maxPlayers);
         public void ConnectToHost(string targetAddressOrSteamId) => _inner.ConnectToHost(targetAddressOrSteamId);
         public void DisconnectPeer(byte playerId) => _inner.DisconnectPeer(playerId);
+        public void OnReturningToLobby() => _inner.OnReturningToLobby();
 
         public void SendToPeer(byte targetPlayerId, SendChannel channel, PacketType type, Action<BinaryWriter> writePayload)
         {

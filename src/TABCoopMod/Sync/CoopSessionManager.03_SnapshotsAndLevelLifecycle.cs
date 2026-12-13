@@ -370,6 +370,8 @@ namespace TABCoopMod.Sync
             _hostPeerMinPendingBytes.Clear();
             _hostPeerTxRateBps.Clear();
             _hostPeerLastRateSampleTicks.Clear();
+            _hostSnapshotChunkOrderedSentTicks.Clear();
+            _hostSnapshotBeginOrderedSentTicks.Clear();
         }
 
         private static void BroadcastSnapshotChunksToClients(byte[] savBytes, string chkText, int syncSeed, long idCounter, string savStem = null)
@@ -392,6 +394,8 @@ namespace TABCoopMod.Sync
             _hostPeerMinPendingBytes.Clear();
             _hostPeerTxRateBps.Clear();
             _hostPeerLastRateSampleTicks.Clear();
+            _hostSnapshotChunkOrderedSentTicks.Clear();
+            _hostSnapshotBeginOrderedSentTicks.Clear();
             _clientSnapshotAckReceived = false;
             _clientSnapshotAckPeers.Clear();
             _awaitingClientSnapshotAck = true;
@@ -430,6 +434,12 @@ namespace TABCoopMod.Sync
                 foreach (var p in GetEffectivePeers())
                 {
                     if (p.PlayerId == 1) continue;
+                    if (diag.IsSnapshotPeerOrderedStream(p.PlayerId))
+                    {
+                        _hostSnapshotBeginOrderedSentTicks[p.PlayerId] = postEnqueueTicks;
+                        for (int i = 0; i < totalChunks; i++)
+                            _hostSnapshotChunkOrderedSentTicks[((ulong)p.PlayerId << 32) | (uint)i] = postEnqueueTicks;
+                    }
                     if (diag.TryGetPeerOutboundBulkPendingBytes(p.PlayerId, out long initPending))
                     {
                         long clampedInit = Math.Max(0L, initPending);
@@ -2171,6 +2181,8 @@ namespace TABCoopMod.Sync
             _hostSnapshotReloadPending = false;
             _hostWaitingOwnReload = false;
             _pendingResyncSelectionGroups = null;
+            _clientSnapshotStallStreak = 0;
+            _clientLastStallChunkCount = -1;
             ClearActiveSnapshotCache();
             _networkGate = new TurnInputTickGate();
             LockstepClock.TickGate = null;

@@ -1104,6 +1104,9 @@ namespace TABCoopMod.Sync
             _lastSnapshotChunkRequestTicks = -1.0;
             _firstUnheadedChunkRxTicks = -1.0;
             _clientHostLoadingPhaseSinceTicks = -1.0;
+            _clientSnapshotStallStreak = 0;
+            _clientLastStallChunkCount = -1;
+            System.Threading.Interlocked.Exchange(ref _lastReturnedToLobbySwTs, 0);
             ClearActiveSnapshotCache();
             _peerSmoothedMsptMs.Clear();
             _peerSmoothedFrameMs.Clear();
@@ -1137,6 +1140,8 @@ namespace TABCoopMod.Sync
 
             IsInSyncedLevel = false;
             CommandInterceptor.IsInterceptionEnabled = false;
+            MarkReturningToLobbyForProbeSettle();
+            try { Transport?.OnReturningToLobby(); } catch { }
             try
             {
                 if (DXGame.Current != null && !DXGame.Current.InputEnabled)
@@ -1243,6 +1248,8 @@ namespace TABCoopMod.Sync
             _lastSnapshotChunkRequestTicks = -1.0;
             _firstUnheadedChunkRxTicks = -1.0;
             _clientHostLoadingPhaseSinceTicks = -1.0;
+            _clientSnapshotStallStreak = 0;
+            _clientLastStallChunkCount = -1;
             ClearActiveSnapshotCache();
             _peerSmoothedMsptMs.Clear();
             _peerSmoothedFrameMs.Clear();
@@ -1345,6 +1352,8 @@ namespace TABCoopMod.Sync
             _clientReceivedSnapshotBytes = 0;
             _incomingSnapshotToken = 0;
             _lastAssembledSnapshotToken = 0;
+            _clientSnapshotStallStreak = 0;
+            _clientLastStallChunkCount = -1;
             _levelEndedSynced = false;
             PauseSyncController.CancelCountdown(broadcastToPeers: false);
             LockstepClock.SetSessionPause(false);

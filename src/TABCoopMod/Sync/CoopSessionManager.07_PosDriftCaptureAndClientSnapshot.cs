@@ -1837,6 +1837,41 @@ namespace TABCoopMod.Sync
             }
         }
 
+        internal static double ComputeAdaptiveSnapshotStallThresholdMs(double smoothedRxBps, int stallStreak)
+        {
+            double baseWaitMs = 5000.0;
+            if (smoothedRxBps > 256.0)
+            {
+                double oneChunkMs = (ChunkSizeBytes * 1000.0) / smoothedRxBps;
+                baseWaitMs = Math.Max(5000.0, Math.Min(15000.0, oneChunkMs * 2.5 + 1500.0));
+            }
+            double backoff = 1.0 + Math.Min(3, Math.Max(0, stallStreak)) * 0.5;
+            double waitMs = Math.Min(22000.0, baseWaitMs * backoff);
+            return waitMs * Testing.TestHarnessConfig.TimeoutScale;
+        }
+
+        internal static int ComputeAdaptiveSnapshotRequestBatchCap(double smoothedRxBps)
+        {
+            if (smoothedRxBps > 0.0 && smoothedRxBps < 65536.0)
+                return 16;
+            if (smoothedRxBps >= 65536.0 && smoothedRxBps < 262144.0)
+                return 32;
+            return 64;
+        }
+
+        internal static bool ShouldSkipOrderedSnapshotRetransmit(double prevSentTicks, double nowTicks, long pendingBulkBytes, double timeoutScale)
+        {
+            if (prevSentTicks <= 0.0)
+                return false;
+            double scale = timeoutScale > 0.1 ? timeoutScale : 1.0;
+            double elapsedMs = Math.Max(0.0, nowTicks - prevSentTicks);
+            if (elapsedMs < 8000.0 * scale)
+                return true;
+            if (pendingBulkBytes > 4096 && elapsedMs < 45000.0 * scale)
+                return true;
+            return false;
+        }
+
         private static void PumpClientSnapshotMissingCheck()
         {
             if (Transport == null || Transport.IsHost || !IsSessionActive) return;
@@ -1905,19 +1940,27 @@ namespace TABCoopMod.Sync
 
             // Case 2: SnapshotBegin received; check for stalled missing SnapshotChunks.
             if (_incomingChunks.Count >= _expectedChunks) return;
-            if (_lastSnapshotRxTicks <= 0.0 || now - _lastSnapshotRxTicks < 3000.0) return;
-            if (_lastSnapshotChunkRequestTicks > 0.0 && now - _lastSnapshotChunkRequestTicks < 3000.0) return;
+            if (_incomingChunks.Count != _clientLastStallChunkCount)
+            {
+                _clientLastStallChunkCount = _incomingChunks.Count;
+                _clientSnapshotStallStreak = 0;
+            }
+            double stallWaitMs = ComputeAdaptiveSnapshotStallThresholdMs(_clientSmoothedRxBps, _clientSnapshotStallStreak);
+            if (_lastSnapshotRxTicks <= 0.0 || now - _lastSnapshotRxTicks < stallWaitMs) return;
+            if (_lastSnapshotChunkRequestTicks > 0.0 && now - _lastSnapshotChunkRequestTicks < stallWaitMs) return;
 
             _lastSnapshotChunkRequestTicks = now;
-            var missing = new List<int>(64);
-            for (int i = 0; i < _expectedChunks && missing.Count < 64; i++)
+            _clientSnapshotStallStreak++;
+            int batchCap = ComputeAdaptiveSnapshotRequestBatchCap(_clientSmoothedRxBps);
+            var missing = new List<int>(batchCap);
+            for (int i = 0; i < _expectedChunks && missing.Count < batchCap; i++)
             {
                 if (!_incomingChunks.ContainsKey(i))
                     missing.Add(i);
             }
             if (missing.Count == 0) return;
 
-            ModLogger.Warn($"[CoopSessionManager] Snapshot stalled ({_incomingChunks.Count}/{_expectedChunks}); requesting {missing.Count} missing chunk(s) from Host...");
+            ModLogger.Warn($"[CoopSessionManager] Snapshot stalled ({_incomingChunks.Count}/{_expectedChunks}, wait={stallWaitMs:F0}ms, rx={_clientSmoothedRxBps / 1024.0:F1}KB/s); requesting {missing.Count} missing chunk(s) from Host...");
             Transport.SendToPeer(1, SendChannel.ReliableCommand, PacketType.SnapshotChunkRequest, w =>
             {
                 w.Write(false);
@@ -1964,6 +2007,8 @@ namespace TABCoopMod.Sync
             _lastSnapshotChunkRequestTicks = -1.0;
             _firstUnheadedChunkRxTicks = -1.0;
             _clientHostLoadingPhaseSinceTicks = -1.0;
+            _clientSnapshotStallStreak = 0;
+            _clientLastStallChunkCount = -1;
 
             ApplyReceivedSnapshotOnClient(savBytes, _incomingCheckContent, _incomingRandomSeed, _incomingEntityIdCounter, _incomingSnapshotStem);
         }

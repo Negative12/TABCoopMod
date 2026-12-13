@@ -41,9 +41,10 @@ namespace TABCoopMod.Networking
             public long RxLastTs;
             public int RxTotalBytes;
         }
-        private const int SteamReliableBackpressureBytes = 256 * 1024;
-        private const int SteamReliablePumpBudgetBytes = 256 * 1024;
-        private const int SteamReliableQueueHardLimitBytes = 384 * 1024;
+        private const int SteamReliableSlowBulkBackpressureBytes = 96 * 1024;
+        private const int SteamReliableFastBulkBackpressureBytes = 192 * 1024;
+        private const int SteamReliablePumpBudgetBytes = 192 * 1024;
+        private const int SteamReliableCmdEmergencyLimitBytes = 512 * 1024;
         private const int StreamBwProbeChunks = 12;
         private const int StreamBwProbeChunkPadBytes = 2716; // ~32 KB burst
         private static readonly byte[] SharedZeroProbePad = new byte[StreamBwProbeChunkPadBytes];
@@ -248,6 +249,9 @@ namespace TABCoopMod.Networking
             _peerSupportsMultipath.Remove(disconnectedPlayerId);
             _peerRecentFallbackUntilTs.Remove(disconnectedPlayerId);
             _peerVlanRttBloatStreaks.Remove(disconnectedPlayerId);
+            _peerTransportInstanceIds.Remove(disconnectedPlayerId);
+            _peerLanFirstRetryTs.Remove(disconnectedPlayerId);
+            _peerDirectFirstRetryTs.Remove(disconnectedPlayerId);
             _mpCmd.ResetPeer(disconnectedPlayerId, bumpTxGeneration: false);
             if (IsHost && leftSteamId.IsValid())
                 _recentlyLostSteam[leftSteamId.m_SteamID] = new KeyValuePair<byte, long>(disconnectedPlayerId, Stopwatch.GetTimestamp());
@@ -290,6 +294,7 @@ namespace TABCoopMod.Networking
                         try { nm = SteamFriends.GetPersonaName(); } catch { }
                         w.Write(nm ?? "Client");
                         w.Write(ModInfo.HandshakeVersionTag);
+                        w.Write(_localTransportInstanceId);
                     });
                     if (_lanTcp.TrySendCommittedControlPacket(1, SendChannel.ReliableCommand, PacketType.HandshakeRequest, lanHs))
                         steps.Add("LanHandshake");
@@ -340,6 +345,17 @@ namespace TABCoopMod.Networking
         private readonly Dictionary<byte, SteamPeerBwState> _peerLanTcpBw = new Dictionary<byte, SteamPeerBwState>();
         private readonly Dictionary<byte, SteamPeerBwState> _peerSteamBw = new Dictionary<byte, SteamPeerBwState>();
         private readonly Dictionary<byte, byte> _pinnedSnapshotRouteMode = new Dictionary<byte, byte>();
+        private readonly uint _localTransportInstanceId = GenerateNonZeroTransportInstanceId();
+        private readonly Dictionary<byte, uint> _peerTransportInstanceIds = new Dictionary<byte, uint>();
+        private readonly Dictionary<byte, long> _peerLanFirstRetryTs = new Dictionary<byte, long>();
+        private readonly Dictionary<byte, long> _peerDirectFirstRetryTs = new Dictionary<byte, long>();
+
+        private static uint GenerateNonZeroTransportInstanceId()
+        {
+            byte[] b = Guid.NewGuid().ToByteArray();
+            uint id = BitConverter.ToUInt32(b, 0) ^ (uint)Environment.TickCount;
+            return id != 0 ? id : 0x54424944u;
+        }
 
         public bool IsActive { get; private set; }
         public bool IsHost { get; private set; }
@@ -584,6 +600,13 @@ namespace TABCoopMod.Networking
             return found;
         }
 
+        public bool IsSnapshotPeerOrderedStream(byte peerPlayerId)
+        {
+            if (_pinnedSnapshotRouteMode.TryGetValue(peerPlayerId, out byte mode))
+                return mode != SnapshotRouteDirectUdp;
+            return _direct == null || !_direct.IsPeerDirectActive(peerPlayerId);
+        }
+
         public string GetDebugStatsLine()
         {
             string lanStats = _lanTcp != null ? _lanTcp.GetDebugStatsLine() : "LanTCP(off)";
@@ -673,6 +696,9 @@ namespace TABCoopMod.Networking
             _peerSupportsMultipath.Clear();
             _peerRecentFallbackUntilTs.Clear();
             _peerVlanRttBloatStreaks.Clear();
+            _peerTransportInstanceIds.Clear();
+            _peerLanFirstRetryTs.Clear();
+            _peerDirectFirstRetryTs.Clear();
             _mpCmd.ClearAll();
             ClearAllReliableQueues();
 
@@ -718,6 +744,9 @@ namespace TABCoopMod.Networking
             _peerSupportsMultipath.Clear();
             _peerRecentFallbackUntilTs.Clear();
             _peerVlanRttBloatStreaks.Clear();
+            _peerTransportInstanceIds.Clear();
+            _peerLanFirstRetryTs.Clear();
+            _peerDirectFirstRetryTs.Clear();
             _mpCmd.ClearAll();
             ClearAllReliableQueues();
             ulong mySteamId64 = 0;
@@ -930,6 +959,7 @@ namespace TABCoopMod.Networking
             {
                 w.Write(SteamFriends.GetPersonaName() ?? "Client");
                 w.Write(ModInfo.HandshakeVersionTag);
+                w.Write(_localTransportInstanceId);
             });
         }
 
@@ -1363,15 +1393,39 @@ namespace TABCoopMod.Networking
             return ok;
         }
 
-        private static bool ShouldBackpressureSteamSend(CSteamID targetSteamId, SendChannel channel, int nextFrameBytes)
+        private int GetSteamBulkCapBytes(ulong steamId64)
+        {
+            foreach (var kv in _playerToSteamId)
+            {
+                if (kv.Value.m_SteamID == steamId64
+                    && _peerSteamBw.TryGetValue(kv.Key, out var sbw)
+                    && sbw.MeasuredBulkKbps >= 128)
+                {
+                    return SteamReliableFastBulkBackpressureBytes;
+                }
+            }
+            return SteamReliableSlowBulkBackpressureBytes;
+        }
+
+        private bool ShouldBackpressureSteamSend(CSteamID targetSteamId, SendChannel channel, int nextFrameBytes)
         {
             try
             {
+                if (channel != SendChannel.ReliableCommand
+                    && HasQueuedReliableFrames(targetSteamId.m_SteamID, SendChannel.ReliableCommand))
+                {
+                    return true;
+                }
+
                 if (SteamNetworking.GetP2PSessionState(targetSteamId, out P2PSessionState_t st))
                 {
-                    if (st.m_nBytesQueuedForSend >= SteamReliableQueueHardLimitBytes)
+                    if (channel == SendChannel.ReliableCommand)
+                        return st.m_nBytesQueuedForSend >= SteamReliableCmdEmergencyLimitBytes;
+
+                    int bulkCap = GetSteamBulkCapBytes(targetSteamId.m_SteamID);
+                    if (nextFrameBytes > 4096 && st.m_nBytesQueuedForSend >= bulkCap)
                         return true;
-                    if (channel != SendChannel.ReliableCommand && nextFrameBytes > 4096 && st.m_nBytesQueuedForSend >= SteamReliableBackpressureBytes)
+                    if (st.m_nBytesQueuedForSend >= Math.Max(bulkCap, SteamReliableFastBulkBackpressureBytes))
                         return true;
                 }
             }
@@ -1447,6 +1501,7 @@ namespace TABCoopMod.Networking
 
         private void PumpReliableQueueMap(Dictionary<ulong, Queue<PendingReliableFrame>> map)
         {
+            bool isBulkMap = ReferenceEquals(map, _reliableBulkSendQueues);
             List<ulong> completedKeys = null;
             foreach (var kv in map)
             {
@@ -1457,6 +1512,9 @@ namespace TABCoopMod.Networking
                     completedKeys.Add(kv.Key);
                     continue;
                 }
+
+                if (isBulkMap && HasQueuedReliableFrames(kv.Key, SendChannel.ReliableCommand))
+                    continue;
 
                 CSteamID target = q.Peek().TargetSteamId;
                 TryWarmSteamP2PSession(target);
@@ -1653,6 +1711,9 @@ namespace TABCoopMod.Networking
             {
                 string clientName = reader.ReadString();
                 string ver = reader.ReadString();
+                uint clientInstanceId = reader.BaseStream.Position + 4 <= reader.BaseStream.Length
+                    ? reader.ReadUInt32()
+                    : 0u;
                 string localVerTag = ModInfo.HandshakeVersionTag;
                 bool versionMatched = string.Equals(ver, localVerTag, StringComparison.Ordinal);
                 if (!versionMatched)
@@ -1682,11 +1743,50 @@ namespace TABCoopMod.Networking
                     ModLogger.Warn($"[SteamP2PTransport] Rejected Handshake from {clientName} ({remoteSteamId.m_SteamID}): room full (maxPlayers={_maxPlayers}).");
                     return;
                 }
+
+                bool wasPendingLoss = _pendingPeerLoss.ContainsKey(assignedId);
+                bool transportInstanceChanged = clientInstanceId != 0
+                    && _peerTransportInstanceIds.TryGetValue(assignedId, out uint prevInstId)
+                    && prevInstId != 0
+                    && prevInstId != clientInstanceId;
+                if (clientInstanceId != 0)
+                    _peerTransportInstanceIds[assignedId] = clientInstanceId;
+
+                // Treat a client that previously left (still inside 10s grace window) or restarted with a
+                // fresh transport instance as a clean transport reset so circuit-breakers and RX seqs never carry over.
+                bool treatAsFreshTransport = !isDuplicate || wasPendingLoss || transportInstanceChanged;
+
                 _playerToSteamId[assignedId] = remoteSteamId;
                 _pendingPeerLoss.Remove(assignedId);
                 NoteRx(assignedId);
-                if (!isDuplicate)
+                if (treatAsFreshTransport)
+                {
+                    _cutoverPendingTs.Remove(assignedId);
+                    _cutoverHoldQueue.Remove(assignedId);
+                    _pinnedSnapshotRouteMode.Remove(assignedId);
+                    _peerRecentFallbackUntilTs.Remove(assignedId);
+                    _peerVlanRttBloatStreaks.Remove(assignedId);
+                    _peerLanFirstRetryTs.Remove(assignedId);
+                    _peerDirectFirstRetryTs.Remove(assignedId);
+                    ClearReliableQueue(remoteSteamId.m_SteamID);
+                    _direct?.RemovePeer(assignedId);
+                    if (viaLanPeerId == 0)
+                    {
+                        _lanTcpCutoverPendingTs.Remove(assignedId);
+                        _lanTcpCutoverHoldQueue.Remove(assignedId);
+                        _lanTcp?.RemovePeer(assignedId);
+                    }
+                    else
+                    {
+                        _lanTcp?.ResetCircuitBreakersForLobby(assignedId);
+                    }
                     _mpCmd.ResetPeer(assignedId, bumpTxGeneration: true);
+                }
+                else
+                {
+                    _direct?.ResetCircuitBreakersAndProbesForLobby(assignedId);
+                    _lanTcp?.ResetCircuitBreakersForLobby(assignedId);
+                }
                 if (versionMatched) _peerSupportsMultipath.Add(assignedId);
                 else _peerSupportsMultipath.Remove(assignedId);
                 if (!_peerSteamBw.TryGetValue(assignedId, out var bwSt))
@@ -1694,11 +1794,12 @@ namespace TABCoopMod.Networking
                     bwSt = new SteamPeerBwState { ConnectedTs = Stopwatch.GetTimestamp() };
                     _peerSteamBw[assignedId] = bwSt;
                 }
-                else if (!isDuplicate)
+                else if (treatAsFreshTransport)
                 {
                     bwSt.ConnectedTs = Stopwatch.GetTimestamp();
                     bwSt.MeasuredBulkKbps = 0;
                     bwSt.WarmupDone = false;
+                    bwSt.LastProbeSentTs = 0;
                 }
 
                 var peer = new PeerInfo
@@ -1807,6 +1908,10 @@ namespace TABCoopMod.Networking
                 string localVerTag = ModInfo.HandshakeVersionTag;
                 bool hostVerMatched = string.Equals(hostVer, localVerTag, StringComparison.Ordinal);
                 _mpCmd.ResetPeer(1, bumpTxGeneration: true);
+                _pinnedSnapshotRouteMode.Remove(1);
+                _peerRecentFallbackUntilTs.Remove(1);
+                _direct?.ResetCircuitBreakersAndProbesForLobby(1);
+                _lanTcp?.ResetCircuitBreakersForLobby(1);
                 if (hostVerMatched) _peerSupportsMultipath.Add(1);
                 else _peerSupportsMultipath.Remove(1);
 
@@ -1942,15 +2047,42 @@ namespace TABCoopMod.Networking
             _peerSupportsMultipath.Remove(playerId);
             _peerRecentFallbackUntilTs.Remove(playerId);
             _peerVlanRttBloatStreaks.Remove(playerId);
+            _peerTransportInstanceIds.Remove(playerId);
+            _peerLanFirstRetryTs.Remove(playerId);
+            _peerDirectFirstRetryTs.Remove(playerId);
             _mpCmd.ResetPeer(playerId, bumpTxGeneration: false);
             _lanTcp?.RemovePeer(playerId);
             _direct?.RemovePeer(playerId);
         }
 
+        public void OnReturningToLobby()
+        {
+            _pinnedSnapshotRouteMode.Clear();
+            _peerRecentFallbackUntilTs.Clear();
+            _peerVlanRttBloatStreaks.Clear();
+            _direct?.ResetCircuitBreakersAndProbesForLobby();
+            _lanTcp?.ResetCircuitBreakersForLobby();
+            long nowTs = Stopwatch.GetTimestamp();
+            foreach (var st in _peerSteamBw.Values)
+            {
+                st.LastProbeSentTs = 0;
+                st.ConnectedTs = nowTs;
+                if (st.MeasuredBulkKbps > 0 && st.MeasuredBulkKbps < 128)
+                    st.MeasuredBulkKbps = 0;
+            }
+            foreach (var st in _peerLanTcpBw.Values)
+            {
+                st.LastProbeSentTs = 0;
+                st.ConnectedTs = nowTs;
+            }
+        }
+
         private void PumpSteamBandwidthProbes()
         {
             if (!IsActive || !IsHost || _reliableBulkSendQueues.Count > 0) return;
-            if (Sync.CoopSessionManager.IsInSyncedLevel || Sync.CoopSessionManager.IsSnapshotReloadOrBarrierInProgress)
+            if (Sync.CoopSessionManager.IsInSyncedLevel
+                || Sync.CoopSessionManager.IsSnapshotReloadOrBarrierInProgress
+                || !Sync.CoopSessionManager.IsLobbySettledForBandwidthProbe)
                 return;
             long nowTs = Stopwatch.GetTimestamp();
             double swToMs = 1000.0 / Stopwatch.Frequency;
@@ -2244,17 +2376,35 @@ namespace TABCoopMod.Networking
                 }
             }
 
-            if (anyNotOnLanTcp && (_nextLanTcpRetryTs == 0 || (nowTs - _nextLanTcpRetryTs) * swToMs >= 3000.0))
+            if (anyNotOnLanTcp)
             {
-                _nextLanTcpRetryTs = nowTs;
-                _lanTcp.RefreshLocalCandidatesIfChanged();
-                var cands = _lanTcp.GetLocalCandidatesSnapshot();
-                if (cands != null && cands.Count > 0 && _lanTcp.SessionToken != 0)
+                long firstTs = 0;
+                foreach (var kv in _playerToSteamId)
                 {
-                    foreach (var kv in _playerToSteamId)
+                    if (kv.Key != LocalPlayerId && kv.Value.IsValid() && !_lanTcp.IsPeerActive(kv.Key))
                     {
-                        if (kv.Key != LocalPlayerId && kv.Value.IsValid() && !_lanTcp.IsPeerActive(kv.Key))
-                            SendLanTcpCandidatesPayload(kv.Value, cands, _lanTcp.SessionToken);
+                        if (!_peerLanFirstRetryTs.TryGetValue(kv.Key, out firstTs))
+                        {
+                            firstTs = nowTs;
+                            _peerLanFirstRetryTs[kv.Key] = nowTs;
+                        }
+                        break;
+                    }
+                }
+                double retryAgeMs = firstTs > 0 ? (nowTs - firstTs) * swToMs : 0.0;
+                double retryIntervalMs = retryAgeMs < 15000.0 ? 3000.0 : 15000.0;
+                if (_nextLanTcpRetryTs == 0 || (nowTs - _nextLanTcpRetryTs) * swToMs >= retryIntervalMs)
+                {
+                    _nextLanTcpRetryTs = nowTs;
+                    _lanTcp.RefreshLocalCandidatesIfChanged();
+                    var cands = _lanTcp.GetLocalCandidatesSnapshot();
+                    if (cands != null && cands.Count > 0 && _lanTcp.SessionToken != 0)
+                    {
+                        foreach (var kv in _playerToSteamId)
+                        {
+                            if (kv.Key != LocalPlayerId && kv.Value.IsValid() && !_lanTcp.IsPeerActive(kv.Key))
+                                SendLanTcpCandidatesPayload(kv.Value, cands, _lanTcp.SessionToken);
+                        }
                     }
                 }
             }
@@ -2263,7 +2413,9 @@ namespace TABCoopMod.Networking
         private void PumpLanTcpBandwidthProbes()
         {
             if (!IsActive || !IsHost || _lanTcp == null) return;
-            if (Sync.CoopSessionManager.IsInSyncedLevel || Sync.CoopSessionManager.IsSnapshotReloadOrBarrierInProgress)
+            if (Sync.CoopSessionManager.IsInSyncedLevel
+                || Sync.CoopSessionManager.IsSnapshotReloadOrBarrierInProgress
+                || !Sync.CoopSessionManager.IsLobbySettledForBandwidthProbe)
                 return;
             long nowTs = Stopwatch.GetTimestamp();
             double swToMs = 1000.0 / Stopwatch.Frequency;
@@ -2741,6 +2893,9 @@ namespace TABCoopMod.Networking
                     _peerLanTcpBw.Remove(pid);
                     _peerSteamBw.Remove(pid);
                     _pinnedSnapshotRouteMode.Remove(pid);
+                    _peerTransportInstanceIds.Remove(pid);
+                    _peerLanFirstRetryTs.Remove(pid);
+                    _peerDirectFirstRetryTs.Remove(pid);
                     _lanTcp?.RemovePeer(pid);
                     _direct?.RemovePeer(pid);
                     ModLogger.Info($"[SteamP2PTransport] Pruned stale lobby slot PlayerId={pid} before assigning new joiner.");
@@ -2771,18 +2926,35 @@ namespace TABCoopMod.Networking
                 return;
             }
 
-            if (_direct.HasUnverifiedPeers()
-                && (_nextDirectRetryTs == 0 || (nowTs - _nextDirectRetryTs) * swToMs >= 3000.0))
+            if (_direct.HasUnverifiedPeers())
             {
-                _nextDirectRetryTs = nowTs;
-                _direct.RefreshExternalCandidatesAsync();
-                var cands = _direct.GetLocalCandidatesSnapshot();
-                if (cands != null && cands.Count > 0)
+                long firstDirectTs = 0;
+                foreach (var kv in _playerToSteamId)
                 {
-                    foreach (var kv in _playerToSteamId)
+                    if (kv.Key != LocalPlayerId && kv.Value.IsValid() && !_direct.IsPeerDirectActive(kv.Key) && !_direct.IsPeerCircuitBroken(kv.Key))
                     {
-                        if (kv.Key != LocalPlayerId && kv.Value.IsValid() && !_direct.IsPeerDirectActive(kv.Key))
-                            SendDirectCandidatesPayload(kv.Value, cands, _direct.SessionToken);
+                        if (!_peerDirectFirstRetryTs.TryGetValue(kv.Key, out firstDirectTs))
+                        {
+                            firstDirectTs = nowTs;
+                            _peerDirectFirstRetryTs[kv.Key] = nowTs;
+                        }
+                        break;
+                    }
+                }
+                double directRetryAgeMs = firstDirectTs > 0 ? (nowTs - firstDirectTs) * swToMs : 0.0;
+                double directRetryIntervalMs = directRetryAgeMs < 15000.0 ? 3000.0 : 15000.0;
+                if (_nextDirectRetryTs == 0 || (nowTs - _nextDirectRetryTs) * swToMs >= directRetryIntervalMs)
+                {
+                    _nextDirectRetryTs = nowTs;
+                    _direct.RefreshExternalCandidatesAsync();
+                    var cands = _direct.GetLocalCandidatesSnapshot();
+                    if (cands != null && cands.Count > 0)
+                    {
+                        foreach (var kv in _playerToSteamId)
+                        {
+                            if (kv.Key != LocalPlayerId && kv.Value.IsValid() && !_direct.IsPeerDirectActive(kv.Key) && !_direct.IsPeerCircuitBroken(kv.Key))
+                                SendDirectCandidatesPayload(kv.Value, cands, _direct.SessionToken);
+                        }
                     }
                 }
             }
@@ -3080,6 +3252,9 @@ namespace TABCoopMod.Networking
             _peerSupportsMultipath.Clear();
             _peerRecentFallbackUntilTs.Clear();
             _peerVlanRttBloatStreaks.Clear();
+            _peerTransportInstanceIds.Clear();
+            _peerLanFirstRetryTs.Clear();
+            _peerDirectFirstRetryTs.Clear();
             _mpCmd.ClearAll();
             ClearAllReliableQueues();
         }

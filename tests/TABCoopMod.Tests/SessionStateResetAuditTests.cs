@@ -44,6 +44,9 @@ namespace TABCoopMod.Tests
             typeof(CoopSessionManager).GetField("_activeSnapshotToken", StaticAll).SetValue(null, 7);
             typeof(CoopSessionManager).GetField("_incomingSnapshotToken", StaticAll).SetValue(null, 9);
             typeof(CoopSessionManager).GetField("_lastAssembledSnapshotToken", StaticAll).SetValue(null, 5);
+            typeof(CoopSessionManager).GetField("_clientSnapshotStallStreak", StaticAll).SetValue(null, 3);
+            var orderedChunkMap = (IDictionary)typeof(CoopSessionManager).GetField("_hostSnapshotChunkOrderedSentTicks", StaticAll).GetValue(null);
+            orderedChunkMap[123UL] = 9999.0;
 
             var stagedOccupants = (IDictionary)typeof(SwarmAlgorithmicOptManager).GetField("_stagedDesiredRawIdxOccupants", StaticAll).GetValue(null);
             stagedOccupants[42] = 2;
@@ -80,6 +83,8 @@ namespace TABCoopMod.Tests
             Assert.Equal(0, (int)typeof(CoopSessionManager).GetField("_activeSnapshotToken", StaticAll).GetValue(null));
             Assert.Equal(0, (int)typeof(CoopSessionManager).GetField("_incomingSnapshotToken", StaticAll).GetValue(null));
             Assert.Equal(0, (int)typeof(CoopSessionManager).GetField("_lastAssembledSnapshotToken", StaticAll).GetValue(null));
+            Assert.Equal(0, (int)typeof(CoopSessionManager).GetField("_clientSnapshotStallStreak", StaticAll).GetValue(null));
+            Assert.Empty(orderedChunkMap);
             Assert.Empty(stagedOccupants);
             Assert.Equal((byte)0, FactionOwnershipTracker.GetOwner(999123UL));
             Assert.Empty(bursts);
@@ -564,6 +569,7 @@ namespace TABCoopMod.Tests
                 if (peers != null) _peers.AddRange(peers);
             }
             public void DisconnectPeer(byte playerId) { }
+            public void OnReturningToLobby() { }
             public void Dispose() { IsActive = false; }
         }
     }

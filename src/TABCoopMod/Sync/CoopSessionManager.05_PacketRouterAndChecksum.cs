@@ -259,6 +259,8 @@ namespace TABCoopMod.Sync
                     _incomingSnapshotToken = newToken;
                     _firstUnheadedChunkRxTicks = -1.0;
                     _clientHostLoadingPhaseSinceTicks = -1.0;
+                    _clientSnapshotStallStreak = 0;
+                    _clientLastStallChunkCount = -1;
                     _lastSnapshotRxTicks = DXHelper_Environment.Ticks;
                     _lastSnapshotChunkRequestTicks = _lastSnapshotRxTicks;
                     if (_clientRxLastSampleTicks < 0.0)
@@ -341,8 +343,6 @@ namespace TABCoopMod.Sync
                 case PacketType.SnapshotChunkRequest:
                 {
                     if (!Transport.IsHost || _activeSnapshotSavBytes == null || _activeSnapshotTotalChunks <= 0) break;
-                    if (_awaitingClientSnapshotAck)
-                        _awaitingClientAckStartTicks = DXHelper_Environment.Ticks;
                     bool needBegin = r.ReadBoolean();
                     ushort reqCount = r.ReadUInt16();
                     var requested = new List<int>(Math.Min((int)reqCount, 64));
@@ -352,29 +352,48 @@ namespace TABCoopMod.Sync
                         if (idx >= 0 && idx < _activeSnapshotTotalChunks && requested.Count < 64)
                             requested.Add(idx);
                     }
+                    double nowReqTicks = DXHelper_Environment.Ticks;
+                    double timeoutScale = Testing.TestHarnessConfig.TimeoutScale;
+                    long pendingBulkBytes = 0;
+                    if (Transport is ITransportDiagnostics rtxDiag)
+                        rtxDiag.TryGetPeerOutboundBulkPendingBytes(senderId, out pendingBulkBytes);
+
                     int txToken = _activeSnapshotToken;
+                    bool sentBegin = false;
                     if (needBegin)
                     {
-                        byte[] savCopy = _activeSnapshotSavBytes;
-                        int total = _activeSnapshotTotalChunks;
-                        string chk = _activeSnapshotCheckContent ?? string.Empty;
-                        int seed = _activeSnapshotSeed;
-                        long idc = _activeSnapshotIdCounter;
-                        string stem = _activeSnapshotFileStem ?? string.Empty;
-                        Transport.SendToPeer(senderId, SendChannel.ReliableOrdered, PacketType.SnapshotBegin, w =>
+                        _hostSnapshotBeginOrderedSentTicks.TryGetValue(senderId, out double prevBeginTicks);
+                        if (!ShouldSkipOrderedSnapshotRetransmit(prevBeginTicks, nowReqTicks, pendingBulkBytes, timeoutScale))
                         {
-                            w.Write(savCopy.Length);
-                            w.Write(total);
-                            w.Write(chk);
-                            w.Write(seed);
-                            w.Write(idc);
-                            w.Write(stem);
-                            w.Write(txToken);
-                        });
+                            byte[] savCopy = _activeSnapshotSavBytes;
+                            int total = _activeSnapshotTotalChunks;
+                            string chk = _activeSnapshotCheckContent ?? string.Empty;
+                            int seed = _activeSnapshotSeed;
+                            long idc = _activeSnapshotIdCounter;
+                            string stem = _activeSnapshotFileStem ?? string.Empty;
+                            Transport.SendToPeer(senderId, SendChannel.ReliableOrdered, PacketType.SnapshotBegin, w =>
+                            {
+                                w.Write(savCopy.Length);
+                                w.Write(total);
+                                w.Write(chk);
+                                w.Write(seed);
+                                w.Write(idc);
+                                w.Write(stem);
+                                w.Write(txToken);
+                            });
+                            _hostSnapshotBeginOrderedSentTicks[senderId] = nowReqTicks;
+                            sentBegin = true;
+                        }
                     }
+                    int sentChunkCount = 0;
                     for (int i = 0; i < requested.Count; i++)
                     {
                         int idx = requested[i];
+                        ulong chunkKey = ((ulong)senderId << 32) | (uint)idx;
+                        _hostSnapshotChunkOrderedSentTicks.TryGetValue(chunkKey, out double prevChunkTicks);
+                        if (ShouldSkipOrderedSnapshotRetransmit(prevChunkTicks, nowReqTicks, pendingBulkBytes, timeoutScale))
+                            continue;
+
                         int off = idx * ChunkSizeBytes;
                         int len = Math.Min(ChunkSizeBytes, _activeSnapshotSavBytes.Length - off);
                         if (len <= 0) continue;
@@ -386,8 +405,15 @@ namespace TABCoopMod.Sync
                             w.Write(savRef, off, len);
                             w.Write(txToken);
                         });
+                        _hostSnapshotChunkOrderedSentTicks[chunkKey] = nowReqTicks;
+                        sentChunkCount++;
                     }
-                    ModLogger.Info($"[CoopSessionManager] Retransmitted {requested.Count} missing snapshot chunk(s) to Client({senderId}) (needBegin={needBegin}).");
+                    if ((sentBegin || sentChunkCount > 0) && _awaitingClientSnapshotAck)
+                        _awaitingClientAckStartTicks = nowReqTicks;
+                    if (sentBegin || sentChunkCount > 0)
+                    {
+                        ModLogger.Info($"[CoopSessionManager] Retransmitted {sentChunkCount}/{requested.Count} missing snapshot chunk(s) to Client({senderId}) (needBegin={needBegin}, sentBegin={sentBegin}, pendingBulk={pendingBulkBytes:N0}).");
+                    }
                     break;
                 }
 

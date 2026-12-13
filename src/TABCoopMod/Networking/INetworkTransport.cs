@@ -93,6 +93,7 @@ namespace TABCoopMod.Networking
         string GetDebugStatsLine();
         bool TryGetPeerDiagnostics(byte peerPlayerId, out PeerConnectionDiag diag);
         bool TryGetPeerOutboundBulkPendingBytes(byte peerPlayerId, out long pendingBytes);
+        bool IsSnapshotPeerOrderedStream(byte peerPlayerId);
     }
 
     public sealed class PeerInfo
@@ -143,6 +144,7 @@ namespace TABCoopMod.Networking
         void PollEvents();
         void SyncPeers(IEnumerable<PeerInfo> peers);
         void DisconnectPeer(byte playerId);
+        void OnReturningToLobby();
     }
 
     /// <summary>
@@ -649,6 +651,13 @@ namespace TABCoopMod.Networking
                 return true;
             }
             return found;
+        }
+
+        public bool IsSnapshotPeerOrderedStream(byte peerPlayerId)
+        {
+            if (_pinnedSnapshotUseSidecar.TryGetValue(peerPlayerId, out bool useSidecar))
+                return !useSidecar;
+            return _direct == null || !_direct.IsPeerDirectActive(peerPlayerId);
         }
 
         private void ResolvePeerBulkRoute(byte peerPlayerId, out bool useDirectSidecar, out string bulkSummary, out uint bulkKbps)
@@ -1253,6 +1262,16 @@ namespace TABCoopMod.Networking
             lock (_discoverySnapshotLock) { _peers.RemoveAll(p => p.PlayerId == playerId); }
         }
 
+        public void OnReturningToLobby()
+        {
+            _pinnedSnapshotUseSidecar.Clear();
+            _direct?.ResetCircuitBreakersAndProbesForLobby();
+            foreach (var st in _tcpPeerBw.Values)
+            {
+                st.LastProbeSentTs = 0;
+            }
+        }
+
         private void RemoveClientById(byte playerId)
         {
             for (int i = _clients.Count - 1; i >= 0; i--)
@@ -1540,6 +1559,7 @@ namespace TABCoopMod.Networking
                     peersSnapshot = new List<PeerInfo>(_peers);
                 }
                 _tcpPeerBw[senderId] = new TcpPeerBwState { ConnectedTs = Stopwatch.GetTimestamp() };
+                _direct?.RemovePeer(senderId);
                 _mpCmd.ResetPeer(senderId, bumpTxGeneration: true);
                 if (versionMatched) _peerSupportsMultipath.Add(senderId);
                 else _peerSupportsMultipath.Remove(senderId);
@@ -1915,7 +1935,8 @@ namespace TABCoopMod.Networking
 
                 double sinceLastProbeMs = st.LastProbeSentTs > 0 ? (nowTs - st.LastProbeSentTs) * swToMs : double.MaxValue;
                 bool inActiveMatch = Sync.CoopSessionManager.IsInSyncedLevel
-                    || Sync.CoopSessionManager.IsSnapshotReloadOrBarrierInProgress;
+                    || Sync.CoopSessionManager.IsSnapshotReloadOrBarrierInProgress
+                    || !Sync.CoopSessionManager.IsLobbySettledForBandwidthProbe;
                 bool needsWarmup = !inActiveMatch && !st.WarmupDone && sinceLastProbeMs >= 4000.0;
                 bool needsBurst = !inActiveMatch && st.WarmupDone && st.MeasuredBulkKbps == 0 && sinceLastProbeMs >= 6000.0;
                 bool needsRefresh = !inActiveMatch && st.MeasuredBulkKbps > 0 && sinceLastProbeMs >= 90000.0;

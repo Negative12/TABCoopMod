@@ -729,6 +729,29 @@ namespace TABCoopMod.Sync
         private static double _lastSnapshotChunkRequestTicks = -1.0;
         private static double _firstUnheadedChunkRxTicks = -1.0;
         private static double _clientHostLoadingPhaseSinceTicks = -1.0;
+        private static int _clientSnapshotStallStreak;
+        private static int _clientLastStallChunkCount = -1;
+        private static long _lastReturnedToLobbySwTs;
+        private const double LobbyBandwidthProbeSettleMs = 4000.0;
+
+        internal static bool IsLobbySettledForBandwidthProbe
+        {
+            get
+            {
+                if (IsInSyncedLevel || IsSnapshotReloadOrBarrierInProgress)
+                    return false;
+                long returnedTs = System.Threading.Interlocked.Read(ref _lastReturnedToLobbySwTs);
+                if (returnedTs <= 0)
+                    return true;
+                double elapsedMs = (System.Diagnostics.Stopwatch.GetTimestamp() - returnedTs) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                return elapsedMs >= LobbyBandwidthProbeSettleMs * Testing.TestHarnessConfig.TimeoutScale;
+            }
+        }
+
+        internal static void MarkReturningToLobbyForProbeSettle()
+        {
+            System.Threading.Interlocked.Exchange(ref _lastReturnedToLobbySwTs, System.Diagnostics.Stopwatch.GetTimestamp());
+        }
         private static int _clientReceivedSnapshotBytes;
         private static int _clientRxLastSampleBytes;
         private static double _clientRxLastSampleTicks = -1.0;
@@ -752,6 +775,8 @@ namespace TABCoopMod.Sync
         private static readonly Dictionary<byte, long> _hostPeerMinPendingBytes = new Dictionary<byte, long>();
         private static readonly Dictionary<byte, double> _hostPeerTxRateBps = new Dictionary<byte, double>();
         private static readonly Dictionary<byte, double> _hostPeerLastRateSampleTicks = new Dictionary<byte, double>();
+        private static readonly Dictionary<ulong, double> _hostSnapshotChunkOrderedSentTicks = new Dictionary<ulong, double>();
+        private static readonly Dictionary<byte, double> _hostSnapshotBeginOrderedSentTicks = new Dictionary<byte, double>();
 
         public static bool IsClientReceivingSnapshot =>
             IsSessionActive && Transport != null && !Transport.IsHost && (_expectedChunks > 0 || _incomingChunks.Count > 0);
