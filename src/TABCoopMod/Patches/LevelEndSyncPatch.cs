@@ -117,5 +117,19 @@ namespace TABCoopMod.Patches
         {
             return LevelEndSyncHelper.HandleShowGameEndPrefix(__0, __1, "ShowCampaignEnd");
         }
+
+        [HarmonyFinalizer]
+        public static Exception Finalizer(Exception __exception, bool __0)
+        {
+            if (__exception == null)
+                return null;
+
+            if (!Sync.CoopSessionManager.IsSessionActive)
+                return __exception;
+
+            Core.ModLogger.Error("[LevelEndSyncPatch] ShowCampaignEnd threw during active co-op session; falling back to ShowFallbackGameEnd.", __exception);
+            Core.GameBridge.ShowFallbackGameEnd(__0);
+            return null;
+        }
     }
 }

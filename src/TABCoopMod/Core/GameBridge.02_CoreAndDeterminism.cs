@@ -3296,5 +3296,134 @@ namespace TABCoopMod.Core
             if (generic == null || !generic.IsGenericMethodDefinition) return null;
             return generic.MakeGenericMethod(commandType).Invoke(null, null);
         }
+
+        private static bool _gateTargetsResolved;
+        private static MethodInfo _gateRebuildPhysicsMethod;
+        private static FieldInfo _gatePillarAField;
+        private static FieldInfo _gatePillarBField;
+        private static MethodInfo _gateIsRotatedGetter;
+
+        /// <summary>
+        /// Structurally resolves ZX.Entities.Gate's DXClip-invoked physics rebuild callback and its two
+        /// pillar DXPhysicBody fields via IL inspection starting from the public Gate.set_IsRotated
+        /// property, working identically across Vanilla and TABModLoader runtimes.
+        /// </summary>
+        public static bool ResolveGatePhysicsRebuildTargets(
+            out MethodInfo rebuildPhysicsMethod,
+            out FieldInfo pillarAField,
+            out FieldInfo pillarBField,
+            out MethodInfo isRotatedGetter)
+        {
+            if (!_gateTargetsResolved)
+            {
+                _gateTargetsResolved = true;
+                try
+                {
+                    Type tGate = GameAssembly?.GetType("ZX.Entities.Gate");
+                    if (tGate != null)
+                    {
+                        _gateIsRotatedGetter = AccessTools.PropertyGetter(tGate, "IsRotated")
+                            ?? (TypeStructure != null ? AccessTools.PropertyGetter(TypeStructure, "IsRotated") : null);
+
+                        MethodInfo setRotated = AccessTools.PropertySetter(tGate, "IsRotated");
+                        MethodInfo visualAndPhysMethod = null;
+                        if (setRotated != null)
+                        {
+                            foreach (var ins in PatchProcessor.GetOriginalInstructions(setRotated))
+                            {
+                                if ((ins.opcode == OpCodes.Call || ins.opcode == OpCodes.Callvirt)
+                                    && ins.operand is MethodInfo mi
+                                    && mi.DeclaringType == tGate
+                                    && !mi.IsStatic
+                                    && mi.GetParameters().Length == 0
+                                    && mi.ReturnType == typeof(void))
+                                {
+                                    visualAndPhysMethod = mi;
+                                    break;
+                                }
+                            }
+                        }
+
+                        MethodInfo rebuildMethod = null;
+                        if (visualAndPhysMethod != null)
+                        {
+                            MethodInfo invokePhys = AccessTools.Method(typeof(DXPhysicWorld), nameof(DXPhysicWorld.Invoke), new[] { typeof(Action) });
+                            var ilList = PatchProcessor.GetOriginalInstructions(visualAndPhysMethod);
+                            for (int i = 0; i < ilList.Count; i++)
+                            {
+                                var ins = ilList[i];
+                                if (ins.opcode == OpCodes.Ldftn
+                                    && ins.operand is MethodInfo mi
+                                    && mi.DeclaringType == tGate
+                                    && !mi.IsStatic
+                                    && mi.GetParameters().Length == 0
+                                    && mi.ReturnType == typeof(void))
+                                {
+                                    bool invokesPhys = invokePhys == null
+                                        || (i + 2 < ilList.Count && Equals(ilList[i + 2].operand, invokePhys))
+                                        || (i + 3 < ilList.Count && Equals(ilList[i + 3].operand, invokePhys));
+                                    if (invokesPhys)
+                                    {
+                                        rebuildMethod = mi;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+
+                        MethodInfo buildPillarsMethod = null;
+                        if (rebuildMethod != null)
+                        {
+                            foreach (var ins in PatchProcessor.GetOriginalInstructions(rebuildMethod))
+                            {
+                                if ((ins.opcode == OpCodes.Call || ins.opcode == OpCodes.Callvirt)
+                                    && ins.operand is MethodInfo mi
+                                    && mi.DeclaringType == tGate
+                                    && !mi.IsStatic
+                                    && mi.GetParameters().Length == 0
+                                    && mi.ReturnType == typeof(void))
+                                {
+                                    buildPillarsMethod = mi;
+                                    break;
+                                }
+                            }
+                        }
+
+                        var pillarFields = new List<FieldInfo>(2);
+                        if (buildPillarsMethod != null)
+                        {
+                            foreach (var ins in PatchProcessor.GetOriginalInstructions(buildPillarsMethod))
+                            {
+                                if (ins.opcode == OpCodes.Stfld
+                                    && ins.operand is FieldInfo fi
+                                    && fi.DeclaringType == tGate
+                                    && fi.FieldType == typeof(DXPhysicBody)
+                                    && !pillarFields.Contains(fi))
+                                {
+                                    pillarFields.Add(fi);
+                                }
+                            }
+                        }
+
+                        if (rebuildMethod != null && pillarFields.Count >= 2 && _gateIsRotatedGetter != null)
+                        {
+                            _gateRebuildPhysicsMethod = rebuildMethod;
+                            _gatePillarAField = pillarFields[0];
+                            _gatePillarBField = pillarFields[1];
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    ModLogger.Verbose($"[GameBridge] Gate physics rebuild target resolution failed: {ex.Message}");
+                }
+            }
+
+            rebuildPhysicsMethod = _gateRebuildPhysicsMethod;
+            pillarAField = _gatePillarAField;
+            pillarBField = _gatePillarBField;
+            isRotatedGetter = _gateIsRotatedGetter;
+            return rebuildPhysicsMethod != null && pillarAField != null && pillarBField != null && isRotatedGetter != null;
+        }
     }
 }

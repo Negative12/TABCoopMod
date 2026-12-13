@@ -420,6 +420,19 @@ namespace TABCoopMod.Commands
             ModLogger.Info(message + suffix);
         }
 
+        private static void RecalculateActiveEconomyState()
+        {
+            if (TABCoopMod.Sync.CoopSessionManager.IsMultiFactionActive
+                && TABCoopMod.Sync.FactionContextManager.IsInitialized)
+            {
+                TABCoopMod.Sync.FactionContextManager.RecalculateAllFactions();
+            }
+            else if (LockstepClock.IsDeterministicModeActive && !LockstepClock.LoadingLevel)
+            {
+                GameBridge.CallLevelStateRecalculate();
+            }
+        }
+
         public static void Execute(NetCommand netCmd)
         {
             if (netCmd == null || netCmd.Type == NetCommandType.None)
@@ -533,6 +546,7 @@ namespace TABCoopMod.Commands
                                 TABCoopMod.Sync.CustomLevelRuntimeManager.ExitExplicitPerPlayerContext();
                         }
                         if (swappedContext) TABCoopMod.Sync.FactionContextManager.RecalculateAllFactions();
+                        else RecalculateActiveEconomyState();
                         break;
 
                     case NetCommandType.GroupMoveOrPatrol:
@@ -542,16 +556,19 @@ namespace TABCoopMod.Commands
                     case NetCommandType.PlaceBuilding:
                         ExecutePlaceBuilding(netCmd);
                         if (swappedContext) TABCoopMod.Sync.FactionContextManager.RecalculateAllFactions();
+                        else RecalculateActiveEconomyState();
                         break;
 
                     case NetCommandType.CancelCurrentOrder:
                         ExecuteCancelCurrentOrder(netCmd);
                         if (swappedContext) TABCoopMod.Sync.FactionContextManager.RecalculateAllFactions();
+                        else RecalculateActiveEconomyState();
                         break;
 
                     case NetCommandType.CancelQueuedOrder:
                         ExecuteCancelQueuedOrder(netCmd);
                         if (swappedContext) TABCoopMod.Sync.FactionContextManager.RecalculateAllFactions();
+                        else RecalculateActiveEconomyState();
                         break;
 
                     case NetCommandType.SetPaused:
@@ -602,6 +619,8 @@ namespace TABCoopMod.Commands
 
                             if (TABCoopMod.Sync.CoopSessionManager.IsMultiFactionActive && TABCoopMod.Sync.FactionContextManager.IsInitialized)
                                 GameBridge.GrantMayorRewardsToOtherFactions(netCmd.MayorId, netCmd.PlayerId);
+                            else if (LockstepClock.IsDeterministicModeActive && !LockstepClock.LoadingLevel)
+                                GameBridge.CallLevelStateRecalculate();
 
                             _pendingCommandPanelRefresh = true;
 
@@ -679,11 +698,13 @@ namespace TABCoopMod.Commands
                     case NetCommandType.TestForcePlaceBuilding:
                         ExecuteForcePlaceBuilding(netCmd);
                         if (swappedContext) TABCoopMod.Sync.FactionContextManager.RecalculateAllFactions();
+                        else RecalculateActiveEconomyState();
                         break;
 
                     case NetCommandType.PickupItem:
                         ExecutePickupItem(netCmd);
                         if (swappedContext) TABCoopMod.Sync.FactionContextManager.RecalculateAllFactions();
+                        else RecalculateActiveEconomyState();
                         break;
 
                     case NetCommandType.SyncEntityIdCounter:
@@ -798,6 +819,7 @@ namespace TABCoopMod.Commands
                     contractDefenseEntityTypeName = netCmd.BuildingTypeName.Substring(sep + 1);
             }
 
+            bool recalcedBeforeSpend = false;
             foreach (ulong entityId in netCmd.ExecutorEntityIds)
             {
                 try
@@ -834,15 +856,23 @@ namespace TABCoopMod.Commands
                     if (GameBridge.IsRepairCommand(cmd) && executor is DXEntity repairExecEnt)
                         GameBridge.NormalizeOrphanedStructureRepairState(repairExecEnt);
 
-                    if (GameBridge.IsResourceSpendingCommand(cmd, executor) && !GameBridge.CanExecuteCommandOnEntity(cmd, executor))
+                    if (GameBridge.IsResourceSpendingCommand(cmd, executor))
                     {
-                        string cmdName = cmd.GetType().Name;
-                        string innDiag = GameBridge.IsTheInnEntity(executor)
-                            ? $" (slot={netCmd.QueueSlotIndex}, innMercCount={GameBridge.GetTheInnMercenaryCount(executor)})"
-                            : string.Empty;
-                        string rejDiag = GameBridge.DescribeCommandRejection(cmd, executor);
-                        LogRejected($"exec:{cmdName}", $"[CommandExecutor] Rejected {cmdName} on {entityId}{innDiag}{rejDiag}: CanExecute=false.");
-                        continue;
+                        if (!recalcedBeforeSpend)
+                        {
+                            recalcedBeforeSpend = true;
+                            RecalculateActiveEconomyState();
+                        }
+                        if (!GameBridge.CanExecuteCommandOnEntity(cmd, executor))
+                        {
+                            string cmdName = cmd.GetType().Name;
+                            string innDiag = GameBridge.IsTheInnEntity(executor)
+                                ? $" (slot={netCmd.QueueSlotIndex}, innMercCount={GameBridge.GetTheInnMercenaryCount(executor)})"
+                                : string.Empty;
+                            string rejDiag = GameBridge.DescribeCommandRejection(cmd, executor);
+                            LogRejected($"exec:{cmdName}", $"[CommandExecutor] Rejected {cmdName} on {entityId}{innDiag}{rejDiag}: CanExecute=false.");
+                            continue;
+                        }
                     }
 
                     if (isContractDefense && !string.IsNullOrEmpty(contractDefenseEntityTypeName))
@@ -1006,11 +1036,7 @@ namespace TABCoopMod.Commands
                     return;
                 }
 
-                if (TABCoopMod.Sync.CoopSessionManager.IsMultiFactionActive
-                    && TABCoopMod.Sync.FactionContextManager.IsInitialized)
-                {
-                    TABCoopMod.Sync.FactionContextManager.RecalculateAllFactions();
-                }
+                RecalculateActiveEconomyState();
 
                 object buildCmd = GameBridge.GetBuildCommandForType(buildingType);
                 if (buildCmd != null && !GameBridge.CanExecuteCommandOnEntity(buildCmd, builder))

@@ -3103,4 +3103,138 @@ namespace TABCoopMod.Determinism
             return false;
         }
     }
+
+    /// <summary>
+    /// Prevents ZX.Commands.Build's 200ms render-frame DXClip drop animation from rebuilding a Gate's
+    /// 3 static Chipmunk2D bodies on every render frame (OnAdvance / OnFinished), which otherwise
+    /// increments native cpSpace-&gt;shapeIDCounter by +3 per render frame according to local FPS and
+    /// permanently diverges cpShape-&gt;hashid / cpArbiter collision solve order across peers.
+    /// </summary>
+    [HarmonyPatch]
+    public static class GatePhysicsRebuildIsolationPatch
+    {
+        private sealed class GatePhysicsState
+        {
+            public Rectangle LastArea;
+            public bool LastRotated;
+        }
+
+        private static readonly object _stateLock = new object();
+        private static readonly ConditionalWeakTable<DXEntity, GatePhysicsState> _gateStates =
+            new ConditionalWeakTable<DXEntity, GatePhysicsState>();
+
+        private static bool _accessorsInit;
+        private static Func<DXEntity, DXPhysicBody> _getPillarA;
+        private static Func<DXEntity, DXPhysicBody> _getPillarB;
+        private static Func<DXEntity, bool> _getIsRotated;
+        private static FieldInfo _fPillarA;
+        private static FieldInfo _fPillarB;
+        private static MethodInfo _mGetIsRotated;
+
+        public static MethodBase TargetMethod()
+        {
+            GameBridge.ResolveGatePhysicsRebuildTargets(
+                out MethodInfo rebuildMethod,
+                out _fPillarA,
+                out _fPillarB,
+                out _mGetIsRotated);
+            return rebuildMethod;
+        }
+
+        private static void EnsureAccessors(Type gateType)
+        {
+            if (_accessorsInit) return;
+            _accessorsInit = true;
+            if (_fPillarA == null || _fPillarB == null || _mGetIsRotated == null)
+            {
+                GameBridge.ResolveGatePhysicsRebuildTargets(
+                    out _,
+                    out _fPillarA,
+                    out _fPillarB,
+                    out _mGetIsRotated);
+            }
+            if (gateType == null || _fPillarA == null || _fPillarB == null || _mGetIsRotated == null)
+                return;
+
+            try
+            {
+                var dmA = new DynamicMethod("TABCoop_Gate_GetPillarA", typeof(DXPhysicBody), new[] { typeof(DXEntity) },
+                    typeof(GatePhysicsRebuildIsolationPatch).Module, skipVisibility: true);
+                var ilA = dmA.GetILGenerator();
+                ilA.Emit(OpCodes.Ldarg_0);
+                ilA.Emit(OpCodes.Castclass, gateType);
+                ilA.Emit(OpCodes.Ldfld, _fPillarA);
+                ilA.Emit(OpCodes.Ret);
+                _getPillarA = (Func<DXEntity, DXPhysicBody>)dmA.CreateDelegate(typeof(Func<DXEntity, DXPhysicBody>));
+
+                var dmB = new DynamicMethod("TABCoop_Gate_GetPillarB", typeof(DXPhysicBody), new[] { typeof(DXEntity) },
+                    typeof(GatePhysicsRebuildIsolationPatch).Module, skipVisibility: true);
+                var ilB = dmB.GetILGenerator();
+                ilB.Emit(OpCodes.Ldarg_0);
+                ilB.Emit(OpCodes.Castclass, gateType);
+                ilB.Emit(OpCodes.Ldfld, _fPillarB);
+                ilB.Emit(OpCodes.Ret);
+                _getPillarB = (Func<DXEntity, DXPhysicBody>)dmB.CreateDelegate(typeof(Func<DXEntity, DXPhysicBody>));
+
+                var dmR = new DynamicMethod("TABCoop_Gate_GetIsRotated", typeof(bool), new[] { typeof(DXEntity) },
+                    typeof(GatePhysicsRebuildIsolationPatch).Module, skipVisibility: true);
+                var ilR = dmR.GetILGenerator();
+                ilR.Emit(OpCodes.Ldarg_0);
+                ilR.Emit(OpCodes.Castclass, gateType);
+                ilR.Emit(OpCodes.Callvirt, _mGetIsRotated);
+                ilR.Emit(OpCodes.Ret);
+                _getIsRotated = (Func<DXEntity, bool>)dmR.CreateDelegate(typeof(Func<DXEntity, bool>));
+            }
+            catch
+            {
+                _getPillarA = null;
+                _getPillarB = null;
+                _getIsRotated = null;
+            }
+        }
+
+        [HarmonyPrefix]
+        public static bool Prefix(DXEntity __instance)
+        {
+            if (!LockstepClock.IsDeterministicModeActive || __instance == null)
+                return true;
+
+            if (__instance.Disposed || __instance.SceneObject == null || __instance.SceneObject.Scene == null)
+                return false;
+
+            EnsureAccessors(_fPillarA?.DeclaringType ?? __instance.GetType());
+
+            DXPhysicBody pillarA = _getPillarA != null ? _getPillarA(__instance) : (_fPillarA?.GetValue(__instance) as DXPhysicBody);
+            DXPhysicBody pillarB = _getPillarB != null ? _getPillarB(__instance) : (_fPillarB?.GetValue(__instance) as DXPhysicBody);
+            bool pillarsAlive = pillarA != null && pillarA.Handle != IntPtr.Zero
+                && pillarB != null && pillarB.Handle != IntPtr.Zero;
+
+            Rectangle area = __instance.CellArea;
+            bool rotated = _getIsRotated != null
+                ? _getIsRotated(__instance)
+                : (_mGetIsRotated != null && (bool)_mGetIsRotated.Invoke(__instance, null));
+
+            lock (_stateLock)
+            {
+                if (_gateStates.TryGetValue(__instance, out GatePhysicsState state))
+                {
+                    if (pillarsAlive && state.LastArea == area && state.LastRotated == rotated)
+                        return false;
+
+                    state.LastArea = area;
+                    state.LastRotated = rotated;
+                }
+                else
+                {
+                    _gateStates.Add(__instance, new GatePhysicsState
+                    {
+                        LastArea = area,
+                        LastRotated = rotated
+                    });
+                }
+            }
+
+            return true;
+        }
+    }
 }

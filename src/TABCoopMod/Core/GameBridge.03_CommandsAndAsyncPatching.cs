@@ -1890,15 +1890,25 @@ namespace TABCoopMod.Core
 
             bool prevRendering = game.RenderingFrame;
             bool prevDet = Determinism.LockstepClock.InDeterministicContext;
+            bool prevDeferPreTick = Determinism.DeterministicSandboxPatches.DeferPreTickPostMethods;
             game.RenderingFrame = false;
             Determinism.LockstepClock.InDeterministicContext = false;
+            if (!Determinism.DeterministicSandboxPatches.IsAsyncTickInFlight)
+                Determinism.DeterministicSandboxPatches.DeferPreTickPostMethods = false;
             try
             {
+                if (!Determinism.DeterministicSandboxPatches.IsAsyncTickInFlight)
+                    Determinism.DeterministicSandboxPatches.DrainDeferredStartFrameToEngine(game);
+
                 // Drain up to 3 waves so nested InvokeOnStartFrame chains (e.g. Wall->Gate 2048u
                 // overwrite queuing Destroy + Build + InvokeAddToScene) settle inside the same
                 // deterministic command replay and faction ownership scope.
                 for (int pass = 0; pass < 3; pass++)
+                {
+                    if (!Determinism.DeterministicSandboxPatches.IsAsyncTickInFlight)
+                        Determinism.DeterministicSandboxPatches.DrainDeferredStartFrameToEngine(game);
                     q.ExecuteAll();
+                }
             }
             catch (Exception ex)
             {
@@ -1906,6 +1916,7 @@ namespace TABCoopMod.Core
             }
             finally
             {
+                Determinism.DeterministicSandboxPatches.DeferPreTickPostMethods = prevDeferPreTick;
                 Determinism.LockstepClock.InDeterministicContext = prevDet;
                 game.RenderingFrame = prevRendering;
             }

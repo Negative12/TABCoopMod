@@ -427,6 +427,12 @@ namespace TABCoopMod.Determinism
                     TABCoopMod.Sync.FactionContextManager.RecalculateAllFactions();
                 TABCoopMod.Sync.FactionContextManager.PushContext(1);
             }
+            else if (simTick > 0
+                && LockstepClock.IsDeterministicModeActive
+                && !LockstepClock.LoadingLevel)
+            {
+                GameBridge.CallLevelStateRecalculate();
+            }
 
             long reservationChecksum;
             long fullSupplyAndReservationChecksum;

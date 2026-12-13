@@ -168,6 +168,8 @@ namespace TABCoopMod.Patches
                 if (!GameBridge.IsGameLoading())
                     GameBridge.ClearLoadingFadeOverlay();
                 GameBridge.ClearWaitCursor();
+                // Drain/stop dedicated simulation worker and reset transient runtime state before UI/scene teardown.
+                GameBridge.PrepareForProgrammaticLoad();
                 CoopLobbyWindow.ForceHideWithoutStopping();
                 CoopSessionManager.OnReturningToMainMenu();
                 ModLogger.Info("[ReturnToMainMenuPatch] Prefix complete.");

@@ -154,7 +154,22 @@ namespace TABCoopMod.Patches
                 return false;
             }
             if (!CoopSessionManager.IsMultiFactionActive || !FactionContextManager.IsInitialized)
+            {
+                if (!CoopSessionManager.IsMultiFactionActive
+                    && LockstepClock.IsDeterministicModeActive
+                    && !LockstepClock.LoadingLevel
+                    && ent != null
+                    && GameBridge.IsEntityEnabled(ent)
+                    && GameBridge.IsCommandCenter(ent)
+                    && ShouldPushContextForGenerator(__instance))
+                {
+                    // Vanilla ZXLevelState.UpdateResourcesStats (#=zBpC6By32LAqv) only runs on render frames
+                    // (OnStartFrame). Refresh before Archon CommandCenter 8-hour settlement so multi-tick
+                    // catchup and background pumping never compute tax from stale GoldGeneratedByCommandCenter.
+                    GameBridge.CallLevelStateRecalculate();
+                }
                 return true;
+            }
             if (ent == null || !GameBridge.IsEntityEnabled(ent))
                 return true;
             if (!ShouldPushContextForGenerator(__instance))
@@ -275,7 +290,12 @@ namespace TABCoopMod.Patches
         {
             __state = -1;
             if (LockstepClock.IsDeterministicModeActive && !LockstepClock.LoadingLevel)
-                GameBridge.InvalidateAllBuildingsEnhancerCache();
+            {
+                if (!CoopSessionManager.IsMultiFactionActive)
+                    GameBridge.CallLevelStateRecalculate();
+                else
+                    GameBridge.InvalidateAllBuildingsEnhancerCache();
+            }
 
             if (CoopSessionManager.IsMultiFactionActive && FactionContextManager.IsInitialized && !LockstepClock.LoadingLevel)
             {
@@ -2787,10 +2807,12 @@ namespace TABCoopMod.Patches
                     return false;
                 }
 
-                // Single-faction / Archon deterministic tie-break by (EnergyNeeded desc, ID asc)
+                // Single-faction / Archon deterministic tie-break by (EnergyNeeded desc, ID asc).
+                // Refresh ZXLevelState first because vanilla only updates EnergySupply/EnergyNeeded
+                // on render frames (OnStartFrame), not inside simulation multi-tick catchup.
+                GameBridge.CallLevelStateRecalculate();
                 if (!GameBridge.TryGetLevelStateEnergyFree(out int archonFreeEnergy))
                 {
-                    GameBridge.CallLevelStateRecalculate();
                     if (!GameBridge.ReadRawLevelEconomyState(out var archonEco))
                         return false;
                     archonFreeEnergy = archonEco.EnergySupply - archonEco.EnergyNeeded;

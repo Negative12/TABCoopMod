@@ -494,6 +494,35 @@ namespace TABCoopMod.Core
             }
         }
 
+        /// <summary>
+        /// Fallback end-of-game screen trigger when campaign end presentation throws
+        /// (e.g. incomplete client campaign metadata), falling back to ShowSurvivalEnd.
+        /// </summary>
+        public static bool ShowFallbackGameEnd(bool won)
+        {
+            try
+            {
+                object ls = CurrentLevelState;
+                object lvlSys = LevelSystemInstance;
+                if (ls == null || lvlSys == null || _methodLevelSysShowSurvivalEnd == null)
+                    return false;
+
+                if (_propLevelStateEndStatus != null)
+                {
+                    object endVal = Enum.ToObject(_propLevelStateEndStatus.PropertyType, won ? 1 : 2);
+                    _propLevelStateEndStatus.SetValue(ls, endVal);
+                }
+                _fieldLevelSysGameEnded?.SetValue(lvlSys, true);
+                _methodLevelSysShowSurvivalEnd.Invoke(lvlSys, new object[] { won, true });
+                return true;
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Error("[GameBridge] ShowFallbackGameEnd failed", ex);
+                return false;
+            }
+        }
+
         public static bool TriggerMayorPopup()
         {
             try
