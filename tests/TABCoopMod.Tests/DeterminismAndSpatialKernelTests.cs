@@ -1635,5 +1635,40 @@ namespace TABCoopMod.Tests
                 ZombieMidpointCanceller.Reset();
             }
         }
+
+        [Fact]
+        public void ComputeMayorAndBonusStateHashCore_OrderIndependentAndSensitiveToMayorAndBonusDrift()
+        {
+            var mayorsA = new[] { new KeyValuePair<string, int>("Mayor_A", 4), new KeyValuePair<string, int>("Mayor_B", 11) };
+            var mayorsB = new[] { new KeyValuePair<string, int>("Mayor_A", 4), new KeyValuePair<string, int>("Mayor_B", 12) };
+            var mayorsC = new[] { new KeyValuePair<string, int>("Mayor_A", 4), new KeyValuePair<string, int>("Mayor_C", 11) };
+
+            var bonusOrder1 = new Dictionary<ulong, int>
+            {
+                [1001UL] = 2,
+                [2005UL] = 1,
+                [9999UL] = 0
+            };
+            var bonusOrder2 = new Dictionary<ulong, int>
+            {
+                [2005UL] = 1,
+                [1001UL] = 2
+            };
+            var bonusSpent = new Dictionary<ulong, int>
+            {
+                [1001UL] = 1,
+                [2005UL] = 1
+            };
+
+            ulong h1 = TABCoopMod.Core.GameBridge.ComputeMayorAndBonusStateHashCore(mayorsA, bonusOrder1);
+            ulong h2 = TABCoopMod.Core.GameBridge.ComputeMayorAndBonusStateHashCore(mayorsA, bonusOrder2);
+            Assert.Equal(h1, h2);
+            Assert.NotEqual(0UL, h1);
+
+            Assert.NotEqual(h1, TABCoopMod.Core.GameBridge.ComputeMayorAndBonusStateHashCore(mayorsB, bonusOrder1));
+            Assert.NotEqual(h1, TABCoopMod.Core.GameBridge.ComputeMayorAndBonusStateHashCore(mayorsC, bonusOrder1));
+            Assert.NotEqual(h1, TABCoopMod.Core.GameBridge.ComputeMayorAndBonusStateHashCore(mayorsA, bonusSpent));
+            Assert.NotEqual(h1, TABCoopMod.Core.GameBridge.ComputeMayorAndBonusStateHashCore(mayorsA, null));
+        }
     }
 }

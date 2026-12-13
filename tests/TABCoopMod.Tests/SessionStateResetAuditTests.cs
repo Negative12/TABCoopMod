@@ -485,6 +485,50 @@ namespace TABCoopMod.Tests
             }
         }
 
+        [Fact]
+        public void MayorSyncPatch_SimTickSchedulerAndLocalUiDedup_ResetOnStopSession()
+        {
+            const BindingFlags StaticAll = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+            CoopSessionManager.StopSession();
+
+            try
+            {
+                MayorSyncPatch.ScheduleSimTickMayorPopup(1000);
+                Assert.True((bool)typeof(MayorSyncPatch).GetField("_pendingMayorPopupDue", StaticAll).GetValue(null));
+                Assert.Equal(1000 + MayorSyncPatch.MayorPopupSimDelayTicks,
+                    (int)typeof(MayorSyncPatch).GetField("_pendingMayorPopupTargetTick", StaticAll).GetValue(null));
+
+                MayorSyncPatch.CancelPendingMayorPopup(resetRecoveryCounter: true);
+                Assert.False((bool)typeof(MayorSyncPatch).GetField("_pendingMayorPopupDue", StaticAll).GetValue(null));
+                Assert.Equal(-1, (int)typeof(MayorSyncPatch).GetField("_pendingMayorPopupTargetTick", StaticAll).GetValue(null));
+
+                MayorSyncPatch.ScheduleMayorPopupRetryWhenModalFree(1200);
+                Assert.True((bool)typeof(MayorSyncPatch).GetField("_pendingMayorPopupDue", StaticAll).GetValue(null));
+                Assert.True((bool)typeof(MayorSyncPatch).GetField("_waitingForModalFreeRetry", StaticAll).GetValue(null));
+
+                MayorSyncPatch.NoteLocalUiSelectedMayor("Mayor_Test1", 1205);
+                Assert.False(MayorSyncPatch.ConsumeLocalUiSelectedMayor("Mayor_Other"));
+                Assert.True(MayorSyncPatch.ConsumeLocalUiSelectedMayor("Mayor_Test1"));
+                Assert.False(MayorSyncPatch.ConsumeLocalUiSelectedMayor("Mayor_Test1"));
+
+                // Dirty state left active must be completely cleared when StopSession() executes.
+                MayorSyncPatch.NoteLocalUiSelectedMayor("Mayor_Dirty", 1250);
+                typeof(MayorSyncPatch).GetField("_recoveredChoosingForCount", StaticAll).SetValue(null, 2);
+
+                CoopSessionManager.StopSession();
+
+                Assert.False((bool)typeof(MayorSyncPatch).GetField("_pendingMayorPopupDue", StaticAll).GetValue(null));
+                Assert.False((bool)typeof(MayorSyncPatch).GetField("_waitingForModalFreeRetry", StaticAll).GetValue(null));
+                Assert.Equal(-1, (int)typeof(MayorSyncPatch).GetField("_recoveredChoosingForCount", StaticAll).GetValue(null));
+                Assert.Null(typeof(MayorSyncPatch).GetField("_lastLocalUiSelectedMayorId", StaticAll).GetValue(null));
+                Assert.False(MayorSyncPatch.ConsumeLocalUiSelectedMayor("Mayor_Dirty"));
+            }
+            finally
+            {
+                CoopSessionManager.StopSession();
+            }
+        }
+
         private sealed class FakeHostTransport : INetworkTransport
         {
             private readonly List<PeerInfo> _peers = new List<PeerInfo>();

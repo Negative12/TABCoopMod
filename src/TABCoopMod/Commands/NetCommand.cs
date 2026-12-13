@@ -589,16 +589,16 @@ namespace TABCoopMod.Commands
 
                             _pendingCommandPanelRefresh = true;
 
-                            string mayorName = GameBridge.GetMayorNameById(netCmd.MayorId);
-                            string mfSuffix = (TABCoopMod.Sync.CoopSessionManager.IsMultiFactionActive
-                                && netCmd.MayorId != TABCoopMod.Sync.FactionContextManager.CoopMayorZeroFeeId)
-                                ? " (Self 100%, Allies 50%↑)"
-                                : string.Empty;
+                            if (!TABCoopMod.Patches.MayorSyncPatch.ConsumeLocalUiSelectedMayor(netCmd.MayorId))
+                            {
+                                RunOutsideDeterministicContext(() =>
+                                    GameBridge.EnqueueMayorSelectedNotification(netCmd.MayorId, netCmd.PlayerId));
+                            }
+
                             ShowBannerOutsideDet(
-                                string.IsNullOrEmpty(mayorName)
-                                    ? $"Player {netCmd.PlayerId} selected a mayor{mfSuffix}"
-                                    : $"Player {netCmd.PlayerId} selected mayor: {mayorName}{mfSuffix}",
-                                Color.Gold, 2500);
+                                BuildMayorSelectionBannerText(netCmd.MayorId, netCmd.PlayerId),
+                                Color.Gold,
+                                4000);
                         }
                         break;
 
@@ -1125,20 +1125,63 @@ namespace TABCoopMod.Commands
             }
         }
 
-        internal static void ShowBannerOutsideDet(string message, Color color, int durationMs)
+        private static string BuildMayorSelectionBannerText(string mayorId, byte playerId)
         {
+            bool hasInfo = GameBridge.GetMayorDisplaySummary(
+                mayorId,
+                out string mayorName,
+                out string features,
+                out _,
+                out bool hasBonusEntities);
+            if (!hasInfo || string.IsNullOrEmpty(mayorName))
+                mayorName = GameBridge.GetMayorNameById(mayorId);
+
+            bool isMultiFaction = TABCoopMod.Sync.CoopSessionManager.IsMultiFactionActive;
+            string mfSuffix = (isMultiFaction && mayorId != TABCoopMod.Sync.FactionContextManager.CoopMayorZeroFeeId)
+                ? " (Self 100%, Allies 50%↑)"
+                : string.Empty;
+
+            string baseText = string.IsNullOrEmpty(mayorName)
+                ? $"Player {playerId} selected a mayor{mfSuffix}"
+                : $"Player {playerId} selected mayor: {mayorName}{mfSuffix}";
+
+            string compactFeatures = string.IsNullOrWhiteSpace(features)
+                ? string.Empty
+                : features.Replace("\r", string.Empty).Replace("\n", " | ").Trim();
+            while (compactFeatures.Contains("  "))
+                compactFeatures = compactFeatures.Replace("  ", " ");
+            if (compactFeatures.Length > 96)
+                compactFeatures = compactFeatures.Substring(0, 93) + "...";
+
+            string sharedHint = (!isMultiFaction && hasBonusEntities)
+                ? (GameBridge.IsGameLanguageChinese() ? " [全队共享: 指挥中心领取]" : " [Shared bonus: Command Center]")
+                : string.Empty;
+
+            if (!string.IsNullOrEmpty(compactFeatures))
+                return $"{baseText} ({compactFeatures}){sharedHint}";
+            return baseText + sharedHint;
+        }
+
+        internal static void RunOutsideDeterministicContext(Action action)
+        {
+            if (action == null) return;
             bool prevDet = LockstepClock.InDeterministicContext;
             LockstepClock.InDeterministicContext = false;
             LockstepClock.EnterVisualVfxContext();
             try
             {
-                GameBridge.ShowTopBanner(message, color, durationMs);
+                action();
             }
             finally
             {
                 LockstepClock.ExitVisualVfxContext();
                 LockstepClock.InDeterministicContext = prevDet;
             }
+        }
+
+        internal static void ShowBannerOutsideDet(string message, Color color, int durationMs)
+        {
+            RunOutsideDeterministicContext(() => GameBridge.ShowTopBanner(message, color, durationMs));
         }
 
         private static bool IsLiveExecutableEntity(object entity)

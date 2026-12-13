@@ -359,7 +359,7 @@ namespace TABCoopMod.Core
         private static PropertyInfo _pLsWoodProdRes, _pLsStoneProdRes, _pLsIronProdRes, _pLsOilProdRes;
         private static PropertyInfo _pLsNegGoldTurns, _pLsNegFoodTurns, _pLsNMarkets, _pLsMaxGoldExport, _pLsMaxColonists;
         private static PropertyInfo _pLsArmyGold, _pLsArmyFoodPen, _pLsStructGold, _pLsGoldPerCol;
-        private static PropertyInfo _pLsBonusTemplates, _pLsOnlyOneCmds, _pLsShowFullMap, _pLsCurrentCc;
+        private static PropertyInfo _pLsBonusTemplates, _pLsOnlyOneCmds, _pLsShowFullMap, _pLsCurrentCc, _pLsMayorStates;
         private static MethodInfo _mLsRecalculate, _mLsSetEnhancerBuildings, _mLsGetEnhancerBuildings, _mLsAddWoodMarket, _mLsAddStoneMarket;
         private static MethodInfo _mLsAddIronMarket, _mLsAddOilMarket, _mLsAddGoldDirect, _mLsAddCost, _mLsConsumeCost;
         private static MethodInfo _mLsAddOnlyOne, _mLsHasOnlyOne;
@@ -421,7 +421,7 @@ namespace TABCoopMod.Core
         private static MethodInfo _methodZXFileRead;
         private static MethodInfo _methodZXFileWrite;
         private static PropertyInfo _pMayorBonusEntities, _pMayorBonusTechs, _pMayorExtraGold, _pMayorExtraWood, _pMayorExtraStone, _pMayorExtraIron, _pMayorExtraOil;
-        private static PropertyInfo _pMayorNameProp, _pMayorIdProp, _pMayorLevelProp, _pMayorQuoteProp, _pMayorActiveProp, _pMayorCustomProp, _pMayorGenderProp, _pMayorFeaturesProp;
+        private static PropertyInfo _pMayorNameProp, _pMayorIdProp, _pMayorLevelProp, _pMayorQuoteProp, _pMayorActiveProp, _pMayorCustomProp, _pMayorGenderProp, _pMayorFeaturesProp, _pMayorImageProp;
 
         // 14. Phase 4 M4 Multi-Base Map Generator & Multi-Wave Swarms Handles
         private static PropertyInfo _propMapThemeNumDoomVillages;
@@ -482,6 +482,7 @@ namespace TABCoopMod.Core
         private static MethodInfo _mCmdSetDefaultParams;
         private static MethodInfo _mCmdRefreshCostCache;
         private static MethodInfo _mLevelSysEnqueueNotif;
+        private static MethodInfo _mLevelSysEnqueueNotifWithAction;
         private static PropertyInfo _pCmdId;
         private static PropertyInfo _pCmdDefOrder;
         private static PropertyInfo _pCmdDefPanelPos;
@@ -1334,6 +1335,7 @@ namespace TABCoopMod.Core
                     _pLsStructGold = lsType.GetProperty("StructuresGoldCost", bfInst);
                     _pLsGoldPerCol = lsType.GetProperty("TotalGoldPerColonists", bfInst);
                     _pLsBonusTemplates = lsType.GetProperty("BonusEntityTemplates", bfInst);
+                    _pLsMayorStates = lsType.GetProperty("MayorStates", bfInst);
                     _pLsOnlyOneCmds = lsType.GetProperty("OnlyOneExecutedCommandsFinished", bfInst);
                     _pLsShowFullMap = lsType.GetProperty("ShowFullMap", bfInst);
                     _pLsCurrentCc = lsType.GetProperty("CurrentCommandCenter", bfInst);
@@ -1542,6 +1544,7 @@ namespace TABCoopMod.Core
                     _pMayorCustomProp = TypeZXMayor.GetProperty("Custom", BindingFlags.Public | BindingFlags.Instance);
                     _pMayorGenderProp = TypeZXMayor.GetProperty("Gender", BindingFlags.Public | BindingFlags.Instance);
                     _pMayorFeaturesProp = TypeZXMayor.GetProperty("Features", BindingFlags.Public | BindingFlags.Instance);
+                    _pMayorImageProp = TypeZXMayor.GetProperty("Image", BindingFlags.Public | BindingFlags.Instance);
                 }
 
                 Check(TypeZXMapGenerator, "Type RandomMapGenerator");
@@ -1851,6 +1854,9 @@ namespace TABCoopMod.Core
                 _mLevelSysEnqueueNotif = TypeZXSystemGameLevel != null
                     ? AccessTools.Method(TypeZXSystemGameLevel, ObfuscatedSymbols.Method_LevelSys_EnqueueNotification, new[] { typeof(Point?), typeof(string), typeof(Color), typeof(DXProjectImage) })
                     : null;
+                _mLevelSysEnqueueNotifWithAction = TypeZXSystemGameLevel != null
+                    ? AccessTools.Method(TypeZXSystemGameLevel, ObfuscatedSymbols.Method_LevelSys_EnqueueNotification, new[] { typeof(string), typeof(Color), typeof(DXProjectImage), typeof(Action) })
+                    : null;
                 _pCmdId = TypeZXCommand?.GetProperty("ID", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
                 if (TypeZXCommandDefaultParams != null)
                 {
@@ -1900,6 +1906,9 @@ namespace TABCoopMod.Core
                 Check(_mCmdSetDefaultParams, "ZXCommand.SetDefaultParams");
                 Check(_mCmdRefreshCostCache, "ZXCommand.RefreshCostCache");
                 Check(_mLevelSysEnqueueNotif, "ZXSystemGameLevel.EnqueueNotification");
+                Check(_mLevelSysEnqueueNotifWithAction, "ZXSystemGameLevel.EnqueueNotification(Action)");
+                Check(_pLsMayorStates, "ZXLevelState.MayorStates");
+                Check(_pMayorImageProp, "ZXMayor.Image");
                 Check(_pCmdId, "ZXCommand.ID");
                 Check(_pCmdDefPanelPos, "ZXCommandDefaultParams.PanelPosition");
                 Check(_pCmdDefAvailableFor, "ZXCommandDefaultParams.AvailableFor");

@@ -585,6 +585,13 @@ namespace TABCoopMod.Determinism
                     h ^= (ulong)(uint)exiledMask;
                     h *= 1099511628211UL;
                 }
+                ulong mayorBonusHash = GameBridge.ComputeMayorAndBonusStateHash(
+                    includeBonusTemplates: !TABCoopMod.Sync.CoopSessionManager.IsMultiFactionActive);
+                if (mayorBonusHash != 0UL)
+                {
+                    h ^= mayorBonusHash;
+                    h *= 1099511628211UL;
+                }
             }
             catch { }
             return h;

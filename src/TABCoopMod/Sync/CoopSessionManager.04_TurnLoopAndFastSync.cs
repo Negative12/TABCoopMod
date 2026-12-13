@@ -241,6 +241,8 @@ namespace TABCoopMod.Sync
                 }
             }
 
+            Patches.MayorSyncPatch.TickPendingMayorPopup();
+
             // Deferred game-menu open: the menu request first applies a synchronized pause, then
             // opens the native menu on a later frame so the client never freezes alone.
             // Fallback after GameMenuPauseWaitTimeoutMs so Client is never locked out of ESC if Host stalls.
@@ -925,6 +927,7 @@ namespace TABCoopMod.Sync
             if (cmds != null && cmds.Exists(c => c.Type == NetCommandType.MayorVoteOrSelect))
             {
                 Patches.MayorSyncPatch.NotifyRemoteMayorCommitted(GameBridge.GetLevelCollectionCount("MayorStates"));
+                Patches.MayorSyncPatch.CancelPendingMayorPopup();
                 Patches.MayorSyncPatch.CloseActiveMayorWindow();
             }
         }

@@ -511,6 +511,95 @@ namespace TABCoopMod.Core
             }
         }
 
+        public static bool InvokeShowMayorSelectionRaw()
+        {
+            try
+            {
+                object game = _mZXGameCurrent?.Invoke(null, null);
+                if (game == null || CurrentLevelState == null || _methodGameShowMayorSelection == null) return false;
+                _methodGameShowMayorSelection.Invoke(game, null);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[GameBridge] InvokeShowMayorSelectionRaw failed: {ex.Message}");
+                return false;
+            }
+        }
+
+        public static bool GetMayorDisplaySummary(
+            string mayorId,
+            out string mayorName,
+            out string features,
+            out DXProjectImage image,
+            out bool hasBonusEntities)
+        {
+            mayorName = null;
+            features = null;
+            image = null;
+            hasBonusEntities = false;
+            EnsureMayorMeta();
+            if (string.IsNullOrEmpty(mayorId)) return false;
+
+            var dict = _mayorRegistryField?.GetValue(null) as IDictionary;
+            if (dict == null || !dict.Contains(mayorId)) return false;
+            object mayor = dict[mayorId];
+            if (mayor == null) return false;
+
+            try { mayorName = _mayorNameProp?.GetValue(mayor) as string; } catch { }
+            try { features = _pMayorFeaturesProp?.GetValue(mayor) as string; } catch { }
+            try { image = _pMayorImageProp?.GetValue(mayor) as DXProjectImage; } catch { }
+            try
+            {
+                if (_pMayorBonusEntities?.GetValue(mayor) is IDictionary bDict && bDict.Count > 0)
+                {
+                    foreach (DictionaryEntry kv in bDict)
+                    {
+                        if (Convert.ToInt32(kv.Value) > 0)
+                        {
+                            hasBonusEntities = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            catch { }
+            return true;
+        }
+
+        public static bool EnqueueMayorSelectedNotification(string mayorId, byte playerId)
+        {
+            if (string.IsNullOrEmpty(mayorId) || _mLevelSysEnqueueNotifWithAction == null)
+                return false;
+            object sys = LevelSystemInstance;
+            if (sys == null)
+                return false;
+            if (!GetMayorDisplaySummary(mayorId, out string mayorName, out string features, out DXProjectImage image, out _))
+                return false;
+
+            string displayName = string.IsNullOrEmpty(mayorName) ? mayorId : mayorName;
+            string cleanFeatures = string.IsNullOrWhiteSpace(features) ? string.Empty : features.Trim();
+            string msg = IsGameLanguageChinese()
+                ? (string.IsNullOrEmpty(cleanFeatures)
+                    ? $"P{playerId} 选定市长 {displayName}"
+                    : $"P{playerId} 选定市长 {displayName}: {cleanFeatures}")
+                : (string.IsNullOrEmpty(cleanFeatures)
+                    ? $"P{playerId} elected mayor {displayName}"
+                    : $"P{playerId} elected mayor {displayName}: {cleanFeatures}");
+
+            try
+            {
+                Action onClick = () => TriggerSelectedMayorsWindow();
+                _mLevelSysEnqueueNotifWithAction.Invoke(sys, new object[] { msg, Color.YellowGreen, image, onClick });
+                return true;
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[GameBridge] EnqueueMayorSelectedNotification('{mayorId}') failed: {ex.Message}");
+                return false;
+            }
+        }
+
         public static bool TriggerSelectedMayorsWindow()
         {
             try
@@ -678,6 +767,7 @@ namespace TABCoopMod.Core
             {
                 _mayorApplyMethod.Invoke(mayor, new[] { ls });
                 SetChoosingMayor(false);
+                Patches.MayorSyncPatch.CancelPendingMayorPopup(resetRecoveryCounter: true);
                 Patches.MayorSyncPatch.CloseActiveMayorWindow();
                 return true;
             }
@@ -701,6 +791,95 @@ namespace TABCoopMod.Core
             }
             catch { }
             return 0;
+        }
+
+        private static PropertyInfo _pMayorStateId, _pMayorStateDay;
+
+        /// <summary>
+        /// Deterministic FNV-1a 64-bit hash over committed MayorStates and (in Archon mode)
+        /// BonusEntityTemplates counts. Uses explicit UTF-16 code-unit mixing instead of
+        /// string.GetHashCode() so digests remain identical across 64-bit processes.
+        /// </summary>
+        internal static ulong ComputeMayorAndBonusStateHashCore(
+            IEnumerable<KeyValuePair<string, int>> mayorStates,
+            IReadOnlyDictionary<ulong, int> bonusTemplates)
+        {
+            ulong h = 14695981039346656037UL;
+            if (mayorStates != null)
+            {
+                int mayorIdx = 0;
+                foreach (var entry in mayorStates)
+                {
+                    mayorIdx++;
+                    h ^= (ulong)(uint)mayorIdx;
+                    h *= 1099511628211UL;
+                    string id = entry.Key ?? string.Empty;
+                    h ^= (ulong)(uint)id.Length;
+                    h *= 1099511628211UL;
+                    for (int i = 0; i < id.Length; i++)
+                    {
+                        h ^= id[i];
+                        h *= 1099511628211UL;
+                    }
+                    h ^= (ulong)(uint)entry.Value;
+                    h *= 1099511628211UL;
+                }
+            }
+
+            if (bonusTemplates != null && bonusTemplates.Count > 0)
+            {
+                var sortedKeys = new List<ulong>(bonusTemplates.Count);
+                foreach (var kv in bonusTemplates)
+                {
+                    if (kv.Value > 0)
+                        sortedKeys.Add(kv.Key);
+                }
+                sortedKeys.Sort();
+                h ^= (ulong)(uint)sortedKeys.Count ^ 0x424F4E55534D4159UL;
+                h *= 1099511628211UL;
+                for (int i = 0; i < sortedKeys.Count; i++)
+                {
+                    ulong tplId = sortedKeys[i];
+                    int count = bonusTemplates[tplId];
+                    h ^= tplId;
+                    h *= 1099511628211UL;
+                    h ^= (ulong)(uint)count;
+                    h *= 1099511628211UL;
+                }
+            }
+            return h;
+        }
+
+        public static ulong ComputeMayorAndBonusStateHash(bool includeBonusTemplates)
+        {
+            object ls = CurrentLevelState;
+            if (ls == null) return 0UL;
+
+            List<KeyValuePair<string, int>> mayorList = null;
+            try
+            {
+                if (_pLsMayorStates?.GetValue(ls) is IEnumerable rawMayors)
+                {
+                    mayorList = new List<KeyValuePair<string, int>>(4);
+                    foreach (object item in rawMayors)
+                    {
+                        if (item == null) continue;
+                        if (_pMayorStateId == null || _pMayorStateDay == null)
+                        {
+                            Type itemType = item.GetType();
+                            _pMayorStateId = itemType.GetProperty("ID", BindingFlags.Public | BindingFlags.Instance);
+                            _pMayorStateDay = itemType.GetProperty("Day", BindingFlags.Public | BindingFlags.Instance);
+                        }
+                        string id = _pMayorStateId?.GetValue(item) as string ?? string.Empty;
+                        int day = _pMayorStateDay != null ? Convert.ToInt32(_pMayorStateDay.GetValue(item)) : 0;
+                        mayorList.Add(new KeyValuePair<string, int>(id, day));
+                    }
+                }
+            }
+            catch { }
+
+            Dictionary<ulong, int> bonusDict = includeBonusTemplates ? GetLevelBonusTemplatesDict() : null;
+            return ComputeMayorAndBonusStateHashCore(mayorList, bonusDict);
         }
 
         // ====================================================================
