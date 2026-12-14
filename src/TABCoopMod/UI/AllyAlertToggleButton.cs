@@ -3,6 +3,7 @@ using System.Drawing;
 using DXVision;
 using TABCoopMod.Core;
 using TABCoopMod.Determinism;
+using TABCoopMod.Localization;
 using TABCoopMod.Sync;
 
 namespace TABCoopMod.UI
@@ -17,7 +18,7 @@ namespace TABCoopMod.UI
         private const int Z = 2147483600;
         private const float BtnX = 274f;
         private const float BtnY = 36f;
-        private const float BtnW = 118f;
+        private const float BtnW = 126f;
         private const float BtnH = 26f;
 
         private static NativeUiToolkit.NativeActionButton _button;
@@ -97,7 +98,7 @@ namespace TABCoopMod.UI
                     NativeButtonStyle.BarSmall,
                     BtnX * u, BtnY * u, BtnW * u, BtnH * u,
                     Math.Max(8f, 8.8f * u),
-                    initialMuted ? "队友警告: 屏蔽" : "队友警告: 显示",
+                    initialMuted ? Loc.T("hud.ally_alerts_muted") : Loc.T("hud.ally_alerts_shown"),
                     initialMuted ? NativeUiToolkit.MintText : NativeUiToolkit.GoldText,
                     () => LocalPreferencesStore.ToggleMuteAllyAlerts(),
                     Z,
@@ -129,7 +130,7 @@ namespace TABCoopMod.UI
             if (_button == null || _lastRenderedMuted == muted) return;
             _lastRenderedMuted = muted;
 
-            string desired = muted ? "队友警告: 屏蔽" : "队友警告: 显示";
+            string desired = muted ? Loc.T("hud.ally_alerts_muted") : Loc.T("hud.ally_alerts_shown");
             Color fg = muted ? NativeUiToolkit.MintText : NativeUiToolkit.GoldText;
             Color tint = muted ? Color.White : Color.FromArgb(255, 250, 234, 200);
             float hue = muted ? 0f : -28f;

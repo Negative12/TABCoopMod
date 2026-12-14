@@ -7,6 +7,7 @@ using HarmonyLib;
 using TABCoopMod.Commands;
 using TABCoopMod.Core;
 using TABCoopMod.Determinism;
+using TABCoopMod.Localization;
 using TABCoopMod.Sync;
 using ZX;
 
@@ -773,7 +774,7 @@ namespace TABCoopMod.Patches
 
                 string displayName = GameBridge.GetEntityTemplateDisplayName(ent.GetType());
                 CommandExecutor.ShowBannerOutsideDet(
-                    $"P{__state} 占领了野外建筑: {displayName}",
+                    Loc.F("claim.neutral_banner", __state, displayName),
                     FactionOwnershipTracker.GetPlayerColor(__state),
                     3200);
                 ModLogger.Info($"[FactionOwnership] Neutral entity {ent.GetType().Name} (ID={ent.ID}) claimed by closest touching unit -> P{__state}.");

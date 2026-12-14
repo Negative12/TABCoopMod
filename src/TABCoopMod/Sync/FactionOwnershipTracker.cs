@@ -6,6 +6,7 @@ using System.IO;
 using System.Linq;
 using DXVision;
 using TABCoopMod.Core;
+using TABCoopMod.Localization;
 using TABCoopMod.Patches;
 using ZX;
 
@@ -1261,21 +1262,21 @@ namespace TABCoopMod.Sync
                 GameBridge.UnselectAllEntities();
                 GameBridge.SetLevelSysCurrentCommandCenter(targetAllyCc);
                 GameBridge.NotifyLocalPlayerBannerAndSound(
-                    $"你的指挥中心已沦陷！剩余 {transferred} 个单位/建筑已移交 P{targetAllyId}（进入观战状态）",
+                    Loc.F("cc.exiled_self", transferred, targetAllyId),
                     Color.OrangeRed,
                     5000);
             }
             else if (targetAllyId == CommandInterceptor.LocalPlayerId)
             {
                 GameBridge.NotifyLocalPlayerBannerAndSound(
-                    $"盟友 P{deadOwner} 指挥中心沦陷！你接管了其剩余 {transferred} 个单位/建筑",
+                    Loc.F("cc.exiled_receiver", deadOwner, transferred),
                     Color.Gold,
                     5000);
             }
             else
             {
                 GameBridge.NotifyLocalPlayerBannerAndSound(
-                    $"盟友 P{deadOwner} 指挥中心沦陷！其剩余部队已移交 P{targetAllyId}",
+                    Loc.F("cc.exiled_other", deadOwner, targetAllyId),
                     Color.Orange,
                     4500);
             }

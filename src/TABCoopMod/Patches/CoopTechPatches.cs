@@ -8,6 +8,7 @@ using HarmonyLib;
 using TABCoopMod.Commands;
 using TABCoopMod.Core;
 using TABCoopMod.Determinism;
+using TABCoopMod.Localization;
 using TABCoopMod.Sync;
 using ZX;
 
@@ -338,12 +339,11 @@ namespace TABCoopMod.Patches
             if (!(__0 is DXEntity execEnt))
                 return true;
 
-            bool zh = GameBridge.IsGameLanguageChinese();
             byte owner = CoopTechManager.ResolveOwnerSlot(execEnt);
 
             if (CoopTechManager.HasTech(owner, spec.Kind))
             {
-                GameBridge.SetCommandErrorMessage(__instance, zh ? "该科技已完成研发" : "Technology already researched");
+                GameBridge.SetCommandErrorMessage(__instance, Loc.T("tech.err_done"));
                 __result = false;
                 return false;
             }
@@ -353,9 +353,9 @@ namespace TABCoopMod.Patches
             if (reqCmdType != null && !CoopTechManager.HasOwnerUnlockedCommandType(owner, reqCmdType))
             {
                 string reqLabel = reqCmdType == GameBridge.TypeTechShockingTower
-                    ? (zh ? "震荡塔科技" : "Shocking Tower technology")
+                    ? Loc.T("tech.err_req_shock")
                     : reqCmdType.Name;
-                GameBridge.SetCommandErrorMessage(__instance, zh ? $"需要先研发：{reqLabel}" : $"Requires {reqLabel}");
+                GameBridge.SetCommandErrorMessage(__instance, Loc.F("tech.err_req", reqLabel));
                 __result = false;
                 return false;
             }
@@ -368,7 +368,7 @@ namespace TABCoopMod.Patches
                 IList queued = GameBridge.GetOrdersQueued(cmdable);
                 if (curCmd != null || (queued != null && queued.Count > 0))
                 {
-                    GameBridge.SetCommandErrorMessage(__instance, zh ? "当前建筑正在执行生产或研发任务" : "Building is currently busy");
+                    GameBridge.SetCommandErrorMessage(__instance, Loc.T("tech.err_busy"));
                     __result = false;
                     return false;
                 }
@@ -378,7 +378,7 @@ namespace TABCoopMod.Patches
             Type bldgType = spec.GetAvailableForType?.Invoke();
             if (CoopTechManager.IsTechAlreadyInProgressForOwner(owner, spec.CommandId, bldgType))
             {
-                GameBridge.SetCommandErrorMessage(__instance, zh ? "另一座建筑正在研发该科技" : "Already researching in another building");
+                GameBridge.SetCommandErrorMessage(__instance, Loc.T("tech.err_other_bld"));
                 __result = false;
                 return false;
             }
@@ -889,11 +889,8 @@ namespace TABCoopMod.Patches
                 return;
 
             string extra = GameBridge.GetHelpExtraDescription(__result) ?? string.Empty;
-            bool zh = GameBridge.IsGameLanguageChinese();
             string halfStr = (rawOil % 2 == 0) ? (rawOil / 2).ToString() : $"{rawOil * 0.5f:0.0}";
-            string note = zh
-                ? $"\n[机械节油生效：实际石油维持减半为 -{halfStr}/8h（聚合向上取整）]"
-                : $"\n[Oil Conservation: Upkeep halved to -{halfStr} Oil/8h (aggregated)]";
+            string note = Loc.F("tech.oil_tooltip", halfStr);
             GameBridge.SetHelpExtraDescription(__result, extra + note);
         }
     }

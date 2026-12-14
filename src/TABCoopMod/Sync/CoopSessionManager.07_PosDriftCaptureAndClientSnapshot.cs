@@ -12,6 +12,7 @@ using HarmonyLib;
 using TABCoopMod.Commands;
 using TABCoopMod.Core;
 using TABCoopMod.Determinism;
+using TABCoopMod.Localization;
 using TABCoopMod.Networking;
 using TABCoopMod.Patches;
 using TABCoopMod.Testing;
@@ -2134,7 +2135,7 @@ namespace TABCoopMod.Sync
                 {
                     ModLogger.Error($"[CoopSessionManager] ZXGame rejected the received snapshot as unloadable: {savPath}");
                     CleanupClientTempSnapshotPath(savPath);
-                    GameBridge.ShowTopBanner("Received snapshot failed the save-file validity check", Color.OrangeRed, 4000);
+                    GameBridge.ShowTopBanner(Loc.T("sync.bad_snap_check"), Color.OrangeRed, 4000);
                     return;
                 }
 

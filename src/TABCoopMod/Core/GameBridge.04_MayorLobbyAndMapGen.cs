@@ -7,6 +7,7 @@ using System.Reflection.Emit;
 using DXVision;
 using DXVision.GUI;
 using HarmonyLib;
+using TABCoopMod.Localization;
 using ZX;
 using ZX.Commands;
 using ZX.Components;
@@ -608,13 +609,9 @@ namespace TABCoopMod.Core
 
             string displayName = string.IsNullOrEmpty(mayorName) ? mayorId : mayorName;
             string cleanFeatures = string.IsNullOrWhiteSpace(features) ? string.Empty : features.Trim();
-            string msg = IsGameLanguageChinese()
-                ? (string.IsNullOrEmpty(cleanFeatures)
-                    ? $"P{playerId} 选定市长 {displayName}"
-                    : $"P{playerId} 选定市长 {displayName}: {cleanFeatures}")
-                : (string.IsNullOrEmpty(cleanFeatures)
-                    ? $"P{playerId} elected mayor {displayName}"
-                    : $"P{playerId} elected mayor {displayName}: {cleanFeatures}");
+            string msg = string.IsNullOrEmpty(cleanFeatures)
+                ? Loc.F("mayor.elected_simple", playerId, displayName)
+                : Loc.F("mayor.elected_detail", playerId, displayName, cleanFeatures);
 
             try
             {
@@ -2404,7 +2401,7 @@ namespace TABCoopMod.Core
                 if (Sync.CoopSessionManager.IsSessionActive && Sync.CoopSessionManager.Transport != null && Sync.CoopSessionManager.Transport.IsHost)
                 {
                     Sync.CoopSessionManager.SetHostLaunchIntent(Sync.HostLaunchKind.CustomMap);
-                    Sync.CoopSessionManager.SetHostRoomPhase(Sync.LobbyRoomPhase.HostLoadingLevel, "房主正在加载自定义地图...");
+                    Sync.CoopSessionManager.SetHostRoomPhase(Sync.LobbyRoomPhase.HostLoadingLevel, Loc.Wire("hint.host_loading_custom"));
                 }
 
                 var game = ZXGameInstance;
@@ -2920,7 +2917,7 @@ namespace TABCoopMod.Core
                 if (Sync.CoopSessionManager.IsSessionActive && Sync.CoopSessionManager.Transport != null && Sync.CoopSessionManager.Transport.IsHost)
                 {
                     Sync.CoopSessionManager.SetHostLaunchIntent(Sync.HostLaunchKind.CustomMap);
-                    Sync.CoopSessionManager.SetHostRoomPhase(Sync.LobbyRoomPhase.HostLoadingLevel, "房主正在加载战役关卡...");
+                    Sync.CoopSessionManager.SetHostRoomPhase(Sync.LobbyRoomPhase.HostLoadingLevel, Loc.Wire("hint.host_loading_campaign"));
                 }
 
                 var game = ZXGameInstance;
@@ -4656,7 +4653,7 @@ namespace TABCoopMod.Core
                 if (Sync.CoopSessionManager.IsSessionActive && Sync.CoopSessionManager.Transport != null && Sync.CoopSessionManager.Transport.IsHost)
                 {
                     Sync.CoopSessionManager.SetHostLaunchIntent(Sync.HostLaunchKind.NewCampaign);
-                    Sync.CoopSessionManager.SetHostRoomPhase(Sync.LobbyRoomPhase.HostSelectingMenu, "房主正在进入战役界面...");
+                    Sync.CoopSessionManager.SetHostRoomPhase(Sync.LobbyRoomPhase.HostSelectingMenu, Loc.Wire("hint.host_campaign_hub"));
                 }
 
                 object gameState = Activator.CreateInstance(_typeZXGameState, "coop_test_campaign_hub");

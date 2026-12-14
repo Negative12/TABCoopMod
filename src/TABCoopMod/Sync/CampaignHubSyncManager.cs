@@ -6,6 +6,7 @@ using DXVision;
 using DXVision.GUI;
 using TABCoopMod.Core;
 using TABCoopMod.Determinism;
+using TABCoopMod.Localization;
 using TABCoopMod.Networking;
 using TABCoopMod.Patches;
 using TABCoopMod.Testing;
@@ -238,7 +239,7 @@ namespace TABCoopMod.Sync
             lock (_syncLock)
             {
                 HostInCutscene = true;
-                HostCutsceneLabel = label ?? "房主正在观看战役剧情...";
+                HostCutsceneLabel = label ?? Loc.Wire("camp.cutscene_default");
             }
             CoopSessionManager.SetHostRoomPhase(LobbyRoomPhase.HostSelectingMenu, HostCutsceneLabel);
             BroadcastAction(CampaignHubOp.CutsceneState, w =>
@@ -346,8 +347,8 @@ namespace TABCoopMod.Sync
             }
             ClearOverlayUi();
             string label = string.IsNullOrEmpty(missionName)
-                ? "房主正在载入战役关卡..."
-                : $"房主正在载入战役关卡：{missionName}...";
+                ? Loc.Wire("camp.launch_generic")
+                : Loc.WireF("camp.launch_named", missionName);
             CoopSessionManager.SetHostRoomPhase(LobbyRoomPhase.HostLoadingLevel, label);
             BroadcastAction(CampaignHubOp.LaunchingMission, w =>
             {
@@ -1144,25 +1145,25 @@ namespace TABCoopMod.Sync
                 int peerCount = CoopSessionManager.LobbyRoster != null ? CoopSessionManager.LobbyRoster.Count : 1;
                 if (isHost)
                 {
-                    text = $"战役联机房主模式 · 房间在线 {peerCount} 人 · 选关/科技/英雄同步中";
+                    text = Loc.F("camp.hub_host", peerCount);
                     borderColor = Color.FromArgb(170, 90, 210, 120);
                 }
                 else
                 {
-                    text = "战役联机观战中 · 正在同步房主操作（不可直接操作，按 ESC 可退出联机）";
+                    text = Loc.T("camp.hub_client");
                     borderColor = Color.FromArgb(185, 110, 185, 255);
                 }
             }
             else if (!isHost && ClientAwaitingHostReturnFromMission)
             {
                 show = true;
-                text = "任务结束 · 正在等待房主返回战役大地图...";
+                text = Loc.T("camp.awaiting_return");
                 borderColor = NativeUiToolkit.GoldBorder;
             }
             else if (!isHost && HostInCutscene && !GameBridge.IsOnMainMenu() && !CoopSessionManager.IsInSyncedLevel)
             {
                 show = true;
-                text = string.IsNullOrEmpty(HostCutsceneLabel) ? "房主正在观看战役剧情..." : HostCutsceneLabel;
+                text = string.IsNullOrEmpty(HostCutsceneLabel) ? Loc.T("camp.cutscene_default") : Loc.FromWire(HostCutsceneLabel);
                 borderColor = NativeUiToolkit.GoldBorder;
             }
 
@@ -1236,12 +1237,12 @@ namespace TABCoopMod.Sync
                 x + 18f * u, y + 18f * u, w - 36f * u, 50f * u,
                 12f * u, FontStyle.Bold, Color.White,
                 ContentAlignment.MiddleCenter, z: 450000001, areaInPixels: true,
-                initialText: "战役联机菜单（观战中）\n是否断开连接并返回主菜单？");
+                initialText: Loc.T("camp.esc_title"));
             DXScene.Current.RootObject.AddObject(_clientEscDialogTitle);
 
             float btnY = y + h - 46f * u;
 
-            _clientEscResumeBtn = GameBridge.CreateZXButtonSteam("继续观看", DXKeys.Escape, 0, true);
+            _clientEscResumeBtn = GameBridge.CreateZXButtonSteam(Loc.T("camp.esc_resume"), DXKeys.Escape, 0, true);
             if (_clientEscResumeBtn == null) _clientEscResumeBtn = new DXButton();
             _clientEscResumeBtn.State.AreaStyle = DXObjectState.TAreaStyle.AreaInPixels;
             _clientEscResumeBtn.X = x + 22f * u;
@@ -1250,7 +1251,7 @@ namespace TABCoopMod.Sync
             _clientEscResumeBtn.Activated += _ => CloseClientEscDialog();
             DXScene.Current.RootObject.AddObject(_clientEscResumeBtn);
 
-            _clientEscLeaveBtn = GameBridge.CreateZXButtonSteam("退出联机房间", DXKeys.None, 140, true);
+            _clientEscLeaveBtn = GameBridge.CreateZXButtonSteam(Loc.T("camp.esc_leave"), DXKeys.None, 140, true);
             if (_clientEscLeaveBtn == null) _clientEscLeaveBtn = new DXButton();
             _clientEscLeaveBtn.State.AreaStyle = DXObjectState.TAreaStyle.AreaInPixels;
             _clientEscLeaveBtn.X = x + w - _clientEscLeaveBtn.Width - 22f * u;

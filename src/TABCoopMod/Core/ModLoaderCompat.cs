@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Reflection;
 using HarmonyLib;
+using TABCoopMod.Localization;
 
 namespace TABCoopMod.Core
 {
@@ -299,12 +300,12 @@ namespace TABCoopMod.Core
         public static string FormatVersionTagDisplay(string rawTag)
         {
             if (string.IsNullOrWhiteSpace(rawTag))
-                return "未知版本";
+                return Loc.T("mod.ver_unknown");
 
             int idxLoader = rawTag.IndexOf(HandshakeMarkerPrefix, StringComparison.Ordinal);
             if (idxLoader < 0)
             {
-                return $"v{rawTag} (Steam 原版)";
+                return Loc.F("mod.ver_vanilla", rawTag);
             }
 
             string modVer = rawTag.Substring(0, idxLoader);
@@ -336,10 +337,10 @@ namespace TABCoopMod.Core
             if (string.IsNullOrEmpty(syncPart) && string.IsNullOrEmpty(modsPart))
                 return $"v{modVer} [ModLoader v{loaderVer}]";
             if (!string.IsNullOrEmpty(syncPart) && string.IsNullOrEmpty(modsPart))
-                return $"v{modVer} [ModLoader v{loaderVer} | 同步扩展: {syncPart}]";
+                return Loc.F("mod.ver_ml_sync", modVer, loaderVer, syncPart);
             if (string.IsNullOrEmpty(syncPart))
-                return $"v{modVer} [ModLoader v{loaderVer}, 已启用 {modsPart} 个影响同步的子Mod]";
-            return $"v{modVer} [ModLoader v{loaderVer} | 同步扩展: {syncPart}, +{modsPart}个未认证子Mod]";
+                return Loc.F("mod.ver_ml_mods", modVer, loaderVer, modsPart);
+            return Loc.F("mod.ver_ml_both", modVer, loaderVer, syncPart, modsPart);
         }
 
         /// <summary>

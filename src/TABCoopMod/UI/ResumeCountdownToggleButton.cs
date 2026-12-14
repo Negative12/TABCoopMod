@@ -3,6 +3,7 @@ using System.Drawing;
 using DXVision;
 using TABCoopMod.Core;
 using TABCoopMod.Determinism;
+using TABCoopMod.Localization;
 using TABCoopMod.Sync;
 
 namespace TABCoopMod.UI
@@ -90,7 +91,7 @@ namespace TABCoopMod.UI
                     NativeButtonStyle.BarSmall,
                     131f * u, 36f * u, 138f * u, 26f * u,
                     Math.Max(8f, 8.8f * u),
-                    initialEnabled ? "解除倒计时: 开(3s)" : "解除倒计时: 关",
+                    initialEnabled ? Loc.T("hud.resume_cd_on") : Loc.T("hud.resume_cd_off"),
                     NativeUiToolkit.MintText,
                     () => CoopSessionManager.ToggleResumeCountdown(),
                     Z,
@@ -122,7 +123,7 @@ namespace TABCoopMod.UI
             if (_button == null || _lastRenderedEnabled == enabled) return;
             _lastRenderedEnabled = enabled;
 
-            string desired = enabled ? "解除倒计时: 开(3s)" : "解除倒计时: 关";
+            string desired = enabled ? Loc.T("hud.resume_cd_on") : Loc.T("hud.resume_cd_off");
             Color fg = enabled ? NativeUiToolkit.MintText : Color.FromArgb(255, 255, 206, 196);
             Color tint = enabled ? Color.White : Color.FromArgb(255, 240, 210, 210);
             float hue = enabled ? 0f : -120f;

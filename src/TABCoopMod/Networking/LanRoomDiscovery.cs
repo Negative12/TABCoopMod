@@ -8,6 +8,7 @@ using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
 using TABCoopMod.Core;
+using TABCoopMod.Localization;
 
 namespace TABCoopMod.Networking
 {
@@ -45,15 +46,15 @@ namespace TABCoopMod.Networking
             switch (Source)
             {
                 case DiscoveredRoomSource.LocalLoopback:
-                    return "[本机]";
+                    return Loc.T("disc.src_local");
                 case DiscoveredRoomSource.LanBroadcast:
-                    return "[局域网]";
+                    return Loc.T("disc.src_lan");
                 case DiscoveredRoomSource.SavedEndpoint:
                     return LocalTcpLoopbackTransport.IsLoopbackOrPrivateAddress(HostAddress)
-                        ? "[已保存]"
-                        : "[frp/远程]";
+                        ? Loc.T("disc.src_saved")
+                        : Loc.T("disc.src_remote");
                 default:
-                    return "[房间]";
+                    return Loc.T("disc.src_room");
             }
         }
     }

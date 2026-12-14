@@ -3,6 +3,7 @@ using System.Drawing;
 using DXVision;
 using TABCoopMod.Core;
 using TABCoopMod.Determinism;
+using TABCoopMod.Localization;
 using TABCoopMod.Sync;
 
 namespace TABCoopMod.UI
@@ -109,12 +110,12 @@ namespace TABCoopMod.UI
                 Color pingColor;
                 if (!CoopSessionManager.IsSessionActive || CoopSessionManager.Transport == null)
                 {
-                    pingStr = "主机延迟: 单机";
+                    pingStr = Loc.T("perf.ping_solo");
                     pingColor = Color.LightSteelBlue;
                 }
                 else if (CoopSessionManager.Transport.IsHost)
                 {
-                    pingStr = "主机延迟: 0ms(房主)";
+                    pingStr = Loc.T("perf.ping_host");
                     pingColor = Color.LightGreen;
                 }
                 else
@@ -122,14 +123,14 @@ namespace TABCoopMod.UI
                     double rttMs = CoopSessionManager.GetLocalEffectiveRttToHostMs();
                     if (rttMs >= 0.0)
                     {
-                        pingStr = $"主机延迟: {rttMs:F0}ms";
+                        pingStr = Loc.F("perf.ping_client", rttMs.ToString("F0", System.Globalization.CultureInfo.InvariantCulture));
                         pingColor = rttMs <= 60.0
                             ? Color.LightGreen
                             : (rttMs <= 120.0 ? Color.Gold : Color.OrangeRed);
                     }
                     else
                     {
-                        pingStr = "主机延迟: --";
+                        pingStr = Loc.T("perf.ping_unknown");
                         pingColor = Color.Silver;
                     }
                 }
@@ -137,12 +138,13 @@ namespace TABCoopMod.UI
                 int speedPct = (int)Math.Round((tps / 30.0) * 100.0);
                 string msptStr = $"MSPT: {mspt:F1}ms";
                 string tpsStr = paused && tps < 0.05
-                    ? "速度:暂停(0.0TPS)"
-                    : $"速度:{speedPct}%({tps:F1}TPS)";
+                    ? Loc.T("perf.speed_paused")
+                    : Loc.F("perf.speed_running", speedPct, tps.ToString("F1", System.Globalization.CultureInfo.InvariantCulture));
+                byte bCat = 0;
                 string bottleneck = paused
                     ? string.Empty
                     : CoopSessionManager.ClassifyTpsBottleneck(
-                        mspt, tps, targetTps, DeterministicSandboxPatches.DiagAvgFrameMs);
+                        mspt, tps, targetTps, DeterministicSandboxPatches.DiagAvgFrameMs, out bCat);
                 bool hasBottleneck = !string.IsNullOrEmpty(bottleneck);
 
                 if (hasBottleneck != _bgExpandedForBottleneck)
@@ -159,9 +161,9 @@ namespace TABCoopMod.UI
                     _bottleneckText.Visible = hasBottleneck;
                     if (hasBottleneck)
                     {
-                        Color bColor = bottleneck.StartsWith("本机", StringComparison.Ordinal)
+                        Color bColor = bCat == 1
                             ? Color.OrangeRed
-                            : (bottleneck.IndexOf("网络", StringComparison.Ordinal) >= 0 ? Color.Orange : Color.Gold);
+                            : (bCat == 2 ? Color.Orange : Color.Gold);
                         SetDynamicText(_bottleneckText, $"[{bottleneck}]", bColor);
                     }
                 }
@@ -179,8 +181,8 @@ namespace TABCoopMod.UI
         private static void ResizeBgBox(float u, bool expanded)
         {
             if (_bgBox == null) return;
-            float baseW = (25f + 106f + 150f + 124f + 8f) * u;
-            float extraW = expanded ? 132f * u : 0f;
+            float baseW = (25f + 106f + 158f + 130f + 8f) * u;
+            float extraW = expanded ? 146f * u : 0f;
             _bgBox.State.Area = new RectangleF(10f * u, 8f * u, baseW + extraW, 25f * u);
         }
 
@@ -194,9 +196,9 @@ namespace TABCoopMod.UI
             float y = 8f * u;
             float h = 25f * u;
             float w1 = 106f * u;
-            float w2 = 150f * u;
-            float w3 = 124f * u;
-            float w4 = 132f * u;
+            float w2 = 158f * u;
+            float w3 = 130f * u;
+            float w4 = 146f * u;
             float leftPad = 25f * u;
             float totalW = leftPad + w1 + w2 + w3 + 8f * u;
             float fontSize = Math.Max(8f, 9f * u);

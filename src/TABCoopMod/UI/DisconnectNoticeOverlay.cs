@@ -4,6 +4,7 @@ using DXVision;
 using DXVision.GUI;
 using TABCoopMod.Core;
 using TABCoopMod.Determinism;
+using TABCoopMod.Localization;
 using TABCoopMod.Sync;
 
 namespace TABCoopMod.UI
@@ -136,7 +137,7 @@ namespace TABCoopMod.UI
                     _btnPause = NativeUiToolkit.CreateButton(
                         NativeButtonStyle.BarSmall,
                         x + 12f * u, by, 152f * u, bh,
-                        Math.Max(8f, 8.8f * u), "暂停等待重连", NativeUiToolkit.IvoryText,
+                        Math.Max(8f, 8.8f * u), Loc.T("dc.btn_pause_wait"), NativeUiToolkit.IvoryText,
                         () => CoopSessionManager.TogglePauseForDisconnectWait(),
                         ZBase + 3, areaInPixels: true,
                         hueRotation: 52f,
@@ -146,7 +147,7 @@ namespace TABCoopMod.UI
                     _btnSaveExit = NativeUiToolkit.CreateButton(
                         NativeButtonStyle.BarSmall,
                         x + 170f * u, by, 134f * u, bh,
-                        Math.Max(8f, 8.8f * u), "保存并退出", Color.FromArgb(255, 255, 214, 206),
+                        Math.Max(8f, 8.8f * u), Loc.T("dc.btn_save_exit"), Color.FromArgb(255, 255, 214, 206),
                         () => CoopSessionManager.HostSaveAndExitFromAlert(),
                         ZBase + 3, areaInPixels: true,
                         hueRotation: -120f, colorHue: Color.FromArgb(255, 240, 210, 210));
@@ -155,7 +156,7 @@ namespace TABCoopMod.UI
                     _btnHide = NativeUiToolkit.CreateButton(
                         NativeButtonStyle.RectangularSmall,
                         x + 310f * u, by + 2f * u, 154f * u, 26f * u,
-                        Math.Max(8f, 8.5f * u), "隐藏提示 (保留位置)", NativeUiToolkit.GoldText,
+                        Math.Max(8f, 8.5f * u), Loc.T("dc.btn_hide_keep"), NativeUiToolkit.GoldText,
                         () =>
                         {
                             CoopSessionManager.DismissDisconnectAlert();
@@ -169,7 +170,7 @@ namespace TABCoopMod.UI
                     _btnHide = NativeUiToolkit.CreateButton(
                         NativeButtonStyle.RectangularSmall,
                         x + w - 134f * u, y + 48f * u, 122f * u, 26f * u,
-                        Math.Max(8f, 8.5f * u), "隐藏提示", NativeUiToolkit.GoldText,
+                        Math.Max(8f, 8.5f * u), Loc.T("dc.btn_hide"), NativeUiToolkit.GoldText,
                         () =>
                         {
                             CoopSessionManager.DismissDisconnectAlert();
@@ -203,7 +204,7 @@ namespace TABCoopMod.UI
 
                 if (isHost)
                 {
-                    string msg = $"{name} (P{slot}·{colorTag}) 已断线（基地/部队保持原样）\n可暂停等待其通过 Steam「加入游戏」重连，或保存并退出：";
+                    string msg = Loc.F("dc.msg_host", name, slot, colorTag);
                     NativeUiToolkit.SetLabelText(_lblMessage, msg, NativeUiToolkit.WarnText);
 
                     if (_btnPause != null)
@@ -213,7 +214,7 @@ namespace TABCoopMod.UI
                         {
                             _lastPauseBtnPaused = paused;
                             _btnPause.UpdateState(
-                                paused ? "继续游戏" : "暂停等待重连",
+                                paused ? Loc.T("dc.btn_resume") : Loc.T("dc.btn_pause_wait"),
                                 paused ? NativeUiToolkit.MintText : NativeUiToolkit.IvoryText,
                                 hueRotation: paused ? 0f : 52f,
                                 colorHue: Color.White,
@@ -225,7 +226,7 @@ namespace TABCoopMod.UI
                 }
                 else
                 {
-                    string msg = $"{name} (P{slot}·{colorTag}) 已断线（基地已保留）\n等待房主暂停等待其 Steam 重连或保存退出。";
+                    string msg = Loc.F("dc.msg_client", name, slot, colorTag);
                     NativeUiToolkit.SetLabelText(_lblMessage, msg, NativeUiToolkit.WarnText);
                 }
             }
@@ -239,10 +240,10 @@ namespace TABCoopMod.UI
         {
             switch (slot)
             {
-                case 1: return "蓝";
-                case 2: return "绿";
-                case 3: return "橙";
-                default: return "合作";
+                case 1: return Loc.T("dc.color_1");
+                case 2: return Loc.T("dc.color_2");
+                case 3: return Loc.T("dc.color_3");
+                default: return Loc.T("dc.color_default");
             }
         }
 

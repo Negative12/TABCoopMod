@@ -12,6 +12,7 @@ using HarmonyLib;
 using TABCoopMod.Commands;
 using TABCoopMod.Core;
 using TABCoopMod.Determinism;
+using TABCoopMod.Localization;
 using TABCoopMod.Networking;
 using TABCoopMod.Patches;
 using TABCoopMod.Testing;
@@ -374,7 +375,7 @@ namespace TABCoopMod.Sync
                 return;
             _lastManualResyncAdvisoryTicks = now;
             ModLogger.Warn($"[CoopSessionManager] L2 advisory surfaced ({reasonTag}, remote={fromHostBroadcast}): suggesting manual F9 sync during combat lull.");
-            GameBridge.ShowTopBanner("检测到局部状态偏差（后台修补中），建议在战斗间隙按 F9 手动同步", Color.Gold, 4000);
+            GameBridge.ShowTopBanner(Loc.T("sync.drift_advisory"), Color.Gold, 4000);
         }
 
         private static void EmitManualResyncAdvisoryBanner(string reasonTag)

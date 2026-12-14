@@ -7,6 +7,7 @@ using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using HarmonyLib;
+using TABCoopMod.Localization;
 
 namespace TABCoopMod.Core
 {
@@ -158,7 +159,8 @@ namespace TABCoopMod.Core
             int asmEpoch = Volatile.Read(ref _assemblyLoadEpoch);
             long dirWriteTicks = GetDirectoryWriteTicksSafe(safePath);
             long nowMs = Stopwatch.GetTimestamp() * 1000L / Stopwatch.Frequency;
-            string fastKey = $"{safeId}|{safeVer}|{safePath}|{isCampaign}|{primaryAsmHash}";
+            string langKey = Loc.IsChinese ? "zh" : "en";
+            string fastKey = $"{safeId}|{safeVer}|{safePath}|{isCampaign}|{primaryAsmHash}|{langKey}";
 
             lock (_auditCacheLock)
             {
@@ -178,7 +180,7 @@ namespace TABCoopMod.Core
             for (int i = 0; i < modAssemblies.Count; i++)
                 asmHash = unchecked((asmHash * 397) ^ RuntimeHelpers.GetHashCode(modAssemblies[i]));
 
-            string cacheKey = $"{safeId}|{safeVer}|{safePath}|{isCampaign}|{dirWriteTicks}|{diskDllCount}|{asmHash}|{ownedPatchedTargets.Count}";
+            string cacheKey = $"{safeId}|{safeVer}|{safePath}|{isCampaign}|{dirWriteTicks}|{diskDllCount}|{asmHash}|{ownedPatchedTargets.Count}|{langKey}";
             SubModAuditRecord record;
             lock (_auditCacheLock)
             {
@@ -330,48 +332,48 @@ namespace TABCoopMod.Core
         {
             // Stage 1: Manifest & Data Table / Project / Level File Check
             if (isCampaign)
-                return Block(id, name, version, modPath, "战役改装模组");
+                return Block(id, name, version, modPath, Loc.T("audit.campaign_mod"));
 
             if (string.Equals(id, "16200ZXRules", StringComparison.OrdinalIgnoreCase))
             {
                 string digest = ComputeSubModDigestHex(id, version, modPath, modAssemblies);
-                return Certified(id, name, version, modPath, digest, "认证 16200 难度规则包 (需全员一致)");
+                return Certified(id, name, version, modPath, digest, Loc.T("audit.cert_16200"));
             }
 
             if (string.Equals(id, "AdvancedMapSettings", StringComparison.OrdinalIgnoreCase))
             {
                 string digest = ComputeSubModDigestHex(id, version, modPath, modAssemblies);
-                return Allow(id, name, version, modPath, "认证地图参数扩展 (仅建图生效, 联机受 362 尺寸锁定)", digest);
+                return Allow(id, name, version, modPath, Loc.T("audit.cert_adv_map"), digest);
             }
 
             if (!string.IsNullOrEmpty(modPath) && Directory.Exists(modPath))
             {
                 if (File.Exists(Path.Combine(modPath, "ZXRules.dat")))
-                    return Block(id, name, version, modPath, "修改规则数据表 ZXRules.dat");
+                    return Block(id, name, version, modPath, Loc.T("audit.rules_dat"));
                 if (File.Exists(Path.Combine(modPath, "ZXCampaign.dat")))
-                    return Block(id, name, version, modPath, "修改战役数据表 ZXCampaign.dat");
+                    return Block(id, name, version, modPath, Loc.T("audit.campaign_dat"));
 
                 try
                 {
                     if (Directory.GetFiles(modPath, "*.dxprj", SearchOption.AllDirectories).Length > 0)
-                        return Block(id, name, version, modPath, "修改实体模板项目 .dxprj");
+                        return Block(id, name, version, modPath, Loc.T("audit.dxprj"));
                     if (Directory.GetFiles(modPath, "*.zxlvl", SearchOption.AllDirectories).Length > 0)
-                        return Block(id, name, version, modPath, "包含自定义关卡文件 .zxlvl");
+                        return Block(id, name, version, modPath, Loc.T("audit.zxlvl"));
                 }
                 catch (Exception ex)
                 {
-                    return Block(id, name, version, modPath, $"目录扫描异常: {ex.GetType().Name}");
+                    return Block(id, name, version, modPath, Loc.F("audit.scan_err", ex.GetType().Name));
                 }
             }
 
             if (diskDllCount == 0 && modAssemblies.Count == 0)
             {
-                return Allow(id, name, version, modPath, "纯客户端文本/贴图/音效资源");
+                return Allow(id, name, version, modPath, Loc.T("audit.client_assets"));
             }
 
             if (modAssemblies.Count < diskDllCount || modAssemblies.Count == 0)
             {
-                return Block(id, name, version, modPath, "存在未完成加载的子模组 DLL，无法静态审计");
+                return Block(id, name, version, modPath, Loc.T("audit.unloaded_dll"));
             }
 
             // Stage 2A: Custom Simulation Subclasses Check
@@ -394,7 +396,7 @@ namespace TABCoopMod.Core
                 }
                 catch (Exception ex)
                 {
-                    return Block(id, name, version, modPath, $"类型元数据读取异常: {ex.GetType().Name}");
+                    return Block(id, name, version, modPath, Loc.F("audit.meta_err", ex.GetType().Name));
                 }
 
                 if (types == null)
@@ -412,7 +414,7 @@ namespace TABCoopMod.Core
                         || (tCmd != null && t.IsSubclassOf(tCmd))
                         || (tMayor != null && t.IsSubclassOf(tMayor)))
                     {
-                        return Block(id, name, version, modPath, $"注册了自定义实体/组件/指令类 {t.Name}");
+                        return Block(id, name, version, modPath, Loc.F("audit.custom_types", t.Name));
                     }
                 }
             }
@@ -447,7 +449,7 @@ namespace TABCoopMod.Core
                 }
             }
 
-            return Allow(id, name, version, modPath, "纯客户端 UI/镜头/快捷键辅助模组");
+            return Allow(id, name, version, modPath, Loc.T("audit.client_ui_mod"));
         }
 
         private static bool IsClientSafeHarmonyTarget(MethodBase target, bool hasTranspiler, out string reason)
@@ -456,7 +458,7 @@ namespace TABCoopMod.Core
             Type decl = target?.DeclaringType;
             if (decl == null)
             {
-                reason = "Hook 了未知目标方法";
+                reason = Loc.T("audit.hook_unknown");
                 return false;
             }
 
@@ -485,7 +487,7 @@ namespace TABCoopMod.Core
             {
                 if (!hasTranspiler && (target.Name == "W" || target.Name == "PlayMusic" || target.Name == "PlaySound"))
                     return true;
-                reason = $"Hook 核心入口 {decl.Name}.{target.Name}";
+                reason = Loc.F("audit.hook_core", decl.Name, target.Name);
                 return false;
             }
 
@@ -493,11 +495,11 @@ namespace TABCoopMod.Core
             {
                 if (!hasTranspiler && SafeGameLevelHookMethods.Contains(target.Name))
                     return true;
-                reason = $"Hook 关卡逻辑 {decl.Name}.{target.Name}";
+                reason = Loc.F("audit.hook_level", decl.Name, target.Name);
                 return false;
             }
 
-            reason = $"Hook 模拟逻辑 {decl.Name}.{target.Name}";
+            reason = Loc.F("audit.hook_sim", decl.Name, target.Name);
             return false;
         }
 
@@ -642,7 +644,7 @@ namespace TABCoopMod.Core
                 || ns == "DXVision.GUI" || ns.StartsWith("DXVision.GUI.", StringComparison.Ordinal))
                 return true;
 
-            reason = $"直接改写游戏状态字段 {decl.Name}.{fi.Name}";
+            reason = Loc.F("audit.write_field", decl.Name, fi.Name);
             return false;
         }
 
@@ -656,17 +658,17 @@ namespace TABCoopMod.Core
             // Dynamic reflection invocation / field mutation can bypass static analysis.
             if (typeof(MethodBase).IsAssignableFrom(decl) && callee.Name == "Invoke")
             {
-                reason = "包含动态反射方法调用 MethodBase.Invoke";
+                reason = Loc.T("audit.dyn_invoke");
                 return false;
             }
             if (typeof(FieldInfo).IsAssignableFrom(decl) && callee.Name.StartsWith("SetValue", StringComparison.Ordinal))
             {
-                reason = "包含动态反射字段写入 FieldInfo.SetValue";
+                reason = Loc.T("audit.dyn_field");
                 return false;
             }
             if (typeof(PropertyInfo).IsAssignableFrom(decl) && callee.Name.StartsWith("SetValue", StringComparison.Ordinal))
             {
-                reason = "包含动态反射属性写入 PropertyInfo.SetValue";
+                reason = Loc.T("audit.dyn_prop");
                 return false;
             }
 
@@ -689,19 +691,19 @@ namespace TABCoopMod.Core
             // Simulation RNG & Entity ID counters MUST NEVER be touched by asymmetric client mods
             if (fullName == "DXVision.DXRandom" || fullName == "DXVision.DXGuid" || fullName == "DXVision.DXEntityPool")
             {
-                reason = $"调用确定性敏感接口 {decl.Name}.{mName}";
+                reason = Loc.F("audit.det_api", decl.Name, mName);
                 return false;
             }
 
             if (fullName == "DXVision.DXEntityTemplate" && mName == "CreateInstance")
             {
-                reason = "直接实例化游戏实体模板 DXEntityTemplate.CreateInstance";
+                reason = Loc.T("audit.entity_create");
                 return false;
             }
 
             if (fullName == "DXVision.DXGame" && (mName == "set_Paused" || mName == "set_GameSpeed"))
             {
-                reason = $"直接修改本地时钟状态 DXGame.{mName}";
+                reason = Loc.F("audit.clock_mutate", mName);
                 return false;
             }
 
@@ -734,7 +736,7 @@ namespace TABCoopMod.Core
                 if (IsReadOnlyQueryMethodName(mName))
                     return true;
 
-                reason = $"绕过指令拦截器直接调用 {decl.Name}.{mName}";
+                reason = Loc.F("audit.bypass_cmd", decl.Name, mName);
                 return false;
             }
 
@@ -751,7 +753,7 @@ namespace TABCoopMod.Core
                 {
                     return true;
                 }
-                reason = $"调用全局游戏控制方法 {decl.Name}.{mName}";
+                reason = Loc.F("audit.game_ctrl", decl.Name, mName);
                 return false;
             }
 
@@ -767,7 +769,7 @@ namespace TABCoopMod.Core
                 {
                     return true;
                 }
-                reason = $"调用关卡控制方法 {decl.Name}.{mName}";
+                reason = Loc.F("audit.level_ctrl", decl.Name, mName);
                 return false;
             }
 
@@ -776,7 +778,7 @@ namespace TABCoopMod.Core
             if (!callee.IsConstructor && IsReadOnlyQueryMethodName(mName))
                 return true;
 
-            reason = $"修改游戏世界状态 {decl.Name}.{mName}";
+            reason = Loc.F("audit.world_mutate", decl.Name, mName);
             return false;
         }
 

@@ -4,6 +4,7 @@ using System.Linq;
 using DXVision;
 using TABCoopMod.Commands;
 using TABCoopMod.Core;
+using TABCoopMod.Localization;
 
 namespace TABCoopMod.Sync
 {
@@ -203,6 +204,9 @@ namespace TABCoopMod.Sync
                 default: return null;
             }
         }
+
+        public static string GetRequiredWorkshopDisplayName(FunctionalWonderType kind) =>
+            Loc.IsChinese ? GetRequiredWorkshopDisplayNameZh(kind) : GetRequiredWorkshopDisplayNameEn(kind);
 
         public static string GetRequiredWorkshopDisplayNameZh(FunctionalWonderType kind)
         {

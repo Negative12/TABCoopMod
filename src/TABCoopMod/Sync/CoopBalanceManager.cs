@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using DXVision;
 using TABCoopMod.Core;
+using TABCoopMod.Localization;
 using TABCoopMod.Testing;
 using ZX;
 
@@ -205,12 +206,12 @@ namespace TABCoopMod.Sync
                 if (mode == CoopGameMode.Archon)
                 {
                     return eff == CoopBalancePreset.Vanilla
-                        ? "16200 原版纯净 (362固定尺寸·取消分裂折算)"
-                        : "16200 联机均衡 (362固定尺寸·取消分裂折算·商店/英雄同步)";
+                        ? Loc.T("bal.16200_archon_van")
+                        : Loc.T("bal.16200_archon_bal");
                 }
                 return eff == CoopBalancePreset.Vanilla
-                    ? "16200 多阵营原版 (362固定尺寸·取消分裂·基础同步)"
-                    : "16200 多阵营均衡 (362固定尺寸·资源倍率补偿·一人一英雄)";
+                    ? Loc.T("bal.16200_mf_van")
+                    : Loc.T("bal.16200_mf_bal");
             }
 
             if (mode == CoopGameMode.Archon)
@@ -218,22 +219,22 @@ namespace TABCoopMod.Sync
                 switch (preset)
                 {
                     case CoopBalancePreset.Vanilla:
-                        return "原版纯净 (100%原版尺寸与尸潮·零改动)";
+                        return Loc.T("bal.archon_van");
                     case CoopBalancePreset.BalancedPlus:
-                        return "联机均衡+ (单基地同规模·后期特感与Boss升格)";
+                        return Loc.T("bal.archon_bal_plus");
                     default:
-                        return "联机均衡 (默认·适度扩图与原版配比尸潮)";
+                        return Loc.T("bal.archon_bal");
                 }
             }
 
             switch (preset)
             {
                 case CoopBalancePreset.Vanilla:
-                    return "原版纯净 (多基地原版配比·零升格)";
+                    return Loc.T("bal.mf_van");
                 case CoopBalancePreset.BalancedPlus:
-                    return "联机均衡+ (高压尸潮·极限特感与Boss挑战)";
+                    return Loc.T("bal.mf_bal_plus");
                 default:
-                    return "联机均衡 (默认·适度扩图与标准升格)";
+                    return Loc.T("bal.mf_bal");
             }
         }
 

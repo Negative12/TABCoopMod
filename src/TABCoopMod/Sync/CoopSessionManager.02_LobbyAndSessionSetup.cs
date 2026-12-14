@@ -12,6 +12,7 @@ using HarmonyLib;
 using TABCoopMod.Commands;
 using TABCoopMod.Core;
 using TABCoopMod.Determinism;
+using TABCoopMod.Localization;
 using TABCoopMod.Networking;
 using TABCoopMod.Patches;
 using TABCoopMod.Testing;
@@ -106,17 +107,17 @@ namespace TABCoopMod.Sync
             {
                 if (syncMods.Count == 1)
                 {
-                    nextSummary = $"⚠ 检测到影响同步的子模组：{syncMods[0].Name}（{syncMods[0].Reason}）";
+                    nextSummary = Loc.F("sess.ext_mod_one", syncMods[0].Name, syncMods[0].Reason);
                 }
                 else if (syncMods.Count <= 3)
                 {
                     var names = new List<string>(syncMods.Count);
                     for (int i = 0; i < syncMods.Count; i++) names.Add(syncMods[i].Name);
-                    nextSummary = $"⚠ 检测到影响同步的子模组：{string.Join("、", names)}";
+                    nextSummary = Loc.F("sess.ext_mod_few", string.Join(Loc.T("sess.list_sep"), names));
                 }
                 else
                 {
-                    nextSummary = $"⚠ 检测到影响同步的子模组：{syncMods[0].Name}、{syncMods[1].Name} 等 {syncMods.Count} 个";
+                    nextSummary = Loc.F("sess.ext_mod_many", syncMods[0].Name, syncMods[1].Name, syncMods.Count);
                 }
             }
 
@@ -124,9 +125,9 @@ namespace TABCoopMod.Sync
             if (safeNames.Count > 0)
             {
                 string safePreview = safeNames.Count <= 3
-                    ? string.Join("、", safeNames)
-                    : $"{safeNames[0]}、{safeNames[1]} 等 {safeNames.Count} 个";
-                nextSafeSummary = $"✓ 已自动放行客户端辅助模组：{safePreview}";
+                    ? string.Join(Loc.T("sess.list_sep"), safeNames)
+                    : Loc.F("sess.safe_mods_many", safeNames[0], safeNames[1], safeNames.Count);
+                nextSafeSummary = Loc.F("sess.safe_mods", safePreview);
             }
 
             bool changed = HasLocalExternalModsConflict != hasConflict
@@ -459,10 +460,10 @@ namespace TABCoopMod.Sync
         {
             bool paused = LockstepClock.PausedBySession || (DXGame.Current != null && DXGame.Current.Paused);
             int durationMs = paused ? 0 : 2200;
-            string who = initiatorSlot >= 1 && initiatorSlot <= 3 ? $"P{initiatorSlot}" : "Player";
+            string who = initiatorSlot >= 1 && initiatorSlot <= 3 ? $"P{initiatorSlot}" : Loc.Pick("玩家", "Player");
             string msg = enabled
-                ? $"{who} 已开启解除暂停倒计时 (3s)"
-                : $"{who} 已关闭解除暂停倒计时 (瞬时恢复)";
+                ? Loc.F("sync.countdown_on", who)
+                : Loc.F("sync.countdown_off", who);
             GameBridge.ShowTopBanner(msg, enabled ? Color.LightGreen : Color.Gold, durationMs);
         }
 
@@ -888,7 +889,7 @@ namespace TABCoopMod.Sync
                 if (DXGame.Current != null)
                     DXGame.Current.Paused = nextPaused;
                 GameBridge.ShowTopBanner(
-                    nextPaused ? "已暂停游戏，等待断线玩家通过 Steam 加入重连" : "已恢复游戏",
+                    nextPaused ? Loc.T("sync.pause_wait_rejoin") : Loc.T("sync.resumed"),
                     nextPaused ? Color.Gold : Color.SpringGreen,
                     3000);
                 return;
@@ -1340,7 +1341,7 @@ namespace TABCoopMod.Sync
             ClearActiveSnapshotCache();
 
             RoomPhase = LobbyRoomPhase.InCampaignHub;
-            HostActionHint = "房主正在战役大地图界面...";
+            HostActionHint = Loc.Wire("hint.host_in_campaign_map");
             BroadcastLobbyRoster();
             LobbyStateChanged?.Invoke();
         }
@@ -1371,13 +1372,13 @@ namespace TABCoopMod.Sync
             ClearActiveSnapshotCache();
 
             RoomPhase = LobbyRoomPhase.InCampaignHub;
-            HostActionHint = "房主正在战役大地图界面...";
+            HostActionHint = Loc.Wire("hint.host_in_campaign_map");
         }
 
         internal static void NotifyClientReceivedCampaignHubSnapshot()
         {
             RoomPhase = LobbyRoomPhase.InCampaignHub;
-            HostActionHint = "房主正在战役大地图界面...";
+            HostActionHint = Loc.Wire("hint.host_in_campaign_map");
             LobbyStateChanged?.Invoke();
         }
 
@@ -1478,20 +1479,20 @@ namespace TABCoopMod.Sync
                         RemoveDisconnectedReservationForPeer(peer);
                         EnsureDisconnectAlertUpdated(broadcastToClients: true);
                         BroadcastLobbyRoster();
-                        GameBridge.ShowTopBanner($"P{peer.EffectiveFactionSlot} ({peer.PlayerName}) 正在重连加入，正在同步战局...", Color.Cyan, 4000);
+                        GameBridge.ShowTopBanner(Loc.F("sync.peer_rejoining", peer.EffectiveFactionSlot, peer.PlayerName), Color.Cyan, 4000);
                         RequestSnapshotBroadcast();
                     }
                     else
                     {
                         if (peer != null)
                             UpsertHostLobbyPeer(peer, ready: peer.PlayerId == 1 || peer.IsReady);
-                        GameBridge.ShowTopBanner($"Co-op Peer Connected: {peer?.PlayerName}", Color.SpringGreen, 3000);
+                        GameBridge.ShowTopBanner(Loc.F("sync.peer_connected", peer?.PlayerName ?? string.Empty), Color.SpringGreen, 3000);
                         BroadcastLobbyRoster();
                     }
                 }
                 else
                 {
-                    GameBridge.ShowTopBanner($"Co-op Peer Connected: {peer?.PlayerName}", Color.SpringGreen, 3000);
+                    GameBridge.ShowTopBanner(Loc.F("sync.peer_connected", peer?.PlayerName ?? string.Empty), Color.SpringGreen, 3000);
                     if (Transport.ConnectedPeers != null && Transport.ConnectedPeers.Count > 0)
                     {
                         _lobbyRoster.Clear();
@@ -1570,11 +1571,11 @@ namespace TABCoopMod.Sync
 
                         EnsureDisconnectAlertUpdated(broadcastToClients: true);
                         ModLogger.Warn($"[Disconnect] Mid-game peer {deadName} (TransportP{playerId}, FactionSlot P{deadSlot}) disconnected. Ownership preserved; slot P{deadSlot} reserved for Steam rejoin.");
-                        GameBridge.ShowTopBanner($"玩家 {deadName} (P{deadSlot}) 已断线（基地已保留）！可暂停等待 Steam 加入重连或保存退出", Color.OrangeRed, 6000);
+                        GameBridge.ShowTopBanner(Loc.F("sync.peer_dc_host_mf", deadName, deadSlot), Color.OrangeRed, 6000);
                     }
                     else
                     {
-                        GameBridge.ShowTopBanner($"Player {deadSlot} Disconnected", Color.OrangeRed, 3000);
+                        GameBridge.ShowTopBanner(Loc.F("sync.peer_dc_short", deadSlot), Color.OrangeRed, 3000);
                     }
 
                     BroadcastLobbyRoster();
@@ -1593,7 +1594,7 @@ namespace TABCoopMod.Sync
                         IsInSyncedLevel = false;
                         bool hasRejectReason = !string.IsNullOrEmpty(_pendingJoinRejectReason);
                         if (!hasRejectReason)
-                            GameBridge.ShowTopBanner("Host disconnected / Room disbanded", Color.OrangeRed, 3500);
+                            GameBridge.ShowTopBanner(Loc.T("sync.host_dc"), Color.OrangeRed, 3500);
                         StopSession(preserveRejectReason: hasRejectReason);
                     }
                     else
@@ -1604,11 +1605,11 @@ namespace TABCoopMod.Sync
                             DisconnectAlertSlot = deadSlot;
                             DisconnectAlertPlayerName = deadName;
                             DisconnectAlertDismissed = false;
-                            GameBridge.ShowTopBanner($"玩家 {deadName} (P{deadSlot}) 已断线（基地保留，等待房主处理）", Color.OrangeRed, 5000);
+                            GameBridge.ShowTopBanner(Loc.F("sync.peer_dc_client_mf", deadName, deadSlot), Color.OrangeRed, 5000);
                         }
                         else
                         {
-                            GameBridge.ShowTopBanner($"Player {deadSlot} Disconnected", Color.OrangeRed, 3000);
+                            GameBridge.ShowTopBanner(Loc.F("sync.peer_dc_short", deadSlot), Color.OrangeRed, 3000);
                         }
                         LobbyStateChanged?.Invoke();
                     }
@@ -1639,7 +1640,7 @@ namespace TABCoopMod.Sync
         private static void OnTransportVersionMismatch(string peerName, string localVer, string remoteVer)
         {
             string peerLabel = string.IsNullOrEmpty(peerName)
-                ? (Transport != null && Transport.IsHost ? "客机" : "房主")
+                ? (Transport != null && Transport.IsHost ? Loc.T("sess.peer_client") : Loc.T("sess.peer_host"))
                 : peerName;
             string localDisp = ModLoaderCompat.FormatVersionTagDisplay(localVer);
             string remoteDisp = ModLoaderCompat.FormatVersionTagDisplay(remoteVer);
@@ -1647,8 +1648,8 @@ namespace TABCoopMod.Sync
 
             HasVersionMismatch = true;
             VersionMismatchSummary = envOnly
-                ? $"⚠ 运行环境不一致：本机 {localDisp} ≠ {peerLabel} {remoteDisp}"
-                : $"⚠ 版本不一致：本机 {localDisp} ≠ {peerLabel} {remoteDisp}";
+                ? Loc.F("sess.env_mismatch_sum", localDisp, peerLabel, remoteDisp)
+                : Loc.F("sess.ver_mismatch_sum", localDisp, peerLabel, remoteDisp);
 
             if (Transport != null && !Transport.IsHost && LocalPeer != null && LocalPeer.IsReady)
             {
@@ -1660,17 +1661,9 @@ namespace TABCoopMod.Sync
             {
                 ModLogger.Warn($"[CoopSessionManager] {VersionMismatchSummary}");
                 _pendingVersionMismatchAlert = envOnly
-                    ? $"检测到联机双方游戏运行环境不一致！\n\n" +
-                      $"本机环境：{localDisp}\n" +
-                      $"对端 ({peerLabel})：{remoteDisp}\n\n" +
-                      $"TABModLoader 修改了底层伤害结算、部队散开与电网传播逻辑，原版与 ModLoader 混连（或启用外部子模组）必定发生严重不同步。\n" +
-                      $"请双方统一使用「纯 Steam 原版」或「相同版本 ModLoader（且在【模组】界面禁用其他子Mod）」，重新建立房间后再开始游戏！"
-                    : $"检测到联机 Mod 版本或运行环境不一致！\n\n" +
-                      $"本机版本：{localDisp}\n" +
-                      $"对端 ({peerLabel})：{remoteDisp}\n\n" +
-                      $"版本或环境不一致会导致市长候选不同、伤害/寻路计算分叉与严重不同步。\n" +
-                      $"请所有联机玩家保持完全相同的 TABCoopMod 版本与运行环境（纯原版，或同版本 ModLoader 且无外部子Mod）后再开始游戏！";
-                GameBridge.ShowTopBanner($"环境/版本不一致: {localDisp} != {remoteDisp}", Color.OrangeRed, 5000);
+                    ? Loc.F("sess.env_mismatch_detail", localDisp, peerLabel, remoteDisp)
+                    : Loc.F("sess.ver_mismatch_detail", localDisp, peerLabel, remoteDisp);
+                GameBridge.ShowTopBanner(Loc.F("sess.mismatch_banner", localDisp, remoteDisp), Color.OrangeRed, 5000);
             }
             LobbyStateChanged?.Invoke();
         }
@@ -1751,19 +1744,19 @@ namespace TABCoopMod.Sync
 
             if (!IsInSyncedLevel)
             {
-                RejectLateJoin(peer, "房主正在加载，暂不能加入");
+                RejectLateJoin(peer, Loc.Wire("reject.host_loading"));
                 return false;
             }
 
             string reason = null;
             byte resolvedSlot = 0;
             if (LockstepClock.LoadingLevel || GameBridge.IsGameLoading())
-                reason = "房主正在加载，暂不能加入";
+                reason = Loc.Wire("reject.host_loading");
             else if (GameBridge.IsLevelEnded())
-                reason = "本局已结束";
+                reason = Loc.Wire("reject.level_ended");
             else if (_pendingHostSnapshotExport || _awaitingClientSnapshotAck
                 || _hostSnapshotReloadPending || _hostWaitingOwnReload || _lateJoinInProgress)
-                reason = "房主正在同步，请稍后再试";
+                reason = Loc.Wire("reject.host_syncing");
             else
             {
                 int otherClientCount = 0;
@@ -1774,15 +1767,15 @@ namespace TABCoopMod.Sync
                 }
                 if (otherClientCount >= 2)
                 {
-                    reason = "房间已满（最多 3 人）";
+                    reason = Loc.Wire("reject.room_full");
                 }
                 else
                 {
                     resolvedSlot = ResolveReconnectingFactionSlot(peer);
                     if (resolvedSlot == 0)
                         reason = GameMode == CoopGameMode.MultiFaction
-                            ? "当前独立基地对局无可用空闲阵营槽位"
-                            : "当前对局无可用空闲位置";
+                            ? Loc.Wire("reject.no_mf_slot")
+                            : Loc.Wire("reject.no_slot");
                 }
             }
 
@@ -1806,7 +1799,8 @@ namespace TABCoopMod.Sync
         private static void RejectLateJoin(PeerInfo peer, string reason)
         {
             if (peer == null) return;
-            ModLogger.Warn($"[LateJoin] Rejected P{peer.PlayerId}: {reason}");
+            string localReason = Loc.FromWire(reason);
+            ModLogger.Warn($"[LateJoin] Rejected P{peer.PlayerId}: {localReason}");
             try
             {
                 Transport?.SendToPeer(peer.PlayerId, SendChannel.ReliableCommand, PacketType.JoinRejected,
@@ -1817,7 +1811,13 @@ namespace TABCoopMod.Sync
             try { Transport?.DisconnectPeer(peer.PlayerId); } catch { }
             if (removed > 0)
                 BroadcastLobbyRoster();
-            GameBridge.ShowTopBanner(reason, Color.OrangeRed, 3500);
+            GameBridge.ShowTopBanner(localReason, Color.OrangeRed, 3500);
+        }
+
+        /// <summary>Re-evaluates locally formatted lobby strings after an in-lobby language switch.</summary>
+        public static void RefreshLobbyLocalizedState()
+        {
+            RefreshLocalExternalModsConflict();
         }
     }
 }

@@ -2,6 +2,7 @@ using System;
 using System.Reflection;
 using DXVision;
 using TABCoopMod.Core;
+using TABCoopMod.Localization;
 
 namespace TABCoopMod.Sync
 {
@@ -991,7 +992,7 @@ namespace TABCoopMod.Sync
                     if (vars != null && vars.TryGetValue("\u79d1\u6280\u70b9", out object ptsObj) && ptsObj != null)
                         ptsText = Convert.ToString(ptsObj, System.Globalization.CultureInfo.InvariantCulture);
                     GameBridge.ShowTopBanner(
-                        $"\u961f\u53cb P{netCmd.PlayerId} \u8d2d\u4e70\u4e86\u79d1\u6280\u70b9\u5347\u7ea7\uff08\u5269\u4f59\u79d1\u6280\u70b9: {ptsText}\uff09",
+                        Loc.F("custom.16200_ally_tech", netCmd.PlayerId, ptsText),
                         System.Drawing.Color.Gold,
                         2500);
                 }

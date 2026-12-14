@@ -10,6 +10,7 @@ using DXVision.GUI;
 using HarmonyLib;
 using TABCoopMod.Core;
 using TABCoopMod.Determinism;
+using TABCoopMod.Localization;
 using TABCoopMod.Networking;
 using TABCoopMod.Sync;
 using TABCoopMod.Testing;
@@ -191,7 +192,7 @@ namespace TABCoopMod.UI
                 }
 
                 // Show top banner alert
-                GameBridge.ShowTopBanner($"[PING] {label} ({cell.X}, {cell.Y})", color, 2500);
+                GameBridge.ShowTopBanner(Loc.F("ping.banner", label, cell.X, cell.Y), color, 2500);
             }
             catch (Exception ex)
             {

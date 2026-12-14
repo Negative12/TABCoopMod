@@ -3,6 +3,7 @@ using System.Drawing;
 using DXVision;
 using TABCoopMod.Core;
 using TABCoopMod.Determinism;
+using TABCoopMod.Localization;
 using TABCoopMod.Sync;
 
 namespace TABCoopMod.UI
@@ -86,7 +87,7 @@ namespace TABCoopMod.UI
                     NativeButtonStyle.BarSmall,
                     10f * u, 36f * u, 116f * u, 26f * u,
                     Math.Max(8f, 8.8f * u),
-                    "手动同步 (F9)",
+                    Loc.T("hud.manual_sync"),
                     Color.FromArgb(255, 224, 248, 255),
                     () => CoopSessionManager.RequestManualResync(),
                     Z,

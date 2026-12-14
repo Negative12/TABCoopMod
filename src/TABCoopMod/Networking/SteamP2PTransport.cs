@@ -6,6 +6,7 @@ using System.IO;
 using System.Net;
 using Steamworks;
 using TABCoopMod.Core;
+using TABCoopMod.Localization;
 
 namespace TABCoopMod.Networking
 {
@@ -672,9 +673,9 @@ namespace TABCoopMod.Networking
         {
             if (_disposed) return;
             if (!SteamAPI.IsSteamRunning())
-                throw new InvalidOperationException("未检测到运行中的 Steam 客户端，请从 Steam 启动游戏后重试。");
+                throw new InvalidOperationException(Loc.T("steam.no_client"));
             if (!SteamUser.BLoggedOn())
-                throw new InvalidOperationException("Steam 当前未在线登录（可能处于离线模式或与 Steam 服务器断开连接），无法创建 Steam 大厅。");
+                throw new InvalidOperationException(Loc.T("steam.not_logged_on"));
 
             EnsureCallbacksRegistered();
             IsHost = true;
@@ -711,7 +712,7 @@ namespace TABCoopMod.Networking
             SteamNetworking.AllowP2PPacketRelay(true);
             SteamAPICall_t createCall = SteamMatchmaking.CreateLobby(ELobbyType.k_ELobbyTypeFriendsOnly, maxPlayers);
             if (createCall == SteamAPICall_t.Invalid)
-                throw new InvalidOperationException("SteamMatchmaking.CreateLobby 返回无效句柄，请确认 Steam 客户端已正常登录。");
+                throw new InvalidOperationException(Loc.T("steam.invalid_handle"));
 
             _crLobbyCreated.Set(createCall);
             _lobbyCreateStartTs = Stopwatch.GetTimestamp();
@@ -821,38 +822,32 @@ namespace TABCoopMod.Networking
         {
             if (ioFailure)
             {
-                shortErr = "创建大厅失败 (Steam IPC/IO 通信异常)";
-                detailErr = "与 Steam 客户端通信发生 I/O 异常（bIOFailure）。\n\n请确认 Steam 客户端正常运行且已在线登录，然后解散房间重试。";
+                shortErr = Loc.T("steam.err_io_short");
+                detailErr = Loc.T("steam.err_io_detail");
                 return;
             }
 
             switch (result)
             {
                 case EResult.k_EResultAccessDenied:
-                    shortErr = "创建大厅被 Steam 拒绝 (k_EResultAccessDenied)";
-                    detailErr =
-                        "Steam 后端拒绝了创建大厅请求（错误码：k_EResultAccessDenied）。\n\n" +
-                        "常见原因排查：\n" +
-                        "1. 当前登录的 Steam 账号未直接购买《亿万僵尸》（如通过家庭共享、借号或绕过方式启动）；\n" +
-                        "2. 当前为 Steam 受限账号（商店消费未满 5 美元），被限制创建联机大厅；\n" +
-                        "3. 开启了 Steam 家庭监护未解锁，或账号授权/客户端状态异常。\n\n" +
-                        "建议：使用已购买本游戏且非受限的 Steam 账号从 Steam 启动重试，或改由好友建房后发送邀请。";
+                    shortErr = Loc.T("steam.err_denied_short");
+                    detailErr = Loc.T("steam.err_denied_detail");
                     break;
                 case EResult.k_EResultNoConnection:
-                    shortErr = "无法连接到 Steam 服务器 (k_EResultNoConnection)";
-                    detailErr = "当前无法连接 Steam 匹配服务器，请检查网络连接、代理/加速器设置或确认 Steam 未处于离线模式。";
+                    shortErr = Loc.T("steam.err_noconn_short");
+                    detailErr = Loc.T("steam.err_noconn_detail");
                     break;
                 case EResult.k_EResultTimeout:
-                    shortErr = "创建 Steam 大厅超时 (k_EResultTimeout)";
-                    detailErr = "Steam 匹配服务器响应超时，请检查网络状况后解散房间重试。";
+                    shortErr = Loc.T("steam.err_timeout_short");
+                    detailErr = Loc.T("steam.err_timeout_detail");
                     break;
                 case EResult.k_EResultLimitExceeded:
-                    shortErr = "创建大厅过于频繁 (k_EResultLimitExceeded)";
-                    detailErr = "创建大厅请求过于频繁或超出 Steam 限制，请稍等片刻后重试。";
+                    shortErr = Loc.T("steam.err_limit_short");
+                    detailErr = Loc.T("steam.err_limit_detail");
                     break;
                 default:
-                    shortErr = $"创建 Steam 大厅失败 ({result})";
-                    detailErr = $"Steam 返回错误：{result}（错误码 {(int)result}）。\n\n请检查 Steam 在线状态与网络后解散房间重试，详情见游戏目录下的 TABCoopMod.log。";
+                    shortErr = Loc.F("steam.err_generic_short", result);
+                    detailErr = Loc.F("steam.err_generic_detail", result, (int)result);
                     break;
             }
         }
@@ -876,8 +871,8 @@ namespace TABCoopMod.Networking
             if (param.m_EChatRoomEnterResponse != (uint)EChatRoomEnterResponse.k_EChatRoomEnterResponseSuccess)
             {
                 var enterResp = (EChatRoomEnterResponse)param.m_EChatRoomEnterResponse;
-                string shortErr = $"加入 Steam 大厅失败 ({enterResp})";
-                string detailErr = $"无法加入目标 Steam 大厅（错误码：{enterResp}）。\n\n可能原因：房主已关闭房间、大厅已满或网络连接异常。";
+                string shortErr = Loc.F("steam.err_join_short", enterResp);
+                string detailErr = Loc.F("steam.err_join_detail", enterResp);
                 LobbyError = shortErr;
                 LobbyErrorDetail = detailErr;
                 ModLogger.Error($"[SteamP2PTransport] JoinLobby failed for {param.m_ulSteamIDLobby}: {enterResp}");
@@ -1561,10 +1556,8 @@ namespace TABCoopMod.Networking
                     if (elapsedMs >= 15000.0)
                     {
                         _lobbyCreateTimedOut = true;
-                        LobbyError = "创建 Steam 大厅超时 (15s 无响应)";
-                        LobbyErrorDetail =
-                            "超过 15 秒未收到 Steam 大厅创建回执。\n\n" +
-                            "请检查 Steam 客户端是否在线、网络或加速器是否拦截了 Steam 联机服务，或尝试解散房间后重试。";
+                        LobbyError = Loc.T("steam.err_15s_short");
+                        LobbyErrorDetail = Loc.T("steam.err_15s_detail");
                         ModLogger.Error("[SteamP2PTransport] CreateLobby timed out after 15s without callback.");
                         OnLobbyError?.Invoke(LobbyError, LobbyErrorDetail);
                     }
@@ -1893,7 +1886,7 @@ namespace TABCoopMod.Networking
                     ? reader.ReadString()
                     : (_currentLobbyId.IsValid() ? SteamMatchmaking.GetLobbyData(_currentLobbyId, "tab_coop_ver") : string.Empty);
                 if (string.IsNullOrEmpty(hostVer))
-                    hostVer = "<=0.1.1 (未知旧版本)";
+                    hostVer = Loc.T("mod.ver_legacy");
                 if (reader.BaseStream.Position < reader.BaseStream.Length)
                 {
                     byte slotCount = reader.ReadByte();

@@ -5,6 +5,7 @@ using DXVision;
 using DXVision.GUI;
 using TABCoopMod.Core;
 using TABCoopMod.Determinism;
+using TABCoopMod.Localization;
 
 namespace TABCoopMod.UI
 {
@@ -62,7 +63,7 @@ namespace TABCoopMod.UI
             }
 
             float u = DXScene.ScreenVirtualUnit > 0f ? DXScene.ScreenVirtualUnit : 1f;
-            bool chs = GameBridge.IsGameLanguageChinese();
+            bool chs = Loc.IsChinese;
             bool unitOrLangChanged = Math.Abs(_lastUnit - u) > 0.02f || _lastChinese != chs;
             if (!ReferenceEquals(_parentRoot, sceneRoot) || unitOrLangChanged)
             {
@@ -88,7 +89,7 @@ namespace TABCoopMod.UI
             float fontSize = Math.Max(8f, 9f * u);
             float padX = 6f * u;
             float padY = 8f * u;
-            string labelText = chs ? "跳过" : "Skip";
+            string labelText = Loc.T("skip.btn");
 
             var activeIds = new HashSet<string>(StringComparer.Ordinal);
             LockstepClock.EnterVisualVfxContext();

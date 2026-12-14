@@ -6,6 +6,7 @@ using DXVision;
 using DXVision.GUI;
 using HarmonyLib;
 using TABCoopMod.Core;
+using TABCoopMod.Localization;
 using TABCoopMod.Networking;
 using TABCoopMod.Sync;
 using TABCoopMod.Testing;
@@ -50,7 +51,7 @@ namespace TABCoopMod.Patches
                     typeof(ZXButtonLink),
                     BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance,
                     null,
-                    new object[] { "多人合作模式", new DXKeys[] { DXKeys.K } },
+                    new object[] { Loc.T("menu.coop_button"), new DXKeys[] { DXKeys.K } },
                     null);
 
                 coopButton.Activated += _ =>

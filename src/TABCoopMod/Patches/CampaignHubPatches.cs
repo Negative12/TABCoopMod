@@ -6,6 +6,7 @@ using HarmonyLib;
 using TABCoopMod.Commands;
 using TABCoopMod.Core;
 using TABCoopMod.Determinism;
+using TABCoopMod.Localization;
 using TABCoopMod.Sync;
 
 namespace TABCoopMod.Patches
@@ -398,7 +399,7 @@ namespace TABCoopMod.Patches
 
                 if (!GameBridge.IsLevelEnded() && !CampaignHubSyncManager.ClientAwaitingHostReturnFromMission)
                 {
-                    GameBridge.ShowTopBanner("仅房主可以放弃并返回战役大地图", System.Drawing.Color.OrangeRed, 2000);
+                    GameBridge.ShowTopBanner(Loc.T("camp.host_only_abort"), System.Drawing.Color.OrangeRed, 2000);
                     return false;
                 }
 
@@ -419,7 +420,7 @@ namespace TABCoopMod.Patches
             public static void Prefix()
             {
                 if (IsActiveHost)
-                    CampaignHubSyncManager.OnHostCutsceneStarted("房主正在观看战役剧情影片...");
+                    CampaignHubSyncManager.OnHostCutsceneStarted(Loc.Wire("camp.cutscene_video"));
             }
         }
 
@@ -432,7 +433,7 @@ namespace TABCoopMod.Patches
             public static void Prefix()
             {
                 if (IsActiveHost)
-                    CampaignHubSyncManager.OnHostCutsceneStarted("房主正在阅读战役剧情简报...");
+                    CampaignHubSyncManager.OnHostCutsceneStarted(Loc.Wire("camp.cutscene_brief"));
             }
         }
 
@@ -445,7 +446,7 @@ namespace TABCoopMod.Patches
             public static void Prefix()
             {
                 if (IsActiveHost)
-                    CampaignHubSyncManager.OnHostCutsceneStarted("战役已通关，房主正在查看通关纪念...");
+                    CampaignHubSyncManager.OnHostCutsceneStarted(Loc.Wire("camp.cutscene_end"));
             }
         }
 

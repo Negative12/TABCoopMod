@@ -10,6 +10,7 @@ using DXVision;
 using Steamworks;
 using TABCoopMod.Commands;
 using TABCoopMod.Core;
+using TABCoopMod.Localization;
 
 namespace TABCoopMod.Networking
 {
@@ -1138,7 +1139,7 @@ namespace TABCoopMod.Networking
                             if (_peers.Count >= _maxPlayers || assignedId == 0)
                             {
                                 byte[] reject = BuildFrame(1, PacketType.JoinRejected,
-                                    w => w.Write("房间已满（最多 3 人）"));
+                                    w => w.Write(Loc.Wire("reject.room_full")));
                                 TryWriteFrame(pending.Stream, reject);
                                 ModLogger.Info($"[LocalTcpLoopbackTransport] Rejected client: room full ({_peers.Count}/{_maxPlayers}).");
                                 ClosePending(i);
@@ -1311,7 +1312,7 @@ namespace TABCoopMod.Networking
                 }
                 catch (Exception ex)
                 {
-                    throw new InvalidOperationException($"解析 {host} 失败。", ex);
+                    throw new InvalidOperationException(Loc.F("net.dns_fail", host), ex);
                 }
             }
 
@@ -1338,7 +1339,7 @@ namespace TABCoopMod.Networking
             }
 
             if (pending.Count == 0)
-                throw new TimeoutException($"连接 {host}:{port} 失败：没有可用地址。");
+                throw new TimeoutException(Loc.F("net.no_addr", host, port));
 
             var started = System.Diagnostics.Stopwatch.StartNew();
             TcpClient winner = null;
@@ -1385,7 +1386,7 @@ namespace TABCoopMod.Networking
             }
 
             if (winner == null)
-                throw new TimeoutException($"连接 {host}:{port} 超时（{timeoutMs}ms）。");
+                throw new TimeoutException(Loc.F("net.timeout", host, port, timeoutMs));
             return winner;
         }
 

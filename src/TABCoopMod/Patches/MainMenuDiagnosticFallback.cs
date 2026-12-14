@@ -10,6 +10,7 @@ using DXVision;
 using DXVision.GUI;
 using HarmonyLib;
 using TABCoopMod.Core;
+using TABCoopMod.Localization;
 
 namespace TABCoopMod.Patches
 {
@@ -132,16 +133,7 @@ namespace TABCoopMod.Patches
 
         private static bool IsChineseUiPreferred()
         {
-            if (GameBridge.IsGameLanguageChinese())
-                return true;
-            try
-            {
-                return CultureInfo.CurrentUICulture.Name.StartsWith("zh", StringComparison.OrdinalIgnoreCase);
-            }
-            catch
-            {
-                return false;
-            }
+            return Loc.IsChinese;
         }
 
         private static void ShowDiagnosticDialog()

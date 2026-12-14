@@ -6,6 +6,7 @@ using System.Linq;
 using DXVision;
 using TABCoopMod.Core;
 using TABCoopMod.Determinism;
+using TABCoopMod.Localization;
 using TABCoopMod.Patches;
 
 namespace TABCoopMod.Commands
@@ -597,14 +598,14 @@ namespace TABCoopMod.Commands
                         TABCoopMod.Sync.PauseSyncController.HandleSetPausedExecuted(false);
                         TABCoopMod.Determinism.LockstepClock.SetSessionPause(false);
                         GameBridge.SetCampaignSwarmDeploymentCompleted();
-                        ShowBannerOutsideDet($"Player {netCmd.PlayerId} started the Swarm wave!", Color.Gold, 1800);
+                        ShowBannerOutsideDet(Loc.F("cmd.swarm_started", netCmd.PlayerId), Color.Gold, 1800);
                         break;
 
                     case NetCommandType.SetGameSpeed:
                         if (DXGame.Current != null)
                         {
                             DXGame.Current.GameSpeed = Math.Max(0.0, Math.Min(20.0, (double)netCmd.GameSpeed));
-                            ShowBannerOutsideDet($"Player {netCmd.PlayerId} set speed {DXGame.Current.GameSpeed:0.##}x", Color.Gold, 1200);
+                            ShowBannerOutsideDet(Loc.F("cmd.speed_set", netCmd.PlayerId, DXGame.Current.GameSpeed.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)), Color.Gold, 1200);
                         }
                         break;
 
@@ -1197,12 +1198,12 @@ namespace TABCoopMod.Commands
 
             bool isMultiFaction = TABCoopMod.Sync.CoopSessionManager.IsMultiFactionActive;
             string mfSuffix = (isMultiFaction && mayorId != TABCoopMod.Sync.FactionContextManager.CoopMayorZeroFeeId)
-                ? " (Self 100%, Allies 50%↑)"
+                ? Loc.T("cmd.mayor_mf_suffix")
                 : string.Empty;
 
             string baseText = string.IsNullOrEmpty(mayorName)
-                ? $"Player {playerId} selected a mayor{mfSuffix}"
-                : $"Player {playerId} selected mayor: {mayorName}{mfSuffix}";
+                ? Loc.F("cmd.mayor_selected_anon", playerId, mfSuffix)
+                : Loc.F("cmd.mayor_selected_name", playerId, mayorName, mfSuffix);
 
             string compactFeatures = string.IsNullOrWhiteSpace(features)
                 ? string.Empty
@@ -1213,7 +1214,7 @@ namespace TABCoopMod.Commands
                 compactFeatures = compactFeatures.Substring(0, 93) + "...";
 
             string sharedHint = (!isMultiFaction && hasBonusEntities)
-                ? (GameBridge.IsGameLanguageChinese() ? " [全队共享: 指挥中心领取]" : " [Shared bonus: Command Center]")
+                ? Loc.T("cmd.mayor_shared_suffix")
                 : string.Empty;
 
             if (!string.IsNullOrEmpty(compactFeatures))

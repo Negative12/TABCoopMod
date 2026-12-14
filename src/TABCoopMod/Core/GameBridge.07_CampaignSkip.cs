@@ -7,6 +7,7 @@ using System.Reflection;
 using DXVision;
 using DXVision.GUI;
 using HarmonyLib;
+using TABCoopMod.Localization;
 using TABCoopMod.Sync;
 
 namespace TABCoopMod.Core
@@ -370,12 +371,11 @@ namespace TABCoopMod.Core
 
         private static string FormatMissionDisplayName(string missionId, string rawName, string missionTypeName)
         {
-            bool chs = IsGameLanguageChinese();
             bool isRawKey = string.IsNullOrWhiteSpace(rawName)
                 || rawName.EndsWith(".Name", StringComparison.OrdinalIgnoreCase);
 
             if (string.Equals(missionTypeName, "Swarm", StringComparison.Ordinal) && isRawKey)
-                return chs ? $"游荡尸群 ({missionId})" : $"Infected Swarm ({missionId})";
+                return Loc.F("skip.swarm_name", missionId);
 
             return isRawKey ? (missionId ?? string.Empty) : rawName;
         }
@@ -417,15 +417,15 @@ namespace TABCoopMod.Core
         {
             var parts = new List<string>(3);
             if (totalEmpirePoints > 0)
-                parts.Add(chinese ? $"帝国点数 +{totalEmpirePoints}" : $"Empire +{totalEmpirePoints}");
+                parts.Add(Loc.FForLang(chinese, "skip.rew_emp", totalEmpirePoints));
             if (totalResearchPoints > 0)
-                parts.Add(chinese ? $"科技点数 +{totalResearchPoints}" : $"Research +{totalResearchPoints}");
+                parts.Add(Loc.FForLang(chinese, "skip.rew_res", totalResearchPoints));
             if (effectiveHeroPerks > 0)
-                parts.Add(chinese ? $"英雄技能点 +{effectiveHeroPerks}" : $"Hero Points +{effectiveHeroPerks}");
+                parts.Add(Loc.FForLang(chinese, "skip.rew_hero", effectiveHeroPerks));
 
             if (parts.Count == 0)
-                return chinese ? "解锁后续关卡路径" : "Unlock downstream missions";
-            return string.Join(chinese ? "、" : ", ", parts);
+                return Loc.TForLang(chinese, "skip.rew_none");
+            return string.Join(Loc.TForLang(chinese, "sess.list_sep"), parts);
         }
 
         public static List<CampaignWorldMapSkipTarget> GetCampaignWorldMapSkipTargets(
@@ -538,16 +538,14 @@ namespace TABCoopMod.Core
             ReadMissionRewards(campaign, mission, out string missionName, out string mtName,
                 out int totalEmp, out int totalRes, out int effPerks, out _, out _);
 
-            bool chs = IsGameLanguageChinese();
-            string typeLabel = chs
-                ? (string.Equals(mtName, "Swarm", StringComparison.Ordinal) ? "游荡尸群关" : "英雄战术关")
-                : (string.Equals(mtName, "Swarm", StringComparison.Ordinal) ? "Swarm Mission" : "Hero Tactic Mission");
+            bool chs = Loc.IsChinese;
+            string typeLabel = string.Equals(mtName, "Swarm", StringComparison.Ordinal)
+                ? Loc.T("skip.type_swarm_short")
+                : Loc.T("skip.type_tactic_short");
             string rewardsSummary = FormatCampaignSkipRewardsSummary(totalEmp, totalRes, effPerks, chs);
 
-            string title = chs ? "跳过关卡" : "Skip Mission";
-            string msg = chs
-                ? $"确定跳过「{missionName}」（{typeLabel}）并直接视作已完成吗？\n\n完成奖励：{rewardsSummary}\n跳过后将自动解锁后续关卡与路线。"
-                : $"Skip \"{missionName}\" ({typeLabel}) and mark it as completed?\n\nCompletion rewards: {rewardsSummary}\nDownstream missions and paths will unlock automatically.";
+            string title = Loc.T("skip.confirm_title");
+            string msg = Loc.F("skip.confirm_msg", missionName, typeLabel, rewardsSummary);
 
             return ShowYesNoMessageBox(
                 title,
@@ -734,15 +732,13 @@ namespace TABCoopMod.Core
                 object help = Activator.CreateInstance(TypeZXHelp);
                 if (help == null) return false;
 
-                bool chs = IsGameLanguageChinese();
-                string title = chs ? $"跳过关卡：{missionName}" : $"Skip Mission: {missionName}";
-                string typeDesc = chs
-                    ? (string.Equals(mtName, "Swarm", StringComparison.Ordinal) ? "游荡尸群关卡" : "英雄战术关卡")
-                    : (string.Equals(mtName, "Swarm", StringComparison.Ordinal) ? "Swarm Mission" : "Hero Tactic Mission");
+                bool chs = Loc.IsChinese;
+                string title = Loc.F("skip.tip_title", missionName);
+                string typeDesc = string.Equals(mtName, "Swarm", StringComparison.Ordinal)
+                    ? Loc.T("skip.type_swarm_desc")
+                    : Loc.T("skip.type_tactic_desc");
                 string rewards = FormatCampaignSkipRewardsSummary(emp, res, perks, chs);
-                string desc = chs
-                    ? $"{typeDesc}\n点击直接视作已完成并领取奖励：\n{rewards}"
-                    : $"{typeDesc}\nClick to mark completed and claim:\n{rewards}";
+                string desc = Loc.F("skip.tip_msg", typeDesc, rewards);
 
                 PropertyInfo pTitle = TypeZXHelp.GetProperty("Title", BindingFlags.Public | BindingFlags.Instance);
                 PropertyInfo pDesc = TypeZXHelp.GetProperty("Description", BindingFlags.Public | BindingFlags.Instance);

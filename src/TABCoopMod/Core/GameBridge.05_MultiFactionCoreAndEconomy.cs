@@ -7,6 +7,7 @@ using System.Reflection.Emit;
 using DXVision;
 using DXVision.GUI;
 using HarmonyLib;
+using TABCoopMod.Localization;
 using ZX;
 using ZX.Commands;
 using ZX.Components;
@@ -2196,16 +2197,11 @@ namespace TABCoopMod.Core
             returnFactor = (float)_pDefReturnFactor.GetValue(dp);
         }
 
-        public static string GetZeroFeeMayorName() =>
-            IsGameLanguageChinese() ? "贸易行会特使" : "Trade Guild Envoy";
+        public static string GetZeroFeeMayorName() => Loc.T("mayor.zerofee_name");
 
-        public static string GetZeroFeeMayorQuote() =>
-            IsGameLanguageChinese() ? "自由贸易将我们的殖民地紧密相连。" : "Free trade binds our colonies together.";
+        public static string GetZeroFeeMayorQuote() => Loc.T("mayor.zerofee_quote");
 
-        public static string GetZeroFeeMayorFeatures() =>
-            IsGameLanguageChinese()
-                ? "\u2022 市场盟友转账税率：降至 0%\n\u2022 全队生效（原为 20%）"
-                : "\u2022 Market ally transfer fee: 0%\n\u2022 Team-wide (was 20%)";
+        public static string GetZeroFeeMayorFeatures() => Loc.T("mayor.zerofee_feat");
 
         public static bool IsMayorActive(object mayorObj)
         {

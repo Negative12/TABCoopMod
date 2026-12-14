@@ -12,6 +12,7 @@ using HarmonyLib;
 using TABCoopMod.Commands;
 using TABCoopMod.Core;
 using TABCoopMod.Determinism;
+using TABCoopMod.Localization;
 using TABCoopMod.Networking;
 using TABCoopMod.Patches;
 using TABCoopMod.Testing;
@@ -44,20 +45,20 @@ namespace TABCoopMod.Sync
 
             if (GameBridge.IsLevelEnded())
             {
-                GameBridge.ShowTopBanner("本局已结束，无法手动同步", Color.Orange, 1600);
+                GameBridge.ShowTopBanner(Loc.T("sync.manual_ended"), Color.Orange, 1600);
                 return false;
             }
 
             if (IsAnySnapshotSyncActive)
             {
-                GameBridge.ShowTopBanner("同步已在进行中...", Color.Gold, 1600);
+                GameBridge.ShowTopBanner(Loc.T("sync.manual_busy"), Color.Gold, 1600);
                 return false;
             }
 
             double now = DXHelper_Environment.Ticks;
             if (now - _lastManualResyncRequestTicks < ManualResyncCooldownMs && now >= _lastManualResyncRequestTicks)
             {
-                GameBridge.ShowTopBanner("手动同步冷却中，请稍候", Color.Gold, 1400);
+                GameBridge.ShowTopBanner(Loc.T("sync.manual_cooldown"), Color.Gold, 1400);
                 return false;
             }
             _lastManualResyncRequestTicks = now;
@@ -67,14 +68,14 @@ namespace TABCoopMod.Sync
                 _lastAutoResyncTicks = now;
                 ResetTieredResyncState();
                 ModLogger.WarnImmediate("[CoopSessionManager] Manual resync requested by Host.");
-                GameBridge.ShowTopBanner("手动同步：正在导出并广播快照...", Color.Cyan, 3000);
+                GameBridge.ShowTopBanner(Loc.T("sync.manual_host_export"), Color.Cyan, 3000);
                 RequestSnapshotBroadcast();
                 return true;
             }
 
             ModLogger.Info("[CoopSessionManager] Manual resync requested by Client; asking Host.");
             Transport.SendToPeer(1, SendChannel.ReliableCommand, PacketType.ManualResyncRequest, _ => { });
-            GameBridge.ShowTopBanner("已请求房主手动同步...", Color.Cyan, 2200);
+            GameBridge.ShowTopBanner(Loc.T("sync.manual_client_req"), Color.Cyan, 2200);
             return true;
         }
 
@@ -315,7 +316,7 @@ namespace TABCoopMod.Sync
                 _loadFadeKickFrames = 0;
                 _loadFadeKickStartTicks = -1.0;
 
-                GameBridge.ShowTopBanner($"Reloading Host Snapshot ({savBytes.Length / 1024} KB)...", Color.Cyan, 2500);
+                GameBridge.ShowTopBanner(Loc.F("sync.reloading_host_snap", savBytes.Length / 1024), Color.Cyan, 2500);
             }
             catch (Exception ex)
             {
@@ -402,7 +403,7 @@ namespace TABCoopMod.Sync
             double startTicks = DXHelper_Environment.Ticks;
             _awaitingClientAckStartTicks = startTicks;
             ModLogger.InfoImmediate($"[CoopSessionManager] Broadcasting Snapshot ({savBytes.Length:N0} bytes in {totalChunks} chunks, stem={_activeSnapshotFileStem}, seed={syncSeed}, idCounter={idCounter}, token={txToken})...");
-            GameBridge.ShowTopBanner("Waiting for Client to finish loading...", Color.Cyan, 4000);
+            GameBridge.ShowTopBanner(Loc.T("sync.waiting_client_load"), Color.Cyan, 4000);
             string txStem = _activeSnapshotFileStem ?? string.Empty;
             Transport.Broadcast(SendChannel.ReliableOrdered, PacketType.SnapshotBegin, w =>
             {
@@ -519,8 +520,8 @@ namespace TABCoopMod.Sync
             int sec = (int)Math.Ceiling(remainingBytes / bytesPerSec);
             if (sec <= 0) return string.Empty;
             if (sec >= 60)
-                return $"预计 ~{sec / 60}分{sec % 60:D2}秒";
-            return $"预计 ~{sec}秒";
+                return Loc.F("snap.eta_min", sec / 60, sec % 60);
+            return Loc.F("snap.eta_sec", sec);
         }
 
         public static bool TryGetSnapshotProgressUiState(out SnapshotProgressUiState state)
@@ -559,7 +560,7 @@ namespace TABCoopMod.Sync
                     if (_clientSnapshotAckPeers.Contains(p.PlayerId))
                     {
                         sumProgress += 1.0;
-                        peerParts.Add($"P{slot} {shortName}: 已就绪 ✓");
+                        peerParts.Add(Loc.F("snap.peer_ready", slot, shortName));
                         continue;
                     }
 
@@ -584,12 +585,12 @@ namespace TABCoopMod.Sync
                         double frac = Math.Max(0.0, Math.Min(0.99, (double)sent / totalBytes));
                         sumProgress += frac;
                         double rate = _hostPeerTxRateBps.TryGetValue(p.PlayerId, out double bps) ? bps : 0.0;
-                        peerParts.Add($"P{slot} {shortName}{bulkRouteTag}: 发送 {(int)(frac * 100.0)}% ({FormatTransferRate(rate)})");
+                        peerParts.Add(Loc.F("snap.peer_sending", slot, shortName, bulkRouteTag, (int)(frac * 100.0), FormatTransferRate(rate)));
                     }
                     else
                     {
                         sumProgress += 0.96;
-                        peerParts.Add($"P{slot} {shortName}: 传输完毕，客机载入中...");
+                        peerParts.Add(Loc.F("snap.peer_loading", slot, shortName));
                     }
                 }
 
@@ -597,8 +598,8 @@ namespace TABCoopMod.Sync
                 state.Active = true;
                 state.Progress01 = (float)Math.Max(0.0, Math.Min(1.0, sumProgress / remoteCount));
                 state.Title = anySending
-                    ? $"正在向队友传输同步快照 ({totalMb:F1} MB · {(int)(state.Progress01 * 100f)}%)"
-                    : $"快照传输完成 ({totalMb:F1} MB)，等待队友载入关卡...";
+                    ? Loc.F("snap.host_sending_title", totalMb, (int)(state.Progress01 * 100f))
+                    : Loc.F("snap.host_waiting_title", totalMb);
                 state.Detail = string.Join("   |   ", peerParts);
                 return true;
             }
@@ -634,17 +635,17 @@ namespace TABCoopMod.Sync
                         int totalBytes = _expectedSaveBytes;
                         float frac = (float)Math.Max(0.0, Math.Min(0.99, (double)_clientReceivedSnapshotBytes / totalBytes));
                         double totMb = totalBytes / (1024.0 * 1024.0);
-                        string chunkPart = $"{_incomingChunks.Count}/{_expectedChunks} 块";
+                        string chunkPart = Loc.F("snap.chunk_count", _incomingChunks.Count, _expectedChunks);
                         string eta = totalBytes > _clientReceivedSnapshotBytes
                             ? FormatShortEta(totalBytes - _clientReceivedSnapshotBytes, _clientSmoothedRxBps)
                             : string.Empty;
 
                         state.Active = true;
                         state.Progress01 = frac;
-                        state.Title = $"正在接收关卡同步快照: {(int)(frac * 100f)}% ({rxMb:F1} / {totMb:F1} MB)";
+                        state.Title = Loc.F("snap.client_rx_title", (int)(frac * 100f), rxMb, totMb);
                         state.Detail = string.IsNullOrEmpty(eta)
-                            ? $"分片: {chunkPart}   ·   速率: {FormatTransferRate(_clientSmoothedRxBps)}"
-                            : $"分片: {chunkPart}   ·   速率: {FormatTransferRate(_clientSmoothedRxBps)}   ·   {eta}";
+                            ? Loc.F("snap.client_rx_detail", chunkPart, FormatTransferRate(_clientSmoothedRxBps))
+                            : Loc.F("snap.client_rx_detail_eta", chunkPart, FormatTransferRate(_clientSmoothedRxBps), eta);
                         return true;
                     }
                     else
@@ -658,8 +659,8 @@ namespace TABCoopMod.Sync
                         float estFrac = (float)Math.Max(0.05, Math.Min(0.85, (double)_incomingChunks.Count / minTotalChunks));
                         state.Active = true;
                         state.Progress01 = estFrac;
-                        state.Title = $"正在接收关卡同步快照 (已收 {rxMb:F1} MB，等待包头信息...)";
-                        state.Detail = $"分片: 已预收 {_incomingChunks.Count} 块   ·   速率: {FormatTransferRate(_clientSmoothedRxBps)}";
+                        state.Title = Loc.F("snap.client_rx_wait_hdr_title", rxMb);
+                        state.Detail = Loc.F("snap.client_rx_wait_hdr_detail", _incomingChunks.Count, FormatTransferRate(_clientSmoothedRxBps));
                         return true;
                     }
                 }
@@ -668,8 +669,8 @@ namespace TABCoopMod.Sync
                 {
                     state.Active = true;
                     state.Progress01 = 1f;
-                    state.Title = "快照接收完毕 (100%)，正在载入关卡...";
-                    state.Detail = "正在反序列化存档与初始化场景，请稍候...";
+                    state.Title = Loc.T("snap.client_loading_title");
+                    state.Detail = Loc.T("snap.client_loading_detail");
                     return true;
                 }
 
@@ -677,8 +678,8 @@ namespace TABCoopMod.Sync
                 {
                     state.Active = true;
                     state.Progress01 = 1f;
-                    state.Title = "本地关卡载入完成 (100%)";
-                    state.Detail = "正在等待房主与其他队友完成同步屏障...";
+                    state.Title = Loc.T("snap.client_barrier_title");
+                    state.Detail = Loc.T("snap.client_barrier_detail");
                     return true;
                 }
 
@@ -721,7 +722,7 @@ namespace TABCoopMod.Sync
                 try
                 {
                     Transport?.SendToPeer(playerId, SendChannel.ReliableCommand, PacketType.JoinRejected,
-                        w => w.Write("快照同步等待超时，已自动断开，请重新加入"));
+                        w => w.Write(Loc.Wire("sync.snap_timeout_kick")));
                 }
                 catch { }
 
@@ -768,7 +769,7 @@ namespace TABCoopMod.Sync
                     EnsureDisconnectAlertUpdated(broadcastToClients: true);
                 BroadcastLobbyRoster();
                 LobbyStateChanged?.Invoke();
-                GameBridge.ShowTopBanner("部分玩家同步快照超时已断开，战局继续（可重新加入）", Color.Orange, 4500);
+                GameBridge.ShowTopBanner(Loc.T("sync.snap_timeout_banner"), Color.Orange, 4500);
             }
 
             _clientSnapshotAckReceived = true;
@@ -995,7 +996,9 @@ namespace TABCoopMod.Sync
                 EnsureDisconnectAlertUpdated(broadcastToClients: true);
                 byte joinedSlot = GetFactionSlotForTransportId(lateJoinPeerId);
                 ModLogger.Info($"[LateJoin] P{joinedSlot} (Transport P{lateJoinPeerId}) completed snapshot load; paused={startPaused}.");
-                GameBridge.ShowTopBanner($"P{joinedSlot} 已重连回到战局" + (startPaused ? "（保持暂停中）" : ""), Color.SpringGreen, 3000);
+                GameBridge.ShowTopBanner(
+                    startPaused ? Loc.F("sync.peer_rejoined_paused", joinedSlot) : Loc.F("sync.peer_rejoined", joinedSlot),
+                    Color.SpringGreen, 3000);
             }
 
             BroadcastSessionStartPacket(startPaused);
@@ -1851,7 +1854,7 @@ namespace TABCoopMod.Sync
                 {
                     _gateLastWarnTicks = now;
                     if (_clientHostInModalPause && !LockstepClock.PausedBySession && !PauseSyncController.CountdownActive)
-                        GameBridge.ShowTopBanner("Host paused (dialog/pause open)...", Color.LightSkyBlue, 900);
+                        GameBridge.ShowTopBanner(Loc.T("sync.host_paused_dialog"), Color.LightSkyBlue, 900);
                 }
                 return;
             }
@@ -1880,7 +1883,7 @@ namespace TABCoopMod.Sync
                 double waited = (now - _gateWaitStartTicks) / 1000.0;
                 ModLogger.Warn($"[CoopSessionManager] Tick gate waiting {waited:F1}s at tick {cur} ? packets from Host are delayed or lost.");
                 if (waited >= GateTimeoutMs / 1000.0)
-                    GameBridge.ShowTopBanner("Waiting for Host network...", Color.Orange, 1200);
+                    GameBridge.ShowTopBanner(Loc.T("sync.waiting_host_net"), Color.Orange, 1200);
             }
         }
 
@@ -1931,15 +1934,15 @@ namespace TABCoopMod.Sync
                 string peerLabel = FormatCompactPeerLabel(slowPid);
                 int backpressureLagThreshold = DeterministicSandboxPatches.DiagAvgTickLogicMs > 30.0 ? 4 : 4;
                 if (sampleAgeMs >= 1200.0)
-                    text = $"等待 {peerLabel} 响应（{sampleAgeMs / 1000.0:F1}s 无上报）";
+                    text = Loc.F("gate.wait_resp", peerLabel, sampleAgeMs / 1000.0);
                 else if (netLagTicks >= backpressureLagThreshold)
-                    text = $"等待 {peerLabel} 算力（净落后 {netLagTicks}t / 总 {rawLagTicks}t）";
+                    text = Loc.F("gate.wait_cpu", peerLabel, netLagTicks, rawLagTicks);
                 else
-                    text = "本机处理中...";
+                    text = Loc.T("gate.local_proc");
             }
             else
             {
-                text = "等待客机响应...";
+                text = Loc.T("gate.wait_client");
             }
 
             bool changed = !HostWaitStatusActive
@@ -2078,7 +2081,7 @@ namespace TABCoopMod.Sync
                     }
 
                     CoopTechManager.RefreshSceneStateAfterLoad();
-                    SetHostRoomPhase(LobbyRoomPhase.HostLoadingLevel, "正在同步关卡...");
+                    SetHostRoomPhase(LobbyRoomPhase.HostLoadingLevel, Loc.Wire("hint.syncing_level"));
                     RequestSnapshotBroadcast();
                 }
                 return;
@@ -2237,8 +2240,13 @@ namespace TABCoopMod.Sync
 
         private static bool IsClientReconnectBenignRejectReason(string reason)
         {
-            return !string.IsNullOrEmpty(reason)
-                && (reason.Contains("正在同步") || reason.Contains("正在加载"));
+            if (string.IsNullOrEmpty(reason)) return false;
+            return Loc.IsWireKey(reason, "reject.host_loading")
+                || Loc.IsWireKey(reason, "reject.host_syncing")
+                || reason.Contains("正在同步")
+                || reason.Contains("正在加载")
+                || reason.IndexOf("syncing", StringComparison.OrdinalIgnoreCase) >= 0
+                || reason.IndexOf("loading", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
         private static void UpdateClientLinkWatchdog()
@@ -2270,7 +2278,7 @@ namespace TABCoopMod.Sync
                 if (_clientReconnectActive && rxAgeMs < 3000.0)
                 {
                     ModLogger.Info($"[ClientReconnect] Link recovered after {_clientReconnectAttempts} attempt(s), {(now - _clientReconnectStartTicks) / 1000.0:F1}s (selfLost={selfLost}).");
-                    GameBridge.ShowTopBanner("与房主的连接已恢复", Color.SpringGreen, 3000);
+                    GameBridge.ShowTopBanner(Loc.T("sync.link_restored"), Color.SpringGreen, 3000);
                     ResetClientReconnectState();
                 }
                 return;
@@ -2293,13 +2301,13 @@ namespace TABCoopMod.Sync
             _clientReconnectNextTicks = now + intervalMs;
             ModLogger.Info($"[ClientReconnect] Attempt #{_clientReconnectAttempts} sent={sent} ({note}); next in {intervalMs / 1000.0:F0}s.");
             if (_clientReconnectAttempts == 1 || _clientReconnectAttempts % 3 == 0)
-                GameBridge.ShowTopBanner($"与房主连接中断，正在自动重连（第 {_clientReconnectAttempts} 次）...", Color.Orange, 3500);
+                GameBridge.ShowTopBanner(Loc.F("sync.reconnecting", _clientReconnectAttempts), Color.Orange, 3500);
         }
 
         private static bool FlushPendingJoinRejectNotice()
         {
             if (string.IsNullOrEmpty(_pendingJoinRejectReason)) return false;
-            string rejectReason = _pendingJoinRejectReason;
+            string rejectReason = Loc.FromWire(_pendingJoinRejectReason);
             _pendingJoinRejectReason = null;
             ModLogger.Warn($"[CoopSessionManager] Join rejected by Host: {rejectReason}");
             StopSession(preserveRejectReason: false);
@@ -2308,7 +2316,7 @@ namespace TABCoopMod.Sync
                 UI.CoopLobbyWindow.NotifyEntryError(rejectReason);
                 if (!TestHarnessConfig.Enabled && !TestHarnessConfig.ControlEnabled && !GameBridge.IsGameLoading())
                 {
-                    try { GameBridge.ShowAlertMessageBox("加入房间被拒绝", rejectReason); } catch { }
+                    try { GameBridge.ShowAlertMessageBox(Loc.T("sess.alert_reject_title"), rejectReason); } catch { }
                 }
             }
             else

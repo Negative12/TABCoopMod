@@ -4,6 +4,7 @@ using DXVision;
 using TABCoopMod.Commands;
 using TABCoopMod.Core;
 using TABCoopMod.Determinism;
+using TABCoopMod.Localization;
 using TABCoopMod.Patches;
 using TABCoopMod.UI;
 
@@ -76,9 +77,9 @@ namespace TABCoopMod.Sync
                 {
                     _resumeDispatchedAtUtc = DateTime.UtcNow;
                     if (InNetworkSession && CoopSessionManager.Transport != null && !CoopSessionManager.Transport.IsHost)
-                        GameBridge.ShowTopBanner("Resume requested...", Color.Gold, 900);
+                        GameBridge.ShowTopBanner(Loc.T("pause.resume_req"), Color.Gold, 900);
                     else
-                        GameBridge.ShowTopBanner("Resumed", Color.Gold, 900);
+                        GameBridge.ShowTopBanner(Loc.T("pause.resumed"), Color.Gold, 900);
                     Apply(false, CommandInterceptor.LocalPlayerId);
                     return;
                 }
@@ -91,7 +92,7 @@ namespace TABCoopMod.Sync
                         && (DateTime.UtcNow - _clientResumeRequestedAtUtc).TotalMilliseconds < ResumeDispatchGuardMs)
                         return;
                     _clientResumeRequestedAtUtc = DateTime.UtcNow;
-                    GameBridge.ShowTopBanner("Resume requested...", Color.Gold, 900);
+                    GameBridge.ShowTopBanner(Loc.T("pause.resume_req"), Color.Gold, 900);
                     CoopSessionManager.SendClientResumeRequest();
                     return;
                 }
@@ -111,7 +112,7 @@ namespace TABCoopMod.Sync
                     }
                     else
                     {
-                        GameBridge.ShowTopBanner("Pause requested...", Color.LightSkyBlue, 900);
+                        GameBridge.ShowTopBanner(Loc.T("pause.pause_req"), Color.LightSkyBlue, 900);
                     }
                 }
                 else
@@ -254,7 +255,7 @@ namespace TABCoopMod.Sync
                 if (InNetworkSession && CoopSessionManager.Transport != null && CoopSessionManager.Transport.IsHost)
                     CoopSessionManager.BroadcastPauseCountdownState(active: false, secondsRemaining: 0, initiatorSlot: initiator);
                 Apply(false, initiator);
-                GameBridge.ShowTopBanner("Resumed", Color.Gold, 900);
+                GameBridge.ShowTopBanner(Loc.T("pause.resumed"), Color.Gold, 900);
                 return;
             }
 
@@ -298,8 +299,8 @@ namespace TABCoopMod.Sync
         {
             _lastShown = n;
             string text = (InNetworkSession && initiatorSlot >= 1)
-                ? $"P{initiatorSlot}: Resume in {n}..."
-                : $"Resume in {n}...";
+                ? Loc.F("pause.countdown_peer", initiatorSlot, n)
+                : Loc.F("pause.countdown_solo", n);
             LockstepClock.EnterVisualVfxContext();
             try
             {

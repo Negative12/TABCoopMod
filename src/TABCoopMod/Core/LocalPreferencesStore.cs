@@ -19,6 +19,14 @@ namespace TABCoopMod.Core
         private static volatile DXKeys _towerGarrisonKey = DXKeys.F;
         private static volatile DXKeys _towerUngarrisonKey = DXKeys.V;
         private static float _towerGarrisonRadius = 40f;
+        private static volatile int _languagePref; // 0 = Auto (follow game), 1 = Zh, 2 = En
+
+        public enum ModLanguagePref
+        {
+            Auto = 0,
+            Zh = 1,
+            En = 2
+        }
 
         // Local-only diagnostic counters for automated verification (never read by simulation logic).
         private static long _suppressedAttackAlerts;
@@ -80,6 +88,15 @@ namespace TABCoopMod.Core
             }
         }
 
+        public static ModLanguagePref LanguagePreference
+        {
+            get
+            {
+                if (!_loaded) EnsureLoaded();
+                return (ModLanguagePref)_languagePref;
+            }
+        }
+
         public static void EnsureLoaded()
         {
             if (_loaded) return;
@@ -124,6 +141,15 @@ namespace TABCoopMod.Core
                         {
                             if (float.TryParse(value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float parsedRadius))
                                 _towerGarrisonRadius = Math.Max(0f, Math.Min(512f, parsedRadius));
+                        }
+                        else if (key.Equals("language", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (value.Equals("zh", StringComparison.OrdinalIgnoreCase) || value.Equals("chs", StringComparison.OrdinalIgnoreCase))
+                                _languagePref = (int)ModLanguagePref.Zh;
+                            else if (value.Equals("en", StringComparison.OrdinalIgnoreCase))
+                                _languagePref = (int)ModLanguagePref.En;
+                            else
+                                _languagePref = (int)ModLanguagePref.Auto;
                         }
                     }
                 }
@@ -180,6 +206,26 @@ namespace TABCoopMod.Core
             }
         }
 
+        public static void SetLanguagePreference(ModLanguagePref pref)
+        {
+            EnsureLoaded();
+            int next = (int)pref;
+            if (_languagePref == next) return;
+            _languagePref = next;
+            Save();
+            ModLogger.Info($"[LocalPreferencesStore] Language preference set to {pref}.");
+        }
+
+        public static ModLanguagePref CycleLanguagePreference()
+        {
+            ModLanguagePref cur = LanguagePreference;
+            ModLanguagePref next = cur == ModLanguagePref.Auto
+                ? ModLanguagePref.Zh
+                : (cur == ModLanguagePref.Zh ? ModLanguagePref.En : ModLanguagePref.Auto);
+            SetLanguagePreference(next);
+            return next;
+        }
+
         /// <summary>
         /// Pure read-only check whether local alerts/voices/blinks for <paramref name="entity"/> should be suppressed.
         /// Never mutates FactionOwnershipTracker state so asymmetric toggle settings across peers remain 100% lockstep-safe.
@@ -214,6 +260,11 @@ namespace TABCoopMod.Core
                     sb.AppendLine("tower_garrison_key=" + _towerGarrisonKey);
                     sb.AppendLine("tower_ungarrison_key=" + _towerUngarrisonKey);
                     sb.AppendLine("tower_garrison_radius=" + _towerGarrisonRadius.ToString("0.#", System.Globalization.CultureInfo.InvariantCulture));
+                    string langStr = _languagePref == (int)ModLanguagePref.Zh
+                        ? "zh"
+                        : (_languagePref == (int)ModLanguagePref.En ? "en" : "auto");
+                    sb.AppendLine("# Mod UI language: auto (follow game), zh, en");
+                    sb.AppendLine("language=" + langStr);
                     File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
                 }
                 catch (Exception ex)

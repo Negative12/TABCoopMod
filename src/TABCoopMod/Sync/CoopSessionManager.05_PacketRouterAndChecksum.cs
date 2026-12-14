@@ -12,6 +12,7 @@ using HarmonyLib;
 using TABCoopMod.Commands;
 using TABCoopMod.Core;
 using TABCoopMod.Determinism;
+using TABCoopMod.Localization;
 using TABCoopMod.Networking;
 using TABCoopMod.Patches;
 using TABCoopMod.Testing;
@@ -130,7 +131,7 @@ namespace TABCoopMod.Sync
                     DisconnectAlertPlayerName = dName ?? string.Empty;
                     DisconnectAlertDismissed = false;
                     if (active)
-                        GameBridge.ShowTopBanner($"玩家 {dName} (P{dSlot}) 已断线（基地保留），等待房主暂停重连或保存退出", Color.OrangeRed, 5000);
+                        GameBridge.ShowTopBanner(Loc.F("sync.peer_dc_client_mf", dName, dSlot), Color.OrangeRed, 5000);
                     else
                         UI.DisconnectNoticeOverlay.Reset();
                     break;
@@ -186,7 +187,7 @@ namespace TABCoopMod.Sync
                     if (Transport.IsHost) break;
                     string reason = r.BaseStream.Position < r.BaseStream.Length
                         ? r.ReadString()
-                        : "房间已满（最多 3 人）";
+                        : Loc.Wire("reject.room_full");
                     if (_clientReconnectActive && IsClientReconnectBenignRejectReason(reason))
                     {
                         // Host is busy (syncing/loading) while we auto-reconnect: keep the session and retry later.
@@ -277,7 +278,7 @@ namespace TABCoopMod.Sync
                         if (DXGame.Current != null) DXGame.Current.InputEnabled = false;
                     }
                     ModLogger.Info($"[CoopSessionManager] Receiving Snapshot from Host ({_expectedSaveBytes:N0} bytes, {_expectedChunks} chunks, seed={_incomingRandomSeed}, idCounter={_incomingEntityIdCounter}); buffered={_incomingChunks.Count}.");
-                    GameBridge.ShowTopBanner("Receiving Map Snapshot from Host...", Color.Cyan, 3000);
+                    GameBridge.ShowTopBanner(Loc.T("sync.receiving_snap_banner"), Color.Cyan, 3000);
                     TryAssembleSnapshot();
                     break;
                 }
@@ -686,7 +687,7 @@ namespace TABCoopMod.Sync
                     int curClientTick = DXGame.Current?.IAIterationInt ?? 0;
                     if (hostSessionPaused && !LockstepClock.PausedBySession && curClientTick < hostTick)
                     {
-                        GameBridge.ShowTopBanner($"Pausing (syncing {hostTick - curClientTick}t)...", Color.LightSkyBlue, 600);
+                        GameBridge.ShowTopBanner(Loc.F("sync.catching_up", hostTick - curClientTick), Color.LightSkyBlue, 600);
                     }
                     break;
                 }
@@ -792,12 +793,12 @@ namespace TABCoopMod.Sync
                     if (!Transport.IsHost || !IsInSyncedLevel || IsSnapshotReloadOrBarrierInProgress) break;
                     if (GameBridge.IsLevelEnded())
                     {
-                        GameBridge.ShowTopBanner("本局已结束，无法手动同步", Color.Orange, 1600);
+                        GameBridge.ShowTopBanner(Loc.T("sync.manual_ended"), Color.Orange, 1600);
                         break;
                     }
                     if (IsAnySnapshotSyncActive)
                     {
-                        GameBridge.ShowTopBanner("同步已在进行中...", Color.Gold, 1600);
+                        GameBridge.ShowTopBanner(Loc.T("sync.manual_busy"), Color.Gold, 1600);
                         break;
                     }
 
@@ -805,14 +806,14 @@ namespace TABCoopMod.Sync
                     double peerLastReq = GetPeerTimestamp(_peerLastManualResyncRequestTicks, senderId);
                     if (nowReq - peerLastReq < ManualResyncCooldownMs && nowReq >= peerLastReq)
                     {
-                        GameBridge.ShowTopBanner("手动同步冷却中，请稍候", Color.Gold, 1400);
+                        GameBridge.ShowTopBanner(Loc.T("sync.manual_cooldown"), Color.Gold, 1400);
                         break;
                     }
                     _peerLastManualResyncRequestTicks[senderId] = nowReq;
                     _lastAutoResyncTicks = nowReq;
                     ResetTieredResyncState();
                     ModLogger.WarnImmediate($"[CoopSessionManager] Manual resync requested by Client P{senderId}.");
-                    GameBridge.ShowTopBanner($"P{senderId} 请求手动同步，正在导出快照...", Color.Cyan, 3000);
+                    GameBridge.ShowTopBanner(Loc.F("sync.manual_peer_req", senderId), Color.Cyan, 3000);
                     RequestSnapshotBroadcast();
                     break;
                 }
@@ -2414,7 +2415,7 @@ namespace TABCoopMod.Sync
                     }
                     if (hasStage2Detail)
                         TrySendPosDriftSync(senderId, tick, applyLifeCorrection: false, applyPosCorrection: false, bucketMask: ComputeDiffBucketMask(in host, in client), includeStatic: false, idCounterDrifted: idCounterDrifted);
-                    GameBridge.ShowTopBanner("State Drift Detected (see log)", Color.Orange, 2500);
+                    GameBridge.ShowTopBanner(Loc.T("sync.drift_detected"), Color.Orange, 2500);
 
                     if (EnableAutoResync && !IsAnySnapshotSyncActive && cooldownElapsed)
                     {

@@ -12,6 +12,7 @@ using HarmonyLib;
 using TABCoopMod.Commands;
 using TABCoopMod.Core;
 using TABCoopMod.Determinism;
+using TABCoopMod.Localization;
 using TABCoopMod.Networking;
 using TABCoopMod.Patches;
 using TABCoopMod.Testing;
@@ -75,7 +76,7 @@ namespace TABCoopMod.Sync
                 _pendingVersionMismatchAlert = null;
                 try
                 {
-                    GameBridge.ShowAlertMessageBox("TABCoopMod 版本不一致警告", alertMsg);
+                    GameBridge.ShowAlertMessageBox(Loc.T("sess.alert_ver_title"), alertMsg);
                 }
                 catch (Exception ex)
                 {
@@ -92,7 +93,7 @@ namespace TABCoopMod.Sync
                 _pendingSteamLobbyErrorAlert = null;
                 try
                 {
-                    GameBridge.ShowAlertMessageBox("Steam 大厅创建/加入失败", lobbyErrMsg);
+                    GameBridge.ShowAlertMessageBox(Loc.T("sess.alert_lobby_title"), lobbyErrMsg);
                 }
                 catch (Exception ex)
                 {
@@ -988,7 +989,7 @@ namespace TABCoopMod.Sync
 
         private static string FormatCompactPeerLabel(byte transportPid)
         {
-            if (transportPid == 1) return "房主P1";
+            if (transportPid == 1) return Loc.T("peer.host_p1");
             byte slot = GetFactionSlotForTransportId(transportPid);
             string name = null;
             var peers = GetEffectivePeers();
@@ -1080,7 +1081,11 @@ namespace TABCoopMod.Sync
         }
 
         public static string ClassifyTpsBottleneck(double mspt, double tps, double targetTps, double avgFrameMs)
+            => ClassifyTpsBottleneck(mspt, tps, targetTps, avgFrameMs, out _);
+
+        public static string ClassifyTpsBottleneck(double mspt, double tps, double targetTps, double avgFrameMs, out byte bottleneckCategory)
         {
+            bottleneckCategory = 0;
             if (targetTps <= 0.1 || tps >= targetTps * 0.90)
                 return string.Empty;
             if (DeterministicSandboxPatches.SecondsSinceLastSimPauseOrLoad < 1.5)
@@ -1092,9 +1097,10 @@ namespace TABCoopMod.Sync
 
             if (!IsSessionActive || !IsInSyncedLevel || Transport == null)
             {
+                bottleneckCategory = 1;
                 if (mspt < tickBudgetMs * 0.72 && (avgFrameMs / localMaxTicksPerFrame) > tickBudgetMs * 1.08)
-                    return "帧率限速";
-                return "本机算力";
+                    return Loc.T("bneck.fps_limit");
+                return Loc.T("bneck.local_cpu");
             }
 
             if (Transport.IsHost)
@@ -1103,31 +1109,51 @@ namespace TABCoopMod.Sync
                 if (bKind == BottleneckKind_None)
                     return string.Empty;
                 if (bKind == BottleneckKind_Network)
-                    return bPid > 1 ? $"网络:{FormatCompactPeerLabel(bPid)}" : "网络抖动";
+                {
+                    bottleneckCategory = 2;
+                    return bPid > 1 ? Loc.F("bneck.net_peer", FormatCompactPeerLabel(bPid)) : Loc.T("bneck.net_jitter");
+                }
                 if (bPid == 1)
-                    return bKind == BottleneckKind_FrameRate ? "本机帧率限速" : "本机算力";
+                {
+                    bottleneckCategory = 1;
+                    return bKind == BottleneckKind_FrameRate ? Loc.T("bneck.local_fps") : Loc.T("bneck.local_cpu");
+                }
+                bottleneckCategory = 3;
                 string pLabel = FormatCompactPeerLabel(bPid);
-                return bKind == BottleneckKind_FrameRate ? $"受限:{pLabel}帧率" : $"受限:{pLabel}";
+                return bKind == BottleneckKind_FrameRate ? Loc.F("bneck.peer_fps", pLabel) : Loc.F("bneck.peer_cpu", pLabel);
             }
 
             // Client side: check local overload first, then Host-reported room bottleneck, then network.
             if (mspt >= tickBudgetMs * 0.85)
-                return "本机算力";
+            {
+                bottleneckCategory = 1;
+                return Loc.T("bneck.local_cpu");
+            }
 
             if (_syncedRoomBottleneckKind != BottleneckKind_None)
             {
                 byte bPid = _syncedRoomBottleneckPid;
                 byte bKind = _syncedRoomBottleneckKind;
                 if (bKind == BottleneckKind_Network)
-                    return bPid == Transport.LocalPlayerId ? "本机网络抖动" : "网络抖动";
+                {
+                    bottleneckCategory = 2;
+                    return bPid == Transport.LocalPlayerId ? Loc.T("bneck.local_net_jitter") : Loc.T("bneck.net_jitter");
+                }
                 if (bPid == Transport.LocalPlayerId)
-                    return bKind == BottleneckKind_FrameRate ? "本机帧率限速" : "本机算力";
+                {
+                    bottleneckCategory = 1;
+                    return bKind == BottleneckKind_FrameRate ? Loc.T("bneck.local_fps") : Loc.T("bneck.local_cpu");
+                }
                 if (bPid == 1)
-                    return bKind == BottleneckKind_FrameRate ? "受限:房主帧率" : "受限:房主算力";
+                {
+                    bottleneckCategory = 3;
+                    return bKind == BottleneckKind_FrameRate ? Loc.T("bneck.host_fps") : Loc.T("bneck.host_cpu");
+                }
                 if (bPid > 1)
                 {
+                    bottleneckCategory = 3;
                     string allyLabel = FormatCompactPeerLabel(bPid);
-                    return bKind == BottleneckKind_FrameRate ? $"受限:{allyLabel}帧率" : $"受限:{allyLabel}";
+                    return bKind == BottleneckKind_FrameRate ? Loc.F("bneck.ally_fps", allyLabel) : Loc.F("bneck.ally_cpu", allyLabel);
                 }
             }
 
@@ -1138,15 +1164,22 @@ namespace TABCoopMod.Sync
                     ? (Stopwatch.GetTimestamp() - gateBlockTs) * 1000.0 / Stopwatch.Frequency
                     : 99999.0;
                 if (sinceGateMs > 800.0)
-                    return "本机帧率限速";
+                {
+                    bottleneckCategory = 1;
+                    return Loc.T("bneck.local_fps");
+                }
             }
 
             double localRtt = GetLocalEffectiveRttToHostMs();
             double roomRtt = Math.Max(localRtt, CurrentSmoothedRttMs);
             if (roomRtt >= 110.0)
-                return "网络抖动";
+            {
+                bottleneckCategory = 2;
+                return Loc.T("bneck.net_jitter");
+            }
 
-            return "受限:房主/队友";
+            bottleneckCategory = 3;
+            return Loc.T("bneck.other");
         }
 
         private static string ResolveHostSidePeerPath(byte peerId)

@@ -4,6 +4,7 @@ using System.Globalization;
 using System.IO;
 using DXVision;
 using TABCoopMod.Core;
+using TABCoopMod.Localization;
 
 namespace TABCoopMod.Networking
 {
@@ -178,7 +179,7 @@ namespace TABCoopMod.Networking
             {
                 string innerSummary = (_inner as ITransportDiagnostics)?.ActivePathSummary ?? "Local Loopback";
                 if (!IsChaosActive) return innerSummary;
-                return $"{innerSummary} [波动 {_cfg.LatencyMs}ms ±{_cfg.JitterMs}ms 丢包{_cfg.LossRate * 100.0:0.#}%]";
+                return innerSummary + Loc.F("net.chaos_tag", _cfg.LatencyMs, _cfg.JitterMs, (_cfg.LossRate * 100.0).ToString("0.#", CultureInfo.InvariantCulture));
             }
         }
         public double ActiveDirectRttMs => (_inner as ITransportDiagnostics)?.ActiveDirectRttMs ?? 0.0;
@@ -197,7 +198,7 @@ namespace TABCoopMod.Networking
                 {
                     diag.IsDirectUdp = false;
                     diag.DirectRttMs = -1.0;
-                    diag.PathSummary = $"{diag.PathSummary} [波动 {_cfg.LatencyMs}ms ±{_cfg.JitterMs}ms 丢包{_cfg.LossRate * 100.0:0.#}%]";
+                    diag.PathSummary = diag.PathSummary + Loc.F("net.chaos_tag", _cfg.LatencyMs, _cfg.JitterMs, (_cfg.LossRate * 100.0).ToString("0.#", CultureInfo.InvariantCulture));
                 }
                 return true;
             }

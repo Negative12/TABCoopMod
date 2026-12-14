@@ -8,6 +8,7 @@ using DXVision;
 using TABCoopMod.Commands;
 using TABCoopMod.Core;
 using TABCoopMod.Determinism;
+using TABCoopMod.Localization;
 using TABCoopMod.Patches;
 using ZX;
 
@@ -262,26 +263,22 @@ namespace TABCoopMod.Sync
         public static string GetLocalizedTitle(CoopTechSpec spec)
         {
             if (spec == null) return string.Empty;
-            return GameBridge.IsGameLanguageChinese() ? spec.TitleZh : spec.TitleEn;
+            return Loc.IsChinese ? spec.TitleZh : spec.TitleEn;
         }
 
         public static string GetLocalizedDescription(CoopTechSpec spec)
         {
             if (spec == null) return string.Empty;
-            bool zh = GameBridge.IsGameLanguageChinese();
+            bool zh = Loc.IsChinese;
             string baseDesc = zh ? spec.DescZh : spec.DescEn;
 
             if (spec.Kind == CoopTechKind.GridMobility && AcademyEverCompleted)
             {
-                baseDesc += zh
-                    ? "\n[不朽学院已激活：研发后直接获得 +30% 联合电网移速]"
-                    : "\n[Academy Active: Immediately grants +30% allied grid speed]";
+                baseDesc += Loc.T("tech.academy_note");
             }
             else if (spec.Kind == CoopTechKind.ShockSuppression && SpireEverCompleted)
             {
-                baseDesc += zh
-                    ? "\n[闪电尖塔已激活：对巨人与变异体 Boss 同样生效]"
-                    : "\n[Lightning Spire Active: Also affects Giant & Mutant Bosses]";
+                baseDesc += Loc.T("tech.spire_note");
             }
             return baseDesc;
         }
@@ -289,15 +286,11 @@ namespace TABCoopMod.Sync
         public static string GetLocalizedCompleteText(CoopTechSpec spec)
         {
             if (spec == null) return string.Empty;
-            bool zh = GameBridge.IsGameLanguageChinese();
+            bool zh = Loc.IsChinese;
             if (spec.Kind == CoopTechKind.GridMobility && AcademyEverCompleted)
-                return zh
-                    ? "「电网机动」研发完成！（不朽学院联动：联合电网移速 +30%）"
-                    : "Grid Mobility researched! (+30% speed in allied energy grid via Academy)";
+                return Loc.T("tech.mobility_academy_done");
             if (spec.Kind == CoopTechKind.ShockSuppression && SpireEverCompleted)
-                return zh
-                    ? "「电磁压制」研发完成！（闪电尖塔联动：对 Boss 同步生效）"
-                    : "Electromagnetic Suppression researched! (-30% attack speed incl. Bosses via Spire)";
+                return Loc.T("tech.shock_spire_done");
             return zh ? spec.CompleteZh : spec.CompleteEn;
         }
 
@@ -547,11 +540,7 @@ namespace TABCoopMod.Sync
 
             if (notifyBanner && IsFeatureEnabled && !LockstepClock.LoadingLevel)
             {
-                bool zh = GameBridge.IsGameLanguageChinese();
-                string msg = zh
-                    ? "不朽学院完工！「电网机动」联合电网移速永久提升至 +30%"
-                    : "The Academy Completed! Grid Mobility permanently upgraded to +30%!";
-                CommandExecutor.ShowBannerOutsideDet(msg, Color.Gold, 4500);
+                CommandExecutor.ShowBannerOutsideDet(Loc.T("tech.academy_upgrade_banner"), Color.Gold, 4500);
                 CommandExecutor.RequestCommandPanelRefresh();
             }
         }
@@ -564,11 +553,7 @@ namespace TABCoopMod.Sync
 
             if (notifyBanner && IsFeatureEnabled && !LockstepClock.LoadingLevel)
             {
-                bool zh = GameBridge.IsGameLanguageChinese();
-                string msg = zh
-                    ? "闪电尖塔完工！「电磁压制」现已永久对巨人与变异体 Boss 生效"
-                    : "The Lightning Spire Completed! Electromagnetic Suppression now permanently affects Bosses!";
-                CommandExecutor.ShowBannerOutsideDet(msg, Color.Gold, 4500);
+                CommandExecutor.ShowBannerOutsideDet(Loc.T("tech.spire_upgrade_banner"), Color.Gold, 4500);
                 CommandExecutor.RequestCommandPanelRefresh();
             }
         }

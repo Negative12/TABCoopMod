@@ -9,6 +9,7 @@ using DXVision.GUI;
 using TABCoopMod.Commands;
 using TABCoopMod.Core;
 using TABCoopMod.Determinism;
+using TABCoopMod.Localization;
 using TABCoopMod.Patches;
 
 namespace TABCoopMod.Sync
@@ -829,7 +830,7 @@ namespace TABCoopMod.Sync
             else
             {
                 // Exiled local player: auto-submit dummy choice so required barrier can progress
-                GameBridge.ShowTopBanner("队友正在选择援助奖励，请稍候...", Color.Gold, 2500);
+                GameBridge.ShowTopBanner(Loc.T("custom.ally_choosing"), Color.Gold, 2500);
             }
 
             AutoResolveDisconnectedSlots(epoch);
@@ -891,7 +892,7 @@ namespace TABCoopMod.Sync
             };
 
             if (hostOnlyDifficulty && !(CoopSessionManager.Transport?.IsHost ?? false))
-                GameBridge.ShowTopBanner("\u7b49\u5f85\u623f\u4e3b\u9009\u62e9 16200 \u5b50\u96be\u5ea6...", Color.Gold, 3000);
+                GameBridge.ShowTopBanner(Loc.T("custom.16200_host_diff"), Color.Gold, 3000);
 
             if (!LockstepClock.PausedBySession)
                 LockstepClock.SetSessionPause(true);
@@ -944,7 +945,7 @@ namespace TABCoopMod.Sync
                     return;
                 if (epoch.HostOnly && !(CoopSessionManager.Transport?.IsHost ?? false))
                 {
-                    GameBridge.ShowTopBanner("\u7b49\u5f85\u623f\u4e3b\u62cd\u677f\u9009\u62e9 16200 \u5b50\u96be\u5ea6...", Color.Gold, 2500);
+                    GameBridge.ShowTopBanner(Loc.T("custom.16200_host_diff_decide"), Color.Gold, 2500);
                     return;
                 }
                 if (epoch.LocalSubmitted)
@@ -956,7 +957,7 @@ namespace TABCoopMod.Sync
                     int submittedCount = epoch.PerPlayerSubmissions.Count + 1;
                     int totalCount = Math.Max(1, epoch.RequiredSlots.Count);
                     if (submittedCount < totalCount)
-                        GameBridge.ShowTopBanner($"已选择援助，等待队友确认 ({submittedCount}/{totalCount})...", Color.Gold, 2500);
+                        GameBridge.ShowTopBanner(Loc.F("custom.wait_ally_choice", submittedCount, totalCount), Color.Gold, 2500);
                 }
             }
 

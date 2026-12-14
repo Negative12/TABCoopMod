@@ -7,6 +7,7 @@ using System.Reflection.Emit;
 using DXVision;
 using DXVision.GUI;
 using HarmonyLib;
+using TABCoopMod.Localization;
 using ZX;
 using ZX.Commands;
 using ZX.Components;
@@ -1025,14 +1026,14 @@ namespace TABCoopMod.Core
                     if (owner == Patches.CommandInterceptor.LocalPlayerId)
                     {
                         Commands.CommandExecutor.ShowBannerOutsideDet(
-                            "你的指挥中心已被感染！基地经济结算已中断，请清理周围僵尸并点击基地修复",
+                            Loc.T("cc.infected_self"),
                             Color.OrangeRed,
                             5000);
                     }
                     else if (owner != 0)
                     {
                         Commands.CommandExecutor.ShowBannerOutsideDet(
-                            $"盟友 P{owner} 的指挥中心已被感染！请协助清理周围僵尸以修复基地",
+                            Loc.F("cc.infected_ally", owner),
                             Color.Orange,
                             4500);
                     }
@@ -1073,14 +1074,14 @@ namespace TABCoopMod.Core
                     if (owner == Patches.CommandInterceptor.LocalPlayerId)
                     {
                         Commands.CommandExecutor.ShowBannerOutsideDet(
-                            "指挥中心修复完成！基地经济结算已恢复",
+                            Loc.T("cc.repaired_self"),
                             Color.LightGreen,
                             4000);
                     }
                     else if (owner != 0)
                     {
                         Commands.CommandExecutor.ShowBannerOutsideDet(
-                            $"盟友 P{owner} 已成功修复指挥中心！",
+                            Loc.F("cc.repaired_ally", owner),
                             Color.LightSkyBlue,
                             3500);
                     }
@@ -2029,6 +2030,9 @@ namespace TABCoopMod.Core
                 _fastZombieAddWaitMs = null;
             }
         }
+
+        public static bool IsGameLanguageKnown =>
+            DXGame.Current != null && _fZXGameLanguage?.GetValue(null) != null;
 
         public static bool IsGameLanguageChinese()
         {

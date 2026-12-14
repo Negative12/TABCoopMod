@@ -184,7 +184,7 @@ namespace TABCoopMod.UI
                 };
                 Label.State.AreaStyle = DXObjectState.TAreaStyle.AreaInParentCoordinates;
                 Label.State.Area = new RectangleF(textLeft, textTop, Math.Max(10f, w - textLeft - 4f), textH);
-                Label.TextRenderer.Font = new Font("Microsoft YaHei", Math.Max(8f, fontSize), FontStyle.Bold);
+                Label.TextRenderer.Font = new Font(ResolveUiFontFamily(), Math.Max(8f, fontSize), FontStyle.Bold);
                 Label.TextRenderer.TextAlign = ContentAlignment.MiddleCenter;
                 Label.TextRenderer.ColorText = textColor;
                 Label.TextRenderer.ColorBackground = Color.Transparent;
@@ -531,7 +531,7 @@ namespace TABCoopMod.UI
                 ? DXObjectState.TAreaStyle.AreaInPixels
                 : DXObjectState.TAreaStyle.AreaInParentCoordinates;
             t.State.Area = new RectangleF(x, y, w, h);
-            t.TextRenderer.Font = new Font("Microsoft YaHei", Math.Max(8f, fontSize), style);
+            t.TextRenderer.Font = new Font(ResolveUiFontFamily(), Math.Max(8f, fontSize), style);
             t.TextRenderer.ColorText = fg;
             t.TextRenderer.TextAlign = align;
             t.TextRenderer.ColorBackground = Color.Transparent;
@@ -562,6 +562,35 @@ namespace TABCoopMod.UI
             }
             ResetTextSurface(obj);
             obj.Text = desired;
+        }
+
+        private static string _resolvedUiFontFamily;
+
+        /// <summary>
+        /// Resolves a crisp UI font that supports both Latin and CJK glyphs (for mixed-language
+        /// player/lobby names) while falling back gracefully on minimal Windows installs.
+        /// </summary>
+        public static string ResolveUiFontFamily()
+        {
+            if (_resolvedUiFontFamily != null) return _resolvedUiFontFamily;
+            string[] candidates = { "Microsoft YaHei", "Segoe UI", "Arial" };
+            for (int i = 0; i < candidates.Length; i++)
+            {
+                try
+                {
+                    using (var f = new Font(candidates[i], 10f))
+                    {
+                        if (string.Equals(f.Name, candidates[i], StringComparison.OrdinalIgnoreCase))
+                        {
+                            _resolvedUiFontFamily = candidates[i];
+                            return _resolvedUiFontFamily;
+                        }
+                    }
+                }
+                catch { }
+            }
+            _resolvedUiFontFamily = FontFamily.GenericSansSerif.Name;
+            return _resolvedUiFontFamily;
         }
 
         public static void ResetTextSurface(DXTextObject obj)

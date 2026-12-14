@@ -7,6 +7,7 @@ using DXVision.GUI;
 using TABCoopMod.Commands;
 using TABCoopMod.Core;
 using TABCoopMod.Determinism;
+using TABCoopMod.Localization;
 using TABCoopMod.Patches;
 using TABCoopMod.Testing;
 using ZX;
@@ -458,8 +459,8 @@ namespace TABCoopMod.Sync
                 DXKeys ungarrisonKey = LocalPreferencesStore.TowerUngarrisonKey;
                 string withdrawKeyHint = ungarrisonKey != DXKeys.None ? $"{ungarrisonKey} / Alt+{LocalPreferencesStore.TowerGarrisonKey}" : $"Alt+{LocalPreferencesStore.TowerGarrisonKey}";
                 string msg = result.AssignedOwnTowers > 0
-                    ? $"一键上塔: 己方塔 {result.AssignedOwnTowers} 人，借用队友塔 {result.AssignedAllyTowers} 人 (按 {withdrawKeyHint} 可撤回)"
-                    : $"一键上塔: 借用队友塔 {result.AssignedAllyTowers} 人 (按 {withdrawKeyHint} 可撤回)";
+                    ? Loc.F("garrison.in_both", result.AssignedOwnTowers, result.AssignedAllyTowers, withdrawKeyHint)
+                    : Loc.F("garrison.in_ally", result.AssignedAllyTowers, withdrawKeyHint);
                 GameBridge.ShowTopBanner(msg, Color.LightSkyBlue, 2400);
             }
 
@@ -610,8 +611,8 @@ namespace TABCoopMod.Sync
             if (multiFaction && result.ExtractedFromAllyTowers > 0)
             {
                 string msg = result.ExtractedFromOwnTowers > 0
-                    ? $"一键下塔: 已撤回己方兵 {result.TotalExtracted} 人 (含队友塔 {result.ExtractedFromAllyTowers} 人)"
-                    : $"一键下塔: 已从队友塔撤回己方兵 {result.ExtractedFromAllyTowers} 人";
+                    ? Loc.F("garrison.out_both", result.TotalExtracted, result.ExtractedFromAllyTowers)
+                    : Loc.F("garrison.out_ally", result.ExtractedFromAllyTowers);
                 GameBridge.ShowTopBanner(msg, Color.LightGreen, 2200);
             }
 

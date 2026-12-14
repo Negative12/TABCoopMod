@@ -10,6 +10,7 @@ using HarmonyLib;
 using TABCoopMod.Commands;
 using TABCoopMod.Core;
 using TABCoopMod.Determinism;
+using TABCoopMod.Localization;
 using TABCoopMod.Sync;
 using ZX;
 
@@ -2107,9 +2108,9 @@ namespace TABCoopMod.Patches
                         WonderCrowdfundManager.HandleConstructionCompleted(fKind, ent);
                     string label = WonderCrowdfundManager.GetDisplayName(fKind);
                     string extra = fKind == FunctionalWonderType.Spire
-                        ? $" (+{WonderCrowdfundManager.GetScaledSpireEnergy(800)} Shared Energy Grid)"
-                        : (fKind == FunctionalWonderType.Academy ? " (Global Veteran Rank)" : " (Global Full Map)");
-                    GameBridge.ShowTopBanner($"{label} Completed!{extra}", Color.LimeGreen, 4500);
+                        ? Loc.F("wonder.extra_spire", WonderCrowdfundManager.GetScaledSpireEnergy(800))
+                        : (fKind == FunctionalWonderType.Academy ? Loc.T("wonder.extra_academy") : Loc.T("wonder.extra_telescope"));
+                    GameBridge.ShowTopBanner(Loc.F("wonder.done_banner", label, extra), Color.LimeGreen, 4500);
                     return false;
                 }
                 return true;
@@ -2126,11 +2127,11 @@ namespace TABCoopMod.Patches
                         GameBridge.SetShadowEnabled(false);
                     }
                     string label = WonderCrowdfundManager.GetDisplayName(aKind);
-                    GameBridge.ShowTopBanner($"{label} Completed!", Color.LimeGreen, 4000);
+                    GameBridge.ShowTopBanner(Loc.F("wonder.done_banner", label, string.Empty), Color.LimeGreen, 4000);
                 }
                 else
                 {
-                    GameBridge.ShowTopBanner($"{wonderEnt.GetType().Name} Completed!", Color.LimeGreen, 4000);
+                    GameBridge.ShowTopBanner(Loc.F("wonder.done_banner", wonderEnt.GetType().Name, string.Empty), Color.LimeGreen, 4000);
                 }
                 return false;
             }
