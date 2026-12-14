@@ -3855,8 +3855,8 @@ namespace TABCoopMod.Testing
 
             int count = Math.Max(1, Math.Min(2000, GetInt(args, "count", 50)));
             byte pid = (byte)GetInt(args, "playerId", CommandInterceptor.LocalPlayerId);
-            int minR = Math.Max(2, GetInt(args, "minRadius", 4));
-            int maxR = Math.Max(minR + 4, Math.Min(96, GetInt(args, "maxRadius", 38)));
+            int minR = Math.Max(0, GetInt(args, "minRadius", 4));
+            int maxR = Math.Max(minR + 1, Math.Min(96, GetInt(args, "maxRadius", 38)));
 
             float x = GetFloat(args, "x", 0f);
             float y = GetFloat(args, "y", 0f);

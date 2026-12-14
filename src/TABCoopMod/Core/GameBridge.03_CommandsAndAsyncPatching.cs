@@ -2165,8 +2165,8 @@ namespace TABCoopMod.Core
             if (pathMask == uint.MaxValue || pathMask == 0u)
                 pathMask = 1u;
 
-            int minR = Math.Max(2, minRadius);
-            int maxR = Math.Max(minR + 4, Math.Min(96, maxRadius));
+            int minR = Math.Max(0, minRadius);
+            int maxR = Math.Max(minR + 1, Math.Min(96, maxRadius));
             int cx = (int)Math.Floor(centerX);
             int cy = (int)Math.Floor(centerY);
 
@@ -2224,7 +2224,8 @@ namespace TABCoopMod.Core
                 cells.Add(cells[cells.Count % uniqueCount]);
 
             object ls = CurrentLevelState;
-            bool isMulti = Sync.CoopSessionManager.IsMultiFactionActive && ownerPlayerId >= 1 && ownerPlayerId <= 3;
+            bool isZombie = unitTypeName.IndexOf("Zombie", StringComparison.OrdinalIgnoreCase) >= 0;
+            bool isMulti = !isZombie && Sync.CoopSessionManager.IsMultiFactionActive && ownerPlayerId >= 1 && ownerPlayerId <= 3;
             byte prevSpawnOwner = Patches.FactionSpawnContext.ActiveSpawningOwner;
             if (isMulti)
                 Patches.FactionSpawnContext.ActiveSpawningOwner = ownerPlayerId;
@@ -2237,7 +2238,10 @@ namespace TABCoopMod.Core
                     DXEntity unit = tpl.CreateInstance() as DXEntity;
                     if (unit == null) break;
 
-                    SetEntityTeamAndRelation(unit, ZXTeamType.Player, ZXRelationshipType.Friend);
+                    if (isZombie)
+                        SetEntityTeamAndRelation(unit, ZXTeamType.Zombie, ZXRelationshipType.Enemy);
+                    else
+                        SetEntityTeamAndRelation(unit, ZXTeamType.Player, ZXRelationshipType.Friend);
                     PointF center = DXWorldGrid.PointFromCell_Center(cells[i]);
                     float jitterX = i >= uniqueCount ? (((i / uniqueCount) % 3) - 1) * 0.18f : 0f;
                     float jitterY = i >= uniqueCount ? ((((i / uniqueCount) / 3) % 3) - 1) * 0.18f : 0f;
