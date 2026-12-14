@@ -376,6 +376,22 @@ namespace TABCoopMod.Patches
             Dispatch(cmd);
         }
 
+        public static void DispatchCustomTechShopPurchase(ulong ccEntityId, int commandId, int[] choicePath)
+        {
+            if (ccEntityId == 0UL || choicePath == null || choicePath.Length == 0)
+                return;
+            var cmd = new NetCommand
+            {
+                Type = NetCommandType.CustomTechShopPurchase,
+                PlayerId = LocalPlayerId,
+                TargetSimTick = DXGame.Current?.IAIterationInt ?? 0,
+                CommandId = commandId,
+                ExecutorEntityIds = new[] { ccEntityId },
+                BuildingTypeName = "TECHSHOP:" + string.Join(",", choicePath)
+            };
+            Dispatch(cmd);
+        }
+
         public static void ClearPendingLocalBuilds()
         {
             Patch_ZXCommand_Execute.ClearPendingBuilds();
@@ -818,8 +834,17 @@ namespace TABCoopMod.Patches
             }
             else if (GameBridge.IsCustomCommand(__instance))
             {
+                if (TABCoopMod.Sync.OneSixTwoZeroZeroManager.IsActive && GameBridge.Is16200TechShopCommand(__instance))
+                {
+                    TABCoopMod.Sync.OneSixTwoZeroZeroManager.BeginLocalTechShopBrowsing(__instance, executor);
+                    return false;
+                }
                 extraTypeOrSlotTag = "ZX.Commands.ZXCustomCommand";
                 TABCoopMod.Sync.CustomLevelRuntimeManager.SetInvokerPidInScriptVariables(CommandInterceptor.LocalPlayerId);
+            }
+            else if (GameBridge.IsHeroBurstSkillCommand(__instance))
+            {
+                extraTypeOrSlotTag = "16200Core.HeroBurstSkillCommand";
             }
 
             if (GameBridge.IsRepairCommand(__instance) && TABCoopMod.Sync.CoopSessionManager.IsSessionActive && TABCoopMod.Sync.CoopSessionManager.IsInSyncedLevel)

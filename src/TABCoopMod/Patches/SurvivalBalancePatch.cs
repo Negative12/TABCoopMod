@@ -50,6 +50,7 @@ namespace TABCoopMod.Patches
         }
 
         [HarmonyPrefix]
+        [HarmonyPriority(Priority.Last)]
         public static void Prefix(object __0)
         {
             CoopBalanceManager.OnGeneratePrefix(__0);

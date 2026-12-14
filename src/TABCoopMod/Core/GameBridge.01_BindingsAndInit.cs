@@ -477,6 +477,7 @@ namespace TABCoopMod.Core
         public static Type TypeTechShockingTower { get; private set; }
         public static Type TypeZXCommandDefaultParams { get; private set; }
         public static Type TypeZXHelp { get; private set; }
+        public static Type TypeHero { get; private set; }
         public static Type TypeZombie => _typeZombie;
         private static FieldInfo _fZXGameLanguage;
         private static MethodInfo _mCmdSetDefaultParams;
@@ -501,6 +502,8 @@ namespace TABCoopMod.Core
         private static PropertyInfo _pCmdDefTimeAction;
         private static PropertyInfo _pCmdDefTimePostAction;
         private static PropertyInfo _pCmdDefTimeLoad;
+        private static PropertyInfo _pCmdDefAttackAreaType;
+        private static PropertyInfo _pCmdDefEffectRadius;
         private static PropertyInfo _pHelpExtraDesc;
         private static PropertyInfo _pDefDefaultValues;
         private static PropertyInfo _pDefWalkSpeed;
@@ -509,6 +512,9 @@ namespace TABCoopMod.Core
         private static PropertyInfo _pDefArmor;
         private static PropertyInfo _pDefDeffensesLife;
         private static PropertyInfo _pDefHeight;
+        private static PropertyInfo _pDefInfectable;
+        private static PropertyInfo _pDefExtraUnitsWhenInfected;
+        private static PropertyInfo _pHumanExperience;
         private static PropertyInfo _propDefEmpirePointsCost;
         private static Func<object, float> _fastMovableDefaultSpeedRatio;
         private static Func<DXEntity, int, bool> _fastZombieAddWaitMs;
@@ -620,7 +626,9 @@ namespace TABCoopMod.Core
                     ObfuscatedSymbols.Method_LevelSys_OpenGameMenu,
                     BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
                 _methodAssignGroupMove = AccessTools.Method(TypeZXSystemGameLevel, ObfuscatedSymbols.Method_LevelSys_AssignGroupMove,
-                    new[] { typeof(List<DXEntity>), typeof(ZXCommand), typeof(PointF) });
+                    new[] { typeof(List<DXEntity>), typeof(ZXCommand), typeof(PointF) })
+                    ?? AccessTools.Method(TypeZXSystemGameLevel, ObfuscatedSymbols.Method_LevelSys_AssignGroupMove,
+                        new[] { typeof(List<ZXEntity>), typeof(ZXCommand), typeof(PointF) });
 
                 Check(_methodShowTopBanner, "ZXSystemGameLevel.ShowTopBanner");
                 Check(_methodLevelSysOpenGameMenu, "ZXSystemGameLevel.OpenGameMenu");
@@ -1492,6 +1500,8 @@ namespace TABCoopMod.Core
                 }
                 TypeSystemForBuildings = GameAssembly.GetType(ObfuscatedSymbols.Type_SystemForBuildings);
                 TypeHumanArmyUnit = GameAssembly.GetType(ObfuscatedSymbols.Type_HumanArmyUnit);
+                TypeHero = GameAssembly.GetType("ZX.Entities.Hero");
+                _pHumanExperience = TypeHuman?.GetProperty("Experience", BindingFlags.Public | BindingFlags.Instance);
                 if (TypePickableItem != null)
                 {
                     _fPickableAlreadyPicked = TypePickableItem.GetField(ObfuscatedSymbols.Field_PickableItem_AlreadyPicked, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
@@ -1791,6 +1801,8 @@ namespace TABCoopMod.Core
                 Check(_pBldgDisabledNoEnergy, "Building.DisabledByNoEnoughEnergy");
                 Check(TypeSystemForBuildings, "Type ZX.Entities.SystemForBuildings");
                 Check(TypeHumanArmyUnit, "Type ZX.Entities.HumanArmyUnit");
+                Check(TypeHero, "Type ZX.Entities.Hero");
+                Check(_pHumanExperience, "Human.Experience");
                 Check(_fPickableAlreadyPicked, "PickableItem.AlreadyPicked");
                 Check(_mPickablePick, "PickableItem.Pick(Human)");
                 Check(_pResGenCounter, "CResourceGenerator.Counter");
@@ -1877,6 +1889,8 @@ namespace TABCoopMod.Core
                     _pCmdDefTimeAction = TypeZXCommandDefaultParams.GetProperty("TimeAction", bfInst2);
                     _pCmdDefTimePostAction = TypeZXCommandDefaultParams.GetProperty("TimePostAction", bfInst2);
                     _pCmdDefTimeLoad = TypeZXCommandDefaultParams.GetProperty("TimeLoad", bfInst2);
+                    _pCmdDefAttackAreaType = TypeZXCommandDefaultParams.GetProperty("AttackAreaType", bfInst2);
+                    _pCmdDefEffectRadius = TypeZXCommandDefaultParams.GetProperty("EffectRadius", bfInst2);
                 }
                 _pHelpExtraDesc = TypeZXHelp?.GetProperty("ExtraDescription", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
                 var entDefType = _methodEntityGetDefaultParams?.ReturnType;
@@ -1890,6 +1904,8 @@ namespace TABCoopMod.Core
                     _pDefArmor = entDefType.GetProperty("Armor", bfInst3);
                     _pDefDeffensesLife = entDefType.GetProperty("DeffensesLife", bfInst3);
                     _pDefHeight = entDefType.GetProperty("Height", bfInst3);
+                    _pDefInfectable = entDefType.GetProperty("Infectable", bfInst3);
+                    _pDefExtraUnitsWhenInfected = entDefType.GetProperty("ExtraUnitsWhenInfected", bfInst3);
                     _propDefEmpirePointsCost = entDefType.GetProperty("EmpirePointsCost", bfInst3);
                 }
 
@@ -1904,6 +1920,10 @@ namespace TABCoopMod.Core
                 Check(_fZXGameLanguage, "ZXGame.Language static field");
                 Check(_mCmdSetDefaultParams, "ZXCommand.SetDefaultParams");
                 Check(_mCmdRefreshCostCache, "ZXCommand.RefreshCostCache");
+                Check(_pCmdDefAttackAreaType, "ZXCommandDefaultParams.AttackAreaType");
+                Check(_pCmdDefEffectRadius, "ZXCommandDefaultParams.EffectRadius");
+                Check(_pDefInfectable, "ZXEntityDefaultParams.Infectable");
+                Check(_pDefExtraUnitsWhenInfected, "ZXEntityDefaultParams.ExtraUnitsWhenInfected");
                 Check(_mLevelSysEnqueueNotif, "ZXSystemGameLevel.EnqueueNotification");
                 Check(_mLevelSysEnqueueNotifWithAction, "ZXSystemGameLevel.EnqueueNotification(Action)");
                 Check(_pLsMayorStates, "ZXLevelState.MayorStates");

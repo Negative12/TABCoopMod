@@ -242,7 +242,9 @@ namespace TABCoopMod.Sync
             double baselineEconomyGold = 12000.0 * profile.Tau;
             profile.BetaGift = (float)Math.Max(0.0, Math.Min(1.0, totalPreFinalGiftGold / Math.Max(2000.0, baselineEconomyGold)));
 
-            if (profile.HasExplicitAllowMultiFaction)
+            if (profile.LevelNumericId == OneSixTwoZeroZeroManager.WorkshopMapLevelId)
+                profile.AllowMultiFactionRandomGen = profile.ForceRandomGeneration;
+            else if (profile.HasExplicitAllowMultiFaction)
                 profile.AllowMultiFactionRandomGen = profile.ForceRandomGeneration && profile.ExplicitAllowMultiFaction;
             else
                 profile.AllowMultiFactionRandomGen = profile.ForceRandomGeneration && !usesFixedStringId && !usesNonBorderGenerator;
@@ -258,6 +260,13 @@ namespace TABCoopMod.Sync
         public static CustomChoiceMode ClassifyActionChoiceMode(object actionObj, HashSet<string> perPlayerVars = null)
         {
             if (actionObj == null) return CustomChoiceMode.SharedVote;
+            if (OneSixTwoZeroZeroManager.IsActive)
+            {
+                if (OneSixTwoZeroZeroManager.IsDifficultyChooseOptionAction(actionObj))
+                    return CustomChoiceMode.SharedVote;
+                if (OneSixTwoZeroZeroManager.IsHeroSelectionChooseOptionAction(actionObj))
+                    return CustomChoiceMode.PerPlayer;
+            }
             return HasSharedSideEffectsRecursive(actionObj, perPlayerVars)
                 ? CustomChoiceMode.SharedVote
                 : CustomChoiceMode.PerPlayer;
@@ -535,6 +544,11 @@ namespace TABCoopMod.Sync
         public static int ScaleCustomLevelEventsOnce(IList levelEvents, CustomMapProfile profile, int playerCount, CoopBalancePreset preset, bool isMultiFaction)
         {
             if (levelEvents == null || profile == null) return 0;
+            if (OneSixTwoZeroZeroManager.IsEnvironmentActive
+                || profile.LevelNumericId == OneSixTwoZeroZeroManager.WorkshopMapLevelId)
+            {
+                return 0;
+            }
             lock (_sync)
             {
                 if (_scaledEventLists.TryGetValue(levelEvents, out _))

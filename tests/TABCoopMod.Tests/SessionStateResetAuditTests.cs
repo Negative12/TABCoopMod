@@ -61,6 +61,11 @@ namespace TABCoopMod.Tests
             var cachedPayloadField = typeof(CustomLevelAssetSync).GetField("_lastBroadcastBundleKey", StaticAll);
             cachedPayloadField?.SetValue(null, "dirty-bundle-key");
 
+            OneSixTwoZeroZeroManager.SetTestOverrideActive(true);
+            OneSixTwoZeroZeroManager.MarkFinalSwarmTriggered();
+            OneSixTwoZeroZeroManager.SetPlayerHeroChoice(1, "HA");
+            OneSixTwoZeroZeroManager.RecordMultiHeroDeath(2, "HB", 1200, 99999);
+
             CoopSessionManager.SetHostLaunchIntent(HostLaunchKind.NewSurvival);
 
             // Execute unified session stop/reset
@@ -92,6 +97,8 @@ namespace TABCoopMod.Tests
             Assert.False(CoopSharedInnStore.ConsumeArmedSharedInnFlag(2));
             Assert.Empty(CustomLevelRuntimeManager.GetRegisteredPerPlayerVarSnapshot());
             Assert.Null(cachedPayloadField?.GetValue(null));
+            Assert.False(OneSixTwoZeroZeroManager.HasFinalSwarmTriggered);
+            Assert.False(OneSixTwoZeroZeroManager.HasAnyMultiHeroStateData());
         }
 
         [Fact]

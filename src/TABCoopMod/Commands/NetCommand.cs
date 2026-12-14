@@ -34,7 +34,8 @@ namespace TABCoopMod.Commands
         ScheduledBossIntent = 19,     // Host-scheduled planned-tick Boss wake/retarget/melee-engage alignment
         TestSpawnUnits = 20,          // Test-harness synced batch unit spawn on walkable cells
         StartSwarmWave = 21,          // Campaign Swarm deployment complete -> start wave & unpause deterministically
-        CustomEventChoice = 22        // Custom level modal choice/confirm (AskForOption, ShowWindow, GiveResources, etc.)
+        CustomEventChoice = 22,       // Custom level modal choice/confirm (AskForOption, ShowWindow, GiveResources, etc.)
+        CustomTechShopPurchase = 23   // 16200 Tech Shop deterministic purchase choice path replay
     }
 
     /// <summary>
@@ -748,6 +749,12 @@ namespace TABCoopMod.Commands
 
                     case NetCommandType.CustomEventChoice:
                         TABCoopMod.Sync.CustomLevelRuntimeManager.ApplySyncedChoiceCommand(netCmd);
+                        break;
+
+                    case NetCommandType.CustomTechShopPurchase:
+                        TABCoopMod.Sync.OneSixTwoZeroZeroManager.ExecuteSyncedTechShopPurchase(netCmd);
+                        if (swappedContext) TABCoopMod.Sync.FactionContextManager.RecalculateAllFactions();
+                        else RecalculateActiveEconomyState();
                         break;
                 }
             }

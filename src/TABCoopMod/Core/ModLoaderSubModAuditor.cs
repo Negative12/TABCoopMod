@@ -13,7 +13,8 @@ namespace TABCoopMod.Core
     public enum SubModSyncSafety : byte
     {
         ClientSafe = 0,
-        SyncAffecting = 1
+        SyncAffecting = 1,
+        CertifiedSynced = 2
     }
 
     public sealed class SubModAuditRecord
@@ -24,6 +25,7 @@ namespace TABCoopMod.Core
         public string ModPath;
         public SubModSyncSafety Safety;
         public string Reason;
+        public string ContentDigestHex;
     }
 
     /// <summary>
@@ -125,7 +127,13 @@ namespace TABCoopMod.Core
                 return 0L;
             try
             {
-                return Directory.Exists(path) ? Directory.GetLastWriteTimeUtc(path).Ticks : -1L;
+                if (!Directory.Exists(path))
+                    return -1L;
+                long stamp = Directory.GetLastWriteTimeUtc(path).Ticks;
+                string rules = Path.Combine(path, "ZXRules.dat");
+                if (File.Exists(rules))
+                    stamp ^= File.GetLastWriteTimeUtc(rules).Ticks * 397L;
+                return stamp;
             }
             catch
             {
@@ -205,7 +213,9 @@ namespace TABCoopMod.Core
 
             if (shouldLog)
             {
-                string tag = record.Safety == SubModSyncSafety.ClientSafe ? "ClientSafe (ALLOWED)" : "SyncAffecting (BLOCKED)";
+                string tag = record.Safety == SubModSyncSafety.ClientSafe
+                    ? "ClientSafe (ALLOWED)"
+                    : (record.Safety == SubModSyncSafety.CertifiedSynced ? $"CertifiedSynced (SYNC-MATCHED #{record.ContentDigestHex})" : "SyncAffecting (BLOCKED)");
                 ModLogger.Info($"[SubModAuditor] '{record.Name}' ({record.Id} v{record.Version}) -> {tag}: {record.Reason}");
             }
 
@@ -321,6 +331,18 @@ namespace TABCoopMod.Core
             // Stage 1: Manifest & Data Table / Project / Level File Check
             if (isCampaign)
                 return Block(id, name, version, modPath, "战役改装模组");
+
+            if (string.Equals(id, "16200ZXRules", StringComparison.OrdinalIgnoreCase))
+            {
+                string digest = ComputeSubModDigestHex(id, version, modPath, modAssemblies);
+                return Certified(id, name, version, modPath, digest, "认证 16200 难度规则包 (需全员一致)");
+            }
+
+            if (string.Equals(id, "AdvancedMapSettings", StringComparison.OrdinalIgnoreCase))
+            {
+                string digest = ComputeSubModDigestHex(id, version, modPath, modAssemblies);
+                return Allow(id, name, version, modPath, "认证地图参数扩展 (仅建图生效, 联机受 362 尺寸锁定)", digest);
+            }
 
             if (!string.IsNullOrEmpty(modPath) && Directory.Exists(modPath))
             {
@@ -776,7 +798,7 @@ namespace TABCoopMod.Core
                 || methodName == "ToString";
         }
 
-        private static SubModAuditRecord Allow(string id, string name, string version, string path, string reason)
+        private static SubModAuditRecord Allow(string id, string name, string version, string path, string reason, string contentDigestHex = null)
         {
             return new SubModAuditRecord
             {
@@ -785,7 +807,22 @@ namespace TABCoopMod.Core
                 Version = version,
                 ModPath = path,
                 Safety = SubModSyncSafety.ClientSafe,
-                Reason = reason
+                Reason = reason,
+                ContentDigestHex = contentDigestHex ?? string.Empty
+            };
+        }
+
+        private static SubModAuditRecord Certified(string id, string name, string version, string path, string contentDigestHex, string reason)
+        {
+            return new SubModAuditRecord
+            {
+                Id = id,
+                Name = name,
+                Version = version,
+                ModPath = path,
+                Safety = SubModSyncSafety.CertifiedSynced,
+                Reason = reason,
+                ContentDigestHex = contentDigestHex ?? string.Empty
             };
         }
 
@@ -798,8 +835,111 @@ namespace TABCoopMod.Core
                 Version = version,
                 ModPath = path,
                 Safety = SubModSyncSafety.SyncAffecting,
-                Reason = reason
+                Reason = reason,
+                ContentDigestHex = string.Empty
             };
+        }
+
+        private static string ComputeSubModDigestHex(string id, string version, string modPath, List<Assembly> modAssemblies)
+        {
+            ulong h = 14695981039346656037UL;
+            h = MixDigestString(h, id ?? string.Empty);
+            h = MixDigestString(h, version ?? string.Empty);
+
+            bool hashedAnyFile = false;
+            if (!string.IsNullOrEmpty(modPath) && Directory.Exists(modPath))
+            {
+                try
+                {
+                    var files = new List<string>();
+                    foreach (string name in new[] { "ModInfo.xml", "manifest.json", "ZXRules.dat" })
+                    {
+                        string p = Path.Combine(modPath, name);
+                        if (File.Exists(p))
+                            files.Add(p);
+                    }
+                    string[] dlls = Directory.GetFiles(modPath, "*.dll", SearchOption.AllDirectories);
+                    Array.Sort(dlls, StringComparer.OrdinalIgnoreCase);
+                    for (int i = 0; i < dlls.Length; i++)
+                        files.Add(dlls[i]);
+
+                    string rootPrefix = Path.GetFullPath(modPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+                    byte[] buf = new byte[8192];
+                    for (int i = 0; i < files.Count; i++)
+                    {
+                        string full = Path.GetFullPath(files[i]);
+                        string rel = full.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase)
+                            ? full.Substring(rootPrefix.Length).Replace('\\', '/')
+                            : Path.GetFileName(full);
+                        h = MixDigestString(h, rel);
+                        using (var fs = new FileStream(full, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                        {
+                            int n;
+                            while ((n = fs.Read(buf, 0, buf.Length)) > 0)
+                            {
+                                for (int k = 0; k < n; k++)
+                                {
+                                    h ^= buf[k];
+                                    h *= 1099511628211UL;
+                                }
+                            }
+                        }
+                        hashedAnyFile = true;
+                    }
+                }
+                catch { }
+            }
+
+            if (!hashedAnyFile && modAssemblies != null)
+            {
+                for (int i = 0; i < modAssemblies.Count; i++)
+                {
+                    Assembly a = modAssemblies[i];
+                    if (a == null) continue;
+                    h = MixDigestString(h, a.FullName ?? string.Empty);
+                    try
+                    {
+                        string loc = a.Location;
+                        if (!string.IsNullOrEmpty(loc) && File.Exists(loc))
+                        {
+                            byte[] buf = new byte[8192];
+                            using (var fs = new FileStream(loc, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                            {
+                                int n;
+                                while ((n = fs.Read(buf, 0, buf.Length)) > 0)
+                                {
+                                    for (int k = 0; k < n; k++)
+                                    {
+                                        h ^= buf[k];
+                                        h *= 1099511628211UL;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    catch { }
+                }
+            }
+
+            return h.ToString("X16");
+        }
+
+        private static ulong MixDigestString(ulong h, string text)
+        {
+            if (!string.IsNullOrEmpty(text))
+            {
+                for (int i = 0; i < text.Length; i++)
+                {
+                    char c = text[i];
+                    h ^= (byte)(c & 0xFF);
+                    h *= 1099511628211UL;
+                    h ^= (byte)(c >> 8);
+                    h *= 1099511628211UL;
+                }
+            }
+            h ^= 0xFF;
+            h *= 1099511628211UL;
+            return h;
         }
     }
 }

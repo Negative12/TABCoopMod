@@ -539,6 +539,10 @@ namespace TABCoopMod.Determinism
             {
                 Mix(unchecked((long)TABCoopMod.Sync.CoopTechManager.ComputeHash()));
             }
+            if (TABCoopMod.Sync.OneSixTwoZeroZeroManager.IsActive)
+            {
+                Mix(unchecked((long)TABCoopMod.Sync.OneSixTwoZeroZeroManager.ComputeSynced16200StateHash()));
+            }
             if (GameBridge.IsInCampaignLevel() && GameBridge.GetCampaignEmpirePointsInfo(out _, out int empirePointsUsed, out _))
             {
                 Mix(empirePointsUsed);

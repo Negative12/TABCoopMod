@@ -749,7 +749,9 @@ namespace TABCoopMod.Core
                     _fastCmdExec = (Action<object, object, object>)dmExec.CreateDelegate(typeof(Action<object, object, object>));
                 }
 
-                if (_methodAssignGroupMove != null && TypeZXSystemGameLevel != null)
+                if (_methodAssignGroupMove != null
+                    && TypeZXSystemGameLevel != null
+                    && _methodAssignGroupMove.GetParameters()[0].ParameterType == typeof(List<DXEntity>))
                 {
                     var dmGroup = new DynamicMethod("TABCoop_FastAssignGroupMove", typeof(void),
                         new[] { typeof(object), typeof(List<DXEntity>), typeof(object), typeof(PointF) }, typeof(GameBridge).Module, skipVisibility: true);
@@ -1234,7 +1236,23 @@ namespace TABCoopMod.Core
                     _fastAssignGroupMove(levelSys, entities, cmd, destination);
                     return;
                 }
-                _methodAssignGroupMove.Invoke(levelSys, new object[] { entities, cmd, destination });
+                var param0Type = _methodAssignGroupMove.GetParameters()[0].ParameterType;
+                if (param0Type == typeof(List<DXEntity>))
+                {
+                    _methodAssignGroupMove.Invoke(levelSys, new object[] { entities, cmd, destination });
+                    return;
+                }
+                var converted = (System.Collections.IList)Activator.CreateInstance(param0Type);
+                if (entities != null && TypeZXEntity != null)
+                {
+                    for (int i = 0; i < entities.Count; i++)
+                    {
+                        var ent = entities[i];
+                        if (ent != null && TypeZXEntity.IsInstanceOfType(ent))
+                            converted.Add(ent);
+                    }
+                }
+                _methodAssignGroupMove.Invoke(levelSys, new object[] { converted, cmd, destination });
             }
         }
 

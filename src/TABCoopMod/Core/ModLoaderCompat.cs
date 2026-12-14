@@ -15,10 +15,12 @@ namespace TABCoopMod.Core
     {
         public const string SelfModId = "com.tabcoopmod.archon";
         public const string HandshakeMarkerPrefix = "+ModLoader-";
+        public const string HandshakeCertifiedSyncPrefix = "+Sync[";
         public const string HandshakeModsPrefix = "+Mods(";
 
         public static bool Initialized { get; private set; }
         public static bool IsModLoaderRuntime { get; private set; }
+        public static bool UsesRewrittenEnergySystem { get; private set; }
         public static string ModLoaderVersion { get; private set; } = string.Empty;
 
         private static Type _typeModManager;
@@ -50,6 +52,9 @@ namespace TABCoopMod.Core
 
                 IsModLoaderRuntime = true;
                 ModLoaderVersion = ResolveModLoaderVersion(_typeModManager);
+                Type tMapLayers = gameAssembly.GetType("ZX.Systems.SysMiniMapUpdater", throwOnError: false);
+                UsesRewrittenEnergySystem = tMapLayers != null
+                    && tMapLayers.GetMethod("RebuildReachability", new[] { typeof(System.Collections.Generic.List<System.Drawing.Point>) }) != null;
 
                 const BindingFlags F = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Instance;
                 _propModManagerInstance = _typeModManager.GetProperty("Instance", F);
@@ -58,7 +63,7 @@ namespace TABCoopMod.Core
                 _fieldLoadedMods = _typeModManager.GetField("_loadedMods", F);
                 _fieldConfig = _typeModManager.GetField("_config", F);
 
-                ModLogger.InfoImmediate($"[ModLoaderCompat] Detected TABModLoader (AX.ModLoader) runtime v{ModLoaderVersion}. Switching to deobfuscated symbol profile.");
+                ModLogger.InfoImmediate($"[ModLoaderCompat] Detected TABModLoader (AX.ModLoader) runtime v{ModLoaderVersion} (rewrittenEnergy={UsesRewrittenEnergySystem}). Switching to deobfuscated symbol profile.");
             }
             catch (Exception ex)
             {
@@ -229,10 +234,37 @@ namespace TABCoopMod.Core
             return list;
         }
 
+        public static List<SubModAuditRecord> GetActiveCertifiedSyncedMods()
+        {
+            var audits = GetActiveExternalModAudits();
+            var list = new List<SubModAuditRecord>();
+            for (int i = 0; i < audits.Count; i++)
+            {
+                if (audits[i].Safety == SubModSyncSafety.CertifiedSynced)
+                    list.Add(audits[i]);
+            }
+            return list;
+        }
+
+        public static bool HasActiveMod(string modId)
+        {
+            if (string.IsNullOrEmpty(modId))
+                return false;
+            var audits = GetActiveExternalModAudits();
+            for (int i = 0; i < audits.Count; i++)
+            {
+                if (string.Equals(audits[i].Id, modId, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            return false;
+        }
+
         /// <summary>
         /// Builds the compact handshake version tag exchanged via Steam Lobby metadata and TCP/P2P handshakes.
         /// Pure ClientSafe QoL sub-mods are intentionally omitted from the conflict suffix so asymmetric
         /// client-side QoL helpers (e.g. NoShake, CustomCommandKeys) can connect freely without mismatch blocks.
+        /// Certified synced-overhaul mods (such as 16200ZXRules) include their deterministic content digest so
+        /// all peers must run an identical rules/DLL revision.
         /// </summary>
         public static string BuildHandshakeVersionTag(string baseModVersion)
         {
@@ -240,11 +272,25 @@ namespace TABCoopMod.Core
                 return baseModVersion;
 
             string loaderVer = string.IsNullOrEmpty(ModLoaderVersion) ? "unknown" : ModLoaderVersion;
+            var certifiedMods = GetActiveCertifiedSyncedMods();
             var syncMods = GetActiveSyncAffectingMods();
-            if (syncMods.Count == 0)
-                return $"{baseModVersion}{HandshakeMarkerPrefix}{loaderVer}";
 
-            return $"{baseModVersion}{HandshakeMarkerPrefix}{loaderVer}{HandshakeModsPrefix}{syncMods.Count})";
+            string certifiedSuffix = string.Empty;
+            if (certifiedMods.Count > 0)
+            {
+                certifiedMods.Sort((a, b) => string.Compare(a.Id, b.Id, StringComparison.OrdinalIgnoreCase));
+                var parts = new string[certifiedMods.Count];
+                for (int i = 0; i < certifiedMods.Count; i++)
+                {
+                    var m = certifiedMods[i];
+                    string dig = string.IsNullOrEmpty(m.ContentDigestHex) ? "0" : m.ContentDigestHex;
+                    parts[i] = $"{m.Id}@{m.Version}#{dig}";
+                }
+                certifiedSuffix = $"{HandshakeCertifiedSyncPrefix}{string.Join(",", parts)}]";
+            }
+
+            string modsSuffix = syncMods.Count > 0 ? $"{HandshakeModsPrefix}{syncMods.Count})" : string.Empty;
+            return $"{baseModVersion}{HandshakeMarkerPrefix}{loaderVer}{certifiedSuffix}{modsSuffix}";
         }
 
         /// <summary>
@@ -263,15 +309,37 @@ namespace TABCoopMod.Core
 
             string modVer = rawTag.Substring(0, idxLoader);
             string rest = rawTag.Substring(idxLoader + HandshakeMarkerPrefix.Length);
+
+            string syncPart = null;
+            int idxSync = rest.IndexOf(HandshakeCertifiedSyncPrefix, StringComparison.Ordinal);
             int idxMods = rest.IndexOf(HandshakeModsPrefix, StringComparison.Ordinal);
-            if (idxMods < 0)
+
+            int loaderEnd = rest.Length;
+            if (idxSync >= 0 && idxSync < loaderEnd) loaderEnd = idxSync;
+            if (idxMods >= 0 && idxMods < loaderEnd) loaderEnd = idxMods;
+            string loaderVer = rest.Substring(0, loaderEnd);
+
+            if (idxSync >= 0)
             {
-                return $"v{modVer} [ModLoader v{rest}]";
+                int syncStart = idxSync + HandshakeCertifiedSyncPrefix.Length;
+                int syncClose = rest.IndexOf(']', syncStart);
+                if (syncClose >= syncStart)
+                    syncPart = rest.Substring(syncStart, syncClose - syncStart);
             }
 
-            string loaderVer = rest.Substring(0, idxMods);
-            string modsPart = rest.Substring(idxMods + HandshakeModsPrefix.Length).TrimEnd(')');
-            return $"v{modVer} [ModLoader v{loaderVer}, 已启用 {modsPart} 个影响同步的子Mod]";
+            string modsPart = null;
+            if (idxMods >= 0)
+            {
+                modsPart = rest.Substring(idxMods + HandshakeModsPrefix.Length).TrimEnd(')');
+            }
+
+            if (string.IsNullOrEmpty(syncPart) && string.IsNullOrEmpty(modsPart))
+                return $"v{modVer} [ModLoader v{loaderVer}]";
+            if (!string.IsNullOrEmpty(syncPart) && string.IsNullOrEmpty(modsPart))
+                return $"v{modVer} [ModLoader v{loaderVer} | 同步扩展: {syncPart}]";
+            if (string.IsNullOrEmpty(syncPart))
+                return $"v{modVer} [ModLoader v{loaderVer}, 已启用 {modsPart} 个影响同步的子Mod]";
+            return $"v{modVer} [ModLoader v{loaderVer} | 同步扩展: {syncPart}, +{modsPart}个未认证子Mod]";
         }
 
         /// <summary>

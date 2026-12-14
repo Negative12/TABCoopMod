@@ -546,7 +546,8 @@ namespace TABCoopMod.Patches
             if (levelEvent == null || beforeCounts == null) return;
             if (ResolveEffectiveBalancePreset() != CoopBalancePreset.Balanced)
                 return;
-            if (TABCoopMod.Sync.CustomMapAnalyzer.IsActive50DaysChallenge)
+            if (TABCoopMod.Sync.CustomMapAnalyzer.IsActive50DaysChallenge
+                || TABCoopMod.Sync.OneSixTwoZeroZeroManager.IsActive)
                 return;
             if (!IsWaveEligibleForCompression(levelEvent, out bool isFinalSwarm))
                 return;
@@ -1052,6 +1053,39 @@ namespace TABCoopMod.Patches
 
         /// <summary>Waves 1-2 restrict each stream to the player's two nearest edges (no early cross-map borrowing).</summary>
         internal const int EarlyWaveMaxEdgeRank = 2;
+
+        internal static byte FindNearestAliveOwnerForEdge(string dirName, int mapNCells, List<byte> alivePids)
+        {
+            if (alivePids == null || alivePids.Count == 0)
+                return 0;
+
+            byte bestPid = alivePids[0];
+            int bestDist = int.MaxValue;
+            int n = Math.Max(128, mapNCells);
+            for (int i = 0; i < alivePids.Count; i++)
+            {
+                byte pid = alivePids[i];
+                var ccs = FactionOwnershipTracker.GetAliveCommandCentersForPlayer(pid);
+                if (ccs == null || ccs.Count == 0)
+                    continue;
+                Point ccCell = ccs[0].Cell;
+                int d;
+                switch (dirName)
+                {
+                    case "N": d = ccCell.Y; break;
+                    case "S": d = n - 1 - ccCell.Y; break;
+                    case "E": d = n - 1 - ccCell.X; break;
+                    case "W": d = ccCell.X; break;
+                    default: d = Math.Min(Math.Min(ccCell.X, n - 1 - ccCell.X), Math.Min(ccCell.Y, n - 1 - ccCell.Y)); break;
+                }
+                if (d < bestDist || (d == bestDist && pid < bestPid))
+                {
+                    bestDist = d;
+                    bestPid = pid;
+                }
+            }
+            return bestPid;
+        }
 
         /// <summary>
         /// Returns the available N/E/S/W edge generators ordered from nearest to farthest for the
@@ -1565,6 +1599,25 @@ namespace TABCoopMod.Patches
                 if (byDir.Count == 0) return;
                 int mapNCells = GameBridge.GridNCells > 0 ? GameBridge.GridNCells : 360;
 
+                if (TABCoopMod.Sync.OneSixTwoZeroZeroManager.IsActive && __result is IList origSelected && origSelected.Count > 0)
+                {
+                    var keepPlan = new MultiWaveSwarmContext.PlannedDispatch { AlivePidMask = aliveMask };
+                    for (int i = 0; i < origSelected.Count; i++)
+                    {
+                        object g = origSelected[i];
+                        if (g == null) continue;
+                        string dir = GameBridge.GetUnitGeneratorName(g) ?? string.Empty;
+                        byte nearestPid = MultiWaveSwarmContext.FindNearestAliveOwnerForEdge(dir, mapNCells, alivePids);
+                        if (nearestPid == 0) continue;
+                        keepPlan.Generators.Add(g);
+                        keepPlan.TargetPids.Add(nearestPid);
+                        keepPlan.EdgeDirs.Add(dir);
+                    }
+                    if (keepPlan.Generators.Count > 0)
+                        MultiWaveSwarmContext.SetPlannedDispatch(__instance, keepPlan);
+                    return;
+                }
+
                 var plan = MultiWaveSwarmContext.BuildDispatchPlan(
                     eventId,
                     nTriggered,
@@ -1606,6 +1659,8 @@ namespace TABCoopMod.Patches
         static void Postfix(object __instance, Dictionary<DXEntityTemplate, int> __result)
         {
             if (!MultiWaveSwarmContext.IsActive || __instance == null || __result == null || __result.Count == 0)
+                return;
+            if (TABCoopMod.Sync.OneSixTwoZeroZeroManager.IsActive)
                 return;
 
             // Legacy high-multiplier pre-repMult compression is now strictly isolated to the opt-in

@@ -304,6 +304,16 @@ namespace TABCoopMod.Core
             catch { }
         }
 
+        public static void MarkLevelSelectionChanged()
+        {
+            try
+            {
+                object levelSys = LevelSystemInstance;
+                _methodLevelSysMarkSelectionChanged?.Invoke(levelSys, null);
+            }
+            catch { }
+        }
+
         public static bool IsEntitySelected(DXEntity entity)
         {
             if (entity == null || _fieldSelectedList == null) return false;

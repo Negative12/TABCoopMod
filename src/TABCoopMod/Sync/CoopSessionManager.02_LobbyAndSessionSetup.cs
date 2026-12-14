@@ -275,6 +275,7 @@ namespace TABCoopMod.Sync
         public static void SetBalancePreset(CoopBalancePreset preset)
         {
             if (!IsSessionActive || !Transport.IsHost || AreLobbySettingsLocked) return;
+            preset = CoopBalanceManager.NormalizePresetForCurrentEnvironment(preset);
             if (BalancePreset == preset) return;
             BalancePreset = preset;
             ModLogger.Info($"[CoopSessionManager] BalancePreset changed to {preset}.");
@@ -285,6 +286,13 @@ namespace TABCoopMod.Sync
         public static void ToggleBalancePreset()
         {
             if (!IsSessionActive || !Transport.IsHost) return;
+            if (OneSixTwoZeroZeroManager.IsEnvironmentActive)
+            {
+                SetBalancePreset(BalancePreset == CoopBalancePreset.Vanilla
+                    ? CoopBalancePreset.Balanced
+                    : CoopBalancePreset.Vanilla);
+                return;
+            }
             CoopBalancePreset next;
             switch (BalancePreset)
             {
@@ -1031,6 +1039,7 @@ namespace TABCoopMod.Sync
             CustomMapAnalyzer.Reset();
             CustomLevelAssetSync.Reset();
             CoopSharedInnStore.Reset();
+            OneSixTwoZeroZeroManager.ResetSessionState();
             CleanupActiveLevelTempSnapshotPaths();
             _lastManualResyncRequestTicks = -100000.0;
             _peerLastManualResyncRequestTicks.Clear();
@@ -1179,6 +1188,7 @@ namespace TABCoopMod.Sync
             CustomMapAnalyzer.Reset();
             CustomLevelAssetSync.Reset();
             CoopSharedInnStore.Reset();
+            OneSixTwoZeroZeroManager.ResetSessionState();
             CleanupActiveLevelTempSnapshotPaths();
             _lastManualResyncRequestTicks = -100000.0;
             _peerLastManualResyncRequestTicks.Clear();
@@ -1306,6 +1316,7 @@ namespace TABCoopMod.Sync
             CustomMapAnalyzer.Reset();
             CustomLevelAssetSync.Reset();
             CoopSharedInnStore.Reset();
+            OneSixTwoZeroZeroManager.ResetSessionState();
             CleanupActiveLevelTempSnapshotPaths();
             LobbyStateChanged?.Invoke();
         }

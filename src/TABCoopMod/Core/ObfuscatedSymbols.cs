@@ -142,6 +142,7 @@ namespace TABCoopMod.Core
         // Mayor (ZX.ZXMayor)
         public static string Field_ZXMayor_Registry             = "#=zoTuFkHI=";
         public static string Method_ZXMayor_Apply               = "#=zPTw8CXGE0RqF";
+        public static string Method_ZXMayor_GetColonistsPerLevel = "#=zKoAL_0mX1HQ$MX4xl4QSR18=";
 
         // ====================================================================
         // 7. ZX.Entities.ZXEntity & Components (CCommandable, CSelectable, CLife)
@@ -715,6 +716,11 @@ namespace TABCoopMod.Core
         /// </summary>
         public static void ApplyRuntimeProfile(bool isModLoader)
         {
+            ApplyRuntimeProfile(isModLoader, usesRewrittenEnergySystem: true);
+        }
+
+        public static void ApplyRuntimeProfile(bool isModLoader, bool usesRewrittenEnergySystem)
+        {
             if (!isModLoader || IsModLoaderProfileApplied)
                 return;
             IsModLoaderProfileApplied = true;
@@ -831,6 +837,7 @@ namespace TABCoopMod.Core
             Method_BuildOrTrain_GetForType     = "For";
             Field_ZXMayor_Registry             = "All";
             Method_ZXMayor_Apply               = "ActivateOnLevelState";
+            Method_ZXMayor_GetColonistsPerLevel = "GetNColonistPerLevel";
 
             // 7. ZXEntity & Components
             Method_ZXEntity_GetCommandable         = "get_CCommandable";
@@ -1280,6 +1287,19 @@ namespace TABCoopMod.Core
             Method_ZXCompiler_ProcessText          = "ProcessText";
             Method_ResourcesPack_AddToColony       = "AddToColony";
             Method_EntityBonusPack_AddToColony     = "AddToColony";
+
+            // TABModLoader v1.1.4..v1.1.6 retained the legacy Vanilla energy flood-fill naming
+            // on SysMiniMapUpdater / CEnergyTransferer before v1.1.7+ rewrote RebuildReachability.
+            if (!usesRewrittenEnergySystem)
+            {
+                Method_MapLayers_RebuildEnergyGrid     = "UpdateLayerEnergyFast";
+                Field_MapLayers_EnergyFrontier         = "_PendingCellsEnergy";
+                Field_MapLayers_EnergySources          = "_AvailableEnergyDistributors";
+                Field_MapLayers_EnergyLastIdx          = "_LastEnergyDistributorIndex";
+                Field_MapLayers_EnergyInitDone         = "_RemoveDisconectedCellsEnergy";
+                Field_CEnergyTransferer_LastCell       = "_LastCell";
+                Field_CEnergyTransferer_IsActive       = "_EnergyEnabled";
+            }
         }
     }
 }

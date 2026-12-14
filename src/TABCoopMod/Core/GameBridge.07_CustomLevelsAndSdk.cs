@@ -116,11 +116,15 @@ namespace TABCoopMod.Core
         private static PropertyInfo _pUserVarCommentsText;
         private static PropertyInfo _pCustomCmdInfo;
         private static PropertyInfo _pCustomCmdInfoId;
+        private static PropertyInfo _pCustomCmdInfoScript;
+        private static PropertyInfo _pActionCanExecute;
         private static PropertyInfo _pCNameIdNameId;
         private static PropertyInfo _pLevelStateCustomLevelFileInfo;
         private static PropertyInfo _pLevelStateScriptVariables;
         private static PropertyInfo _pLevelStateLevelEvents;
         private static PropertyInfo _pLevelStateBonusTemplates;
+        private static PropertyInfo _pLevelStateColonyDays;
+        private static PropertyInfo _pLevelStateGameTimeInt;
         private static PropertyInfo _pModFileCustomDifficulty;
         private static PropertyInfo _pModFileCustomInfectedPop;
         private static PropertyInfo _pModFileId;
@@ -221,6 +225,7 @@ namespace TABCoopMod.Core
                 _pActionExecutableActions = AccessTools.Property(TypeZXAction, "ExecutableActions");
                 _pActionConditionCode = AccessTools.Property(TypeZXAction, "Condition_ZXCode");
                 _pActionSourceCode = AccessTools.Property(TypeZXAction, "Source_ZXCode");
+                _pActionCanExecute = AccessTools.Property(TypeZXAction, "CanExecute");
             }
 
             if (TypeZXCompiler != null)
@@ -301,12 +306,15 @@ namespace TABCoopMod.Core
 
             _pCustomCmdInfo = TypeZXCustomCommand?.GetProperty("Info", BindingFlags.Public | BindingFlags.Instance);
             _pCustomCmdInfoId = TypeZXCustomCommandInfo?.GetProperty("ID", BindingFlags.Public | BindingFlags.Instance);
+            _pCustomCmdInfoScript = TypeZXCustomCommandInfo?.GetProperty("Script", BindingFlags.Public | BindingFlags.Instance);
             _pCNameIdNameId = TypeCNameID?.GetProperty("NameID", BindingFlags.Public | BindingFlags.Instance);
 
             _pLevelStateCustomLevelFileInfo = typeof(ZXLevelState).GetProperty("CustomLevelFileInfo", BindingFlags.Public | BindingFlags.Instance);
             _pLevelStateScriptVariables = typeof(ZXLevelState).GetProperty("ScriptVariables", BindingFlags.Public | BindingFlags.Instance);
             _pLevelStateLevelEvents = typeof(ZXLevelState).GetProperty("LevelEvents", BindingFlags.Public | BindingFlags.Instance);
             _pLevelStateBonusTemplates = typeof(ZXLevelState).GetProperty("BonusEntityTemplates", BindingFlags.Public | BindingFlags.Instance);
+            _pLevelStateColonyDays = typeof(ZXLevelState).GetProperty("ColonyDays", BindingFlags.Public | BindingFlags.Instance);
+            _pLevelStateGameTimeInt = typeof(ZXLevelState).GetProperty("GameTimeInt", BindingFlags.Public | BindingFlags.Instance);
             _pModFileCustomDifficulty = TypeZXModFileCustomLevel?.GetProperty("Difficulty", BindingFlags.Public | BindingFlags.Instance);
             _pModFileCustomInfectedPop = TypeZXModFileCustomLevel?.GetProperty("InfectedPopulation", BindingFlags.Public | BindingFlags.Instance);
             _pModFileId = TypeZXModFile?.GetProperty("ID", BindingFlags.Public | BindingFlags.Instance);
@@ -553,6 +561,215 @@ namespace TABCoopMod.Core
             if (ls == null || _pLevelStateScriptVariables == null) return null;
             try { return _pLevelStateScriptVariables.GetValue(ls, null) as Dictionary<string, object>; }
             catch { return null; }
+        }
+
+        public static bool HasLevelScriptVariable(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return false;
+            var vars = GetCurrentLevelScriptVariables();
+            if (vars != null && vars.ContainsKey(name))
+                return true;
+            IList userVars = GetExtensionUserVariables(GetCurrentLevelExtension());
+            if (userVars != null)
+            {
+                foreach (object uv in userVars)
+                {
+                    ReadUserVariable(uv, out string uvName, out _, out _);
+                    if (string.Equals(uvName, name, StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        public static double GetLevelColonyDays()
+        {
+            var ls = CurrentLevelState;
+            if (ls == null || _pLevelStateColonyDays == null) return 0.0;
+            try { return Convert.ToDouble(_pLevelStateColonyDays.GetValue(ls, null)); }
+            catch { return 0.0; }
+        }
+
+        public static int GetLevelGameTimeInt()
+        {
+            var ls = CurrentLevelState;
+            if (ls == null || _pLevelStateGameTimeInt == null) return 0;
+            try { return Convert.ToInt32(_pLevelStateGameTimeInt.GetValue(ls, null)); }
+            catch { return 0; }
+        }
+
+        public static bool IsHeroEntity(object entity)
+        {
+            return entity != null && TypeHero != null && TypeHero.IsInstanceOfType(entity);
+        }
+
+        public static int GetHumanExperience(object human)
+        {
+            if (human == null || _pHumanExperience == null)
+                return 0;
+            try { return Math.Max(0, Convert.ToInt32(_pHumanExperience.GetValue(human, null))); }
+            catch { return 0; }
+        }
+
+        public static bool SetHumanExperienceDirect(object human, int experience)
+        {
+            if (human == null || _pHumanExperience == null)
+                return false;
+            try
+            {
+                _pHumanExperience.SetValue(human, Math.Max(0, experience), null);
+                return true;
+            }
+            catch { return false; }
+        }
+
+        public static bool AddHumanExperienceDirect(object human, int deltaExp)
+        {
+            if (human == null || deltaExp == 0 || _pHumanExperience == null)
+                return false;
+            try
+            {
+                int cur = Convert.ToInt32(_pHumanExperience.GetValue(human, null));
+                _pHumanExperience.SetValue(human, Math.Max(0, cur + deltaExp), null);
+                return true;
+            }
+            catch { return false; }
+        }
+
+        public static bool TryGetEntitySplitParams(object entity, out bool infectable, out int extraUnitsWhenInfected)
+        {
+            infectable = false;
+            extraUnitsWhenInfected = 0;
+            if (entity == null || _methodEntityGetDefaultParams == null)
+                return false;
+            try
+            {
+                object dp = _methodEntityGetDefaultParams.Invoke(entity, null);
+                if (dp == null) return false;
+                if (_pDefInfectable != null)
+                    infectable = _pDefInfectable.GetValue(dp, null) is bool b && b;
+                if (_pDefExtraUnitsWhenInfected != null)
+                    extraUnitsWhenInfected = Convert.ToInt32(_pDefExtraUnitsWhenInfected.GetValue(dp, null));
+                return true;
+            }
+            catch { return false; }
+        }
+
+        public static bool TryGetCommandAttackAreaInfo(object zxCmd, out int attackAreaType, out float effectRadius)
+        {
+            attackAreaType = 0;
+            effectRadius = 0f;
+            if (zxCmd == null || _mCmdGetDefaultParams == null)
+                return false;
+            try
+            {
+                object dp = _mCmdGetDefaultParams.Invoke(zxCmd, null);
+                if (dp == null) return false;
+                if (_pCmdDefAttackAreaType != null)
+                    attackAreaType = Convert.ToInt32(_pCmdDefAttackAreaType.GetValue(dp, null));
+                if (_pCmdDefEffectRadius != null)
+                    effectRadius = Convert.ToSingle(_pCmdDefEffectRadius.GetValue(dp, null));
+                return true;
+            }
+            catch { return false; }
+        }
+
+        public static string GetCustomCommandIdString(object command)
+        {
+            if (!IsCustomCommand(command) || _pCustomCmdInfo == null || _pCustomCmdInfoId == null)
+                return null;
+            try
+            {
+                object info = _pCustomCmdInfo.GetValue(command, null);
+                return info != null ? _pCustomCmdInfoId.GetValue(info, null) as string : null;
+            }
+            catch { return null; }
+        }
+
+        public static object GetCustomCommandScript(object command)
+        {
+            if (!IsCustomCommand(command) || _pCustomCmdInfo == null || _pCustomCmdInfoScript == null)
+                return null;
+            try
+            {
+                object info = _pCustomCmdInfo.GetValue(command, null);
+                return info != null ? _pCustomCmdInfoScript.GetValue(info, null) : null;
+            }
+            catch { return null; }
+        }
+
+        public static bool Is16200TechShopCommand(object command)
+        {
+            if (!IsCustomCommand(command))
+                return false;
+            string id = GetCustomCommandIdString(command);
+            if (string.Equals(id, Sync.OneSixTwoZeroZeroManager.TechShopCustomCommandId, StringComparison.Ordinal))
+                return true;
+            return HasLevelScriptVariable("\u79d1\u6280\u70b9");
+        }
+
+        public static bool IsHeroBurstSkillCommand(object command)
+        {
+            return command != null && string.Equals(command.GetType().Name, "HeroBurstSkillCommand", StringComparison.Ordinal);
+        }
+
+        public static bool CanExecuteZxAction(object actionObj)
+        {
+            if (actionObj == null || _pActionCanExecute == null)
+                return true;
+            try { return _pActionCanExecute.GetValue(actionObj, null) is bool b ? b : true; }
+            catch { return true; }
+        }
+
+        public static bool IsStateMutatingShopAction(object actionObj)
+        {
+            if (actionObj == null)
+                return false;
+
+            string actName = actionObj.GetType().Name;
+            if ((TypeZXActionGiveResources != null && TypeZXActionGiveResources.IsInstanceOfType(actionObj))
+                || (TypeZXActionGiveEntitiesAsBonus != null && TypeZXActionGiveEntitiesAsBonus.IsInstanceOfType(actionObj))
+                || (TypeZXActionGrantTechnology != null && TypeZXActionGrantTechnology.IsInstanceOfType(actionObj))
+                || (TypeZXActionGenerateUnits != null && TypeZXActionGenerateUnits.IsInstanceOfType(actionObj))
+                || (TypeZXActionInfectRandomHouses != null && TypeZXActionInfectRandomHouses.IsInstanceOfType(actionObj))
+                || (TypeZXActionRandom != null && TypeZXActionRandom.IsInstanceOfType(actionObj))
+                || string.Equals(actName, "ZXAction_SendTrain", StringComparison.Ordinal)
+                || string.Equals(actName, "ZXAction_TrainUnloadColonists", StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            string src = null;
+            try { src = _pActionSourceCode?.GetValue(actionObj, null) as string; }
+            catch { }
+            if (string.IsNullOrWhiteSpace(src))
+                return false;
+
+            return ContainsStateMutatingZxCode(src);
+        }
+
+        public static bool ContainsStateMutatingZxCode(string src)
+        {
+            if (string.IsNullOrWhiteSpace(src))
+                return false;
+
+            if (src.IndexOf("ApplyRules", StringComparison.OrdinalIgnoreCase) >= 0
+                || src.IndexOf("GiveGold", StringComparison.OrdinalIgnoreCase) >= 0
+                || src.IndexOf("GiveWood", StringComparison.OrdinalIgnoreCase) >= 0
+                || src.IndexOf("GiveStone", StringComparison.OrdinalIgnoreCase) >= 0
+                || src.IndexOf("GiveIron", StringComparison.OrdinalIgnoreCase) >= 0
+                || src.IndexOf("GiveOil", StringComparison.OrdinalIgnoreCase) >= 0
+                || src.IndexOf("GiveEntities", StringComparison.OrdinalIgnoreCase) >= 0
+                || src.IndexOf("GrantTechnology", StringComparison.OrdinalIgnoreCase) >= 0
+                || src.IndexOf("\u79d1\u6280\u70b9", StringComparison.Ordinal) >= 0
+                || src.IndexOf("-=", StringComparison.Ordinal) >= 0
+                || src.IndexOf("+=", StringComparison.Ordinal) >= 0
+                || src.IndexOf("*=", StringComparison.Ordinal) >= 0)
+            {
+                return true;
+            }
+
+            return false;
         }
 
         public static object GetOrInitScriptVariableValue(string name)

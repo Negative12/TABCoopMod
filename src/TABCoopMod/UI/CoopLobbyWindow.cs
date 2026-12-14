@@ -934,8 +934,11 @@ namespace TABCoopMod.UI
             _lblBalancePreset.Z = 5;
             _roomView.AddObject(_lblBalancePreset);
 
+            var presetChoices = OneSixTwoZeroZeroManager.IsEnvironmentActive
+                ? new List<string> { "联机均衡", "原版纯净" }
+                : new List<string> { "联机均衡", "联机均衡+", "原版纯净" };
             _cmbBalancePreset = CreateNativeComboBox(
-                new List<string> { "联机均衡", "联机均衡+", "原版纯净" },
+                presetChoices,
                 PresetToComboIndex(CoopSessionManager.BalancePreset),
                 col2X, row1CmbY, colW, cmbH, idx =>
                 {
@@ -1521,6 +1524,11 @@ namespace TABCoopMod.UI
                     }
                     if (_cmbBalancePreset != null)
                     {
+                        if (OneSixTwoZeroZeroManager.IsEnvironmentActive
+                            && CoopSessionManager.BalancePreset == CoopBalancePreset.BalancedPlus)
+                        {
+                            CoopSessionManager.SetBalancePreset(CoopBalancePreset.Balanced);
+                        }
                         int desired = PresetToComboIndex(CoopSessionManager.BalancePreset);
                         if (_cmbBalancePreset.SelectedIndex != desired)
                         {
@@ -2471,6 +2479,10 @@ namespace TABCoopMod.UI
 
         private static int PresetToComboIndex(CoopBalancePreset preset)
         {
+            if (OneSixTwoZeroZeroManager.IsEnvironmentActive)
+            {
+                return preset == CoopBalancePreset.Vanilla ? 1 : 0;
+            }
             switch (preset)
             {
                 case CoopBalancePreset.BalancedPlus:
@@ -2484,6 +2496,10 @@ namespace TABCoopMod.UI
 
         private static CoopBalancePreset ComboIndexToPreset(int index)
         {
+            if (OneSixTwoZeroZeroManager.IsEnvironmentActive)
+            {
+                return index == 1 ? CoopBalancePreset.Vanilla : CoopBalancePreset.Balanced;
+            }
             switch (index)
             {
                 case 1:

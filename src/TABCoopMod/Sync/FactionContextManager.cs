@@ -148,6 +148,24 @@ namespace TABCoopMod.Sync
             return total;
         }
 
+        public static int GetMaxFactionColonists()
+        {
+            if (!IsInitialized)
+                return GameBridge.ReadRawLevelEconomyState(out var s) ? s.Colonists : 0;
+
+            FlushActiveOwnerFromLevelState();
+            int maxSingle = 0;
+            int maxP = Math.Max(1, Math.Min(3, (int)FactionOwnershipTracker.ActivePlayerCount));
+            for (byte p = 1; p <= maxP; p++)
+            {
+                if (FactionOwnershipTracker.IsExiled(p))
+                    continue;
+                if (_factions[p] != null && _factions[p].Economy.Colonists > maxSingle)
+                    maxSingle = _factions[p].Economy.Colonists;
+            }
+            return maxSingle;
+        }
+
         public static int GetTotalMarketCount()
         {
             if (!IsInitialized) return GameBridge.ReadRawLevelEconomyState(out var s) ? s.NMarkets : 0;

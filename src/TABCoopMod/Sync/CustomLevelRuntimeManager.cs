@@ -30,6 +30,7 @@ namespace TABCoopMod.Sync
         {
             public int EpochId;
             public bool IsPerPlayer;
+            public bool HostOnly;
             public bool WasPausedBefore;
             public object ActiveModalWindow;
             public Action<int> OnSharedAccept;
@@ -72,6 +73,12 @@ namespace TABCoopMod.Sync
         [ThreadStatic]
         private static byte _sharedMultiFactionPickerSlot;
 
+        [ThreadStatic]
+        private static int _targetFactionDepth;
+
+        [ThreadStatic]
+        private static bool _suppressCodeVarGiveMirror;
+
         // End-script tracking (ScriptOnGameWon / ScriptOnGameLost)
         public static bool HasCompletedEndScript { get; private set; }
         private static bool _runningEndScript;
@@ -97,6 +104,7 @@ namespace TABCoopMod.Sync
         public static bool IsSuppressingInnerPerPlayerModal => _suppressInnerModalForResolvedPerPlayer;
         public static bool IsApplyingSharedMultiFactionReward => _isApplyingSharedMultiFactionReward;
         public static byte SharedMultiFactionPickerSlot => _sharedMultiFactionPickerSlot;
+        public static bool IsExecutingTargetFaction => _targetFactionDepth > 0;
         public static bool IsRunningSyncedCustomScript => _scriptExecutionDepth > 0;
 
         public static bool HasActiveBlockingPopup
@@ -131,6 +139,8 @@ namespace TABCoopMod.Sync
             _isClosingWindowFromReplay = false;
             _isApplyingSharedMultiFactionReward = false;
             _sharedMultiFactionPickerSlot = 0;
+            _targetFactionDepth = 0;
+            _suppressCodeVarGiveMirror = false;
             HasCompletedEndScript = false;
             _runningEndScript = false;
             _scheduledStartForLevelState = null;
@@ -860,17 +870,28 @@ namespace TABCoopMod.Sync
             }
 
             epochId = AllocateNextChoiceEpochId();
+            string titlePreview = windowMessage != null ? (GameBridge.TypeZXWindowMessage?.GetProperty("Title")?.GetValue(windowMessage, null) as string ?? string.Empty) : string.Empty;
+            string[] previewOpts = optionLabels ?? Array.Empty<string>();
+            bool hostOnlyDifficulty = modalKind == 0
+                && OneSixTwoZeroZeroManager.IsActive
+                && CoopSessionManager.IsMultiFactionActive
+                && OneSixTwoZeroZeroManager.IsDifficultySelectionChoice(titlePreview, previewOpts);
+
             var epoch = new PendingChoiceEpoch
             {
                 EpochId = epochId,
                 IsPerPlayer = false,
+                HostOnly = hostOnlyDifficulty,
                 WasPausedBefore = LockstepClock.PausedBySession,
                 OnSharedAccept = origOnOption,
                 OnSharedCancel = origOnCancel,
                 OnSharedOk = origOnOk,
-                OptionsPreview = optionLabels ?? Array.Empty<string>(),
-                TitlePreview = windowMessage != null ? (GameBridge.TypeZXWindowMessage?.GetProperty("Title")?.GetValue(windowMessage, null) as string ?? string.Empty) : string.Empty
+                OptionsPreview = previewOpts,
+                TitlePreview = titlePreview
             };
+
+            if (hostOnlyDifficulty && !(CoopSessionManager.Transport?.IsHost ?? false))
+                GameBridge.ShowTopBanner("\u7b49\u5f85\u623f\u4e3b\u9009\u62e9 16200 \u5b50\u96be\u5ea6...", Color.Gold, 3000);
 
             if (!LockstepClock.PausedBySession)
                 LockstepClock.SetSessionPause(true);
@@ -921,6 +942,11 @@ namespace TABCoopMod.Sync
             {
                 if (!_pendingEpochs.TryGetValue(epochId, out var epoch))
                     return;
+                if (epoch.HostOnly && !(CoopSessionManager.Transport?.IsHost ?? false))
+                {
+                    GameBridge.ShowTopBanner("\u7b49\u5f85\u623f\u4e3b\u62cd\u677f\u9009\u62e9 16200 \u5b50\u96be\u5ea6...", Color.Gold, 2500);
+                    return;
+                }
                 if (epoch.LocalSubmitted)
                     return;
                 epoch.LocalSubmitted = true;
@@ -952,6 +978,9 @@ namespace TABCoopMod.Sync
                 if (!_pendingEpochs.TryGetValue(epochId, out epoch))
                     return;
             }
+
+            if (epoch.HostOnly && pickerSlot != 1)
+                return;
 
             if (epoch.IsPerPlayer)
             {
@@ -1057,7 +1086,56 @@ namespace TABCoopMod.Sync
             LockstepClock.EnterSyncedGuidGrant();
             try
             {
+                bool isolate16200HeroVars = OneSixTwoZeroZeroManager.IsActive && CoopSessionManager.IsMultiFactionActive;
+                var vars = isolate16200HeroVars ? GameBridge.GetCurrentLevelScriptVariables() : null;
+                bool prevHadHa = false, prevHadHb = false;
+                object prevHaVal = null, prevHbVal = null;
+                if (vars != null)
+                {
+                    prevHadHa = vars.TryGetValue("CustomStartUnits_HA", out prevHaVal);
+                    prevHadHb = vars.TryGetValue("CustomStartUnits_HB", out prevHbVal);
+                    vars.Remove("CustomStartUnits_HA");
+                    vars.Remove("CustomStartUnits_HB");
+                }
+
                 ExecuteForTargetFaction(pid, () => GameBridge.ExecuteZxAction(actionObj, null));
+
+                if (vars != null)
+                {
+                    bool pickedHa = vars.TryGetValue("CustomStartUnits_HA", out object curHa) && TryConvertVarToInt(curHa) > 0;
+                    bool pickedHb = vars.TryGetValue("CustomStartUnits_HB", out object curHb) && TryConvertVarToInt(curHb) > 0;
+                    if (!pickedHa && !pickedHb)
+                    {
+                        string optLbl = GameBridge.GetCustomActionOptionLabel(actionObj, null) ?? string.Empty;
+                        if (optLbl.IndexOf("\u5361\u6d1b\u65af", StringComparison.OrdinalIgnoreCase) >= 0
+                            || optLbl.IndexOf("HA", StringComparison.OrdinalIgnoreCase) >= 0
+                            || optLbl.IndexOf("Carlos", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            pickedHa = true;
+                        }
+                        else if (optLbl.IndexOf("\u5361\u62c9\u57f9", StringComparison.OrdinalIgnoreCase) >= 0
+                            || optLbl.IndexOf("HB", StringComparison.OrdinalIgnoreCase) >= 0
+                            || optLbl.IndexOf("Karapei", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            pickedHb = true;
+                        }
+                    }
+
+                    if (pickedHa) OneSixTwoZeroZeroManager.SetPlayerHeroChoice(pid, "HA");
+                    else if (pickedHb) OneSixTwoZeroZeroManager.SetPlayerHeroChoice(pid, "HB");
+                    if (isolate16200HeroVars && (pickedHa || pickedHb))
+                        ModLogger.Info($"[16200HeroPick] P{pid} picked {(pickedHa ? "HA" : "HB")} (epoch={epochId}).");
+
+                    bool anyHa = pickedHa || (prevHadHa && TryConvertVarToInt(prevHaVal) > 0);
+                    bool anyHb = pickedHb || (prevHadHb && TryConvertVarToInt(prevHbVal) > 0);
+                    if (anyHa) vars["CustomStartUnits_HA"] = 1;
+                    else if (prevHadHa) vars["CustomStartUnits_HA"] = prevHaVal;
+                    else vars.Remove("CustomStartUnits_HA");
+
+                    if (anyHb) vars["CustomStartUnits_HB"] = 1;
+                    else if (prevHadHb) vars["CustomStartUnits_HB"] = prevHbVal;
+                    else vars.Remove("CustomStartUnits_HB");
+                }
             }
             finally
             {
@@ -1069,7 +1147,18 @@ namespace TABCoopMod.Sync
             }
         }
 
-        private static void ExecuteForTargetFaction(byte pid, Action work)
+        private static int TryConvertVarToInt(object v)
+        {
+            if (v == null) return 0;
+            try
+            {
+                if (v is bool b) return b ? 1 : 0;
+                return Convert.ToInt32(v, CultureInfo.InvariantCulture);
+            }
+            catch { return 0; }
+        }
+
+        public static void ExecuteForTargetFaction(byte pid, Action work)
         {
             if (work == null) return;
             if (!CoopSessionManager.IsMultiFactionActive || !FactionContextManager.IsInitialized || pid < 1 || pid > 3)
@@ -1094,17 +1183,66 @@ namespace TABCoopMod.Sync
             }
 
             FactionContextManager.PushContext(pid);
+            _targetFactionDepth++;
             try
             {
                 work();
             }
             finally
             {
+                if (_targetFactionDepth > 0)
+                    _targetFactionDepth--;
                 FactionContextManager.PopContext();
                 if (swappedLsCc)
                     GameBridge.RestoreLevelStateCachedCC(prevLsCc, prevLsCell);
                 if (swappedSysCc)
                     GameBridge.SetLevelSysCurrentCommandCenter(prevSysCc);
+            }
+        }
+
+        public static bool ShouldMirrorSharedMultiFactionGive()
+        {
+            return CoopSessionManager.IsSessionActive
+                && CoopSessionManager.IsMultiFactionActive
+                && FactionContextManager.IsInitialized
+                && !_suppressCodeVarGiveMirror
+                && !IsSuppressingInnerPerPlayerModal
+                && !IsInExplicitPerPlayerContext
+                && !IsExecutingTargetFaction
+                && !OneSixTwoZeroZeroManager.IsInTechShopReplay;
+        }
+
+        public static bool TryMirrorCodeVarGiveToAliveFactions(
+            int gold, int wood, int stone, int iron, int oil,
+            string entitySymbol = null, int entityCount = 0)
+        {
+            if (!ShouldMirrorSharedMultiFactionGive())
+                return false;
+
+            var aliveSlots = MultiWaveSwarmContext.CollectAlivePlayerSlots(out _);
+            if (aliveSlots == null || aliveSlots.Count == 0)
+                return false;
+
+            _suppressCodeVarGiveMirror = true;
+            try
+            {
+                for (int i = 0; i < aliveSlots.Count; i++)
+                {
+                    byte pid = aliveSlots[i];
+                    ExecuteForTargetFaction(pid, () =>
+                    {
+                        if (!string.IsNullOrEmpty(entitySymbol) && entityCount > 0)
+                            GameBridge.GiveEntitiesViaCodeVars(entitySymbol, entityCount);
+                        else
+                            GameBridge.GiveResourcesViaCodeVars(gold, wood, stone, iron, oil);
+                    });
+                }
+                FactionContextManager.RecalculateAllFactions();
+                return true;
+            }
+            finally
+            {
+                _suppressCodeVarGiveMirror = false;
             }
         }
 

@@ -95,7 +95,7 @@ namespace TABCoopMod.Bootstrap
                     ModLogger.Info("Executed <Module>..cctor on TheyAreBillions.exe.");
 
                     ModLoaderCompat.Initialize(loaded);
-                    ObfuscatedSymbols.ApplyRuntimeProfile(ModLoaderCompat.IsModLoaderRuntime);
+                    ObfuscatedSymbols.ApplyRuntimeProfile(ModLoaderCompat.IsModLoaderRuntime, ModLoaderCompat.UsesRewrittenEnergySystem);
 
                     ModEntry.Initialize();
                 }
@@ -166,6 +166,8 @@ namespace TABCoopMod.Bootstrap
                 {
                     Patches.ModLoaderMultiBaseEnergyPatch.ApplyIfModLoader(HarmonyInstance);
                 }
+
+                TABCoopMod.Sync.OneSixTwoZeroZeroCoreInterop.InitializeHook();
 
                 ModLogger.InfoImmediate($"All Harmony patches applied. Classes OK={applied}, failed-tolerant={failed}.");
             }

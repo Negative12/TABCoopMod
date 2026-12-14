@@ -653,6 +653,20 @@ namespace TABCoopMod.Core
                 return null;
             }
 
+            if (string.Equals(typeOrSlotTag, "16200Core.HeroBurstSkillCommand", StringComparison.Ordinal))
+            {
+                IList avail = GetAvailableCommandsForExecutor(executor);
+                if (avail != null)
+                {
+                    foreach (object c in avail)
+                    {
+                        if (IsHeroBurstSkillCommand(c))
+                            return c;
+                    }
+                }
+                return Sync.OneSixTwoZeroZeroCoreInterop.TryGetOrCreateBurstSkillCommand();
+            }
+
             // EntityBonusCreation for a Unit (or any non-structure bonus): CommandCenter.#=z0rkMLsM_Q666() populates slots 1..12.
             IList ccAvail = GetAvailableCommandsForExecutor(executor)
                 ?? GetAvailableCommandsForExecutor(GetCommandCenterEntity());

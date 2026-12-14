@@ -234,7 +234,7 @@ namespace TABCoopMod.Sync
         public const int EntityPosRealignCooldownTicks = 55;
         public const int PlayerUnitPosRealignCooldownTicks = 45;
         public const float BossFastAlignDeadzoneCells = 0.15f;
-        public const int MaxBossFastSyncEntries = 64;
+        public const int MaxBossFastSyncEntries = 255;
         private const int MaxStragglerCleanupPerEpoch = 384;
         private const int MaxDynamicSpawnsPerEpoch = 256;
 
@@ -1285,6 +1285,12 @@ namespace TABCoopMod.Sync
         private static readonly Dictionary<int, Dictionary<ulong, BossHistEntry>> _bossPosHistory =
             new Dictionary<int, Dictionary<ulong, BossHistEntry>>();
         private static readonly Queue<int> _bossPosHistoryOrder = new Queue<int>();
+        private static readonly Stack<Dictionary<ulong, BossHistEntry>> _bossHistPool =
+            new Stack<Dictionary<ulong, BossHistEntry>>(16);
+        private static readonly Dictionary<ulong, BossHistEntry> _hostLastBroadcastBossState =
+            new Dictionary<ulong, BossHistEntry>(128);
+        private static readonly List<BossFastSyncEntry> _hostBossOutboundScratch =
+            new List<BossFastSyncEntry>(128);
         private static readonly Dictionary<ulong, int> _lastFactionPosSyncedTick = new Dictionary<ulong, int>();
         private static readonly List<KeyValuePair<ulong, byte>> _scratchFactionOwners =
             new List<KeyValuePair<ulong, byte>>(256);
@@ -1573,6 +1579,7 @@ namespace TABCoopMod.Sync
             CommandInterceptor.ClearPendingLocalBuilds();
             PauseSyncController.CancelCountdown();
             Patches.MayorSyncPatch.ResetTracking();
+            OneSixTwoZeroZeroManager.ResetRuntimeState();
             ClearHostWaitStatus();
             _pendingOpenGameMenuAfterPause = false;
             _hostWaitLastTick = -1;
@@ -1605,6 +1612,9 @@ namespace TABCoopMod.Sync
             _factionPosHistoryOrder.Clear();
             _bossPosHistory.Clear();
             _bossPosHistoryOrder.Clear();
+            _bossHistPool.Clear();
+            _hostLastBroadcastBossState.Clear();
+            _hostBossOutboundScratch.Clear();
             _lastFactionPosSyncedTick.Clear();
             _lastDirectZombieKillLogMs = -100000.0;
             _lastFactionUnitPosLogMs = -100000.0;

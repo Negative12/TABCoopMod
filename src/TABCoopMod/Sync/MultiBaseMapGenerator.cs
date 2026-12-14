@@ -613,9 +613,14 @@ namespace TABCoopMod.Sync
             bool allowLastResortRelax,
             ref ulong rng)
         {
+            bool is16200 = OneSixTwoZeroZeroManager.IsEnvironmentActive || OneSixTwoZeroZeroManager.IsActive;
             double baseTheta = NextDouble(ref rng) * Math.PI * 2.0;
-            double targetRing = playerCount >= 3 ? 50.0 : 45.0;
-            double[] radii = { 32.0, 36.0, 40.0, 44.0, 48.0, 52.0, 56.0, 60.0 };
+            double targetRing = is16200
+                ? (playerCount >= 3 ? 38.0 : 35.0)
+                : (playerCount >= 3 ? 50.0 : 45.0);
+            double[] radii = is16200
+                ? new[] { 32.0, 34.0, 36.0, 38.0, 40.0, 42.0 }
+                : new[] { 32.0, 36.0, 40.0, 44.0, 48.0, 52.0, 56.0, 60.0 };
             const int angleSamples = 72;
 
             // Pre-scan all valid mainland candidates across the full 360-degree annulus once (~3-5 ms).
@@ -625,6 +630,7 @@ namespace TABCoopMod.Sync
             int minWalkOpen45 = allowLastResortRelax ? 90 : 120;
             int minLandReach45 = allowLastResortRelax ? 240 : 450;
 
+            const double InvSqrt2 = 0.7071067811865475;
             for (int ai = 0; ai < angleSamples; ai++)
             {
                 double ang = ai * (2.0 * Math.PI / angleSamples);
@@ -632,8 +638,23 @@ namespace TABCoopMod.Sync
                 for (int ri = 0; ri < radii.Length; ri++)
                 {
                     double r = radii[ri];
-                    int cx = mapCenter.X + (int)Math.Round(ca * r);
-                    int cy = mapCenter.Y + (int)Math.Round(sa * r);
+                    int cx, cy;
+                    if (is16200)
+                    {
+                        // Isometric 362x362 diamond normalization: N/S world radius ~149.9 (32..42),
+                        // E/W world radius ~106.1 (23..30, exact 1/sqrt(2) aspect ratio).
+                        double rNS = r;
+                        double rEW = r * InvSqrt2;
+                        double ux = InvSqrt2 * (rNS * ca + rEW * sa);
+                        double uy = InvSqrt2 * (rNS * ca - rEW * sa);
+                        cx = mapCenter.X + (int)Math.Round(ux);
+                        cy = mapCenter.Y + (int)Math.Round(uy);
+                    }
+                    else
+                    {
+                        cx = mapCenter.X + (int)Math.Round(ca * r);
+                        cy = mapCenter.Y + (int)Math.Round(sa * r);
+                    }
                     if (!seenCells.Add(PackCell(cx, cy))) continue;
                     if (!IsWithinSafePlayable(cx, cy, playable, gN, 28f)) continue;
                     if (!IsPadSuitableForBase(cx, cy, layerTerrain, layerObjects, blockedCells, gN, allowTrees: true, strictMountainOverhang: !allowLastResortRelax)) continue;
@@ -1228,14 +1249,17 @@ namespace TABCoopMod.Sync
             DXGridLayerEnum<ZXMapLayerObjectType> layerObjects,
             int gN)
         {
+            bool leanCorridor = OneSixTwoZeroZeroManager.IsEnvironmentActive || OneSixTwoZeroZeroManager.IsActive;
+            int maxSpan = leanCorridor ? 1 : 2;
+            int maxDistSq = leanCorridor ? 2 : 5;
             for (int i = 0; i < path.Count; i++)
             {
                 Point p = path[i];
-                for (int dx = -2; dx <= 2; dx++)
+                for (int dx = -maxSpan; dx <= maxSpan; dx++)
                 {
-                    for (int dy = -2; dy <= 2; dy++)
+                    for (int dy = -maxSpan; dy <= maxSpan; dy++)
                     {
-                        if (dx * dx + dy * dy > 5) continue;
+                        if (dx * dx + dy * dy > maxDistSq) continue;
                         int x = p.X + dx;
                         int y = p.Y + dy;
                         if (x <= 2 || y <= 2 || x >= gN - 2 || y >= gN - 2) continue;
@@ -1685,19 +1709,25 @@ namespace TABCoopMod.Sync
                 ? Math.Max(minMed + 8, minPowerful - 10)
                 : minPowerful;
 
+            bool is16200Env = OneSixTwoZeroZeroManager.IsEnvironmentActive || OneSixTwoZeroZeroManager.IsActive;
+            bool[,] enclosedPocketMask = is16200Env
+                ? BuildExteriorEnclosedPocketMask(layerTerrain, layerObjects, playable, gN)
+                : null;
+            Point mapCenter = new Point(gN / 2, gN / 2);
+
             int prePromotionCount = 0;
             double midPromoBudget = 0.0;
             bool isLowPopCustom = string.Equals(GameBridge.GetGameStateProperty("GameMode")?.ToString(), "CustomLevel", StringComparison.Ordinal)
                 && CustomMapAnalyzer.ActiveProfile != null
                 && CustomMapAnalyzer.ActiveProfile.InfectedPopulation <= 105;
             CoopBalancePreset effPreset = CoopSessionManager.BalancePreset;
-            bool skipLowPopPromo = isLowPopCustom && effPreset == CoopBalancePreset.Balanced;
-            bool lightLowPopPromo = isLowPopCustom && effPreset == CoopBalancePreset.BalancedPlus;
+            bool skipLowPopPromo = is16200Env || (isLowPopCustom && effPreset == CoopBalancePreset.Balanced);
+            bool lightLowPopPromo = !is16200Env && isLowPopCustom && effPreset == CoopBalancePreset.BalancedPlus;
 
             double outerBtkBudget = 0.0;
             int t3Emitted = 0;
             int condensedGiants = 0;
-            int maxCondensedGiants = (int)Math.Round((playerCount >= 3 ? 4.0 : 2.5) * giantMult);
+            int maxCondensedGiants = is16200Env ? 0 : (int)Math.Round((playerCount >= 3 ? 4.0 : 2.5) * giantMult);
             var fillerCandidates = new List<Point>(4096);
 
             // Pass 1 & 2: Apply per-base vanilla dynamic noise, then BTK-weighted mid/outer promotion.
@@ -1797,6 +1827,25 @@ namespace TABCoopMod.Sync
                     if (dMin < minMed)
                     {
                         layerZombies[x, y] = baseCell;
+                        continue;
+                    }
+
+                    if (is16200Env)
+                    {
+                        bool inPocket = enclosedPocketMask != null && enclosedPocketMask[x, y];
+                        bool inSepCenter = spawnMode == MultiFactionSpawnMode.Separated
+                            && Math.Sqrt(DistSq(x, y, mapCenter.X, mapCenter.Y)) <= 40.0;
+                        if (inPocket || inSepCenter)
+                        {
+                            // Keep natural enclosed pockets and Separated center garden free of high-tier / boss packs.
+                            layerZombies[x, y] = baseCell <= ZXMapLayerZombies.Medium1
+                                ? baseCell
+                                : ZXMapLayerZombies.Weak1;
+                        }
+                        else
+                        {
+                            layerZombies[x, y] = baseCell;
+                        }
                         continue;
                     }
 
@@ -1923,9 +1972,30 @@ namespace TABCoopMod.Sync
                 var b = existingBosses[i];
                 bool isMutant = GameBridge.TypeZombieMutant != null && GameBridge.TypeZombieMutant.IsInstanceOfType(b);
                 double minReq = isMutant ? 64.0 : 70.0;
-                if (MinDistanceToBases(b.CellX, b.CellY, baseSpots) < minReq)
+                bool needsRelocate = MinDistanceToBases(b.CellX, b.CellY, baseSpots) < minReq;
+                if (is16200Env && !needsRelocate)
                 {
-                    Point? spot = FindOuterBossSpot(baseSpots, placedBossSpots, layerTerrain, layerObjects, playable, gN, minReq, i % baseSpots.Count, ref rng);
+                    if (enclosedPocketMask != null && b.CellX >= 0 && b.CellY >= 0 && b.CellX < gN && b.CellY < gN && enclosedPocketMask[b.CellX, b.CellY])
+                        needsRelocate = true;
+                    else if (spawnMode == MultiFactionSpawnMode.Separated
+                        && Math.Sqrt(DistSq(b.CellX, b.CellY, mapCenter.X, mapCenter.Y)) < 48.0)
+                        needsRelocate = true;
+                }
+
+                if (needsRelocate)
+                {
+                    Point? spot = FindOuterBossSpot(
+                        baseSpots,
+                        placedBossSpots,
+                        layerTerrain,
+                        layerObjects,
+                        playable,
+                        gN,
+                        minReq,
+                        i % baseSpots.Count,
+                        ref rng,
+                        is16200Env,
+                        enclosedPocketMask);
                     if (spot.HasValue)
                     {
                         b.Cell = spot.Value;
@@ -1965,35 +2035,114 @@ namespace TABCoopMod.Sync
             int gN,
             double minBaseDist,
             int preferredSectorIdx,
-            ref ulong rng)
+            ref ulong rng,
+            bool is16200OuterMode = false,
+            bool[,] enclosedPocketMask = null)
         {
             Point center = new Point(gN / 2, gN / 2);
             Point prefBase = baseSpots[preferredSectorIdx % baseSpots.Count];
             double prefAngle = Math.Atan2(prefBase.Y - center.Y, prefBase.X - center.X);
+            int[] spacingSchedule = is16200OuterMode ? new[] { 24, 18, 13, 9, 6 } : new[] { 24 };
+            double minCenterDist = is16200OuterMode ? Math.Max(68.0, gN * 0.21) : 0.0;
 
-            for (int tries = 0; tries < 450; tries++)
+            for (int si = 0; si < spacingSchedule.Length; si++)
             {
-                int x, y;
-                if (tries < 260)
+                int minBossSep = spacingSchedule[si];
+                int maxTries = is16200OuterMode ? 320 : 450;
+                for (int tries = 0; tries < maxTries; tries++)
                 {
-                    double ang = prefAngle + (NextDouble(ref rng) - 0.5) * 1.4;
-                    double r = minBaseDist + NextDouble(ref rng) * 32.0;
-                    x = prefBase.X + (int)Math.Round(Math.Cos(ang) * r);
-                    y = prefBase.Y + (int)Math.Round(Math.Sin(ang) * r);
-                }
-                else
-                {
-                    x = 16 + NextInt(ref rng, Math.Max(1, gN - 32));
-                    y = 16 + NextInt(ref rng, Math.Max(1, gN - 32));
-                }
+                    int x, y;
+                    if (tries < (maxTries * 2) / 3)
+                    {
+                        double ang = prefAngle + (NextDouble(ref rng) - 0.5) * 1.4;
+                        double r = minBaseDist + NextDouble(ref rng) * 38.0;
+                        x = prefBase.X + (int)Math.Round(Math.Cos(ang) * r);
+                        y = prefBase.Y + (int)Math.Round(Math.Sin(ang) * r);
+                    }
+                    else
+                    {
+                        x = 16 + NextInt(ref rng, Math.Max(1, gN - 32));
+                        y = 16 + NextInt(ref rng, Math.Max(1, gN - 32));
+                    }
 
-                if (!IsWithinSafePlayable(x, y, playable, gN, 14f)) continue;
-                if (!IsCellWalkable(layerTerrain, layerObjects, gN, x, y)) continue;
-                if (MinDistanceToBases(x, y, baseSpots) < minBaseDist) continue;
-                if (TooCloseToAny(x, y, existingBosses, 24)) continue;
-                return new Point(x, y);
+                    if (!IsWithinSafePlayable(x, y, playable, gN, 14f)) continue;
+                    if (!IsCellWalkable(layerTerrain, layerObjects, gN, x, y)) continue;
+                    if (enclosedPocketMask != null && enclosedPocketMask[x, y]) continue;
+                    if (minCenterDist > 0.0 && Math.Sqrt(DistSq(x, y, center.X, center.Y)) < minCenterDist) continue;
+                    if (MinDistanceToBases(x, y, baseSpots) < minBaseDist) continue;
+                    if (TooCloseToAny(x, y, existingBosses, minBossSep)) continue;
+                    return new Point(x, y);
+                }
             }
             return null;
+        }
+
+        internal static bool[,] BuildExteriorEnclosedPocketMask(
+            DXGridLayerEnum<ZXMapLayerTerrainType> layerTerrain,
+            DXGridLayerEnum<ZXMapLayerObjectType> layerObjects,
+            RectangleF playable,
+            int gN)
+        {
+            var pocket = new bool[gN, gN];
+            if (layerTerrain == null || layerObjects == null || gN <= 8)
+                return pocket;
+
+            var visited = new bool[gN, gN];
+            var q = new Queue<Point>(4096);
+
+            bool IsPassable(int cx, int cy)
+            {
+                if (cx < 0 || cy < 0 || cx >= gN || cy >= gN) return false;
+                if (!IsCellInPlayableArea(cx, cy, playable, gN)) return false;
+                var tr = layerTerrain[cx, cy];
+                var ob = layerObjects[cx, cy];
+                return (tr == ZXMapLayerTerrainType.Earth || tr == ZXMapLayerTerrainType.Grass)
+                    && ob != ZXMapLayerObjectType.Mountain;
+            }
+
+            // Seed exterior passable frontier cells that touch non-playable edge margin.
+            for (int x = 4; x < gN - 4; x++)
+            {
+                for (int y = 4; y < gN - 4; y++)
+                {
+                    if (!IsPassable(x, y)) continue;
+                    if (!IsCellInPlayableArea(x - 1, y, playable, gN)
+                        || !IsCellInPlayableArea(x + 1, y, playable, gN)
+                        || !IsCellInPlayableArea(x, y - 1, playable, gN)
+                        || !IsCellInPlayableArea(x, y + 1, playable, gN)
+                        || !IsWithinSafePlayable(x, y, playable, gN, 6f))
+                    {
+                        visited[x, y] = true;
+                        q.Enqueue(new Point(x, y));
+                    }
+                }
+            }
+
+            int[] dx4 = { 1, -1, 0, 0 };
+            int[] dy4 = { 0, 0, 1, -1 };
+            while (q.Count > 0)
+            {
+                Point cur = q.Dequeue();
+                for (int d = 0; d < 4; d++)
+                {
+                    int nx = cur.X + dx4[d];
+                    int ny = cur.Y + dy4[d];
+                    if (nx < 0 || ny < 0 || nx >= gN || ny >= gN || visited[nx, ny]) continue;
+                    if (!IsPassable(nx, ny)) continue;
+                    visited[nx, ny] = true;
+                    q.Enqueue(new Point(nx, ny));
+                }
+            }
+
+            for (int x = 4; x < gN - 4; x++)
+            {
+                for (int y = 4; y < gN - 4; y++)
+                {
+                    if (IsPassable(x, y) && !visited[x, y])
+                        pocket[x, y] = true;
+                }
+            }
+            return pocket;
         }
 
         private static void GetTendencyWeights(MutationTendency t, out int wChubby, out int wVenom, out int wHarpy, out float giantMult)
@@ -2403,7 +2552,7 @@ namespace TABCoopMod.Sync
             return playable.Contains(DXWorldGrid.ScenePointFromWorldCell(x, y, gN));
         }
 
-        private static bool IsWithinSafePlayable(int x, int y, RectangleF playable, int gN, float sceneMargin)
+        internal static bool IsWithinSafePlayable(int x, int y, RectangleF playable, int gN, float sceneMargin)
         {
             if (x < 16 || y < 16 || x >= gN - 16 || y >= gN - 16) return false;
             if (playable.IsEmpty) return true;

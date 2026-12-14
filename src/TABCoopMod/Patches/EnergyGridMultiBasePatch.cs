@@ -52,7 +52,7 @@ namespace TABCoopMod.Patches
         public static bool Prefix(object __instance)
         {
             if (!ShouldUseRefCountedRebuild(
-                ModLoaderCompat.IsModLoaderRuntime,
+                ModLoaderCompat.UsesRewrittenEnergySystem,
                 CoopSessionManager.IsMultiFactionActive,
                 CoopSessionManager.IsSessionActive,
                 LockstepClock.IsDeterministicModeActive,
@@ -262,7 +262,7 @@ namespace TABCoopMod.Patches
         [HarmonyPrefix]
         public static bool Prefix()
         {
-            if (ModLoaderCompat.IsModLoaderRuntime)
+            if (ModLoaderCompat.UsesRewrittenEnergySystem)
                 return true;
             if (!CoopSessionManager.IsMultiFactionActive
                 && !(FactionOwnershipTracker.IsModCreatedLevel && FactionOwnershipTracker.IsInitialized))
@@ -363,7 +363,7 @@ namespace TABCoopMod.Patches
         [HarmonyPrefix]
         public static bool Prefix(object __instance)
         {
-            if (ModLoaderCompat.IsModLoaderRuntime)
+            if (ModLoaderCompat.UsesRewrittenEnergySystem)
                 return true;
             if (!CoopSessionManager.IsMultiFactionActive
                 && !(FactionOwnershipTracker.IsModCreatedLevel && FactionOwnershipTracker.IsInitialized))
@@ -477,7 +477,7 @@ namespace TABCoopMod.Patches
         [HarmonyPrefix]
         public static bool Prefix(object __instance, object __0, Point __1, int __2, int __3, bool __4)
         {
-            if (ModLoaderCompat.IsModLoaderRuntime)
+            if (ModLoaderCompat.UsesRewrittenEnergySystem)
                 return true;
             if (!CoopSessionManager.IsMultiFactionActive
                 && !(FactionOwnershipTracker.IsModCreatedLevel && FactionOwnershipTracker.IsInitialized))
@@ -565,7 +565,7 @@ namespace TABCoopMod.Patches
     {
         public static void ApplyIfModLoader(Harmony harmony)
         {
-            if (!ModLoaderCompat.IsModLoaderRuntime || harmony == null)
+            if (!ModLoaderCompat.IsModLoaderRuntime || !ModLoaderCompat.UsesRewrittenEnergySystem || harmony == null)
                 return;
 
             try

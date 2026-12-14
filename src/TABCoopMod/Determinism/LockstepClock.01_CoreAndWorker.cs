@@ -2552,6 +2552,11 @@ namespace TABCoopMod.Determinism
             try
             {
                 if (!IsDeterministicModeActive) return;
+                if (Sync.OneSixTwoZeroZeroManager.IsActive)
+                {
+                    Sync.OneSixTwoZeroZeroCoreInterop.SaveBurstStatesToScriptVariables();
+                    Sync.OneSixTwoZeroZeroManager.SaveMultiHeroStatesToScriptVariables();
+                }
                 var vars = GameBridge.GetLevelScriptVariables();
                 if (vars == null) return;
                 var payload = CaptureCurrentSavePayload(DXGame.Current);
@@ -2598,6 +2603,11 @@ namespace TABCoopMod.Determinism
             bool restoreMtStates,
             bool restoreEntitiesAndPhysics = true)
         {
+            if (Sync.OneSixTwoZeroZeroManager.IsActive)
+            {
+                Sync.OneSixTwoZeroZeroCoreInterop.RestoreBurstStatesFromScriptVariables();
+                Sync.OneSixTwoZeroZeroManager.RestoreMultiHeroStatesFromScriptVariables();
+            }
             if (!TryReadSavedPayload(out var payload))
                 return false;
             ApplySavePayload(payload, DXGame.Current, restoreSeed, restoreCountersFromMax, restoreClocksAndPhysics, restoreMtStates, restoreEntitiesAndPhysics);

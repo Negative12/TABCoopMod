@@ -328,6 +328,18 @@ namespace TABCoopMod.Patches
                 return;
             }
 
+            if (OneSixTwoZeroZeroManager.IsMultiFactionActive)
+            {
+                int maxSingle = FactionContextManager.GetMaxFactionColonists();
+                int players = OneSixTwoZeroZeroManager.GetEffectiveMultiFactionPlayerCount();
+                int frenzyThreshold = OneSixTwoZeroZeroManager.GetFrenzyColonistThreshold(players);
+                if (frenzyThreshold < 1200 && maxSingle >= frenzyThreshold && maxSingle < 1200)
+                    __result = 1200;
+                else
+                    __result = maxSingle;
+                return;
+            }
+
             int total = FactionContextManager.GetTotalTeamColonists();
             float scale = CustomMapAnalyzer.ActiveProfile?.GoalColonistsScaleOverride ?? 1.0f;
             __result = scale > 1.001f ? (int)Math.Round(total / scale) : total;
@@ -420,7 +432,7 @@ namespace TABCoopMod.Patches
                 return false;
             }
 
-            if (CustomLevelRuntimeManager.IsApplyingSharedMultiFactionReward && CoopSessionManager.IsMultiFactionActive)
+            if (CustomLevelRuntimeManager.ShouldMirrorSharedMultiFactionGive())
             {
                 GameBridge.ReadActionWindowMessage(__instance, out _, out bool showWin);
                 if (!showWin)
@@ -458,7 +470,7 @@ namespace TABCoopMod.Patches
                 return false;
             }
 
-            if (CustomLevelRuntimeManager.IsApplyingSharedMultiFactionReward && CoopSessionManager.IsMultiFactionActive)
+            if (CustomLevelRuntimeManager.ShouldMirrorSharedMultiFactionGive())
             {
                 GameBridge.ReadActionWindowMessage(__instance, out _, out bool showWin);
                 if (!showWin)
@@ -589,6 +601,56 @@ namespace TABCoopMod.Patches
         }
     }
 
+    [HarmonyPatch]
+    public static class CustomCodeVarsGiveResourcesMirrorPatch
+    {
+        private static readonly string[] MethodNames = { "GiveGold", "GiveWood", "GiveStone", "GiveIron", "GiveOil" };
+
+        public static IEnumerable<MethodBase> TargetMethods()
+        {
+            if (GameBridge.TypeZXCodeVariablesAndFunctions == null)
+                yield break;
+            for (int i = 0; i < MethodNames.Length; i++)
+            {
+                var m = AccessTools.Method(GameBridge.TypeZXCodeVariablesAndFunctions, MethodNames[i], new[] { typeof(int) });
+                if (m != null) yield return m;
+            }
+        }
+
+        [HarmonyPrefix]
+        public static bool Prefix(MethodBase __originalMethod, int __0)
+        {
+            if (__0 == 0 || !CoopSessionManager.IsSessionActive || !CoopSessionManager.IsMultiFactionActive)
+                return true;
+            string methodName = __originalMethod?.Name;
+            int g = methodName == "GiveGold" ? __0 : 0;
+            int w = methodName == "GiveWood" ? __0 : 0;
+            int s = methodName == "GiveStone" ? __0 : 0;
+            int ir = methodName == "GiveIron" ? __0 : 0;
+            int o = methodName == "GiveOil" ? __0 : 0;
+            return !CustomLevelRuntimeManager.TryMirrorCodeVarGiveToAliveFactions(g, w, s, ir, o);
+        }
+    }
+
+    [HarmonyPatch]
+    public static class CustomCodeVarsGiveEntitiesMirrorPatch
+    {
+        public static MethodBase TargetMethod()
+        {
+            return GameBridge.TypeZXCodeVariablesAndFunctions != null
+                ? AccessTools.Method(GameBridge.TypeZXCodeVariablesAndFunctions, "GiveEntities", new[] { typeof(string), typeof(int) })
+                : null;
+        }
+
+        [HarmonyPrefix]
+        public static bool Prefix(string __0, int __1)
+        {
+            if (string.IsNullOrEmpty(__0) || __1 <= 0 || !CoopSessionManager.IsSessionActive || !CoopSessionManager.IsMultiFactionActive)
+                return true;
+            return !CustomLevelRuntimeManager.TryMirrorCodeVarGiveToAliveFactions(0, 0, 0, 0, 0, __0, __1);
+        }
+    }
+
     // ========================================================================
     // 6. All 5 ZXMessageBox Custom-Script Modal Intercepts + ZXWindow.Hide
     // ========================================================================
@@ -607,8 +669,34 @@ namespace TABCoopMod.Patches
         }
 
         [HarmonyPrefix]
-        public static void Prefix(object __1, ref Action<int> __2, ref Action __3, string[] __4, out int __state)
+        public static bool Prefix(object __1, ref Action<int> __2, ref Action __3, string[] __4, out int __state)
         {
+            __state = 0;
+            if (OneSixTwoZeroZeroManager.IsInTechShopReplay)
+            {
+                if (OneSixTwoZeroZeroManager.TryPopTechShopReplayChoice(__4?.Length ?? 0, out int chosenIdx))
+                    __2?.Invoke(chosenIdx);
+                else
+                    __3?.Invoke();
+                return false;
+            }
+            if (OneSixTwoZeroZeroManager.IsLocalTechShopBrowsing)
+            {
+                Action<int> origAccept = __2;
+                Action origCancel = __3;
+                __2 = idx =>
+                {
+                    OneSixTwoZeroZeroManager.RecordLocalTechShopChoice(idx);
+                    origAccept?.Invoke(idx);
+                };
+                __3 = () =>
+                {
+                    OneSixTwoZeroZeroManager.EndLocalTechShopBrowsing();
+                    origCancel?.Invoke();
+                };
+                return true;
+            }
+
             Action<int> wAccept = __2;
             Action wCancel = __3;
             Action dummyOk = null;
@@ -617,6 +705,7 @@ namespace TABCoopMod.Patches
                 __2 = wAccept;
                 __3 = wCancel;
             }
+            return true;
         }
 
         [HarmonyPostfix]
@@ -641,13 +730,23 @@ namespace TABCoopMod.Patches
         }
 
         [HarmonyPrefix]
-        public static void Prefix(object __0, ref Action __1, out int __state)
+        public static bool Prefix(object __0, ref Action __1, out int __state)
         {
+            __state = 0;
+            if (OneSixTwoZeroZeroManager.IsInTechShopReplay)
+            {
+                __1?.Invoke();
+                return false;
+            }
+            if (OneSixTwoZeroZeroManager.IsLocalTechShopBrowsing)
+                return true;
+
             Action<int> dummyAccept = null;
             Action dummyCancel = null;
             Action wOk = __1;
             if (CustomLevelRuntimeManager.TryInterceptMessageBoxCall(1, __0, null, null, __1, null, ref dummyAccept, ref dummyCancel, ref wOk, out __state))
                 __1 = wOk;
+            return true;
         }
 
         [HarmonyPostfix]
@@ -672,8 +771,9 @@ namespace TABCoopMod.Patches
         }
 
         [HarmonyPrefix]
-        public static void Prefix(object __0, object __1, ref Action __2, bool __3, out int __state)
+        public static bool Prefix(object __0, object __1, ref Action __2, bool __3, out int __state)
         {
+            __state = 0;
             object pack = __0;
             bool addExceeding = __3;
             Action userOk = __2;
@@ -686,11 +786,20 @@ namespace TABCoopMod.Patches
                 userOk?.Invoke();
             };
 
+            if (OneSixTwoZeroZeroManager.IsInTechShopReplay)
+            {
+                replayApplyAndOk();
+                return false;
+            }
+            if (OneSixTwoZeroZeroManager.IsLocalTechShopBrowsing)
+                return true;
+
             Action<int> dummyAccept = null;
             Action dummyCancel = null;
             Action wOk = __2;
             if (CustomLevelRuntimeManager.TryInterceptMessageBoxCall(2, __1, null, null, replayApplyAndOk, null, ref dummyAccept, ref dummyCancel, ref wOk, out __state))
                 __2 = wOk;
+            return true;
         }
 
         [HarmonyPostfix]
@@ -715,24 +824,34 @@ namespace TABCoopMod.Patches
         }
 
         [HarmonyPrefix]
-        public static void Prefix(object __0, object __1, ref Action __2, out int __state)
+        public static bool Prefix(object __0, object __1, ref Action __2, out int __state)
         {
+            __state = 0;
             object pack = __1;
             Action userOk = __2;
             Action replayApplyAndOk = () =>
             {
                 if (CoopSessionManager.IsMultiFactionActive)
-                    CustomLevelRuntimeManager.ApplySharedMultiFactionBonusPack(pack, CustomLevelRuntimeManager.SharedMultiFactionPickerSlot);
+                    CustomLevelRuntimeManager.ApplySharedMultiFactionBonusPack(pack, OneSixTwoZeroZeroManager.IsInTechShopReplay ? OneSixTwoZeroZeroManager.TechShopReplayPlayerId : CustomLevelRuntimeManager.SharedMultiFactionPickerSlot);
                 else
                     GameBridge.AddEntityBonusPackToColony(pack);
                 userOk?.Invoke();
             };
+
+            if (OneSixTwoZeroZeroManager.IsInTechShopReplay)
+            {
+                replayApplyAndOk();
+                return false;
+            }
+            if (OneSixTwoZeroZeroManager.IsLocalTechShopBrowsing)
+                return true;
 
             Action<int> dummyAccept = null;
             Action dummyCancel = null;
             Action wOk = __2;
             if (CustomLevelRuntimeManager.TryInterceptMessageBoxCall(3, __0, null, null, replayApplyAndOk, null, ref dummyAccept, ref dummyCancel, ref wOk, out __state))
                 __2 = wOk;
+            return true;
         }
 
         [HarmonyPostfix]
@@ -758,8 +877,9 @@ namespace TABCoopMod.Patches
         }
 
         [HarmonyPrefix]
-        public static void Prefix(object __0, IList __1, ref Action __2, out int __state)
+        public static bool Prefix(object __0, IList __1, ref Action __2, out int __state)
         {
+            __state = 0;
             IList techList = __1;
             Action userOk = __2;
             Action replayGrantAndOk = () =>
@@ -805,11 +925,20 @@ namespace TABCoopMod.Patches
                 }
             };
 
+            if (OneSixTwoZeroZeroManager.IsInTechShopReplay)
+            {
+                replayGrantAndOk();
+                return false;
+            }
+            if (OneSixTwoZeroZeroManager.IsLocalTechShopBrowsing)
+                return true;
+
             Action<int> dummyAccept = null;
             Action dummyCancel = null;
             Action wOk = __2;
             if (CustomLevelRuntimeManager.TryInterceptMessageBoxCall(4, __0, null, null, replayGrantAndOk, null, ref dummyAccept, ref dummyCancel, ref wOk, out __state))
                 __2 = wOk;
+            return true;
         }
 
         [HarmonyPostfix]

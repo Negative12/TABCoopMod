@@ -60,9 +60,36 @@ namespace TABCoopMod.Sync
         internal static bool IsMultiFactionGenerationActive =>
             TestOverrideMultiFaction ?? CoopSessionManager.IsMultiFactionActive;
 
+        public static CoopBalancePreset NormalizePresetForCurrentEnvironment(CoopBalancePreset preset)
+        {
+            if (OneSixTwoZeroZeroManager.IsEnvironmentActive && preset == CoopBalancePreset.BalancedPlus)
+                return CoopBalancePreset.Balanced;
+            return preset;
+        }
+
         public static SurvivalBalanceProfile GetMultiFactionProfileForPlayerCount(int playerCount, CoopBalancePreset preset)
         {
             int n = Math.Max(2, Math.Min(3, playerCount));
+            preset = NormalizePresetForCurrentEnvironment(preset);
+            if (OneSixTwoZeroZeroManager.IsEnvironmentActive)
+            {
+                return new SurvivalBalanceProfile
+                {
+                    PlayerCount = n,
+                    Preset = preset,
+                    IsActive = true,
+                    TargetNCells = OneSixTwoZeroZeroManager.FixedMapNCells,
+                    MapScale = 1.0f,
+                    AreaScale = 1.0f,
+                    ExtraRangers = 0,
+                    ExtraSoldiers = 0,
+                    ExtraWorkers = 0,
+                    ExtraFood = 0,
+                    RoamingDensityScale = 1.0,
+                    EarlySwarmScale = 1.0f,
+                    LateSwarmScale = 1.0f
+                };
+            }
             bool scaleMapProps = preset != CoopBalancePreset.Vanilla;
             int targetNCells = n >= 3 ? 416 : 360;
             return new SurvivalBalanceProfile
@@ -85,6 +112,26 @@ namespace TABCoopMod.Sync
 
         public static SurvivalBalanceProfile GetProfileForPlayerCount(int playerCount, CoopBalancePreset preset)
         {
+            preset = NormalizePresetForCurrentEnvironment(preset);
+            if (OneSixTwoZeroZeroManager.IsEnvironmentActive)
+            {
+                return new SurvivalBalanceProfile
+                {
+                    PlayerCount = Math.Max(1, playerCount),
+                    Preset = preset,
+                    IsActive = true,
+                    TargetNCells = OneSixTwoZeroZeroManager.FixedMapNCells,
+                    MapScale = 1.0f,
+                    AreaScale = 1.0f,
+                    ExtraRangers = 0,
+                    ExtraSoldiers = 0,
+                    ExtraWorkers = 0,
+                    ExtraFood = 0,
+                    RoamingDensityScale = 1.0,
+                    EarlySwarmScale = 1.0f,
+                    LateSwarmScale = 1.0f
+                };
+            }
             if (preset == CoopBalancePreset.Vanilla || playerCount < 2)
             {
                 return new SurvivalBalanceProfile
@@ -152,6 +199,20 @@ namespace TABCoopMod.Sync
 
         public static string DescribePreset(CoopBalancePreset preset, CoopGameMode mode)
         {
+            if (OneSixTwoZeroZeroManager.IsEnvironmentActive)
+            {
+                CoopBalancePreset eff = NormalizePresetForCurrentEnvironment(preset);
+                if (mode == CoopGameMode.Archon)
+                {
+                    return eff == CoopBalancePreset.Vanilla
+                        ? "16200 原版纯净 (362固定尺寸·取消分裂折算)"
+                        : "16200 联机均衡 (362固定尺寸·取消分裂折算·商店/英雄同步)";
+                }
+                return eff == CoopBalancePreset.Vanilla
+                    ? "16200 多阵营原版 (362固定尺寸·取消分裂·基础同步)"
+                    : "16200 多阵营均衡 (362固定尺寸·资源倍率补偿·一人一英雄)";
+            }
+
             if (mode == CoopGameMode.Archon)
             {
                 switch (preset)
@@ -222,18 +283,23 @@ namespace TABCoopMod.Sync
             if (players < 2)
                 return false;
 
-            if (CoopSessionManager.IsMultiFactionActive && (!isCustomRandom || customProfile.AllowMultiFactionRandomGen))
+            CoopBalancePreset effectivePreset = NormalizePresetForCurrentEnvironment(CoopSessionManager.BalancePreset);
+            bool allowCustomMulti = !isCustomRandom
+                || customProfile.AllowMultiFactionRandomGen
+                || OneSixTwoZeroZeroManager.Is16200WorkshopMap();
+
+            if (CoopSessionManager.IsMultiFactionActive && allowCustomMulti)
             {
-                FactionOwnershipTracker.MarkPendingModCreatedGeneration(CoopGameMode.MultiFaction, CoopSessionManager.BalancePreset);
-                profile = GetMultiFactionProfileForPlayerCount(players, CoopSessionManager.BalancePreset);
+                FactionOwnershipTracker.MarkPendingModCreatedGeneration(CoopGameMode.MultiFaction, effectivePreset);
+                profile = GetMultiFactionProfileForPlayerCount(players, effectivePreset);
                 return true;
             }
 
-            FactionOwnershipTracker.MarkPendingModCreatedGeneration(CoopGameMode.Archon, CoopSessionManager.BalancePreset);
-            if (CoopSessionManager.BalancePreset == CoopBalancePreset.Vanilla)
+            FactionOwnershipTracker.MarkPendingModCreatedGeneration(CoopGameMode.Archon, effectivePreset);
+            if (!OneSixTwoZeroZeroManager.IsEnvironmentActive && effectivePreset == CoopBalancePreset.Vanilla)
                 return false;
 
-            profile = GetProfileForPlayerCount(players, CoopSessionManager.BalancePreset);
+            profile = GetProfileForPlayerCount(players, effectivePreset);
             return profile.IsActive;
         }
 
@@ -250,6 +316,14 @@ namespace TABCoopMod.Sync
 
             try
             {
+                if (OneSixTwoZeroZeroManager.IsEnvironmentActive)
+                {
+                    GameBridge.SetRandomParamsNCells(randomLevelParams, profile.TargetNCells);
+                    _activeProfile = profile;
+                    ModLogger.Info($"[CoopBalance] 16200 pre-gen applied: players={profile.PlayerCount}, NCells={profile.TargetNCells}, multi={IsMultiFactionGenerationActive}, preset={profile.Preset} (1.00x MapThemes preserved).");
+                    return;
+                }
+
                 var themes = GameBridge.GetMapThemesDictionary();
                 if (themes == null)
                 {

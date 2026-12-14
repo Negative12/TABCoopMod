@@ -1955,7 +1955,11 @@ namespace TABCoopMod.Sync
             }
         }
 
-        private static void CollectBossEntitiesOfType(DXGame game, Type bossType, Dictionary<ulong, BossHistEntry> histSnap, List<BossFastSyncEntry> hostOut)
+        private static void CollectBossEntitiesOfType(
+            DXGame game,
+            Type bossType,
+            Dictionary<ulong, BossHistEntry> histSnap,
+            List<BossFastSyncEntry> hostOut)
         {
             if (bossType == null) return;
             IEnumerable<DXEntity> set;
@@ -1971,30 +1975,68 @@ namespace TABCoopMod.Sync
                 float qy = LockstepClock.QuantizeCoord(e.Position.Y);
                 int life = GameBridge.GetLifeValue(e);
                 GameBridge.GetZombieAggroSignature(e, out bool alerted);
-                GameBridge.GetEntityCombatAndMoveTargets(e, out ulong tgtId, out float mx, out float my);
-                histSnap[e.ID] = new BossHistEntry
-                {
-                    Pos = new PointF(qx, qy),
-                    Life = life,
-                    IsAlerted = alerted,
-                    TargetEntityId = tgtId
-                };
 
-                if (hostOut != null && hostOut.Count < MaxBossFastSyncEntries)
+                if (histSnap != null)
                 {
-                    hostOut.Add(new BossFastSyncEntry
+                    GameBridge.GetEntityCombatAndMoveTargets(e, out ulong tgtId, out _, out _);
+                    histSnap[e.ID] = new BossHistEntry
                     {
-                        Id = e.ID,
-                        X = qx,
-                        Y = qy,
+                        Pos = new PointF(qx, qy),
                         Life = life,
                         IsAlerted = alerted,
-                        TargetEntityId = tgtId,
-                        MoveX = mx,
-                        MoveY = my
-                    });
+                        TargetEntityId = tgtId
+                    };
+                }
+
+                if (hostOut != null)
+                {
+                    GameBridge.GetEntityCombatAndMoveTargets(e, out ulong tgtId, out float mx, out float my);
+                    bool hasPrev = _hostLastBroadcastBossState.TryGetValue(e.ID, out var prev);
+                    bool idleUnchanged = hasPrev
+                        && !alerted
+                        && tgtId == 0UL
+                        && !prev.IsAlerted
+                        && prev.TargetEntityId == 0UL
+                        && prev.Life == life
+                        && Math.Abs(prev.Pos.X - qx) < 0.001f
+                        && Math.Abs(prev.Pos.Y - qy) < 0.001f;
+                    if (idleUnchanged)
+                        continue;
+
+                    if (hostOut.Count < MaxBossFastSyncEntries)
+                    {
+                        _hostLastBroadcastBossState[e.ID] = new BossHistEntry
+                        {
+                            Pos = new PointF(qx, qy),
+                            Life = life,
+                            IsAlerted = alerted,
+                            TargetEntityId = tgtId
+                        };
+                        hostOut.Add(new BossFastSyncEntry
+                        {
+                            Id = e.ID,
+                            X = qx,
+                            Y = qy,
+                            Life = life,
+                            IsAlerted = alerted,
+                            TargetEntityId = tgtId,
+                            MoveX = mx,
+                            MoveY = my
+                        });
+                    }
                 }
             }
+        }
+
+        private static Dictionary<ulong, BossHistEntry> RentBossHistDict()
+        {
+            if (_bossHistPool.Count > 0)
+            {
+                var d = _bossHistPool.Pop();
+                d.Clear();
+                return d;
+            }
+            return new Dictionary<ulong, BossHistEntry>(128);
         }
 
         private static void CaptureAndBroadcastHostBossFastSync(int curTick)
@@ -2005,51 +2047,78 @@ namespace TABCoopMod.Sync
             if (game == null) return;
 
             bool isHost = Transport.IsHost;
-            bool hasClients = isHost && Transport.ConnectedPeers != null && Transport.ConnectedPeers.Count > 1;
-            var histSnap = new Dictionary<ulong, BossHistEntry>(8);
-            List<BossFastSyncEntry> outbound = hasClients ? new List<BossFastSyncEntry>(8) : null;
+            if (isHost)
+            {
+                bool hasClients = Transport.ConnectedPeers != null && Transport.ConnectedPeers.Count > 1;
+                if (!hasClients)
+                    return;
 
-            CollectBossEntitiesOfType(game, GameBridge.TypeZombieGiant, histSnap, outbound);
-            CollectBossEntitiesOfType(game, GameBridge.TypeZombieMutant, histSnap, outbound);
+                int wireEpoch = _syncedBarrierEpochTick;
+                if (wireEpoch < 0)
+                    return;
 
+                _hostBossOutboundScratch.Clear();
+                CollectBossEntitiesOfType(game, GameBridge.TypeZombieGiant, null, _hostBossOutboundScratch);
+                CollectBossEntitiesOfType(game, GameBridge.TypeZombieMutant, null, _hostBossOutboundScratch);
+
+                if (_hostBossOutboundScratch.Count == 0)
+                    return;
+
+                _hostBossOutboundScratch.Sort((a, b) => a.Id.CompareTo(b.Id));
+                int count = Math.Min(MaxBossFastSyncEntries, _hostBossOutboundScratch.Count);
+                Transport.Broadcast(SendChannel.ReliableOrdered, PacketType.HostBossFastSync, w =>
+                {
+                    w.Write(wireEpoch);
+                    w.Write(curTick);
+                    w.Write((byte)count);
+                    for (int i = 0; i < count; i++)
+                    {
+                        var b = _hostBossOutboundScratch[i];
+                        w.Write(b.Id);
+                        w.Write(b.X);
+                        w.Write(b.Y);
+                        w.Write(b.Life);
+                        byte flags = (byte)((b.IsAlerted ? 1 : 0)
+                            | (b.TargetEntityId != 0UL ? 2 : 0)
+                            | (!float.IsNaN(b.MoveX) && !float.IsNaN(b.MoveY) ? 4 : 0));
+                        w.Write(flags);
+                        if ((flags & 2) != 0) w.Write(b.TargetEntityId);
+                        if ((flags & 4) != 0) { w.Write(b.MoveX); w.Write(b.MoveY); }
+                    }
+                });
+                return;
+            }
+
+            var histSnap = RentBossHistDict();
+            CollectBossEntitiesOfType(game, GameBridge.TypeZombieGiant, histSnap, null);
+            CollectBossEntitiesOfType(game, GameBridge.TypeZombieMutant, histSnap, null);
+
+            if (_bossPosHistory.TryGetValue(curTick, out var existingSameTick) && existingSameTick != null)
+            {
+                existingSameTick.Clear();
+                if (_bossHistPool.Count < 32)
+                    _bossHistPool.Push(existingSameTick);
+            }
             if (!_bossPosHistory.ContainsKey(curTick))
             {
                 _bossPosHistoryOrder.Enqueue(curTick);
                 while (_bossPosHistoryOrder.Count > FactionPosHistoryDepth)
                 {
                     int oldTick = _bossPosHistoryOrder.Dequeue();
-                    _bossPosHistory.Remove(oldTick);
+                    if (_bossPosHistory.TryGetValue(oldTick, out var oldDict) && oldDict != null)
+                    {
+                        _bossPosHistory.Remove(oldTick);
+                        oldDict.Clear();
+                        if (_bossHistPool.Count < 32)
+                            _bossHistPool.Push(oldDict);
+                    }
+                    else
+                    {
+                        _bossPosHistory.Remove(oldTick);
+                    }
                 }
             }
             _bossPosHistory[curTick] = histSnap;
-
-            if (!hasClients || outbound == null || outbound.Count == 0)
-                return;
-
-            int wireEpoch = _syncedBarrierEpochTick;
-            if (wireEpoch < 0)
-                return;
-            outbound.Sort((a, b) => a.Id.CompareTo(b.Id));
-            Transport.Broadcast(SendChannel.ReliableOrdered, PacketType.HostBossFastSync, w =>
-            {
-                w.Write(wireEpoch);
-                w.Write(curTick);
-                w.Write((byte)outbound.Count);
-                for (int i = 0; i < outbound.Count; i++)
-                {
-                    var b = outbound[i];
-                    w.Write(b.Id);
-                    w.Write(b.X);
-                    w.Write(b.Y);
-                    w.Write(b.Life);
-                    byte flags = (byte)((b.IsAlerted ? 1 : 0)
-                        | (b.TargetEntityId != 0UL ? 2 : 0)
-                        | (!float.IsNaN(b.MoveX) && !float.IsNaN(b.MoveY) ? 4 : 0));
-                    w.Write(flags);
-                    if ((flags & 2) != 0) w.Write(b.TargetEntityId);
-                    if ((flags & 4) != 0) { w.Write(b.MoveX); w.Write(b.MoveY); }
-                }
-            });
         }
 
         private static PointF GetLocalMouseWorldPos()
