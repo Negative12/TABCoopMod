@@ -176,6 +176,61 @@ namespace TABCoopMod.Testing
         /// </summary>
         public static double TimeoutScale { get; private set; } = 1.0;
 
+        /// <summary>
+        /// Opt-in truly silent background test mode (TABCOOP_SILENT_BG=1): runs the full D3D9 GPU render
+        /// &amp; simulation loop on a never-shown hidden HWND without creating any virtual display, touching
+        /// Windows display topology/DPI, flashing on the primary monitor, stealing focus, or writing Configuration.txt.
+        /// </summary>
+        public static bool SilentBackground { get; private set; }
+
+        /// <summary>Logical offscreen backbuffer width in SilentBackground mode (TABCOOP_BG_SIZE, default 1280 or per-slot hetero profile).</summary>
+        public static int BackgroundWidth { get; private set; } = 1280;
+
+        /// <summary>Logical offscreen backbuffer height in SilentBackground mode (TABCOOP_BG_SIZE, default 720 or per-slot hetero profile).</summary>
+        public static int BackgroundHeight { get; private set; } = 720;
+
+        /// <summary>
+        /// Audio backend mode in SilentBackground mode (TABCOOP_BG_AUDIO):
+        /// "bass_muted" (default: runs real SoundPlayer_Bass + DXSoundSystem with channel volume forced to 0f),
+        /// "null" (zero-RNG SilentNullSoundPlayer without audio hardware init), or "on" (normal audible audio).
+        /// </summary>
+        public static string BackgroundAudioMode { get; private set; } = "on";
+
+        /// <summary>Backward-compatible flag: true whenever SilentBackground suppresses audible output ("bass_muted" or "null").</summary>
+        public static bool BackgroundMute => !string.Equals(BackgroundAudioMode, "on", StringComparison.OrdinalIgnoreCase);
+
+        /// <summary>Target render FPS cap in SilentBackground mode (TABCOOP_BG_FPS, default 60 or per-slot hetero profile; 0 = uncapped).</summary>
+        public static int BackgroundTargetFps { get; private set; } = 60;
+
+        /// <summary>
+        /// When true (TABCOOP_BG_HETERO=1), assigns intentionally asymmetric resolution, aspect ratio, render FPS,
+        /// and simulated focus state across instances (Slot 0: 1600x900@120fps Focused, Slot 1: 1280x800@30fps Unfocused,
+        /// Slot 2: 1440x900@48fps Focused) so multi-instance/replay tests actively catch FPS- and viewport-coupled desyncs.
+        /// </summary>
+        public static bool BackgroundHetero { get; private set; }
+
+        /// <summary>Resolved instance slot (0..2) used to select heterogeneous SilentBackground profiles.</summary>
+        public static int BackgroundSlot { get; private set; }
+
+        /// <summary>Simulated DXGame.Focused value in SilentBackground mode (TABCOOP_BG_FOCUS=0|1|auto; never activates OS window).</summary>
+        public static bool BackgroundSimulatedFocused { get; private set; }
+
+        /// <summary>
+        /// Opt-in synthetic cursor hover sweep inside the central viewport (TABCOOP_BG_HOVER_SWEEP=1) to exercise
+        /// OCellAreaCursor / hover hit-testing / UpdateObjectCursor paths in SilentBackground sync stress tests
+        /// without moving the user's real OS mouse.
+        /// </summary>
+        public static bool BackgroundHoverSweep { get; private set; }
+
+        /// <summary>
+        /// Optional explicit initial window bounds "X,Y,W,H" (TABCOOP_WINDOW_BOUNDS) for visible virtual-display
+        /// sessions so the window is born directly on the target monitor without flashing on the primary screen.
+        /// </summary>
+        public static System.Drawing.Rectangle? WindowBoundsOverride { get; private set; }
+
+        /// <summary>Suppresses initial Focus/Activate/BringToFront when spawning a visible test window (TABCOOP_NO_ACTIVATE=1).</summary>
+        public static bool WindowNoActivate { get; private set; }
+
         /// <summary>True when the MCP control server is enabled (TABCOOP_CONTROL_PORT set).</summary>
         public static bool ControlEnabled => ControlPort > 0;
 
@@ -301,6 +356,32 @@ namespace TABCoopMod.Testing
             {
                 TimeoutScale = ts;
             }
+
+            SilentBackground = ParseOptBool(Env("TABCOOP_SILENT_BG"), false);
+            BackgroundHetero = ParseOptBool(Env("TABCOOP_BG_HETERO"), false);
+            BackgroundSlot = ResolveBackgroundSlot(Env("TABCOOP_BG_SLOT"), Role, ReplayRun, ControlPort);
+            BackgroundHoverSweep = ParseOptBool(Env("TABCOOP_BG_HOVER_SWEEP"), false);
+            ResolveBackgroundProfile(
+                SilentBackground,
+                BackgroundHetero,
+                BackgroundSlot,
+                Env("TABCOOP_BG_SIZE"),
+                Env("TABCOOP_BG_FPS"),
+                Env("TABCOOP_BG_FOCUS"),
+                Env("TABCOOP_BG_AUDIO"),
+                Env("TABCOOP_BG_MUTE"),
+                out int bgW,
+                out int bgH,
+                out int bgFps,
+                out bool bgSimFocus,
+                out string bgAudioMode);
+            BackgroundWidth = bgW;
+            BackgroundHeight = bgH;
+            BackgroundTargetFps = bgFps;
+            BackgroundSimulatedFocused = bgSimFocus;
+            BackgroundAudioMode = bgAudioMode;
+            WindowBoundsOverride = TryParseBoundsSpec(Env("TABCOOP_WINDOW_BOUNDS"), out var wb) ? wb : (System.Drawing.Rectangle?)null;
+            WindowNoActivate = ParseOptBool(Env("TABCOOP_NO_ACTIVATE"), SilentBackground || WindowBoundsOverride.HasValue);
 
             string logDir = null;
             try { logDir = Path.GetDirectoryName(ModLogger.LogFilePath); } catch { }
@@ -460,6 +541,166 @@ namespace TABCoopMod.Testing
         }
 
         public static bool HasChaos => !string.IsNullOrEmpty(ChaosSpec);
+
+        public static int ResolveBackgroundSlot(string explicitSlotEnv, string role, int replayRun, int controlPort)
+        {
+            if (!string.IsNullOrWhiteSpace(explicitSlotEnv) && int.TryParse(explicitSlotEnv.Trim(), out int explicitSlot) && explicitSlot >= 0)
+                return explicitSlot % 3;
+
+            if (!string.IsNullOrWhiteSpace(role))
+            {
+                string r = role.Trim().ToLowerInvariant();
+                if (r.Contains("p3") || r.Contains("client2") || r.Contains("client_2"))
+                    return 2;
+                if (r.Contains("client") || r.Contains("p2"))
+                    return 1;
+                if (r.Contains("host") || r.Contains("p1"))
+                    return 0;
+            }
+
+            if (replayRun > 0)
+                return (replayRun - 1) % 3;
+
+            if (controlPort > 0)
+            {
+                int digit = controlPort % 10;
+                if (digit >= 1 && digit <= 9)
+                    return (digit - 1) % 3;
+                return controlPort % 3;
+            }
+
+            try
+            {
+                int count = System.Diagnostics.Process.GetProcessesByName("TheyAreBillions").Length;
+                return Math.Max(0, count - 1) % 3;
+            }
+            catch
+            {
+                return 0;
+            }
+        }
+
+        public static void ResolveBackgroundProfile(
+            bool silentBg,
+            bool hetero,
+            int slot,
+            string sizeSpec,
+            string fpsSpec,
+            string focusSpec,
+            string audioSpec,
+            string legacyMuteSpec,
+            out int width,
+            out int height,
+            out int targetFps,
+            out bool simFocused,
+            out string audioMode)
+        {
+            int normSlot = ((slot % 3) + 3) % 3;
+
+            // Default baselines: uniform 1280x720@60 unfocused, or intentionally asymmetric hetero profiles:
+            //   Slot 0 (Host / Pass 1): 1600x900 (16:9), 120 FPS, Focused=true
+            //   Slot 1 (Client / Pass 2): 1280x800 (16:10), 30 FPS, Focused=false
+            //   Slot 2 (P3): 1440x900 (16:10), 48 FPS, Focused=true
+            int defW = 1280, defH = 720, defFps = 60;
+            bool defFocus = false;
+            if (hetero)
+            {
+                switch (normSlot)
+                {
+                    case 0: defW = 1600; defH = 900; defFps = 120; defFocus = true; break;
+                    case 1: defW = 1280; defH = 800; defFps = 30; defFocus = false; break;
+                    default: defW = 1440; defH = 900; defFps = 48; defFocus = true; break;
+                }
+            }
+
+            width = defW;
+            height = defH;
+            string pickedSize = SelectPipeSlotToken(sizeSpec, normSlot);
+            if (TryParseSizeSpec(pickedSize, out int parsedW, out int parsedH))
+            {
+                width = parsedW;
+                height = parsedH;
+            }
+
+            targetFps = defFps;
+            string pickedFps = SelectPipeSlotToken(fpsSpec, normSlot);
+            if (!string.IsNullOrWhiteSpace(pickedFps) && int.TryParse(pickedFps.Trim(), out int parsedFps))
+            {
+                targetFps = Math.Max(0, Math.Min(240, parsedFps));
+            }
+
+            string pickedFocus = SelectPipeSlotToken(focusSpec, normSlot);
+            if (string.IsNullOrWhiteSpace(pickedFocus) || string.Equals(pickedFocus.Trim(), "auto", StringComparison.OrdinalIgnoreCase))
+            {
+                simFocused = defFocus;
+            }
+            else
+            {
+                simFocused = ParseOptBool(pickedFocus, defFocus);
+            }
+
+            // Audio mode: explicit TABCOOP_BG_AUDIO takes precedence; else legacy TABCOOP_BG_MUTE; else bass_muted in silentBg.
+            if (!string.IsNullOrWhiteSpace(audioSpec))
+            {
+                string a = audioSpec.Trim().ToLowerInvariant();
+                if (a == "null" || a == "none" || a == "silent_null")
+                    audioMode = "null";
+                else if (a == "on" || a == "audible" || a == "normal" || a == "0")
+                    audioMode = "on";
+                else
+                    audioMode = "bass_muted";
+            }
+            else if (!string.IsNullOrWhiteSpace(legacyMuteSpec))
+            {
+                audioMode = ParseOptBool(legacyMuteSpec, silentBg) ? "bass_muted" : "on";
+            }
+            else
+            {
+                audioMode = silentBg ? "bass_muted" : "on";
+            }
+        }
+
+        private static string SelectPipeSlotToken(string spec, int slot)
+        {
+            if (string.IsNullOrWhiteSpace(spec)) return null;
+            if (spec.IndexOf('|') < 0) return spec.Trim();
+            string[] tokens = spec.Split('|');
+            if (tokens.Length == 0) return null;
+            return tokens[slot % tokens.Length].Trim();
+        }
+
+        public static bool TryParseSizeSpec(string spec, out int width, out int height)
+        {
+            width = 1280;
+            height = 720;
+            if (string.IsNullOrWhiteSpace(spec)) return false;
+            string[] parts = spec.Trim().Split(new[] { 'x', 'X', ',', ';' }, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length != 2) return false;
+            if (!int.TryParse(parts[0].Trim(), out int w) || !int.TryParse(parts[1].Trim(), out int h))
+                return false;
+            if (w < 640 || w > 3840 || h < 360 || h > 2160)
+                return false;
+            width = w;
+            height = h;
+            return true;
+        }
+
+        public static bool TryParseBoundsSpec(string spec, out System.Drawing.Rectangle rect)
+        {
+            rect = System.Drawing.Rectangle.Empty;
+            if (string.IsNullOrWhiteSpace(spec)) return false;
+            string[] parts = spec.Trim().Split(new[] { ',', ';', ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length != 4) return false;
+            if (!int.TryParse(parts[0].Trim(), out int x)
+                || !int.TryParse(parts[1].Trim(), out int y)
+                || !int.TryParse(parts[2].Trim(), out int w)
+                || !int.TryParse(parts[3].Trim(), out int h))
+                return false;
+            if (w < 320 || w > 7680 || h < 200 || h > 4320)
+                return false;
+            rect = new System.Drawing.Rectangle(x, y, w, h);
+            return true;
+        }
 
         private static string Env(string name)
         {

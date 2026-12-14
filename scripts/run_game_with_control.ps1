@@ -14,6 +14,10 @@ param(
     [switch]$NoAutoLoad,
     [switch]$AutoShotOff,
     [switch]$VirtualDisplay,
+    [switch]$SilentBackground,
+    [ValidateSet("Silent", "Vdd")][string]$DisplayBackend = "Silent",
+    [string]$BgSize = "1280x720",
+    [ValidateSet("bass_muted", "null", "on")][string]$BgAudio = "bass_muted",
     [string]$VirtualDisplayMode = "1920x1080"
 )
 
@@ -45,9 +49,22 @@ if (-not $NoAutoLoad -and $SavePath) {
     Remove-Item Env:TABCOOP_AUTO_LOAD_SAVE -ErrorAction SilentlyContinue
 }
 
-$useVdd = ($VirtualDisplay -or $env:TABCOOP_VIRTUAL_DISPLAY -eq "1") -and ($env:TABCOOP_VIRTUAL_DISPLAY_ACTIVE -ne "1")
-if ($useVdd) {
-    & pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "virtual_display.ps1") -Action Ensure -Mode $VirtualDisplayMode | Out-Null
+$alreadyWrapped = ($env:TABCOOP_VIRTUAL_DISPLAY_ACTIVE -eq "1")
+$wantHidden = $SilentBackground -or ($env:TABCOOP_SILENT_BG -eq "1") -or (($VirtualDisplay -or $env:TABCOOP_VIRTUAL_DISPLAY -eq "1") -and $DisplayBackend -eq "Silent")
+$useVdd = (-not $alreadyWrapped) -and (-not $wantHidden) -and ($VirtualDisplay -or $env:TABCOOP_VIRTUAL_DISPLAY -eq "1") -and ($DisplayBackend -eq "Vdd")
+
+if ($wantHidden -and -not $alreadyWrapped) {
+    $env:TABCOOP_SILENT_BG = "1"
+    if ([string]::IsNullOrWhiteSpace($env:TABCOOP_BG_SIZE)) { $env:TABCOOP_BG_SIZE = $BgSize }
+    if ([string]::IsNullOrWhiteSpace($env:TABCOOP_BG_AUDIO)) { $env:TABCOOP_BG_AUDIO = $BgAudio }
+}
+elseif ($useVdd) {
+    $vddJson = (& pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "virtual_display.ps1") -Action Ensure -Mode $VirtualDisplayMode -Json | Out-String).Trim()
+    if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($vddJson)) {
+        $vddInfo = $vddJson | ConvertFrom-Json
+        $env:TABCOOP_WINDOW_BOUNDS = "{0},{1},{2},{3}" -f $vddInfo.x, $vddInfo.y, $vddInfo.width, $vddInfo.height
+        $env:TABCOOP_NO_ACTIVATE = "1"
+    }
 }
 
 $proc = Start-Process -FilePath $exe -WorkingDirectory $GameDir -PassThru
@@ -55,4 +72,9 @@ if ($useVdd -and $proc) {
     & pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "move_game_window.ps1") -ProcessId @($proc.Id) -Mode $VirtualDisplayMode -TimeoutSeconds 60 | Out-Host
 }
 $auto = if ($SavePath -and -not $NoAutoLoad) { $SavePath } else { "no" }
-Write-Host "Launched TheyAreBillions (pid=$($proc.Id)). Control port=$ControlPort  autoLoad=$auto  autoShot=$($env:TABCOOP_AUTO_SHOT)  shotDir=$ShotDir  virtualDisplay=$useVdd"
+$bgLabel = if ($wantHidden) {
+    $sz = if ($env:TABCOOP_BG_SIZE) { $env:TABCOOP_BG_SIZE } elseif ($env:TABCOOP_BG_HETERO -eq "1") { "hetero" } else { $BgSize }
+    $au = if ($env:TABCOOP_BG_AUDIO) { $env:TABCOOP_BG_AUDIO } else { $BgAudio }
+    "silent($sz,$au)"
+} elseif ($useVdd) { "vdd($VirtualDisplayMode)" } else { "normal" }
+Write-Host "Launched TheyAreBillions (pid=$($proc.Id)). Control port=$ControlPort  autoLoad=$auto  autoShot=$($env:TABCOOP_AUTO_SHOT)  shotDir=$ShotDir  display=$bgLabel"

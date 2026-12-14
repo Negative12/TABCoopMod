@@ -249,7 +249,7 @@ function Ensure-TrayRunning {
     if ($procs.Count -gt 0) {
         return $procs[0]
     }
-    $p = Start-Process -FilePath $exe -WorkingDirectory $ToolDir -PassThru
+    $p = Start-Process -FilePath $exe -ArgumentList @("-silent") -WorkingDirectory $ToolDir -PassThru
     Start-Sleep -Seconds 3
     if ($p.HasExited) {
         throw "ParsecDisplay tray exited immediately (exit=$($p.ExitCode)). Check '$ToolDir\debug.log'."

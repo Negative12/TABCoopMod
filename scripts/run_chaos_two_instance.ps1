@@ -22,6 +22,13 @@ param(
     [int]$HostMinFrameMs = 0,
     [int]$HostExtraTickMs = 0,
     [switch]$VirtualDisplay,
+    [switch]$SilentBackground,
+    [ValidateSet("Silent", "Vdd")][string]$DisplayBackend = "Silent",
+    [string]$BgSize = "",
+    [string]$BgFps = "",
+    [ValidateSet("bass_muted", "null", "on")][string]$BgAudio = "bass_muted",
+    [switch]$UniformBg,
+    [switch]$NoHoverSweep,
     [string]$VirtualDisplayMode = "1920x1080"
 )
 
@@ -35,9 +42,24 @@ if (-not (Test-Path $SavePath)) { Write-Error "Save not found: $SavePath"; exit 
 $hostLog = Join-Path $GameDir "TABCoopMod.host.log"
 $clientLog = Join-Path $GameDir "TABCoopMod.client.log"
 
-$useVdd = ($VirtualDisplay -or $env:TABCOOP_VIRTUAL_DISPLAY -eq "1") -and ($env:TABCOOP_VIRTUAL_DISPLAY_ACTIVE -ne "1")
-if ($useVdd) {
-    & pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "virtual_display.ps1") -Action Ensure -Mode $VirtualDisplayMode | Out-Null
+$alreadyWrapped = ($env:TABCOOP_VIRTUAL_DISPLAY_ACTIVE -eq "1")
+$wantHidden = $SilentBackground -or ($env:TABCOOP_SILENT_BG -eq "1") -or (($VirtualDisplay -or $env:TABCOOP_VIRTUAL_DISPLAY -eq "1") -and $DisplayBackend -eq "Silent")
+$useVdd = (-not $alreadyWrapped) -and (-not $wantHidden) -and ($VirtualDisplay -or $env:TABCOOP_VIRTUAL_DISPLAY -eq "1") -and ($DisplayBackend -eq "Vdd")
+if ($wantHidden -and -not $alreadyWrapped) {
+    $env:TABCOOP_SILENT_BG = "1"
+    if ([string]::IsNullOrWhiteSpace($env:TABCOOP_BG_HETERO)) { $env:TABCOOP_BG_HETERO = if ($UniformBg) { "0" } else { "1" } }
+    if (-not [string]::IsNullOrWhiteSpace($BgSize)) { $env:TABCOOP_BG_SIZE = $BgSize }
+    if (-not [string]::IsNullOrWhiteSpace($BgFps)) { $env:TABCOOP_BG_FPS = $BgFps }
+    if ([string]::IsNullOrWhiteSpace($env:TABCOOP_BG_AUDIO)) { $env:TABCOOP_BG_AUDIO = $BgAudio }
+    if ([string]::IsNullOrWhiteSpace($env:TABCOOP_BG_HOVER_SWEEP)) { $env:TABCOOP_BG_HOVER_SWEEP = if ($NoHoverSweep) { "0" } else { "1" } }
+}
+elseif ($useVdd) {
+    $vddJson = (& pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "virtual_display.ps1") -Action Ensure -Mode $VirtualDisplayMode -Json | Out-String).Trim()
+    if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($vddJson)) {
+        $vddInfo = $vddJson | ConvertFrom-Json
+        $env:TABCOOP_WINDOW_BOUNDS = "{0},{1},{2},{3}" -f $vddInfo.x, $vddInfo.y, $vddInfo.width, $vddInfo.height
+        $env:TABCOOP_NO_ACTIVATE = "1"
+    }
 }
 
 Get-Process *TheyAreBillions* -ErrorAction SilentlyContinue | Stop-Process -Force

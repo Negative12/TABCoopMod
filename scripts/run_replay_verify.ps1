@@ -15,6 +15,12 @@ param(
     [string]$GameDir = "",
     [int]$TimeoutSeconds = 180,
     [switch]$VirtualDisplay,
+    [switch]$SilentBackground,
+    [ValidateSet("Silent", "Vdd")][string]$DisplayBackend = "Silent",
+    [string]$BgSize = "",
+    [string]$BgFps = "",
+    [ValidateSet("bass_muted", "null", "on")][string]$BgAudio = "bass_muted",
+    [switch]$UniformBg,
     [string]$VirtualDisplayMode = "1920x1080"
 )
 
@@ -31,9 +37,23 @@ $log = Join-Path $GameDir "TABCoopMod.log"
 if (-not (Test-Path $exe)) { Write-Error "Game exe not found: $exe"; exit 2 }
 if (-not (Test-Path $SavePath)) { Write-Error "Save not found: $SavePath"; exit 2 }
 
-$useVdd = ($VirtualDisplay -or $env:TABCOOP_VIRTUAL_DISPLAY -eq "1") -and ($env:TABCOOP_VIRTUAL_DISPLAY_ACTIVE -ne "1")
-if ($useVdd) {
-    & pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "virtual_display.ps1") -Action Ensure -Mode $VirtualDisplayMode | Out-Null
+$alreadyWrapped = ($env:TABCOOP_VIRTUAL_DISPLAY_ACTIVE -eq "1")
+$wantHidden = $SilentBackground -or ($env:TABCOOP_SILENT_BG -eq "1") -or (($VirtualDisplay -or $env:TABCOOP_VIRTUAL_DISPLAY -eq "1") -and $DisplayBackend -eq "Silent")
+$useVdd = (-not $alreadyWrapped) -and (-not $wantHidden) -and ($VirtualDisplay -or $env:TABCOOP_VIRTUAL_DISPLAY -eq "1") -and ($DisplayBackend -eq "Vdd")
+if ($wantHidden -and -not $alreadyWrapped) {
+    $env:TABCOOP_SILENT_BG = "1"
+    if ([string]::IsNullOrWhiteSpace($env:TABCOOP_BG_HETERO)) { $env:TABCOOP_BG_HETERO = if ($UniformBg) { "0" } else { "1" } }
+    if (-not [string]::IsNullOrWhiteSpace($BgSize)) { $env:TABCOOP_BG_SIZE = $BgSize }
+    if (-not [string]::IsNullOrWhiteSpace($BgFps)) { $env:TABCOOP_BG_FPS = $BgFps }
+    if ([string]::IsNullOrWhiteSpace($env:TABCOOP_BG_AUDIO)) { $env:TABCOOP_BG_AUDIO = $BgAudio }
+}
+elseif ($useVdd) {
+    $vddJson = (& pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "virtual_display.ps1") -Action Ensure -Mode $VirtualDisplayMode -Json | Out-String).Trim()
+    if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($vddJson)) {
+        $vddInfo = $vddJson | ConvertFrom-Json
+        $env:TABCOOP_WINDOW_BOUNDS = "{0},{1},{2},{3}" -f $vddInfo.x, $vddInfo.y, $vddInfo.width, $vddInfo.height
+        $env:TABCOOP_NO_ACTIVATE = "1"
+    }
 }
 
 function Stop-Game { Get-Process *TheyAreBillions* -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep -Milliseconds 500 }
@@ -80,13 +100,13 @@ if ($RunMode -eq "twoproc") {
 
     $r1 = Join-Path $GameDir "coop_replay_run1.timeline"
     $r2 = Join-Path $GameDir "coop_replay_run2.timeline"
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $ScriptDir "compare_hashes.ps1") -Run1 $r1 -Run2 $r2
+    & pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $ScriptDir "compare_hashes.ps1") -Run1 $r1 -Run2 $r2
     $hashExit = $LASTEXITCODE
 
     $p1 = Join-Path $GameDir "coop_pos_run1.txt"
     $p2 = Join-Path $GameDir "coop_pos_run2.txt"
     if ((Test-Path $p1) -and (Test-Path $p2)) {
-        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $ScriptDir "compare_pos.ps1") -Run1 $p1 -Run2 $p2
+        & pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $ScriptDir "compare_pos.ps1") -Run1 $p1 -Run2 $p2
     }
     exit $hashExit
 }
