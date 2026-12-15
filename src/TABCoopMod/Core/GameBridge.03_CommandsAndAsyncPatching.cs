@@ -1645,26 +1645,33 @@ namespace TABCoopMod.Core
         }
 
         /// <summary>
-        /// Safely resets physics velocity/force, pathing scratch state, and any interrupted Harpy jump
+        /// Safely resets physics velocity/force, optional pathing scratch state, and any interrupted Harpy jump
         /// state (JumpDestiny, TMovementMode.Jump, H, Z_Offset, and Body.CollisionMask == 0u) when a
         /// zombie is teleported by async position alignment or player-favorable outward snap.
+        /// Set clearPath=false for small position nudges (&lt;2 cells) so Client retains its A* waypoints
+        /// and avoids straight-line wall stalls or redundant pathfinding storms.
         /// </summary>
-        public static void ResetZombieJumpAndVelocityAfterTeleport(DXEntity entity)
+        public static void ResetZombieJumpAndVelocityAfterTeleport(DXEntity entity, bool clearPath = true)
         {
             if (entity == null || entity.Disposed)
                 return;
             try
             {
+                bool isParkedKin = Determinism.SwarmAlgorithmicOptManager.IsKinematicBodyParked(entity)
+                    || Determinism.ZombieSimulationLodManager.IsDormantBodyParkedOffMap(entity);
                 if (_mGetEntityMovable != null && _mGetEntityMovable.DeclaringType.IsInstanceOfType(entity))
                 {
                     object movable = _mGetEntityMovable.Invoke(entity, null);
                     if (movable != null)
                     {
-                        (_propMovablePath?.GetValue(movable) as IList)?.Clear();
-                        _fieldMovablePendingPathResult?.SetValue(movable, null);
-                        _fieldMovablePendingPath?.SetValue(movable, null);
-                        _fieldMovableDirectPathFlag?.SetValue(movable, false);
-                        _fieldMovableLastEvaluatedTarget?.SetValue(movable, new PointF(float.NaN, float.NaN));
+                        if (clearPath)
+                        {
+                            (_propMovablePath?.GetValue(movable) as IList)?.Clear();
+                            _fieldMovablePendingPathResult?.SetValue(movable, null);
+                            _fieldMovablePendingPath?.SetValue(movable, null);
+                            _fieldMovableDirectPathFlag?.SetValue(movable, false);
+                            _fieldMovableLastEvaluatedTarget?.SetValue(movable, new PointF(float.NaN, float.NaN));
+                        }
 
                         bool wasJumping = (_propMovableIsJumping != null && (bool)_propMovableIsJumping.GetValue(movable))
                             || (_propMovableJumpDestiny != null && _propMovableJumpDestiny.GetValue(movable) != null)
@@ -1676,25 +1683,31 @@ namespace TABCoopMod.Core
                                 _fieldMovableMovementMode.SetValue(movable, Enum.ToObject(_fieldMovableMovementMode.FieldType, 2)); // Run = 2
                             entity.H = 0f;
                             entity.Z_Offset = 0;
-                            var b = entity.Body;
-                            if (b != null && b.Handle != IntPtr.Zero && _propZxEntityBodyCollisionMask != null
-                                && TypeZXEntity != null && TypeZXEntity.IsInstanceOfType(entity))
+                            if (!isParkedKin)
                             {
-                                uint restoreMask = Convert.ToUInt32(_propZxEntityBodyCollisionMask.GetValue(entity));
-                                if (restoreMask != 0u)
-                                    b.CollisionMask = restoreMask;
+                                var b = entity.Body;
+                                if (b != null && b.Handle != IntPtr.Zero && _propZxEntityBodyCollisionMask != null
+                                    && TypeZXEntity != null && TypeZXEntity.IsInstanceOfType(entity))
+                                {
+                                    uint restoreMask = Convert.ToUInt32(_propZxEntityBodyCollisionMask.GetValue(entity));
+                                    if (restoreMask != 0u)
+                                        b.CollisionMask = restoreMask;
+                                }
                             }
                         }
                     }
                 }
 
-                var body = entity.Body;
-                if (body != null && body.Handle != IntPtr.Zero)
+                if (!isParkedKin)
                 {
-                    var zero = new PointF(0f, 0f);
-                    body.PhysicVelocity = zero;
-                    body.Velocity = zero;
-                    body.PhysicForce = zero;
+                    var body = entity.Body;
+                    if (body != null && body.Handle != IntPtr.Zero)
+                    {
+                        var zero = new PointF(0f, 0f);
+                        body.PhysicVelocity = zero;
+                        body.Velocity = zero;
+                        body.PhysicForce = zero;
+                    }
                 }
             }
             catch { }

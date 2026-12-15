@@ -616,6 +616,20 @@ namespace TABCoopMod.Sync
                         float actualDy = ny - e.Position.Y;
                         Point prevCell = e.Cell;
                         var newPos = new PointF(nx, ny);
+                        bool isParkedKin = isZombie && SwarmAlgorithmicOptManager.IsKinematicBodyParked(e);
+                        bool isDormantOffMap = isZombie && ZombieSimulationLodManager.IsDormantBodyParkedOffMap(e);
+                        bool skipBodyPhysWrite = isParkedKin || isDormantOffMap;
+                        bool clearZombiePath = dist >= 2.0f;
+                        if (isParkedKin && clearZombiePath)
+                        {
+                            // Large jump/teleport on an M6-parked zombie: stage unpark so the physics thread
+                            // switches Static -> Dynamic and restores body.PhysicPosition from e.Position cleanly.
+                            SwarmAlgorithmicOptManager.UnparkKinematicBody(e);
+                        }
+                        if (isDormantOffMap && clearZombiePath)
+                        {
+                            ZombieSimulationLodManager.WakeDormantEntity(e);
+                        }
                         e.LastPosition = newPos;
                         e.Position = newPos;
                         var body = e.Body;
@@ -623,12 +637,13 @@ namespace TABCoopMod.Sync
                         {
                             body.LastPositionComputed = newPos;
                             body.PositionComputed = newPos;
-                            body.PhysicPosition = newPos;
+                            if (!skipBodyPhysWrite)
+                                body.PhysicPosition = newPos;
                         }
                         if (!isZombie)
                             GameBridge.ResetMovablePathAfterAsyncTeleport(e, zeroVelocity: dist >= 1.5f, snapDx: actualDx, snapDy: actualDy);
                         else
-                            GameBridge.ResetZombieJumpAndVelocityAfterTeleport(e);
+                            GameBridge.ResetZombieJumpAndVelocityAfterTeleport(e, clearPath: clearZombiePath);
                         if (isZombie && (dist > MaxAsyncNudgeCells
                             || e.Cell != prevCell
                             || (e.SceneObject != null && (!e.SceneObject.Visible || e.SceneObject.Opacity < 0.01f))))

@@ -1873,6 +1873,8 @@ namespace TABCoopMod.Determinism
 
         internal static DeterministicSavePayload CaptureCurrentSavePayload(DXGame game = null)
         {
+            SwarmAlgorithmicOptManager.FlushAllKinematicBodiesToPhysics();
+            ZombieSimulationLodManager.FlushAllDormantBucketsAndRestoreMasks();
             game = game ?? DXGame.Current;
             var payload = new DeterministicSavePayload();
             if (game != null)
@@ -3111,6 +3113,7 @@ namespace TABCoopMod.Determinism
         private const int MaxPhysicsWorkers = 8;
         private static bool _mergedPhysAccessorsTried;
         private static bool _mergedPhysAccessorsReady;
+        internal static bool IsMergedPhysicsReadbackReady => _mergedPhysAccessorsReady;
         private static Func<DXEntity, PointF> _physGetRawPos;
         private static Action<DXEntity, PointF> _physSetRawPos;
         private static Func<DXEntity, PointF> _physGetRawLastPos;
@@ -3715,6 +3718,8 @@ namespace TABCoopMod.Determinism
             DXEntity ent = body.GameEntity;
             if (ent == null || ent.Disposed || ent.PhysicalType != DXBodyType.Dynamic || (ent.ID & 0x8000000000000000UL) != 0UL)
                 return false;
+            if (SwarmAlgorithmicOptManager.IsKinematicBodyParked(ent) || ZombieSimulationLodManager.IsDormantBodyParkedOffMap(ent))
+                return false;
 
             PointF rawPhysPos = body.PhysicPosition;
             bool posValid = IsFinite(rawPhysPos.X) && IsFinite(rawPhysPos.Y);
@@ -3835,7 +3840,7 @@ namespace TABCoopMod.Determinism
                 if (ent == null || ent.Disposed) continue;
                 if (ent.PhysicalType != DXBodyType.Dynamic) continue;
 
-                if (SwarmAlgorithmicOptManager.IsKinematicBodyParked(ent))
+                if (SwarmAlgorithmicOptManager.IsKinematicBodyParked(ent) || ZombieSimulationLodManager.IsDormantBodyParkedOffMap(ent))
                     continue;
 
                 if ((ent.ID & 0x8000000000000000UL) != 0UL)

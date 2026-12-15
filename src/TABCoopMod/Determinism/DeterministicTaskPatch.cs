@@ -288,14 +288,23 @@ namespace TABCoopMod.Determinism
                 }
 
                 // Physics Loop 1 (StartUpdatePhysics):
+                // - Apply pending M6 kinematic and Stage 5A dormant body transitions EXACTLY ONCE per physics step
+                //   before dispatching Loop 1 so M2 parallel vs filtered sequential fallback can never double-drain
+                //   rate-limited transition queues and cause peer divergence.
                 // - When Module M2 (OptPhysBridgePar) is enabled, runs Two-Phase Fork-Join steering across ParallelWorkers
                 //   using direct cpBody pointers for awake bodies and sequential Phase 1B commit for sleeping islands.
                 // - Otherwise runs sequentially on the physics thread while bypassing resting dormant zombies.
-                if (!SwarmAlgorithmicOptManager.TryRunParallelStartUpdatePhysics(__0, __1)
-                    && !ZombieSimulationLodManager.TryRunFilteredStartUpdatePhysics(__0, __1))
+                if (!LockstepClock.InPhysicsReadback)
                 {
-                    if (!LockstepClock.InPhysicsReadback && ZombieSimulationLodManager.HasPendingDormantMaskOps)
+                    SwarmAlgorithmicOptManager.ApplyPendingKinematicTransitions();
+                    if (ZombieSimulationLodManager.HasPendingDormantMaskOps)
                         ZombieSimulationLodManager.ApplyPendingDormantBodyMaskOps();
+                }
+
+                if (LockstepClock.InPhysicsReadback
+                    || (!SwarmAlgorithmicOptManager.TryRunParallelStartUpdatePhysics(__0, __1)
+                        && !ZombieSimulationLodManager.TryRunFilteredStartUpdatePhysics(__0, __1)))
+                {
                     __2(__0, __1);
                 }
 

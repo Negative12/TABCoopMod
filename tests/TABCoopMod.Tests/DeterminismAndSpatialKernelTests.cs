@@ -1137,13 +1137,15 @@ namespace TABCoopMod.Tests
             MethodInfo mClear = typeof(ZombieSimulationLodManager).GetMethod("ClearDormantBucketsOnReset", StaticNonPub);
             FieldInfo fQueue = typeof(ZombieSimulationLodManager).GetField("_pendingDormantMaskQueue", StaticNonPub);
             FieldInfo fDesired = typeof(ZombieSimulationLodManager).GetField("_stagedDormantMaskDesired", StaticNonPub);
-            FieldInfo fStripped = typeof(ZombieSimulationLodManager).GetField("_dormantStrippedOrigMask", StaticNonPub);
+            FieldInfo fStripped = typeof(ZombieSimulationLodManager).GetField("_dormantParkedBodies", StaticNonPub);
+            Type tState = typeof(ZombieSimulationLodManager).GetNestedType("DormantParkedState", BindingFlags.NonPublic);
 
             Assert.NotNull(mStage);
             Assert.NotNull(mClear);
             Assert.NotNull(fQueue);
             Assert.NotNull(fDesired);
             Assert.NotNull(fStripped);
+            Assert.NotNull(tState);
 
             mClear.Invoke(null, new object[] { false });
             try
@@ -1151,7 +1153,7 @@ namespace TABCoopMod.Tests
                 var ent = new FakeInteractiveClosureOwner(90001UL);
                 var queue = (IList<DXVision.DXEntity>)fQueue.GetValue(null);
                 var desired = (IDictionary<DXVision.DXEntity, bool>)fDesired.GetValue(null);
-                var stripped = (IDictionary<DXVision.DXEntity, uint>)fStripped.GetValue(null);
+                var stripped = (System.Collections.IDictionary)fStripped.GetValue(null);
 
                 // Park -> Wake -> Park in the same frame before physics drain must coalesce to 1 entry with desired=true.
                 mStage.Invoke(null, new object[] { ent, true });
@@ -1161,11 +1163,14 @@ namespace TABCoopMod.Tests
                 Assert.Single(queue);
                 Assert.True(desired.TryGetValue(ent, out bool want) && want);
 
-                // Mid-match rebuild on the same live level (restoreLiveMasks: true) must keep OrigMask and queue a restore op.
-                stripped[ent] = 0x1Fu;
+                // Mid-match rebuild on the same live level (restoreLiveMasks: true) must keep OrigMask/State and queue a restore op.
+                object stBox = Activator.CreateInstance(tState);
+                tState.GetField("OrigMask").SetValue(stBox, 0x1Fu);
+                tState.GetField("RawIdx").SetValue(stBox, -1);
+                stripped[ent] = stBox;
                 mClear.Invoke(null, new object[] { true });
 
-                Assert.True(stripped.ContainsKey(ent));
+                Assert.True(stripped.Contains(ent));
                 Assert.True(desired.TryGetValue(ent, out bool wantRestore) && !wantRestore);
                 Assert.Single(queue);
                 Assert.True(ZombieSimulationLodManager.HasPendingDormantMaskOps);
@@ -1585,25 +1590,34 @@ namespace TABCoopMod.Tests
             Assert.NotNull(fMaxCollided);
 
             int maxCap = (int)fMaxCollided.GetValue(null);
-            Assert.Equal(192, maxCap);
+            Assert.Equal(384, maxCap);
 
             Type entryType = typeof(ZombieMidpointCanceller).GetNestedType("HostCollidedPosEntry", BindingFlags.NonPublic);
             FieldInfo fEid = entryType.GetField("EntityId");
             FieldInfo fQx = entryType.GetField("QuantizedX");
             FieldInfo fQy = entryType.GetField("QuantizedY");
+            FieldInfo fPrio = entryType.GetField("Priority");
             Assert.NotNull(entryType);
+            Assert.NotNull(fPrio);
 
             ZombieMidpointCanceller.Reset();
             try
             {
                 var workerArr = (System.Collections.IList[])fWorkerCollided.GetValue(null);
-                // Populate 400 collided entries across 2 workers (> MaxExactCollidedBodiesPerStep=192).
-                for (int i = 0; i < 400; i++)
+                // Populate 600 collided entries across 2 workers (> MaxExactCollidedBodiesPerStep=384),
+                // including 32 high-priority Harpy/Boss entries (Priority=2) that must ALL survive compaction.
+                var expectedHighPrioIds = new HashSet<ulong>();
+                for (int i = 0; i < 600; i++)
                 {
+                    ulong id = (ulong)(3000 - i);
+                    byte prio = (i < 32) ? (byte)2 : ((i < 64) ? (byte)1 : (byte)0);
+                    if (prio == 2) expectedHighPrioIds.Add(id);
+
                     object e = Activator.CreateInstance(entryType);
-                    fEid.SetValue(e, (ulong)(2000 - i));
+                    fEid.SetValue(e, id);
                     fQx.SetValue(e, (uint)(10000 + i));
                     fQy.SetValue(e, (uint)(20000 + i));
+                    fPrio.SetValue(e, prio);
                     workerArr[i & 1].Add(e);
                 }
 
@@ -1611,6 +1625,7 @@ namespace TABCoopMod.Tests
 
                 int totalEmittedBodies = 0;
                 int pktCount = 0;
+                var emittedIds = new HashSet<ulong>();
                 while (ZombieMidpointCanceller.TryDequeueHostOutgoingPacket(out byte[] pkt))
                 {
                     pktCount++;
@@ -1622,18 +1637,45 @@ namespace TABCoopMod.Tests
                         ushort count = br.ReadUInt16();
                         Assert.Equal(777, tick);
                         Assert.True((flagsAndScale & 0x8000) != 0);
+                        ulong prevId = 0UL;
+                        for (int k = 0; k < count; k++)
+                        {
+                            ulong id = prevId + TABCoopMod.Commands.NetCommand.ReadVarUInt64(br);
+                            br.ReadUInt32();
+                            br.ReadByte();
+                            prevId = id;
+                            emittedIds.Add(id);
+                        }
                         totalEmittedBodies += count;
                     }
                 }
 
-                Assert.InRange(pktCount, 1, 2);
+                Assert.InRange(pktCount, 2, 4);
                 Assert.Equal(maxCap, totalEmittedBodies);
+                foreach (ulong highId in expectedHighPrioIds)
+                    Assert.Contains(highId, emittedIds);
                 Assert.Empty((System.Collections.IList)fMergedCollided.GetValue(null));
             }
             finally
             {
                 ZombieMidpointCanceller.Reset();
             }
+        }
+
+        [Fact]
+        public void SwarmOptM3AndM6_ColdStartClassificationAndHarpyExclusion_WorkDeterministically()
+        {
+            TestRuntimeBootstrap.EnsureVanillaGameBridgeInitialized();
+
+            // Verify M3 standard-zombie classification initializes metadata on cold call instead of poisoning cache with false.
+            Type tWeak = GameBridge.GameAssembly.GetType("ZX.Entities.ZombieWeakA");
+            Type tHarpy = GameBridge.TypeZombieHarpy ?? GameBridge.GameAssembly.GetType(ObfuscatedSymbols.Type_ZombieHarpy);
+            Assert.NotNull(tWeak);
+            Assert.NotNull(tHarpy);
+
+            Assert.True(SwarmAlgorithmicOptManager.IsStandardZombieUpdateType(tWeak));
+            Assert.True(SwarmAlgorithmicOptManager.IsJumpCapableZombieType(tHarpy));
+            Assert.False(SwarmAlgorithmicOptManager.IsJumpCapableZombieType(tWeak));
         }
 
         [Fact]
@@ -1900,6 +1942,58 @@ namespace TABCoopMod.Tests
                 TABCoopMod.Sync.CoopSessionManager.StopSession();
                 TABCoopMod.Sync.FactionOwnershipTracker.Reset();
             }
+        }
+
+        [Fact]
+        public void OffMapDynamicParkPos_AndPhys1WorkerCount_AreStatelessNonOverlappingAndDeterministic()
+        {
+            var seen = new HashSet<long>();
+            int collisions = 0;
+            for (ulong id = 100001UL; id < 101001UL; id++)
+            {
+                PointF pos = SwarmAlgorithmicOptManager.ComputeDeterministicOffMapParkPos(id);
+                Assert.True(pos.X <= -4096f && pos.X >= -6142f);
+                Assert.True(pos.Y <= -4096f && pos.Y >= -6142f);
+                // Strictly stateless & deterministic
+                Assert.Equal(pos, SwarmAlgorithmicOptManager.ComputeDeterministicOffMapParkPos(id));
+                long key = ((long)(int)pos.X << 32) ^ (uint)(int)pos.Y;
+                if (!seen.Add(key))
+                    collisions++;
+            }
+            // Across 1,000 IDs on a 1,048,576-cell grid, expected collisions < 1; allow generous <= 5
+            Assert.True(collisions <= 5, $"Too many off-map hash collisions: {collisions}");
+
+            // Synced dynamic count (excluding M6-parked & off-map dormant) must pick full 4 workers on swarm scale
+            // without double-subtracting dormant counts.
+            Assert.Equal(4, SwarmAlgorithmicOptManager.ComputeEffectivePhys1WorkerCount(
+                sliceTotal: 29000,
+                activeUpdateCount: 19046,
+                hasActiveUpdateCount: true,
+                dormantCount: 10481,
+                parkedKinematicCount: 0,
+                configuredWorkers: 4));
+
+            // Quiet early game (<512 awake) still returns 1 worker to avoid Parallel.For overhead.
+            Assert.Equal(1, SwarmAlgorithmicOptManager.ComputeEffectivePhys1WorkerCount(
+                sliceTotal: 15000,
+                activeUpdateCount: 1200,
+                hasActiveUpdateCount: true,
+                dormantCount: 900,
+                parkedKinematicCount: 0,
+                configuredWorkers: 4));
+
+            // M6 crowd-density cell counter must ignore local 0x8000... ambient entities (Ravens/VFX)
+            // so camera-culled ambient objects can never cause peer divergence in AdvanceKinematicCrowdPostPhysicsStep.
+            var cellEntities = new List<DXVision.DXEntity>
+            {
+                new FakeInteractiveClosureOwner(1001UL),
+                new FakeInteractiveClosureOwner(0x8000000000000001UL),
+                new FakeInteractiveClosureOwner(1002UL),
+                new FakeInteractiveClosureOwner(0x8000000000000099UL),
+                null
+            };
+            Assert.Equal(2, SwarmAlgorithmicOptManager.CountSyncedEntitiesInCell(cellEntities));
+            Assert.Equal(0, SwarmAlgorithmicOptManager.CountSyncedEntitiesInCell(null));
         }
 
         private sealed class StubActiveTransport : TABCoopMod.Networking.INetworkTransport

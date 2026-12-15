@@ -53,11 +53,24 @@ namespace TABCoopMod.Determinism
             public int LastRawIdx;
         }
 
+        private struct DormantParkedState
+        {
+            public uint OrigMask;
+            public int RawIdx;
+            public bool ParkedOffMap;
+        }
+
+        private const int MaxDormantOffMapParksPerStep = 768;
+        private static readonly IntPtr DormantMultiOccupantSentinel = new IntPtr(-1);
         private static readonly object _dormantMaskLock = new object();
         private static readonly List<DXEntity> _pendingDormantMaskQueue = new List<DXEntity>(2048);
         private static readonly HashSet<DXEntity> _pendingDormantMaskSet = new HashSet<DXEntity>();
         private static readonly Dictionary<DXEntity, bool> _stagedDormantMaskDesired = new Dictionary<DXEntity, bool>(4096);
-        private static readonly Dictionary<DXEntity, uint> _dormantStrippedOrigMask = new Dictionary<DXEntity, uint>(16384);
+        private static readonly Dictionary<DXEntity, DormantParkedState> _dormantParkedBodies = new Dictionary<DXEntity, DormantParkedState>(16384);
+        private static readonly List<DXEntity> _dormantDeferredStripQueue = new List<DXEntity>(1024);
+        private static IntPtr[] _dormantOffMapIdByRawIdx = new IntPtr[196608];
+        private static readonly Dictionary<int, int> _dormantOffMapOccupants = new Dictionary<int, int>(64);
+        private static volatile int _dormantOffMapCount;
         private static volatile int _pendingDormantMaskOpCount;
 
         // Bitmask returned by compiled fast inspector TABCoop_InspectZombieLod
@@ -125,6 +138,7 @@ namespace TABCoopMod.Determinism
         private const byte PreAct_InvokeSkipStep = 5;
         private const byte PreAct_InvokeFull = 6;
         private const byte PreAct_Fallback = 7;
+        private const byte PreAct_KinFastSkip = 8;
 
         private struct LodPreSlot
         {
@@ -729,6 +743,7 @@ namespace TABCoopMod.Determinism
                     }
 
                     _metaValid = true;
+                    SwarmAlgorithmicOptManager.EnsureInitialized();
                     ModLogger.Info("[Perf] Compiled ZombieSimulationLodManager zero-reflection delegates (Stage 5A-5C v2).");
                 }
                 catch (Exception ex)
@@ -1166,6 +1181,130 @@ namespace TABCoopMod.Determinism
         }
 
         internal static bool HasPendingDormantMaskOps => _pendingDormantMaskOpCount > 0;
+        internal static int DormantOffMapParkedCount => _dormantOffMapCount;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static bool IsDormantBodyParkedOffMap(DXEntity ent)
+        {
+            if (_dormantOffMapCount <= 0 || ent == null)
+                return false;
+            if (IntPtr.Size == 8 && _fastGetRawIndex != null)
+            {
+                int rawIdx = _fastGetRawIndex(ent);
+                ulong id = ent.ID;
+                IntPtr[] arr = System.Threading.Volatile.Read(ref _dormantOffMapIdByRawIdx);
+                if (id != 0UL && (uint)rawIdx < (uint)arr.Length)
+                {
+                    IntPtr val = System.Threading.Volatile.Read(ref arr[rawIdx]);
+                    if (val == IntPtr.Zero)
+                        return false;
+                    if (val == new IntPtr(unchecked((long)id)))
+                        return true;
+                }
+            }
+            lock (_dormantMaskLock)
+            {
+                return _dormantParkedBodies.TryGetValue(ent, out var st) && st.ParkedOffMap;
+            }
+        }
+
+        private static int RegisterDormantOffMapRawIdxLocked(DXEntity entity)
+        {
+            if (IntPtr.Size != 8 || _fastGetRawIndex == null || entity == null || entity.ID == 0UL)
+                return -1;
+            int rawIdx = _fastGetRawIndex(entity);
+            if (rawIdx < 0)
+                return -1;
+
+            IntPtr[] arr = _dormantOffMapIdByRawIdx;
+            if (rawIdx >= arr.Length)
+            {
+                int newCap = Math.Max(rawIdx + 16384, arr.Length * 2);
+                var next = new IntPtr[newCap];
+                Array.Copy(arr, next, arr.Length);
+                System.Threading.Volatile.Write(ref _dormantOffMapIdByRawIdx, next);
+                arr = next;
+            }
+
+            IntPtr idPtr = new IntPtr(unchecked((long)entity.ID));
+            IntPtr prev = arr[rawIdx];
+            if (prev == IntPtr.Zero)
+            {
+                System.Threading.Volatile.Write(ref arr[rawIdx], idPtr);
+            }
+            else if (prev != idPtr)
+            {
+                if (prev != DormantMultiOccupantSentinel)
+                    _dormantOffMapOccupants[rawIdx] = 2;
+                else
+                    _dormantOffMapOccupants[rawIdx] = (_dormantOffMapOccupants.TryGetValue(rawIdx, out int c) ? c : 1) + 1;
+                System.Threading.Volatile.Write(ref arr[rawIdx], DormantMultiOccupantSentinel);
+            }
+            return rawIdx;
+        }
+
+        private static void UnregisterDormantOffMapRawIdxLocked(DXEntity entity, int cachedRawIdx)
+        {
+            if (IntPtr.Size != 8 || entity == null)
+                return;
+            int rawIdx = cachedRawIdx >= 0 ? cachedRawIdx : (_fastGetRawIndex != null ? _fastGetRawIndex(entity) : -1);
+            IntPtr[] arr = _dormantOffMapIdByRawIdx;
+            if ((uint)rawIdx >= (uint)arr.Length)
+                return;
+
+            IntPtr prev = arr[rawIdx];
+            IntPtr idPtr = entity.ID != 0UL ? new IntPtr(unchecked((long)entity.ID)) : IntPtr.Zero;
+            if (idPtr != IntPtr.Zero && prev == idPtr)
+            {
+                System.Threading.Volatile.Write(ref arr[rawIdx], IntPtr.Zero);
+            }
+            else if (prev == DormantMultiOccupantSentinel)
+            {
+                if (_dormantOffMapOccupants.TryGetValue(rawIdx, out int count) && count > 2)
+                    _dormantOffMapOccupants[rawIdx] = count - 1;
+                else if (count == 2)
+                    _dormantOffMapOccupants[rawIdx] = 1;
+                else
+                {
+                    _dormantOffMapOccupants.Remove(rawIdx);
+                    System.Threading.Volatile.Write(ref arr[rawIdx], IntPtr.Zero);
+                }
+            }
+        }
+
+        private static void RestoreDormantBodyStateLocked(DXEntity ent, ref DormantParkedState st, bool restoreCollisionMask)
+        {
+            if (st.ParkedOffMap)
+            {
+                UnregisterDormantOffMapRawIdxLocked(ent, st.RawIdx);
+                if (_dormantOffMapCount > 0)
+                    _dormantOffMapCount--;
+            }
+
+            if (ent != null && !ent.Disposed)
+            {
+                var b = ent.Body;
+                if (b != null && b.Handle != IntPtr.Zero)
+                {
+                    if (st.ParkedOffMap)
+                    {
+                        PointF curPos = ent.Position;
+                        PointF lastPos = ent.LastPosition;
+                        b.PhysicPosition = curPos;
+                        b.PhysicVelocity = PointF.Empty;
+                        b.PhysicForce = PointF.Empty;
+                        b.PositionComputed = curPos;
+                        b.LastPositionComputed = lastPos;
+                    }
+                    if (restoreCollisionMask && System.Runtime.InteropServices.Marshal.ReadIntPtr(b.Handle, 0x88) != IntPtr.Zero)
+                    {
+                        b.CollisionMask = st.OrigMask;
+                    }
+                }
+            }
+
+            st.ParkedOffMap = false;
+        }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static void StageDormantBodyMaskOp(DXEntity entity, bool strip)
@@ -1174,7 +1313,7 @@ namespace TABCoopMod.Determinism
                 return;
             lock (_dormantMaskLock)
             {
-                if (!strip && !_stagedDormantMaskDesired.ContainsKey(entity) && !_dormantStrippedOrigMask.ContainsKey(entity))
+                if (!strip && !_stagedDormantMaskDesired.ContainsKey(entity) && !_dormantParkedBodies.ContainsKey(entity))
                     return;
                 if (_stagedDormantMaskDesired.TryGetValue(entity, out bool prev) && prev == strip)
                     return;
@@ -1190,19 +1329,24 @@ namespace TABCoopMod.Determinism
         internal static bool TryConsumeStrippedOrigMask(DXEntity entity, out uint origMask)
         {
             origMask = 0u;
-            if (entity == null || _dormantStrippedOrigMask.Count == 0)
+            if (entity == null || _dormantParkedBodies.Count == 0)
                 return false;
             lock (_dormantMaskLock)
             {
-                if (_dormantStrippedOrigMask.TryGetValue(entity, out origMask))
+                if (_dormantParkedBodies.TryGetValue(entity, out var st))
                 {
-                    _dormantStrippedOrigMask.Remove(entity);
+                    _dormantParkedBodies.Remove(entity);
                     _stagedDormantMaskDesired.Remove(entity);
+                    origMask = st.OrigMask;
+                    RestoreDormantBodyStateLocked(entity, ref st, restoreCollisionMask: false);
                     return origMask != 0u;
                 }
                 return false;
             }
         }
+
+        private static readonly Comparer<DXEntity> _dormantEntityIdComparer =
+            Comparer<DXEntity>.Create((a, b) => (a != null ? a.ID : ulong.MaxValue).CompareTo(b != null ? b.ID : ulong.MaxValue));
 
         internal static void ApplyPendingDormantBodyMaskOps()
         {
@@ -1211,6 +1355,20 @@ namespace TABCoopMod.Determinism
 
             lock (_dormantMaskLock)
             {
+                if (_pendingDormantMaskQueue.Count == 0)
+                {
+                    _pendingDormantMaskOpCount = 0;
+                    return;
+                }
+
+                // Always sort by Entity.ID so Host and Client process dormant parks/wakes in identical order.
+                if (_pendingDormantMaskQueue.Count > 1)
+                    _pendingDormantMaskQueue.Sort(_dormantEntityIdComparer);
+
+                bool canOffMap = SwarmAlgorithmicOptManager.CanUseOffMapDynamicPark;
+                int offMapParksDone = 0;
+                _dormantDeferredStripQueue.Clear();
+
                 for (int i = 0; i < _pendingDormantMaskQueue.Count; i++)
                 {
                     DXEntity ent = _pendingDormantMaskQueue[i];
@@ -1219,11 +1377,17 @@ namespace TABCoopMod.Determinism
 
                     if (!_stagedDormantMaskDesired.TryGetValue(ent, out bool wantStrip))
                         continue;
-                    _stagedDormantMaskDesired.Remove(ent);
 
                     if (wantStrip && !ent.Disposed)
                     {
-                        if (!_dormantStrippedOrigMask.ContainsKey(ent)
+                        if (canOffMap && offMapParksDone >= MaxDormantOffMapParksPerStep)
+                        {
+                            _dormantDeferredStripQueue.Add(ent);
+                            continue;
+                        }
+                        _stagedDormantMaskDesired.Remove(ent);
+
+                        if (!_dormantParkedBodies.ContainsKey(ent)
                             && !SwarmAlgorithmicOptManager.IsKinematicBodyParked(ent))
                         {
                             var b = ent.Body;
@@ -1234,33 +1398,59 @@ namespace TABCoopMod.Determinism
                                 uint origMask = col != 0u ? col : ent.BodyCollisionMask;
                                 if (origMask != 0u)
                                 {
-                                    // Keep CategoryMask intact so Space_BBQuery / Space_RayCast remain identical.
+                                    // Keep BodyType=Dynamic and CategoryMask intact; strip CollisionMask and relocate
+                                    // to a stateless deterministic off-map coordinate to eliminate BBTree overlap work.
                                     b.CollisionMask = 0u;
-                                    _dormantStrippedOrigMask[ent] = origMask;
+                                    b.PhysicVelocity = PointF.Empty;
+                                    b.PhysicForce = PointF.Empty;
+                                    b.Velocity = PointF.Empty;
+
+                                    int rawIdx = -1;
+                                    bool parkedOffMap = false;
+                                    if (canOffMap)
+                                    {
+                                        b.PhysicPosition = SwarmAlgorithmicOptManager.ComputeDeterministicOffMapParkPos(ent.ID);
+                                        rawIdx = RegisterDormantOffMapRawIdxLocked(ent);
+                                        _dormantOffMapCount++;
+                                        parkedOffMap = true;
+                                        offMapParksDone++;
+                                    }
+
+                                    _dormantParkedBodies[ent] = new DormantParkedState
+                                    {
+                                        OrigMask = origMask,
+                                        RawIdx = rawIdx,
+                                        ParkedOffMap = parkedOffMap
+                                    };
                                 }
                             }
                         }
                     }
                     else
                     {
-                        if (_dormantStrippedOrigMask.TryGetValue(ent, out uint origMask))
+                        _stagedDormantMaskDesired.Remove(ent);
+                        if (_dormantParkedBodies.TryGetValue(ent, out var st))
                         {
-                            _dormantStrippedOrigMask.Remove(ent);
-                            if (!ent.Disposed && !SwarmAlgorithmicOptManager.IsKinematicBodyParked(ent))
-                            {
-                                var b = ent.Body;
-                                if (b != null && b.Handle != IntPtr.Zero
-                                    && System.Runtime.InteropServices.Marshal.ReadIntPtr(b.Handle, 0x88) != IntPtr.Zero)
-                                {
-                                    b.CollisionMask = origMask;
-                                }
-                            }
+                            _dormantParkedBodies.Remove(ent);
+                            bool restoreMask = !ent.Disposed && !SwarmAlgorithmicOptManager.IsKinematicBodyParked(ent);
+                            RestoreDormantBodyStateLocked(ent, ref st, restoreCollisionMask: restoreMask);
                         }
                     }
                 }
+
                 _pendingDormantMaskQueue.Clear();
                 _pendingDormantMaskSet.Clear();
-                _pendingDormantMaskOpCount = 0;
+                if (_dormantDeferredStripQueue.Count > 0)
+                {
+                    for (int i = 0; i < _dormantDeferredStripQueue.Count; i++)
+                    {
+                        DXEntity de = _dormantDeferredStripQueue[i];
+                        if (_pendingDormantMaskSet.Add(de))
+                            _pendingDormantMaskQueue.Add(de);
+                    }
+                    _dormantDeferredStripQueue.Clear();
+                }
+                _pendingDormantMaskOpCount = _pendingDormantMaskQueue.Count;
             }
         }
 
@@ -1286,16 +1476,20 @@ namespace TABCoopMod.Determinism
                 _pendingDormantMaskQueue.Clear();
                 _pendingDormantMaskSet.Clear();
                 _stagedDormantMaskDesired.Clear();
+                _dormantDeferredStripQueue.Clear();
                 if (!restoreLiveMasks)
                 {
                     _pendingDormantMaskOpCount = 0;
-                    _dormantStrippedOrigMask.Clear();
+                    _dormantParkedBodies.Clear();
+                    Array.Clear(_dormantOffMapIdByRawIdx, 0, _dormantOffMapIdByRawIdx.Length);
+                    _dormantOffMapOccupants.Clear();
+                    _dormantOffMapCount = 0;
                 }
                 else
                 {
-                    // Mid-match rebuild on the same live level: keep _dormantStrippedOrigMask and queue restores
-                    // so live zombies never lose CollisionMask permanently.
-                    foreach (var kv in _dormantStrippedOrigMask)
+                    // Mid-match rebuild on the same live level: keep _dormantParkedBodies and queue restores
+                    // so live zombies never lose CollisionMask/PhysicPosition permanently.
+                    foreach (var kv in _dormantParkedBodies)
                     {
                         DXEntity ent = kv.Key;
                         if (ent == null) continue;
@@ -1585,6 +1779,19 @@ namespace TABCoopMod.Determinism
                             continue;
                         }
 
+                        if (act == PreAct_KinFastSkip)
+                        {
+                            _curTickZombieTotal++;
+                            StampNextTickSwarmPresence(s.CellX, s.CellY);
+                            if (perfActive)
+                            {
+                                SwarmAlgorithmicOptManager.DiagFlatMarchHits++;
+                                if (((simTick + activeList[j].HashCode) & 1) == 0)
+                                    DiagWindowBehLodSkipped++;
+                            }
+                            continue;
+                        }
+
                         DXEntity ent = activeList[j];
                         if (act == PreAct_InvokeRaw)
                         {
@@ -1656,15 +1863,24 @@ namespace TABCoopMod.Determinism
                             SwarmAlgorithmicOptManager.UpdateZombieKinematicEligibility(
                                 ent, s.RawIdx, s.TileIdx, s.TileFlags,
                                 (s.StateMask & (StateBit_UrgentActive | StateBit_Disabled)) != 0,
-                                (s.StateMask & StateBit_MovableMarchFar) != 0);
+                                (s.StateMask & StateBit_MovableMarchFar) != 0,
+                                isSpecialRanged: (s.NeedKinUpdate & 2) != 0);
                         }
 
                         if (act == PreAct_Flat)
                         {
                             if (SwarmAlgorithmicOptManager.RunFlatZombieStepDirect(ent))
                             {
-                                if (s.SkipLodStep != 0 && ((simTick + ent.HashCode) & 1) == 0 && perfActive)
-                                    DiagWindowBehLodSkipped++;
+                                if (s.SkipLodStep != 0 && ((simTick + ent.HashCode) & 1) == 0)
+                                {
+                                    if (!showFullMap && hideEnemies && _curTickMapLayers != null)
+                                    {
+                                        float fadeStep = SwarmAlgorithmicOptManager.IsKinematicBodyParked(ent) ? 0.18f : 0.09f;
+                                        ApplyInlineFogVisibilityFade(ent, s.CellX, s.CellY, fadeStep);
+                                    }
+                                    if (perfActive)
+                                        DiagWindowBehLodSkipped++;
+                                }
                                 continue;
                             }
                             act = s.SkipLodStep != 0 ? PreAct_InvokeSkipStep : PreAct_InvokeFull;
@@ -1822,6 +2038,31 @@ namespace TABCoopMod.Determinism
                 int tileIdx = inBounds ? (ty * dim + tx) : -1;
                 byte flags = tileIdx >= 0 ? tileFlags[tileIdx] : TileFlag_Zone0Inner;
 
+                // M6-parked logic fast-skip: standard zombies already parked in M6 (>20 cells from all players)
+                // advance at 6Hz in physics and run flat step/fog at 7.5Hz (& 3 == 0) + full update every 15 ticks (% 15 == 0).
+                // On the other 3/4 ticks, skip _fastInspectZombie & RunFlatZombieStepDirect completely (100% deterministic;
+                // damage immediately clears fast-desired via KinematicZombieDamageUnparkPatch).
+                if (behLodEnabled
+                    && isStdZombieUpdate
+                    && SwarmAlgorithmicOptManager.OptFlatMarchActive
+                    && tileIdx >= 0
+                    && (flags & (TileFlag_Zone0Inner | TileFlag_Zone0Special)) == 0)
+                {
+                    int kHash = (uint)j < (uint)hashArr.Length ? hashArr[j] : ent.HashCode;
+                    uint kPhase = unchecked((uint)(simTick + kHash));
+                    if ((kPhase & 3u) != 0u && (kPhase % 15u) != 0u)
+                    {
+                        int kRawIdx = (uint)j < (uint)rawIdxArr.Length ? rawIdxArr[j] : _fastGetRawIndex(ent);
+                        if (SwarmAlgorithmicOptManager.IsFastEligibleForKinLogicSkip(ent, kRawIdx, tileIdx))
+                        {
+                            pre[j].Action = PreAct_KinFastSkip;
+                            pre[j].CellX = rawCell.X;
+                            pre[j].CellY = rawCell.Y;
+                            continue;
+                        }
+                    }
+                }
+
                 bool wantDormantCheck = dormEnabled && tileIdx >= 0 && flags == 0;
                 int stateMask = _fastInspectZombie(ent, wantDormantCheck, out int cellX, out int cellY, out int rawIndex);
 
@@ -1870,11 +2111,14 @@ namespace TABCoopMod.Determinism
                     }
                 }
 
+                bool isSpecRanged = kind == ZombieKind_SpecialRanged;
                 pre[j].SkipLodStep = skipLodStep ? (byte)1 : (byte)0;
-                pre[j].NeedKinUpdate = SwarmAlgorithmicOptManager.NeedsKinematicEligibilityUpdate(
+                bool needKin = SwarmAlgorithmicOptManager.NeedsKinematicEligibilityUpdate(
                     ent, rawIndex, tileIdx, flags,
                     (stateMask & (StateBit_UrgentActive | StateBit_Disabled)) != 0,
-                    (stateMask & StateBit_MovableMarchFar) != 0) ? (byte)1 : (byte)0;
+                    (stateMask & StateBit_MovableMarchFar) != 0,
+                    isSpecialRanged: isSpecRanged);
+                pre[j].NeedKinUpdate = needKin ? (byte)(isSpecRanged ? 3 : 1) : (byte)0;
 
                 if ((stateMask & (StateBit_UrgentActive | StateBit_Disabled)) == 0
                     && SwarmAlgorithmicOptManager.CanRunFlatZombieUpdate(ent, simTick, skipLodStep, showFullMap, hideEnemies, isStdZombieUpdate))
@@ -2070,7 +2314,8 @@ namespace TABCoopMod.Determinism
                 tileIdx,
                 flags,
                 (stateMask & (StateBit_UrgentActive | StateBit_Disabled)) != 0,
-                (stateMask & StateBit_MovableMarchFar) != 0);
+                (stateMask & StateBit_MovableMarchFar) != 0,
+                isSpecialRanged: kind == ZombieKind_SpecialRanged);
 
             // Stage 5B: Precompute single-pass phase-congruent LOD decision for both CMovable & ZXBehaviour
             bool skipLodStep = false;
@@ -2092,8 +2337,13 @@ namespace TABCoopMod.Determinism
                 && SwarmAlgorithmicOptManager.CanRunFlatZombieUpdate(entity, simTick, skipLodStep, _curTickShowFullMap, _curTickHideEnemies, isStdZombieUpdate)
                 && SwarmAlgorithmicOptManager.RunFlatZombieStepDirect(entity))
             {
-                if (skipLodStep && ((simTick + entity.HashCode) & 1) == 0 && DeterministicSandboxPatches.DiagPerfSamplingActive)
-                    DiagWindowBehLodSkipped++;
+                if (skipLodStep && ((simTick + entity.HashCode) & 1) == 0)
+                {
+                    if (!_curTickShowFullMap && _curTickHideEnemies && _curTickMapLayers != null)
+                        ApplyInlineFogVisibilityFade(entity, cellX, cellY);
+                    if (DeterministicSandboxPatches.DiagPerfSamplingActive)
+                        DiagWindowBehLodSkipped++;
+                }
                 return;
             }
 
@@ -2108,6 +2358,30 @@ namespace TABCoopMod.Determinism
             else
             {
                 InvokeEntityUpdate(entity);
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void ApplyInlineFogVisibilityFade(DXEntity entity, int cellX, int cellY, float fadeStep = 0.09f)
+        {
+            var so = entity.SceneObject;
+            if (so == null) return;
+            float opacity = so.Opacity;
+            if (DeterministicFogWatchHelpers.IsCellWatchedForVisibility(_curTickMapLayers, new Point(cellX, cellY)))
+            {
+                if (opacity < 1f)
+                {
+                    float next = opacity + fadeStep;
+                    so.Opacity = next > 1f ? 1f : next;
+                    if (so.Opacity == 0f)
+                        so.Visible = false;
+                }
+            }
+            else if (opacity > 0f)
+            {
+                float next = opacity - fadeStep;
+                so.Opacity = next < 0f ? 0f : next;
+                so.Visible = true;
             }
         }
 
@@ -2219,29 +2493,16 @@ namespace TABCoopMod.Determinism
         {
             if (!_metaValid || _fastStartUpdatePhysics == null || _fastGetRawIndex == null)
                 return false;
-            bool wantDorm = EffectivePhys1BypassEnabled && _fieldReadyForTick && _builtSimTick >= 0 && EffectiveDormancyEnabled && (_curTickDormantCount >= 256 || _dormantBucketedCount >= 256);
+            bool wantDorm = EffectivePhys1BypassEnabled && _fieldReadyForTick && _builtSimTick >= 0 && EffectiveDormancyEnabled && (_curTickDormantCount >= 256 || _dormantBucketedCount >= 256 || _dormantOffMapCount > 0);
             bool wantKin = SwarmAlgorithmicOptManager.IsFarKinematicEngaged || SwarmAlgorithmicOptManager.HasParkedOrPendingKinematicBodies;
             if (!wantDorm && !wantKin)
-            {
-                if (HasPendingDormantMaskOps)
-                    ApplyPendingDormantBodyMaskOps();
                 return false;
-            }
             if (!LockstepClock.NativePhysicsDirectAccessor.IsEnabled)
-            {
-                if (HasPendingDormantMaskOps)
-                    ApplyPendingDormantBodyMaskOps();
                 return false;
-            }
 
             var bodies = DXPhysicWorld.Bodies;
             if (bodies == null || start < 0 || end < start || end > bodies.Count)
                 return false;
-
-            if (wantKin)
-                SwarmAlgorithmicOptManager.ApplyPendingKinematicTransitions();
-            if (HasPendingDormantMaskOps)
-                ApplyPendingDormantBodyMaskOps();
 
             int dormStamp = _builtSimTick + 1;
             int[] dormArr = _entityDormantSimTick;
@@ -2259,6 +2520,11 @@ namespace TABCoopMod.Determinism
                 if (ent.PhysicalType != DXBodyType.Sensor)
                 {
                     if (wantKin && SwarmAlgorithmicOptManager.IsKinematicBodyParked(ent))
+                    {
+                        skipped++;
+                        continue;
+                    }
+                    if (wantDorm && IsDormantBodyParkedOffMap(ent))
                     {
                         skipped++;
                         continue;

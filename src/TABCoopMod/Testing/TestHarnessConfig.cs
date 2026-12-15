@@ -481,8 +481,8 @@ namespace TABCoopMod.Testing
                     m5WaveMetering = true;
                     m5RoamerStagger = true;
                     m6FarKinematic = true;
-                    waveActiveCap = 25000;
-                    farKinematicMinActive = 10000;
+                    waveActiveCap = 18000;
+                    farKinematicMinActive = 8000;
                     break;
             }
         }

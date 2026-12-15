@@ -116,6 +116,15 @@ namespace TABCoopMod.Determinism
             get => _kinematicCount > 0 || _pendingKinematicOpCount > 0;
         }
 
+        private static readonly bool OffMapDynamicParkEnabled =
+            !string.Equals(Environment.GetEnvironmentVariable("TABCOOP_DISABLE_OFFMAP_PARK"), "1", StringComparison.Ordinal);
+
+        internal static bool CanUseOffMapDynamicPark
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => OffMapDynamicParkEnabled && LockstepClock.NativePhysicsDirectAccessor.IsEnabled;
+        }
+
         // =====================================================================
         // Window Telemetry Counters (sampled into [Perf] log)
         // =====================================================================
@@ -196,6 +205,7 @@ namespace TABCoopMod.Determinism
         private static Type _tZombie;
         private static Type _tGiant;
         private static Type _tMutant;
+        private static Type _tHarpy;
         private static Type _tHuman;
         private static Type _tStructure;
         private static Type _tCUnitGenerator;
@@ -235,11 +245,13 @@ namespace TABCoopMod.Determinism
 
         // M5 delegates
         private static Type _tUnitGenEntity;
+        private static Type _tCInfectionNest;
         private static PropertyInfo _pGenRequests;
         private static PropertyInfo _pReqAttackCC;
         private static PropertyInfo _pReqCount;
         private static PropertyInfo _pUnitAttackCC;
         private static PropertyInfo _pEvtAllInfectedToCC;
+        private static PropertyInfo _pNestAttackCC;
 
         // M6 kinematic helpers
         private delegate bool TryGetKinematicStepInfoDel(
@@ -249,11 +261,14 @@ namespace TABCoopMod.Determinism
             out uint pathBlockMask,
             out bool hasWaypoints);
         private static TryGetKinematicStepInfoDel _fastGetKinematicInfo;
+        private static Func<DXEntity, bool> _fastIsEntityJumping;
 
         private static readonly object _typeCacheLock = new object();
         private static volatile Dictionary<RuntimeTypeHandle, byte> _stdPhys1TypeCache =
             new Dictionary<RuntimeTypeHandle, byte>(64);
         private static volatile Dictionary<RuntimeTypeHandle, byte> _stdZombieUpdateTypeCache =
+            new Dictionary<RuntimeTypeHandle, byte>(32);
+        private static volatile Dictionary<RuntimeTypeHandle, byte> _jumpCapableTypeCache =
             new Dictionary<RuntimeTypeHandle, byte>(32);
 
         private static List<int>[] _phys1FallbackQueues;
@@ -283,10 +298,12 @@ namespace TABCoopMod.Determinism
                     _tZombie = asm.GetType(ObfuscatedSymbols.Type_Zombie);
                     _tGiant = GameBridge.TypeZombieGiant ?? asm.GetType(ObfuscatedSymbols.Type_ZombieGiant);
                     _tMutant = asm.GetType(ObfuscatedSymbols.Type_ZombieMutant);
+                    _tHarpy = GameBridge.TypeZombieHarpy ?? asm.GetType(ObfuscatedSymbols.Type_ZombieHarpy);
                     _tHuman = asm.GetType("ZX.Entities.Human");
                     _tStructure = GameBridge.TypeStructure ?? asm.GetType("ZX.Entities.Structure");
                     _tCUnitGenerator = asm.GetType(ObfuscatedSymbols.Type_CUnitGenerator);
                     _tUnitGenEntity = asm.GetType("ZX.Entities.UnitGenerator");
+                    _tCInfectionNest = asm.GetType(ObfuscatedSymbols.Type_CInfectionNest);
                     Type tMov = GameBridge.TypeCMovable ?? asm.GetType("ZX.Components.CMovable");
                     Type tSprite = asm.GetType("ZX.Components.CSprite");
                     Type tSpriteAnim = asm.GetType("ZX.Components.SpriteAnimation");
@@ -354,6 +371,7 @@ namespace TABCoopMod.Determinism
                     _pReqCount = tGenReq?.GetProperty("Count", F);
                     _pUnitAttackCC = tUnit?.GetProperty("AttackCommandCenter", F);
                     _pEvtAllInfectedToCC = tEvent?.GetProperty("AllInfectedToCommandCenter", F);
+                    _pNestAttackCC = _tCInfectionNest?.GetProperty("AttackCommandCenter", F);
 
                     if (_tZXEntity == null || _tZombie == null || tMov == null || tSprite == null || tSpriteAnim == null ||
                         tLife == null || tWatcher == null || fRawIdx == null || fRawPos == null || fRawLastPos == null ||
@@ -439,12 +457,31 @@ namespace TABCoopMod.Determinism
                     // 5. Module M4: Fast accessors for O(K) exact Top-2 target selection & Player parallel perception
                     CompileM4Delegates(mod, tLife, tWatcher, tCmd, mGetLife, mGetDefParams, mGetParams, mCanAtkTarget);
 
-                    // 6. Module M6: Fast kinematic step reader
+                    // 6. Module M6: Fast kinematic step reader & Harpy jump state reader
                     if (mGetPathBlockMask != null)
                     {
                         _fastGetKinematicInfo = CompileKinematicInfoReader(
                             mod, _tZXEntity, tMov, mGetMov, mGetPathBlockMask,
                             fMovEnable, fMovTargetPos, fMovPath, fMovSpeed, mMovIsJumping, mMovGetCellPt);
+                    }
+                    {
+                        var dm = new DynamicMethod("TABCoop_SOpt_IsJumping", typeof(bool), new[] { typeof(DXEntity) }, mod, true);
+                        var il = dm.GetILGenerator();
+                        var lblFalse = il.DefineLabel();
+                        il.Emit(OpCodes.Ldarg_0);
+                        il.Emit(OpCodes.Isinst, _tZXEntity);
+                        il.Emit(OpCodes.Dup);
+                        il.Emit(OpCodes.Brfalse_S, lblFalse);
+                        il.Emit(OpCodes.Callvirt, mGetMov);
+                        il.Emit(OpCodes.Dup);
+                        il.Emit(OpCodes.Brfalse_S, lblFalse);
+                        il.Emit(OpCodes.Call, mMovIsJumping);
+                        il.Emit(OpCodes.Ret);
+                        il.MarkLabel(lblFalse);
+                        il.Emit(OpCodes.Pop);
+                        il.Emit(OpCodes.Ldc_I4_0);
+                        il.Emit(OpCodes.Ret);
+                        _fastIsEntityJumping = (Func<DXEntity, bool>)dm.CreateDelegate(typeof(Func<DXEntity, bool>));
                     }
 
                     _phys1FallbackQueues = new List<int>[MaxWorkers];
@@ -1443,6 +1480,10 @@ namespace TABCoopMod.Determinism
 
         private static byte ClassifyStandardPhys1TypeSlow(Type t, RuntimeTypeHandle h)
         {
+            if (!_metaInit) EnsureMeta();
+            if (_tZXEntity == null)
+                return 2;
+
             lock (_typeCacheLock)
             {
                 if (_stdPhys1TypeCache.TryGetValue(h, out byte v))
@@ -1450,7 +1491,7 @@ namespace TABCoopMod.Determinism
 
                 byte res = 2;
                 var m = t.GetMethod("OnStartUpdatePhysics", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-                if (m != null && m.DeclaringType == typeof(DXEntity) && _tZXEntity != null && _tZXEntity.IsAssignableFrom(t))
+                if (m != null && m.DeclaringType == typeof(DXEntity) && _tZXEntity.IsAssignableFrom(t))
                     res = 1;
 
                 var copy = new Dictionary<RuntimeTypeHandle, byte>(_stdPhys1TypeCache) { [h] = res };
@@ -1494,19 +1535,45 @@ namespace TABCoopMod.Determinism
             if (bodies == null || start < 0 || end < start || end > bodies.Count)
                 return false;
 
-            ApplyPendingKinematicTransitions();
-            if (ZombieSimulationLodManager.HasPendingDormantMaskOps)
-                ZombieSimulationLodManager.ApplyPendingDormantBodyMaskOps();
-
             int total = end - start;
-            bool hasActive = ActiveUpdateEntityManager.TryGetActiveSnapshot(out _, out int activeUpdateCount);
-            int workerCount = ComputeEffectivePhys1WorkerCount(
-                total,
-                activeUpdateCount,
-                hasActive,
-                ZombieSimulationLodManager.CurrentOrLastDormantZombieCount,
-                _kinematicCount,
-                Math.Min(MaxWorkers, Math.Max(1, TestHarnessConfig.ParallelWorkers)));
+            int dormCnt = ZombieSimulationLodManager.LastTickDormantZombieCount;
+            int totalZ = ZombieSimulationLodManager.LastTickTotalZombieCount;
+            int syncedDyn = LockstepClock.SyncedDynamicBodyCount;
+            int workerCount;
+            if (syncedDyn > 0)
+            {
+                // SyncedDynamicBodyCount excludes local 0x8000... VFX, M6-parked bodies, and off-map dormant bodies.
+                // Subtract only the remaining on-map dormant bodies so Host and Client compute an identical,
+                // never double-subtracted awake moving count.
+                int onMapDormant = Math.Max(0, dormCnt - ZombieSimulationLodManager.DormantOffMapParkedCount);
+                workerCount = ComputeEffectivePhys1WorkerCount(
+                    total,
+                    syncedDyn,
+                    hasActiveUpdateCount: true,
+                    dormantCount: onMapDormant,
+                    parkedKinematicCount: 0,
+                    configuredWorkers: Math.Min(MaxWorkers, Math.Max(1, TestHarnessConfig.ParallelWorkers)));
+            }
+            else if (totalZ > 0)
+            {
+                workerCount = ComputeEffectivePhys1WorkerCount(
+                    total,
+                    totalZ,
+                    hasActiveUpdateCount: true,
+                    dormantCount: dormCnt,
+                    parkedKinematicCount: _kinematicCount,
+                    configuredWorkers: Math.Min(MaxWorkers, Math.Max(1, TestHarnessConfig.ParallelWorkers)));
+            }
+            else
+            {
+                workerCount = ComputeEffectivePhys1WorkerCount(
+                    total,
+                    0,
+                    hasActiveUpdateCount: false,
+                    dormantCount: dormCnt,
+                    parkedKinematicCount: _kinematicCount,
+                    configuredWorkers: Math.Min(MaxWorkers, Math.Max(1, TestHarnessConfig.ParallelWorkers)));
+            }
             if (workerCount <= 1)
                 return false;
 
@@ -1591,6 +1658,12 @@ namespace TABCoopMod.Determinism
 
                 int rawIdx = _fastGetRawIndex(ent);
                 if (kinActive && IsKinematicBodyParked(ent))
+                {
+                    skipCount++;
+                    continue;
+                }
+
+                if (ZombieSimulationLodManager.IsDormantBodyParkedOffMap(ent))
                 {
                     skipCount++;
                     continue;
@@ -1696,6 +1769,10 @@ namespace TABCoopMod.Determinism
 
         private static byte ClassifyStandardZombieUpdateTypeSlow(Type t, RuntimeTypeHandle h)
         {
+            if (!_metaInit) EnsureMeta();
+            if (_mZombieOnUpdate == null || _tZombie == null)
+                return 2;
+
             lock (_typeCacheLock)
             {
                 if (_stdZombieUpdateTypeCache.TryGetValue(h, out byte v))
@@ -1703,13 +1780,63 @@ namespace TABCoopMod.Determinism
 
                 byte res = 2;
                 var m = t.GetMethod("OnUpdate", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-                if (m != null && _mZombieOnUpdate != null && m.DeclaringType == _tZombie)
+                if (m != null && m.DeclaringType == _tZombie)
                     res = 1;
 
                 var copy = new Dictionary<RuntimeTypeHandle, byte>(_stdZombieUpdateTypeCache) { [h] = res };
                 _stdZombieUpdateTypeCache = copy;
                 return res;
             }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static bool IsJumpCapableZombieType(Type t)
+        {
+            if (t == null) return false;
+            RuntimeTypeHandle h = t.TypeHandle;
+            if (_jumpCapableTypeCache.TryGetValue(h, out byte v))
+                return v == 1;
+            return ClassifyJumpCapableZombieTypeSlow(t, h) == 1;
+        }
+
+        private static byte ClassifyJumpCapableZombieTypeSlow(Type t, RuntimeTypeHandle h)
+        {
+            if (!_metaInit) EnsureMeta();
+            Type tHarpy = _tHarpy ?? GameBridge.TypeZombieHarpy;
+            if (tHarpy == null)
+                return 2;
+
+            lock (_typeCacheLock)
+            {
+                if (_jumpCapableTypeCache.TryGetValue(h, out byte v))
+                    return v;
+
+                byte res = tHarpy.IsAssignableFrom(t) ? (byte)1 : (byte)2;
+                var copy = new Dictionary<RuntimeTypeHandle, byte>(_jumpCapableTypeCache) { [h] = res };
+                _jumpCapableTypeCache = copy;
+                return res;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static bool IsEntityJumpingFast(DXEntity ent)
+        {
+            return ent != null && _fastIsEntityJumping != null && _fastIsEntityJumping(ent);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static bool IsInFarWildernessNoPlayerZone(DXEntity ent)
+        {
+            if (!_farKinematicEngaged || ent == null || _farZoneTileDim <= 0 || _fastGetRawCell == null)
+                return false;
+            Point c = _fastGetRawCell(ent);
+            int tx = c.X >> 2;
+            int ty = c.Y >> 2;
+            int dim = _farZoneTileDim;
+            if ((uint)tx >= (uint)dim || (uint)ty >= (uint)dim)
+                return false;
+            int idx = ty * dim + tx;
+            return (uint)idx < (uint)_farZone10Mask.Length && _farZone10Mask[idx] == 0;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1728,13 +1855,15 @@ namespace TABCoopMod.Determinism
                 return false;
 
             int signedSum = simTick + entity.HashCode;
-            // Relax minimap-only %3 cadence to %15 (0.5s) on skipLodStep ticks while keeping CLife (%15) & Zombie.OnUpdate (%30) exact.
-            int cadenceDiv = skipLodStep ? 15 : 3;
-            if ((signedSum % cadenceDiv) == 0)
+            // Refresh minimap-only %3 cadence at %15 (0.5s, 2Hz) while keeping CLife (%15), Zombie.OnUpdate (%30),
+            // CBehaviour (%2), and CMovable (%2) 100% vanilla on Zone 0 combat ticks.
+            if ((signedSum % 15) == 0)
                 return false;
 
-            // Even ticks (%2 == 0) execute CBehaviour & CMovable gate unless skipLodStep, and CInvisibleWhenNotWatched unless showFullMap || !hideEnemies.
-            if ((signedSum % 2) == 0 && (!skipLodStep || (!showFullMap && hideEnemies)))
+            // Even ticks (%2 == 0) execute CBehaviour & CMovable gate unless skipLodStep.
+            // On skipLodStep even ticks, ZombieSimulationLodManager runs exact CInvisibleWhenNotWatched
+            // visual opacity fading inline after RunFlatZombieStepDirect, unlocking M3 on 14/15 ticks.
+            if ((signedSum % 2) == 0 && !skipLodStep)
                 return false;
 
             return true;
@@ -2300,6 +2429,28 @@ namespace TABCoopMod.Determinism
             return true;
         }
 
+        internal static bool ShouldDeferInfectionNestUpdate(object nestComp)
+        {
+            if (!OptWaveMeteringActive || !LockstepClock.IsDeterministicModeActive || LockstepClock.LoadingLevel || nestComp == null)
+                return false;
+            EnsureMeta();
+            if (_pNestAttackCC == null)
+                return false;
+
+            int activeZombies = ZombieSimulationLodManager.LastTickTotalZombieCount - ZombieSimulationLodManager.LastTickDormantZombieCount;
+            if (activeZombies < EffectiveWaveActiveCap)
+                return false;
+
+            // Only meter continuous FinalSwarm AttackCommandCenter trickle; damaged nests (OnMessage)
+            // and normal pre-FinalSwarm nests remain 100% untouched, and NUnitsGenerated quota is preserved.
+            if (!(bool)_pNestAttackCC.GetValue(nestComp, null))
+                return false;
+
+            if (DeterministicSandboxPatches.DiagPerfSamplingActive)
+                DiagWaveMeterDeferred++;
+            return true;
+        }
+
         internal static HashSet<ulong> CapturePreEventAttackCcZombies(object levelEvent)
         {
             if (!OptRoamerStaggerActive || !LockstepClock.IsDeterministicModeActive || LockstepClock.LoadingLevel || levelEvent == null)
@@ -2362,7 +2513,7 @@ namespace TABCoopMod.Determinism
                 return;
 
             int curTick = game.IAIterationInt;
-            int hardDeadline = curTick + 1800; // 60s absolute guarantee that 100% of map zombies mobilize
+            int hardDeadline = curTick + 3600; // 120s absolute guarantee while allowing reservoir metering to drain smoothly 1-for-1
             var newlyStaggered = new List<DeferredRoamerMobilization>(4096);
 
             foreach (DXEntity z in zombies)
@@ -2452,6 +2603,7 @@ namespace TABCoopMod.Determinism
                 {
                     _pUnitAttackCC.SetValue(z, true, null);
                     ActiveUpdateEntityManager.ClearParkedSlot(z);
+                    ZombieSimulationLodManager.WakeDormantEntity(z);
                     if (budget > 0 && budget < int.MaxValue)
                         budget--;
                 }
@@ -2503,6 +2655,7 @@ namespace TABCoopMod.Determinism
 
                 _pUnitAttackCC.SetValue(z, true, null);
                 ActiveUpdateEntityManager.ClearParkedSlot(z);
+                ZombieSimulationLodManager.WakeDormantEntity(z);
                 wokenCount++;
             }
 
@@ -2575,7 +2728,28 @@ namespace TABCoopMod.Determinism
             public DXPhysicBody Body;
             public uint OrigCollisionMask;
             public int RawIdx;
+            public bool ParkedOffMap;
             public bool Unparked;
+        }
+
+        /// <summary>
+        /// Stateless, order-independent deterministic off-map coordinate for parked dynamic bodies
+        /// (M6 kinematic and Stage 5A dormant). Spreads bodies across a 1024x1024 grid (1,048,576 cells,
+        /// 2.0-cell spacing) at [-4096..-6142], eliminating O(K^2) Chipmunk2D BBTree overlap checks
+        /// without ever calling Body_SetType(Static) or mutating staticShapes.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static PointF ComputeDeterministicOffMapParkPos(ulong entityId)
+        {
+            uint h = unchecked((uint)(entityId ^ (entityId >> 32)));
+            h ^= h >> 16;
+            h *= 0x85EBCA6Bu;
+            h ^= h >> 13;
+            h *= 0xC2B2AE35u;
+            h ^= h >> 16;
+            float x = -4096f - (h & 1023u) * 2.0f;
+            float y = -4096f - ((h >> 10) & 1023u) * 2.0f;
+            return new PointF(x, y);
         }
 
         private sealed class ParkedKinematicBodyComparer : IComparer<ParkedKinematicBody>
@@ -2607,7 +2781,7 @@ namespace TABCoopMod.Determinism
             public float LaneShift;
         }
 
-        private const int MaxParksPerPhysicsStep = 384;
+        private const int MaxParksPerPhysicsStep = 768;
         private static readonly IntPtr MultiOccupantSentinel = new IntPtr(-1);
 
         private struct PendingKinematicOp
@@ -2656,7 +2830,8 @@ namespace TABCoopMod.Determinism
         /// </summary>
         internal static volatile int TestForcedFarKinematicState = -1;
         private static byte[] _crowdCellCount = Array.Empty<byte>();
-        private static byte[] _farZone10Mask = new byte[128 * 128]; // 1 when Chebyshev <= 10 tiles (40 cells) from player
+        private static byte[] _farZone10Mask = new byte[128 * 128]; // 1 when Chebyshev <= 6 tiles (24..27 cells) from player
+        private static int _farZoneTileDim;
 
         private static List<KinStepItem>[] CreateKinCrossQueues()
         {
@@ -2718,14 +2893,16 @@ namespace TABCoopMod.Determinism
             if (!_farKinematicEngaged)
                 return;
 
+            _farZoneTileDim = tileDim;
             int needed = tileDim * tileDim;
             if (_farZone10Mask.Length < needed)
                 _farZone10Mask = new byte[needed];
             else
                 Array.Clear(_farZone10Mask, 0, needed);
 
-            // Separable 1D dilation radius = 10 tiles (40..43 cells)
-            const int radius = 10;
+            // Separable 1D dilation radius = 5 tiles (20..23 cells):
+            // standard melee zombies exit <= 12..15 cells (Zone0Inner); ranged Venom exits <= 20..23 cells (Zone0Special).
+            const int radius = 5;
             for (int y = 0; y < tileDim; y++)
             {
                 int row = y * tileDim;
@@ -2788,13 +2965,32 @@ namespace TABCoopMod.Determinism
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static bool IsFastEligibleForKinLogicSkip(DXEntity ent, int rawIdx, int tileIdx)
+        {
+            if (!_farKinematicEngaged || _kinematicCount <= 0 || ent == null)
+                return false;
+            if ((uint)tileIdx >= (uint)_farZone10Mask.Length || _farZone10Mask[tileIdx] != 0)
+                return false;
+            if (!IsKinematicBodyParked(ent))
+                return false;
+            if (TryReadFastDesiredPark(ent, rawIdx, out bool desired))
+                return desired;
+            // Collision fallback: never let local _Index collisions alter logic skip decisions across peers.
+            lock (_kinematicStagingLock)
+            {
+                return _stagedKinematicDesired.TryGetValue(ent, out var st) && st.Desired;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static bool NeedsKinematicEligibilityUpdate(
             DXEntity entity,
             int rawIndex,
             int tileIdx,
             byte tileFlags,
             bool urgentOrDisabled,
-            bool movableMarchFar)
+            bool movableMarchFar,
+            bool isSpecialRanged = false)
         {
             if (entity == null || (entity.ID & 0x8000000000000000UL) != 0UL) return false;
             if (!TryReadFastDesiredPark(entity, rawIndex, out bool curDesired))
@@ -2803,10 +2999,13 @@ namespace TABCoopMod.Determinism
             if (!IsFarKinematicEngaged || _fastGetKinematicInfo == null)
                 return curDesired;
 
-            const byte NearPlayerBits = 0x01 | 0x02 | 0x04;
-            bool nearPlayerExit = tileIdx < 0 || (tileFlags & NearPlayerBits) != 0;
+            // Hysteresis: enter at >20 cells (_farZone10Mask == 0);
+            // melee exits <=12..15 cells (Zone0Inner 0x01), ranged Venom exits <=20..23 cells (Zone0Special 0x02).
+            byte nearPlayerBits = isSpecialRanged ? (byte)(0x01 | 0x02) : (byte)0x01;
+            bool nearPlayerExit = tileIdx < 0 || (tileFlags & nearPlayerBits) != 0;
             bool shouldPark;
-            if (urgentOrDisabled || !movableMarchFar || nearPlayerExit || entity.Disposed)
+            if (urgentOrDisabled || !movableMarchFar || nearPlayerExit || entity.Disposed
+                || IsJumpCapableZombieType(entity.GetType()) || IsEntityJumpingFast(entity))
             {
                 shouldPark = false;
             }
@@ -2817,7 +3016,7 @@ namespace TABCoopMod.Determinism
             }
             else
             {
-                return false; // Inside hysteresis band (35..40 cells): keep current state
+                return false; // Inside hysteresis band (12..23 cells for melee): keep current state
             }
 
             return curDesired != shouldPark;
@@ -3152,7 +3351,8 @@ namespace TABCoopMod.Determinism
             int tileIdx,
             byte tileFlags,
             bool urgentOrDisabled,
-            bool movableMarchFar)
+            bool movableMarchFar,
+            bool isSpecialRanged = false)
         {
             if (entity == null || (entity.ID & 0x8000000000000000UL) != 0UL) return;
             if (!IsFarKinematicEngaged || _fastGetKinematicInfo == null)
@@ -3162,11 +3362,13 @@ namespace TABCoopMod.Determinism
                 return;
             }
 
-            // Hysteresis: enter at >40 cells (_farZone10Mask == 0), exit as soon as <=35 cells (Zone0 | Zone1 != 0)
-            const byte NearPlayerBits = 0x01 | 0x02 | 0x04; // Zone0Inner | Zone0Special | Zone1Crowd
-            bool nearPlayerExit = tileIdx < 0 || (tileFlags & NearPlayerBits) != 0;
+            // Hysteresis: enter at >20 cells (_farZone10Mask == 0);
+            // melee exits <=12..15 cells (Zone0Inner 0x01), ranged Venom exits <=20..23 cells (Zone0Special 0x02).
+            byte nearPlayerBits = isSpecialRanged ? (byte)(0x01 | 0x02) : (byte)0x01;
+            bool nearPlayerExit = tileIdx < 0 || (tileFlags & nearPlayerBits) != 0;
             bool shouldPark;
-            if (urgentOrDisabled || !movableMarchFar || nearPlayerExit || entity.Disposed)
+            if (urgentOrDisabled || !movableMarchFar || nearPlayerExit || entity.Disposed
+                || IsJumpCapableZombieType(entity.GetType()) || IsEntityJumpingFast(entity))
             {
                 shouldPark = false;
             }
@@ -3177,7 +3379,7 @@ namespace TABCoopMod.Determinism
             }
             else
             {
-                return; // Inside hysteresis band (35..40 cells): keep current state
+                return; // Inside hysteresis band (12..23 cells for melee): keep current state
             }
 
             if (TryReadFastDesiredPark(entity, rawIndex, out bool fastDesired) && fastDesired == shouldPark)
@@ -3241,6 +3443,7 @@ namespace TABCoopMod.Determinism
                     FlushAllKinematicBodiesToPhysics();
                 return;
             }
+
             if (_pendingKinematicOpCount == 0)
                 return;
 
@@ -3274,8 +3477,10 @@ namespace TABCoopMod.Determinism
                 }
                 _pendingKinematicOps.Clear();
 
-                if (addedParks > 0 && (_deferredParkOps.Count - _deferredParkHead) > MaxParksPerPhysicsStep)
+                if (addedParks > 0 && (_deferredParkOps.Count - _deferredParkHead) > 1)
                 {
+                    // Always sort deferred parks by Entity.ID so Host and Client park identical subsets in
+                    // identical order even when activeList order differs by local 0x8000... VFX slots.
                     _deferredParkOps.Sort(_deferredParkHead, _deferredParkOps.Count - _deferredParkHead, _kinematicIdComparer);
                 }
 
@@ -3325,6 +3530,8 @@ namespace TABCoopMod.Determinism
             created = null;
             if (_kinematicByEntity.ContainsKey(entity))
                 return false;
+            if (IsJumpCapableZombieType(entity.GetType()) || IsEntityJumpingFast(entity))
+                return false;
             var body = entity.Body;
             if (body == null || body.Handle == IntPtr.Zero || entity.PhysicalType != DXBodyType.Dynamic)
                 return false;
@@ -3332,13 +3539,23 @@ namespace TABCoopMod.Determinism
                 return false;
 
             uint col = body.CollisionMask;
-            if (col == 0u && ZombieSimulationLodManager.TryConsumeStrippedOrigMask(entity, out uint strippedOrig))
+            if (ZombieSimulationLodManager.TryConsumeStrippedOrigMask(entity, out uint strippedOrig) && col == 0u)
                 col = strippedOrig;
-            // Keep CategoryMask intact so spatial queries (Space_BBQuery / Space_RayCast) stay 100% consistent!
+
+            // Keep BodyType=Dynamic and CategoryMask intact; relocate cpBody to a stateless deterministic
+            // off-map coordinate so Chipmunk2D dynamicShapes BBTree eliminates O(K^2) overlap pair checks
+            // without ever mutating staticShapes or PhysicMass.
             body.CollisionMask = 0u;
             body.PhysicVelocity = PointF.Empty;
             body.PhysicForce = PointF.Empty;
             body.Velocity = PointF.Empty;
+
+            bool parkedOffMap = false;
+            if (CanUseOffMapDynamicPark)
+            {
+                body.PhysicPosition = ComputeDeterministicOffMapParkPos(entity.ID);
+                parkedOffMap = true;
+            }
 
             int rawIdx = RegisterParkedRawIdxOnPhysicsThread(entity);
             var parked = new ParkedKinematicBody
@@ -3346,7 +3563,8 @@ namespace TABCoopMod.Determinism
                 Entity = entity,
                 Body = body,
                 OrigCollisionMask = col != 0u ? col : entity.BodyCollisionMask,
-                RawIdx = rawIdx
+                RawIdx = rawIdx,
+                ParkedOffMap = parkedOffMap
             };
             _kinematicByEntity[entity] = parked;
             _kinematicCount = _kinematicByEntity.Count;
@@ -3361,6 +3579,7 @@ namespace TABCoopMod.Determinism
                 return;
 
             parked.Unparked = true;
+            parked.ParkedOffMap = false;
             _kinematicByEntity.Remove(entity);
             _kinematicCount = _kinematicByEntity.Count;
             UnregisterParkedRawIdxOnPhysicsThread(entity, parked.RawIdx);
@@ -3375,7 +3594,8 @@ namespace TABCoopMod.Determinism
                 b.PhysicForce = PointF.Empty;
                 b.PositionComputed = curPos;
                 b.LastPositionComputed = lastPos;
-                if (System.Runtime.InteropServices.Marshal.ReadIntPtr(b.Handle, 0x88) != IntPtr.Zero)
+                if (System.Runtime.InteropServices.Marshal.ReadIntPtr(b.Handle, 0x88) != IntPtr.Zero
+                    && !IsEntityJumpingFast(entity))
                 {
                     b.CollisionMask = parked.OrigCollisionMask;
                 }
@@ -3410,6 +3630,27 @@ namespace TABCoopMod.Determinism
             _kinematicOrderedCount = 0;
             _kinematicCount = 0;
             _farKinematicEngaged = false;
+            _farZoneTileDim = 0;
+        }
+
+        /// <summary>
+        /// Counts only synced (non-0x8000...) entities in a DXWorldGrid cell so camera-culled local
+        /// ambient entities (Ravens, blood/smoke VFX) can never alter M6 crowd-density queueing across peers.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static int CountSyncedEntitiesInCell(List<DXEntity> cellList)
+        {
+            if (cellList == null)
+                return 0;
+            int n = cellList.Count;
+            int synced = 0;
+            for (int i = 0; i < n; i++)
+            {
+                DXEntity e = cellList[i];
+                if (e != null && !e.Disposed && (e.ID & 0x8000000000000000UL) == 0UL)
+                    synced++;
+            }
+            return synced;
         }
 
         internal static void AdvanceKinematicCrowdPostPhysicsStep()
@@ -3433,6 +3674,11 @@ namespace TABCoopMod.Determinism
             double invScale = 1.0 / scale;
             float maxCoord = nCells - (float)invScale;
 
+            // Stateless deterministic 6Hz dual-cohort parity derived from synced LastGameTimeUpdatePhysics:
+            // advances half of parked far-field zombies per 12Hz physics step at 2x step length (<=0.80 cell),
+            // cutting both Phase A evaluation and Phase B serial grid/flank work in half with zero extra sync state.
+            int stepParity = ((int)Math.Round(DXPhysicWorld.LastGameTimeUpdatePhysics / LockstepClock.MsPerPhysicsTick)) & 1;
+
             int workers = count >= 256 && !TestHarnessConfig.TestM6SerialAdvance
                 ? Math.Min(MaxWorkers, Math.Max(1, TestHarnessConfig.ParallelWorkers))
                 : 1;
@@ -3440,7 +3686,7 @@ namespace TABCoopMod.Determinism
             // Phase A: Evaluate steering & handle same-cell moves in parallel (zero DXWorldGrid contention).
             if (workers <= 1)
             {
-                AdvanceKinematicPhaseA(0, 0, count, g0, g1, nCells, scale, invScale, maxCoord);
+                AdvanceKinematicPhaseA(0, 0, count, g0, g1, nCells, scale, invScale, maxCoord, stepParity);
             }
             else
             {
@@ -3448,7 +3694,7 @@ namespace TABCoopMod.Determinism
                 {
                     int wStart = (int)(((long)count * w) / workers);
                     int wEnd = (int)(((long)count * (w + 1)) / workers);
-                    AdvanceKinematicPhaseA(w, wStart, wEnd, g0, g1, nCells, scale, invScale, maxCoord);
+                    AdvanceKinematicPhaseA(w, wStart, wEnd, g0, g1, nCells, scale, invScale, maxCoord, stepParity);
                 });
             }
 
@@ -3479,7 +3725,7 @@ namespace TABCoopMod.Determinism
                     if ((uint)nextCellX < (uint)g0 && (uint)nextCellY < (uint)g1)
                     {
                         var dstList = grid[nextCellX, nextCellY];
-                        int dstCnt = dstList != null ? dstList.Count : 0;
+                        int dstCnt = CountSyncedEntitiesInCell(dstList);
                         if (dstCnt < MaxCellCrowdDensity
                             && DXWorldGrid.IsCellAvailable(new Point(nextCellX, nextCellY), item.PathMask))
                         {
@@ -3498,7 +3744,7 @@ namespace TABCoopMod.Determinism
                                 int fy = doX ? curCell.Y : (curCell.Y + sy);
                                 if ((uint)fx >= (uint)g0 || (uint)fy >= (uint)g1) continue;
                                 var fList = grid[fx, fy];
-                                int fCnt = fList != null ? fList.Count : 0;
+                                int fCnt = CountSyncedEntitiesInCell(fList);
                                 if (fCnt < MaxCellCrowdDensity
                                     && DXWorldGrid.IsCellAvailable(new Point(fx, fy), item.PathMask))
                                 {
@@ -3610,7 +3856,8 @@ namespace TABCoopMod.Determinism
             int nCells,
             double scale,
             double invScale,
-            float maxCoord)
+            float maxCoord,
+            int stepParity)
         {
             var cq = _kinWorkerCrossQueues[workerIdx];
             var rq = _kinWorkerRemoveQueues[workerIdx];
@@ -3628,6 +3875,10 @@ namespace TABCoopMod.Determinism
                     continue;
                 }
 
+                // Interleave far-field kinematic advancement across 2 deterministic 6Hz cohorts (orthogonal to lane bits 0..1).
+                if (((ent.HashCode >> 2) & 1) != stepParity)
+                    continue;
+
                 if (!_fastGetKinematicInfo(ent, out PointF dest, out float speed, out uint pathMask, out bool hasWaypoints))
                 {
                     rq.Add(i);
@@ -3639,7 +3890,7 @@ namespace TABCoopMod.Determinism
                 float dx = dest.X - curPos.X;
                 float dy = dest.Y - curPos.Y;
                 float distSq = dx * dx + dy * dy;
-                float stepDist = Math.Max(0.02f, speed * (1f / 12f));
+                float stepDist = Math.Min(0.80f, Math.Max(0.02f, speed * (1f / 6f)));
 
                 if (distSq <= stepDist * stepDist * 1.25f)
                 {
@@ -3746,6 +3997,7 @@ namespace TABCoopMod.Determinism
             }
             _kinematicCount = 0;
             _farKinematicEngaged = false;
+            _farZoneTileDim = 0;
             TestForcedFarKinematicState = -1;
         }
 
@@ -3755,29 +4007,26 @@ namespace TABCoopMod.Determinism
             var game = DXGame.Current;
             int pendingGenZombies = 0;
             int activeGenRequests = 0;
-            if (game != null && _tUnitGenEntity != null && _tCUnitGenerator != null && _pGenRequests != null && _pReqCount != null)
+            if (game != null && _pGenRequests != null && _pReqCount != null)
             {
-                if (game.EntitiesOfType(_tUnitGenEntity) is HashSet<DXEntity> gens)
+                var edgeGens = GameBridge.GetAllEdgeUnitGenerators();
+                if (edgeGens != null)
                 {
-                    foreach (DXEntity ge in gens)
+                    for (int gi = 0; gi < edgeGens.Count; gi++)
                     {
-                        if (ge == null || ge.Disposed || ge.Components == null) continue;
-                        for (int ci = 0; ci < ge.Components.Count; ci++)
+                        var comp = edgeGens[gi];
+                        if (comp == null) continue;
+                        if (_pGenRequests.GetValue(comp, null) is IList reqs)
                         {
-                            var comp = ge.Components[ci];
-                            if (comp == null || !_tCUnitGenerator.IsInstanceOfType(comp)) continue;
-                            if (_pGenRequests.GetValue(comp, null) is IList reqs)
+                            for (int ri = 0; ri < reqs.Count; ri++)
                             {
-                                for (int ri = 0; ri < reqs.Count; ri++)
+                                object r = reqs[ri];
+                                if (r == null) continue;
+                                int cnt = Convert.ToInt32(_pReqCount.GetValue(r, null));
+                                if (cnt > 0)
                                 {
-                                    object r = reqs[ri];
-                                    if (r == null) continue;
-                                    int cnt = Convert.ToInt32(_pReqCount.GetValue(r, null));
-                                    if (cnt > 0)
-                                    {
-                                        pendingGenZombies += cnt;
-                                        activeGenRequests++;
-                                    }
+                                    pendingGenZombies += cnt;
+                                    activeGenRequests++;
                                 }
                             }
                         }
@@ -3899,6 +4148,28 @@ namespace TABCoopMod.Determinism
     }
 
     /// <summary>
+    /// Module M5-A (Doom Villages): Meters continuous FinalSwarm AttackCommandCenter trickle from
+    /// CInfectionNest buildings once active awake zombie count reaches EffectiveWaveActiveCap,
+    /// preserving NUnitsGenerated totals and keeping OnMessage damage responses 100% immediate.
+    /// </summary>
+    [HarmonyPatch]
+    public static class SwarmInfectionNestMeterPatch
+    {
+        public static MethodBase TargetMethod()
+        {
+            Type tNest = GameBridge.GameAssembly?.GetType(ObfuscatedSymbols.Type_CInfectionNest);
+            return tNest != null ? AccessTools.DeclaredMethod(tNest, ObfuscatedSymbols.Method_CInfectionNest_OnUpdate, Type.EmptyTypes) : null;
+        }
+
+        [HarmonyPrefix]
+        [HarmonyPriority(Priority.First)]
+        public static bool Prefix(object __instance)
+        {
+            return !SwarmAlgorithmicOptManager.ShouldDeferInfectionNestUpdate(__instance);
+        }
+    }
+
+    /// <summary>
     /// Module M5-B: Radially staggers outer-ring (>52 cells) map-roamer mobilization when a FinalSwarm
     /// ZXLevelEvent with AllInfectedToCommandCenter triggers, preventing 25k+ dormant outer roamers
     /// from jamming outer mountain passes on frame 0 while inner/mid roamers &amp; Bosses charge immediately.
@@ -3950,6 +4221,47 @@ namespace TABCoopMod.Determinism
                 ZombieSimulationLodManager.WakeDormantEntity(__instance.Entity);
                 ZombieSimulationLodManager.MarkEntityPreSlotDirty(__instance.Entity);
             }
+        }
+    }
+
+    /// <summary>
+    /// Deterministic wilderness jump gate for ZombieHarpy during large swarms:
+    /// when a Harpy is &gt;24 cells away from every player structure and unit (where no player walls exist)
+    /// and is not already mid-jump, suppress 1-ULP grid-boundary rock-corner jumps so Harpies follow
+    /// normal A* paths until approaching defenses (&lt;=24 cells), where 100% vanilla wall-jumping applies.
+    /// </summary>
+    [HarmonyPatch]
+    public static class HarpyFarWildernessJumpGatePatch
+    {
+        public static MethodBase TargetMethod()
+        {
+            Type tMov = GameBridge.TypeCMovable ?? GameBridge.GameAssembly?.GetType("ZX.Components.CMovable");
+            return tMov != null ? AccessTools.Method(tMov, ObfuscatedSymbols.Method_CMovable_CheckJumping, Type.EmptyTypes) : null;
+        }
+
+        [HarmonyPrefix]
+        public static bool Prefix(DXComponent __instance, ref bool __result)
+        {
+            if (!LockstepClock.IsDeterministicModeActive
+                || LockstepClock.LoadingLevel
+                || !SwarmAlgorithmicOptManager.IsFarKinematicEngaged)
+            {
+                return true;
+            }
+
+            DXEntity ent = __instance?.Entity;
+            if (ent == null || !SwarmAlgorithmicOptManager.IsJumpCapableZombieType(ent.GetType()))
+                return true;
+
+            if (SwarmAlgorithmicOptManager.IsEntityJumpingFast(ent))
+                return true;
+
+            if (SwarmAlgorithmicOptManager.IsInFarWildernessNoPlayerZone(ent))
+            {
+                __result = true;
+                return false;
+            }
+            return true;
         }
     }
 }

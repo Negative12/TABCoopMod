@@ -50,8 +50,9 @@ namespace TABCoopMod.Determinism
         // Keep every datagram safely under DirectFastPath's 1150B unreliable UDP MTU threshold.
         private const int MaxPacketPayloadBytes = 1050;
         private const int MaxPacketsPerPhysicsStep = 8;
-        private const int MaxExactCollidedBodiesPerStep = 192;
-        private const int MaxWorkerCollidedCapture = 256;
+        private const int MaxExactCollidedBodiesPerStep = 384;
+        private const int MaxWorkerCollidedCapture = 512;
+        private const int MaxWorkerPriorityExtraCapture = 128;
         private const ushort CollidedExactBatchFlag = 0x8000;
         private const int MaxRingSlots = 16;
         private const int MaxDelayedPhysicsSteps = 10; // ~833ms at 12Hz
@@ -71,6 +72,7 @@ namespace TABCoopMod.Determinism
             public ulong EntityId;
             public uint QuantizedX;
             public uint QuantizedY;
+            public byte Priority; // 2 = Harpy / Boss, 1 = Venom / Player Unit, 0 = Standard melee zombie
         }
 
         private struct ClientSampleEntry
@@ -111,6 +113,7 @@ namespace TABCoopMod.Determinism
         private static readonly ClientRingSlot[] _clientRing = CreateClientRing();
         private static readonly List<IncomingMidpointBatch> _clientEarlyBatches = new List<IncomingMidpointBatch>(8);
         private static readonly ConcurrentDictionary<Type, bool> _zombieTypeCache = new ConcurrentDictionary<Type, bool>();
+        private static readonly ConcurrentDictionary<Type, byte> _collidedPriorityCache = new ConcurrentDictionary<Type, byte>();
 
         private static volatile int _generation;
         private static int _localPhysOrdinal;
@@ -246,6 +249,27 @@ namespace TABCoopMod.Determinism
             return eligible;
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static byte GetCollidedPriorityFast(DXEntity ent)
+        {
+            Type t = ent.GetType();
+            if (_collidedPriorityCache.TryGetValue(t, out byte cached))
+                return cached;
+            byte prio = 0;
+            if ((GameBridge.TypeZombieHarpy != null && GameBridge.TypeZombieHarpy.IsAssignableFrom(t))
+                || GameBridge.IsBossZombieType(t))
+            {
+                prio = 2;
+            }
+            else if ((GameBridge.TypeZombieVenom != null && GameBridge.TypeZombieVenom.IsAssignableFrom(t))
+                || !GameBridge.IsZombieType(t))
+            {
+                prio = 1;
+            }
+            _collidedPriorityCache[t] = prio;
+            return prio;
+        }
+
         /// <summary>
         /// Thread-safe per-worker hook called right alongside quantization for each active dynamic body.
         /// Covers both Zombies and Player Units (0.00097-cell IEEE midpoint tie-breaking has zero visual impact).
@@ -272,7 +296,9 @@ namespace TABCoopMod.Determinism
                 if (hasActiveArbiter && posValid && posScale > 0.0 && posScale <= 2048.0)
                 {
                     var colList = _workerHostCollided[workerIdx];
-                    if (colList.Count <= MaxWorkerCollidedCapture
+                    byte prio = GetCollidedPriorityFast(ent);
+                    int workerCap = prio > 0 ? (MaxWorkerCollidedCapture + MaxWorkerPriorityExtraCapture) : MaxWorkerCollidedCapture;
+                    if (colList.Count < workerCap
                         && quantizedPos.X >= 0f && quantizedPos.Y >= 0f
                         && quantizedPos.X < 512f && quantizedPos.Y < 512f)
                     {
@@ -284,7 +310,8 @@ namespace TABCoopMod.Determinism
                             {
                                 EntityId = ent.ID,
                                 QuantizedX = qx,
-                                QuantizedY = qy
+                                QuantizedY = qy,
+                                Priority = prio
                             });
                         }
                     }
@@ -389,13 +416,64 @@ namespace TABCoopMod.Determinism
         {
             if (entries == null || maxCap <= 0 || entries.Count <= maxCap)
                 return;
+
+            // Preserve high-sensitivity specials (Priority 2: Harpy/Boss, Priority 1: Venom/Player)
+            // ahead of standard melee zombies so threshold-jumping Harpies are never crowded out during swarms.
+            bool hasPriorities = false;
             int total = entries.Count;
-            for (int i = 0; i < maxCap; i++)
+            for (int i = 0; i < total; i++)
             {
-                int srcIdx = (int)(((long)i * total) / maxCap);
-                entries[i] = entries[srcIdx];
+                if (entries[i].Priority != 0)
+                {
+                    hasPriorities = true;
+                    break;
+                }
             }
-            entries.RemoveRange(maxCap, total - maxCap);
+
+            if (!hasPriorities)
+            {
+                for (int i = 0; i < maxCap; i++)
+                {
+                    int srcIdx = (int)(((long)i * total) / maxCap);
+                    entries[i] = entries[srcIdx];
+                }
+                entries.RemoveRange(maxCap, total - maxCap);
+                return;
+            }
+
+            var p2 = new List<HostCollidedPosEntry>(64);
+            var p1 = new List<HostCollidedPosEntry>(64);
+            var p0 = new List<HostCollidedPosEntry>(total);
+            for (int i = 0; i < total; i++)
+            {
+                var e = entries[i];
+                if (e.Priority >= 2) p2.Add(e);
+                else if (e.Priority == 1) p1.Add(e);
+                else p0.Add(e);
+            }
+
+            entries.Clear();
+            void AppendUpToCap(List<HostCollidedPosEntry> src)
+            {
+                int rem = maxCap - entries.Count;
+                if (rem <= 0 || src.Count == 0) return;
+                if (src.Count <= rem)
+                {
+                    entries.AddRange(src);
+                    return;
+                }
+                for (int i = 0; i < rem; i++)
+                {
+                    int srcIdx = (int)(((long)i * src.Count) / rem);
+                    entries.Add(src[srcIdx]);
+                }
+            }
+
+            AppendUpToCap(p2);
+            AppendUpToCap(p1);
+            AppendUpToCap(p0);
+            if (entries.Count > 1)
+                entries.Sort((a, b) => a.EntityId.CompareTo(b.EntityId));
         }
 
         /// <summary>
@@ -492,7 +570,7 @@ namespace TABCoopMod.Determinism
                 int cIdx = 0;
                 int cTotal = _mergedHostCollided.Count;
                 int cPkts = 0;
-                while (cIdx < cTotal && cPkts < 2)
+                while (cIdx < cTotal && cPkts < 4)
                 {
                     using (var ms = new MemoryStream(Math.Min(MaxPacketPayloadBytes, 16 + (cTotal - cIdx) * 8)))
                     using (var bw = new BinaryWriter(ms))
