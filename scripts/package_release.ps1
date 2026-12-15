@@ -4,7 +4,7 @@
 
 param(
     [string]$WorkspaceDir = "",
-    [string]$Version = "v0.3.8"
+    [string]$Version = "v0.3.9"
 )
 
 $ErrorActionPreference = "Stop"
@@ -44,7 +44,7 @@ Copy-Item $workshopLevelPath (Join-Path $stageDir "CustomLevel.TABLevel") -Force
 
 [System.IO.File]::WriteAllText((Join-Path $stageDir "steam_appid.txt"), "644930")
 
-$asmVersion = "0.3.8.0"
+$asmVersion = "0.3.9.0"
 if ($Version -match '(\d+)\.(\d+)\.(\d+)') {
     $asmVersion = "$($Matches[1]).$($Matches[2]).$($Matches[3]).0"
 }
@@ -72,7 +72,10 @@ $guideText = @"
   仅支持 Steam 正版《They Are Billions》64位版 (v1.0.14.29)，同时原生兼容
   原版客户端与 TABModLoader (v1.1.9+) 环境（两者的覆盖安装方式完全相同）。
   所有联机玩家必须安装完全相同的 Mod 版本，且全员须同为原版或同为同一版本
-  TABModLoader（大厅会自动放行纯客户端辅助子模组，并拦截影响同步的子模组）。
+  TABModLoader（大厅会自动放行纯客户端辅助子模组；零 DLL 纯数据/战役包及原版
+  ZXRules.dat / ZXCampaign.dat 覆写按全员一致摘要自动放行，含 C# 脚本的子模组按
+  全量摘要对齐并弹窗确认风险；创意工坊自定义地图缺资源时支持大厅内一键订阅下载
+  与 32 KB 分片传输）。
 
 
 【一、安装方法（解压即用）】
