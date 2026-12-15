@@ -770,6 +770,36 @@ namespace TABCoopMod.Core
             }
         }
 
+        public static void DemoteZombieToLocalRoaming(DXEntity zombie, object bData, object movable, bool fightingLivingTarget)
+        {
+            if (zombie == null || zombie.Disposed) return;
+            SetUnitAttackCommandCenter(zombie, false);
+            if (bData != null)
+            {
+                if (!fightingLivingTarget)
+                {
+                    SetBDataTargetEntity(bData, null);
+                    SetBDataLastEnemyPosition(bData, null);
+                    SetBDataTargetPosition(bData, null);
+                }
+                else
+                {
+                    DXEntity bTarget = GetBDataTargetEntity(bData);
+                    if (bTarget != null && IsCommandCenter(bTarget))
+                        SetBDataTargetEntity(bData, null);
+
+                    PointF? bTargetPos = GetBDataTargetPosition(bData);
+                    if (bTargetPos.HasValue && Sync.FactionOwnershipTracker.IsPointOnFallenCommandCenter(bTargetPos.Value))
+                        SetBDataTargetPosition(bData, null);
+                }
+            }
+            if (!fightingLivingTarget && movable != null)
+            {
+                SetMovableTargetPosition(movable, null);
+                ResetMovablePathAfterAsyncTeleport(zombie, zeroVelocity: true);
+            }
+        }
+
         public static void SetEntityTeamAndRelation(DXEntity ent, ZXTeamType team, ZXRelationshipType relation)
         {
             if (ent == null) return;

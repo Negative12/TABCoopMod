@@ -52,6 +52,9 @@ namespace TABCoopMod.Tests
             stagedOccupants[42] = 2;
 
             FactionOwnershipTracker.SetOwner(999123UL, 2);
+            FactionOwnershipTracker.RegisterInfectionSpawnedZombie(999124UL, 2);
+            var fallenBldMap = (IDictionary)typeof(FactionOwnershipTracker).GetField("_fallenOriginBuildings", StaticAll).GetValue(null);
+            fallenBldMap[999125UL] = (byte)2;
             var ccCellsMap = (IDictionary)typeof(FactionOwnershipTracker).GetField("_lastKnownCcCells", StaticAll).GetValue(null);
             ccCellsMap[(byte)2] = new System.Drawing.Point(140, 160);
             var bursts = (ICollection<ulong>)typeof(WorldSpawnScheduler).GetField("_scheduledBuildingBursts", StaticAll).GetValue(null);
@@ -94,6 +97,9 @@ namespace TABCoopMod.Tests
             Assert.Empty(orderedChunkMap);
             Assert.Empty(stagedOccupants);
             Assert.Equal((byte)0, FactionOwnershipTracker.GetOwner(999123UL));
+            Assert.Equal(0, FactionOwnershipTracker.TrackedInfectionZombieCount);
+            Assert.False(FactionOwnershipTracker.TryGetInfectedOriginOwner(999124UL, out _));
+            Assert.Empty(fallenBldMap);
             Assert.Empty(ccCellsMap);
             Assert.Empty(bursts);
             Assert.Null(CustomMapAnalyzer.ActiveProfile);

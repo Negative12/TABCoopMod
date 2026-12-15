@@ -102,7 +102,8 @@ namespace TABCoopMod.Core
 
         public static IList GetCurrentLevelEvents()
         {
-            var fromState = GetLevelProperty("LevelEvents")?.GetValue(CurrentLevelState) as IList;
+            object ls = CurrentLevelState;
+            var fromState = ls != null ? GetLevelProperty("LevelEvents")?.GetValue(ls) as IList : null;
             if (fromState != null && fromState.Count > 0)
                 return fromState;
             object ext = DXLevel.Current?.Extension;
@@ -338,6 +339,41 @@ namespace TABCoopMod.Core
             if (levelEvent == null || _propLevelEventAllInfectedToCC == null) return false;
             try { return (bool)_propLevelEventAllInfectedToCC.GetValue(levelEvent); }
             catch { return false; }
+        }
+
+        private static WeakReference<DXLevel> _finalSwarmCachedLevel;
+        private static int _finalSwarmCachedTick = -1;
+        private static bool _finalSwarmCachedResult;
+
+        public static void ResetFinalSwarmTriggerCache()
+        {
+            _finalSwarmCachedLevel = null;
+            _finalSwarmCachedTick = -1;
+            _finalSwarmCachedResult = false;
+        }
+
+        public static bool HasTriggeredAllInfectedFinalSwarmCached()
+        {
+            var game = DXGame.Current;
+            var level = DXLevel.Current;
+            if (game == null || level == null)
+                return false;
+
+            if (_finalSwarmCachedLevel != null
+                && _finalSwarmCachedLevel.TryGetTarget(out var cachedLevel)
+                && ReferenceEquals(cachedLevel, level))
+            {
+                if (_finalSwarmCachedResult)
+                    return true;
+                if (_finalSwarmCachedTick == game.IAIterationInt)
+                    return false;
+            }
+
+            bool triggered = HasTriggeredAllInfectedFinalSwarm();
+            _finalSwarmCachedLevel = new WeakReference<DXLevel>(level);
+            _finalSwarmCachedTick = game.IAIterationInt;
+            _finalSwarmCachedResult = triggered;
+            return triggered;
         }
 
         public static bool HasTriggeredAllInfectedFinalSwarm()

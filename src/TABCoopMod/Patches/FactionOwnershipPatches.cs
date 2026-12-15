@@ -19,6 +19,9 @@ namespace TABCoopMod.Patches
         public static byte ActiveSpawningOwner;
 
         [ThreadStatic]
+        public static byte ActiveInfectionOriginOwner;
+
+        [ThreadStatic]
         public static bool SuppressAllyCreationVoice;
 
         [ThreadStatic]
@@ -577,6 +580,24 @@ namespace TABCoopMod.Patches
 
             if (LockstepClock.LoadingLevel)
                 return;
+
+            if (CoopSessionManager.IsMultiFactionActive
+                && FactionOwnershipTracker.IsInitialized
+                && (__instance.ID & 0x8000000000000000UL) == 0UL
+                && !GameBridge.IsPlayerEntity(__instance)
+                && GameBridge.IsZombieType(__instance.GetType()))
+            {
+                byte infectionOrigin = FactionSpawnContext.ActiveInfectionOriginOwner;
+                if (infectionOrigin >= 1 && infectionOrigin <= 3)
+                {
+                    FactionOwnershipTracker.RegisterInfectionSpawnedZombie(__instance.ID, infectionOrigin);
+                    if (FactionOwnershipTracker.ShouldDemoteInfectionOriginAtSpawn(infectionOrigin))
+                    {
+                        GameBridge.SetUnitAttackCommandCenter(__instance, false);
+                    }
+                }
+                return;
+            }
 
             if (!CoopSessionManager.IsMultiFactionActive)
             {
@@ -1146,22 +1167,74 @@ namespace TABCoopMod.Patches
         public static void Postfix(object __0, ref IARes __result)
         {
             if (__result != IARes.Success
-                || !FactionOwnershipTracker.HasFallenCommandCenters
+                || !FactionOwnershipTracker.HasFallenBasesOrExiledPlayers
                 || __0 == null
                 || !CoopSessionManager.IsMultiFactionActive)
                 return;
 
-            if (!GameBridge.TryGetBDataTargetPosition(__0, out PointF curTarget)
+            DXEntity owner = GameBridge.GetBDataOwner(__0);
+            if (FactionOwnershipTracker.TryDemoteFallenInfectionZombie(__0, owner))
+            {
+                __result = IARes.Fail;
+                return;
+            }
+
+            if (!FactionOwnershipTracker.HasFallenCommandCenters
+                || !GameBridge.TryGetBDataTargetPosition(__0, out PointF curTarget)
                 || !FactionOwnershipTracker.IsPointOnFallenCommandCenter(curTarget))
                 return;
 
-            DXEntity owner = GameBridge.GetBDataOwner(__0);
             DXEntity nextCc = FactionOwnershipTracker.PickTargetCommandCenterForZombie(owner, splitDistantById: true);
             if (nextCc != null)
             {
                 object movable = GameBridge.GetMovableObject(owner);
                 GameBridge.RedirectZombieToDestination(owner, __0, movable, (PointF)nextCc.Cell);
             }
+        }
+    }
+
+    [HarmonyPatch]
+    public static class Patch_ZXEntity_SpawnInfectedUnits_InfectionOrigin
+    {
+        public struct InfectionOriginScopeState
+        {
+            public byte PrevOriginOwner;
+            public bool Applied;
+        }
+
+        public static MethodBase TargetMethod()
+        {
+            Type t = GameBridge.TypeZXEntity ?? GameBridge.GameAssembly?.GetType("ZX.Entities.ZXEntity");
+            return t != null
+                ? AccessTools.DeclaredMethod(t, ObfuscatedSymbols.Method_ZXEntity_SpawnInfectedUnits, Type.EmptyTypes)
+                : null;
+        }
+
+        [HarmonyPrefix]
+        [HarmonyPriority(Priority.VeryLow)]
+        public static void Prefix(DXEntity __instance, out InfectionOriginScopeState __state)
+        {
+            __state = new InfectionOriginScopeState
+            {
+                PrevOriginOwner = FactionSpawnContext.ActiveInfectionOriginOwner,
+                Applied = false
+            };
+            if (!CoopSessionManager.IsMultiFactionActive || !FactionOwnershipTracker.IsInitialized || __instance == null)
+                return;
+
+            byte origin = FactionOwnershipTracker.GetInfectionOriginOwnerForSpawner(__instance);
+            if (origin >= 1 && origin <= 3)
+            {
+                FactionSpawnContext.ActiveInfectionOriginOwner = origin;
+                __state.Applied = true;
+            }
+        }
+
+        [HarmonyFinalizer]
+        public static void Finalizer(InfectionOriginScopeState __state)
+        {
+            if (__state.Applied)
+                FactionSpawnContext.ActiveInfectionOriginOwner = __state.PrevOriginOwner;
         }
     }
 

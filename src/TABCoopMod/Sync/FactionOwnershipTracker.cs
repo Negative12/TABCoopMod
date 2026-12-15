@@ -66,15 +66,20 @@ namespace TABCoopMod.Sync
         private static readonly Dictionary<ulong, byte> _entityOwners = new Dictionary<ulong, byte>();
         private static readonly Dictionary<ulong, byte> _pendingCcOwners = new Dictionary<ulong, byte>();
         private static readonly HashSet<byte> _exiledPlayers = new HashSet<byte>();
+        private static volatile bool _hasExiledPlayers;
         private static readonly HashSet<ulong> _handledDestroyedCcIds = new HashSet<ulong>();
         private static readonly Dictionary<byte, Point> _lastKnownCcCells = new Dictionary<byte, Point>(3);
         private static readonly Dictionary<ulong, Rectangle> _fallenCcAreas = new Dictionary<ulong, Rectangle>();
         private static volatile Rectangle[] _fallenCcAreaSnapshot = Array.Empty<Rectangle>();
         private static volatile bool _hasFallenCcAreas;
         public static bool HasFallenCommandCenters => _hasFallenCcAreas;
+        public static bool HasFallenBasesOrExiledPlayers => _hasFallenCcAreas || _hasExiledPlayers;
         [ThreadStatic] internal static bool IsApplyingSyncedCcState;
         private static readonly Dictionary<ulong, byte> _subSwarmEventTargets = new Dictionary<ulong, byte>();
         private static readonly Dictionary<ulong, byte> _zombieSwarmTargets = new Dictionary<ulong, byte>();
+        private static readonly Dictionary<ulong, byte> _infectedOriginOwners = new Dictionary<ulong, byte>();
+        private static volatile bool _hasInfectedOriginOwners;
+        private static readonly Dictionary<ulong, byte> _fallenOriginBuildings = new Dictionary<ulong, byte>();
         private static readonly Dictionary<byte, SlotPlayerBinding> _slotBindings = new Dictionary<byte, SlotPlayerBinding>();
         private static System.Runtime.CompilerServices.ConditionalWeakTable<DXEntity, OwnerBox> _pendingInstanceOwners =
             new System.Runtime.CompilerServices.ConditionalWeakTable<DXEntity, OwnerBox>();
@@ -537,12 +542,16 @@ namespace TABCoopMod.Sync
             {
                 _entityOwners.Clear();
                 _exiledPlayers.Clear();
+                _hasExiledPlayers = false;
                 _handledDestroyedCcIds.Clear();
                 _lastKnownCcCells.Clear();
                 _fallenCcAreas.Clear();
                 RebuildFallenCcAreaSnapshotLocked();
                 _subSwarmEventTargets.Clear();
                 _zombieSwarmTargets.Clear();
+                _infectedOriginOwners.Clear();
+                _hasInfectedOriginOwners = false;
+                _fallenOriginBuildings.Clear();
                 _slotBindings.Clear();
                 _totalHealedUnowned = 0;
                 lock (_loggedOwnerlessRejections) _loggedOwnerlessRejections.Clear();
@@ -575,6 +584,7 @@ namespace TABCoopMod.Sync
             WonderCrowdfundManager.Reset();
             MultiWaveSwarmContext.Reset();
             CoopTechManager.Reset();
+            GameBridge.ResetFinalSwarmTriggerCache();
             GameBridge.SetZeroFeeMayorActive(false);
         }
 
@@ -641,6 +651,168 @@ namespace TABCoopMod.Sync
             {
                 _zombieSwarmTargets[zombieEntityId] = targetPlayerId;
             }
+        }
+
+        public static int TrackedInfectionZombieCount
+        {
+            get { lock (_sync) return _infectedOriginOwners.Count; }
+        }
+
+        public static void RegisterInfectionSpawnedZombie(ulong zombieEntityId, byte originPlayerId)
+        {
+            if (zombieEntityId == 0UL || (zombieEntityId & 0x8000000000000000UL) != 0UL)
+                return;
+            if (originPlayerId < 1 || originPlayerId > 3)
+                return;
+
+            lock (_sync)
+            {
+                _infectedOriginOwners[zombieEntityId] = originPlayerId;
+                _hasInfectedOriginOwners = true;
+            }
+        }
+
+        public static bool TryGetInfectedOriginOwner(ulong zombieEntityId, out byte originPlayerId)
+        {
+            originPlayerId = 0;
+            if (zombieEntityId == 0UL || !_hasInfectedOriginOwners)
+                return false;
+
+            lock (_sync)
+            {
+                return _infectedOriginOwners.TryGetValue(zombieEntityId, out originPlayerId)
+                    && originPlayerId >= 1
+                    && originPlayerId <= 3;
+            }
+        }
+
+        public static byte GetInfectionOriginOwnerForSpawner(DXEntity spawner)
+        {
+            if (spawner == null)
+                return 0;
+
+            ulong spawnerId = spawner.ID;
+            if (spawnerId != 0UL)
+            {
+                lock (_sync)
+                {
+                    if (_fallenOriginBuildings.TryGetValue(spawnerId, out byte fallenBuilderPid)
+                        && fallenBuilderPid >= 1
+                        && fallenBuilderPid <= 3)
+                    {
+                        return fallenBuilderPid;
+                    }
+
+                    if (_entityOwners.TryGetValue(spawnerId, out byte ownerPid)
+                        && ownerPid >= 1
+                        && ownerPid <= 3)
+                    {
+                        return ownerPid;
+                    }
+                }
+            }
+
+            byte bound = GetBoundInstanceOwner(spawner);
+            return bound >= 1 && bound <= 3 ? bound : (byte)0;
+        }
+
+        private static byte GetFallenPlayerSlotsMask(IReadOnlyList<DXEntity> healthyCcs)
+        {
+            if (!CoopSessionManager.IsMultiFactionActive
+                || !IsInitialized
+                || TABCoopMod.Determinism.LockstepClock.LoadingLevel)
+            {
+                return 0;
+            }
+            if (healthyCcs == null || healthyCcs.Count == 0)
+                return 0;
+
+            byte healthyMask = 0;
+            byte exiledMask = 0;
+            lock (_sync)
+            {
+                for (int i = 0; i < healthyCcs.Count; i++)
+                {
+                    DXEntity cc = healthyCcs[i];
+                    if (cc == null || cc.Disposed) continue;
+                    if (_entityOwners.TryGetValue(cc.ID, out byte ccOwner) && ccOwner >= 1 && ccOwner <= 3)
+                        healthyMask |= (byte)(1 << ccOwner);
+                }
+
+                foreach (byte exiledPid in _exiledPlayers)
+                {
+                    if (exiledPid >= 1 && exiledPid <= 3)
+                        exiledMask |= (byte)(1 << exiledPid);
+                }
+            }
+
+            byte fallenMask = 0;
+            for (byte pid = 1; pid <= 3; pid++)
+            {
+                byte bit = (byte)(1 << pid);
+                if ((exiledMask & bit) != 0 || (healthyMask & bit) == 0)
+                    fallenMask |= bit;
+            }
+            return fallenMask;
+        }
+
+        public static bool IsInfectionOriginBaseFallen(
+            byte originPlayerId,
+            IReadOnlyList<DXEntity> healthyCcs = null,
+            bool useCachedFinalSwarm = true)
+        {
+            if (!CoopSessionManager.IsMultiFactionActive
+                || !IsInitialized
+                || TABCoopMod.Determinism.LockstepClock.LoadingLevel
+                || !HasFallenBasesOrExiledPlayers)
+            {
+                return false;
+            }
+            if (originPlayerId < 1 || originPlayerId > 3)
+                return false;
+
+            bool finalSwarmTriggered = useCachedFinalSwarm
+                ? GameBridge.HasTriggeredAllInfectedFinalSwarmCached()
+                : GameBridge.HasTriggeredAllInfectedFinalSwarm();
+            if (finalSwarmTriggered)
+                return false;
+
+            var ccs = healthyCcs ?? GameBridge.GetAliveCommandCentersCached();
+            byte fallenMask = GetFallenPlayerSlotsMask(ccs);
+            return (fallenMask & (1 << originPlayerId)) != 0;
+        }
+
+        public static bool ShouldDemoteInfectionOriginAtSpawn(byte originPlayerId)
+        {
+            return IsInfectionOriginBaseFallen(originPlayerId, healthyCcs: null, useCachedFinalSwarm: false);
+        }
+
+        public static bool TryDemoteFallenInfectionZombie(object bData, DXEntity zombie)
+        {
+            if (zombie == null
+                || zombie.Disposed
+                || !_hasInfectedOriginOwners
+                || !HasFallenBasesOrExiledPlayers
+                || !CoopSessionManager.IsMultiFactionActive)
+            {
+                return false;
+            }
+
+            if (!TryGetInfectedOriginOwner(zombie.ID, out byte originPid))
+                return false;
+            if (!IsInfectionOriginBaseFallen(originPid, healthyCcs: null, useCachedFinalSwarm: true))
+                return false;
+
+            object watcher = GameBridge.GetWatcherObject(zombie);
+            DXEntity watchTarget = watcher != null ? GameBridge.GetWatcherTargetEntity(watcher) : null;
+            bool watchIsFallen = watchTarget != null && IsCommandCenterFallenEntity(watchTarget);
+            if (watchIsFallen)
+                GameBridge.ClearWatcherTargetEntity(watcher);
+
+            bool fightingLivingTarget = watchTarget != null && !watchIsFallen && GameBridge.IsEntityAlive(watchTarget);
+            object movable = GameBridge.GetMovableObject(zombie);
+            GameBridge.DemoteZombieToLocalRoaming(zombie, bData, movable, fightingLivingTarget);
+            return true;
         }
 
         public static void InstallControlFilterIfNeeded()
@@ -867,6 +1039,9 @@ namespace TABCoopMod.Sync
             {
                 _entityOwners.Remove(entityId);
                 _zombieSwarmTargets.Remove(entityId);
+                if (_infectedOriginOwners.Remove(entityId))
+                    _hasInfectedOriginOwners = _infectedOriginOwners.Count > 0;
+                _fallenOriginBuildings.Remove(entityId);
             }
         }
 
@@ -1296,16 +1471,24 @@ namespace TABCoopMod.Sync
                 targetAllyCc = remaining[0];
             }
 
+            var game = DXGame.Current;
             int transferred = 0;
             lock (_sync)
             {
                 _exiledPlayers.Add(deadOwner);
+                _hasExiledPlayers = _exiledPlayers.Count > 0;
                 var keys = _entityOwners.Keys.ToList();
                 for (int i = 0; i < keys.Count; i++)
                 {
                     ulong eid = keys[i];
                     if (_entityOwners[eid] == deadOwner)
                     {
+                        if (!_fallenOriginBuildings.ContainsKey(eid))
+                        {
+                            DXEntity ent = game?.GetEntityByID(eid);
+                            if (ent != null && !ent.Disposed && GameBridge.IsStructureType(ent.GetType()))
+                                _fallenOriginBuildings[eid] = deadOwner;
+                        }
                         _entityOwners[eid] = targetAllyId;
                         transferred++;
                     }
@@ -1615,15 +1798,21 @@ namespace TABCoopMod.Sync
 
             Rectangle fallenArea = fallenCc != null ? GetFallenCommandCenterFootprint(fallenCc) : Rectangle.Empty;
             bool checkAreaTable = _hasFallenCcAreas;
-            if (fallenCc == null && !checkAreaTable)
+            if (fallenCc == null && !HasFallenBasesOrExiledPlayers)
                 return;
 
             var zombies = GameBridge.GetZombieEntitiesSet();
             if (zombies == null || zombies.Count == 0)
                 return;
 
+            bool finalSwarmTriggered = GameBridge.HasTriggeredAllInfectedFinalSwarm();
+            byte fallenOriginMask = (!finalSwarmTriggered && healthyCcs.Count > 0 && _hasInfectedOriginOwners)
+                ? GetFallenPlayerSlotsMask(healthyCcs)
+                : (byte)0;
+
             int clearedWatch = 0;
             int redirected = 0;
+            int demotedInfection = 0;
 
             foreach (DXEntity z in zombies)
             {
@@ -1666,7 +1855,21 @@ namespace TABCoopMod.Sync
                     hadFallenRef = true;
                 }
 
-                if (healthyCcs.Count == 0 || !GameBridge.GetUnitAttackCommandCenter(z))
+                bool hasAtkCc = GameBridge.GetUnitAttackCommandCenter(z);
+                if (fallenOriginMask != 0
+                    && TryGetInfectedOriginOwner(z.ID, out byte infOrigin)
+                    && (fallenOriginMask & (1 << infOrigin)) != 0)
+                {
+                    if (hasAtkCc || hadFallenRef)
+                    {
+                        bool fightingLivingTarget = watchTarget != null && !watchIsFallen && GameBridge.IsEntityAlive(watchTarget);
+                        GameBridge.DemoteZombieToLocalRoaming(z, bData, movable, fightingLivingTarget);
+                        demotedInfection++;
+                    }
+                    continue;
+                }
+
+                if (healthyCcs.Count == 0 || !hasAtkCc)
                     continue;
 
                 PointF? bTargetPos = GameBridge.GetBDataTargetPosition(bData);
@@ -1693,8 +1896,8 @@ namespace TABCoopMod.Sync
                     continue;
 
                 PointF newDest = (PointF)nextCc.Cell;
-                bool fightingLivingTarget = watchTarget != null && !watchIsFallen;
-                if (fightingLivingTarget)
+                bool fightingLiving = watchTarget != null && !watchIsFallen;
+                if (fightingLiving)
                 {
                     GameBridge.SetBDataLastEnemyPosition(bData, null);
                     GameBridge.SetBDataTargetPosition(bData, newDest);
@@ -1706,9 +1909,9 @@ namespace TABCoopMod.Sync
                 redirected++;
             }
 
-            if (clearedWatch > 0 || redirected > 0)
+            if (clearedWatch > 0 || redirected > 0 || demotedInfection > 0)
             {
-                ModLogger.Info($"[FactionOwnership] RedirectZombiesAwayFromFallenCommandCenter(cc={fallenCc?.ID ?? 0}): clearedWatch={clearedWatch} redirected={redirected} healthyCcs={healthyCcs.Count}");
+                ModLogger.Info($"[FactionOwnership] RedirectZombiesAwayFromFallenCommandCenter(cc={fallenCc?.ID ?? 0}): clearedWatch={clearedWatch} redirected={redirected} demotedInfection={demotedInfection} healthyCcs={healthyCcs.Count}");
             }
         }
 
@@ -1736,7 +1939,7 @@ namespace TABCoopMod.Sync
             }
 
             GameBridge.RefreshLevelStateCommandCenter(null);
-            if (_hasFallenCcAreas && GameBridge.GetAliveCommandCentersCached().Count > 0)
+            if (HasFallenBasesOrExiledPlayers && GameBridge.GetAliveCommandCentersCached().Count > 0)
                 RedirectZombiesAwayFromFallenCommandCenter(null);
         }
 
@@ -2016,7 +2219,7 @@ namespace TABCoopMod.Sync
             {
                 lock (_sync)
                 {
-                    w.Write((byte)6); // format version 6 appends _lastKnownCcCells for swarm anchor invariance
+                    w.Write((byte)7); // format version 7 appends _infectedOriginOwners & _fallenOriginBuildings
                     w.Write((byte)CoopSessionManager.GameMode);
                     w.Write((byte)CoopSessionManager.DefeatRule);
                     w.Write(ActivePlayerCount);
@@ -2078,6 +2281,22 @@ namespace TABCoopMod.Sync
                         w.Write(ccCells[i].Value.X);
                         w.Write(ccCells[i].Value.Y);
                     }
+
+                    var infOrigins = _infectedOriginOwners.OrderBy(kv => kv.Key).ToArray();
+                    w.Write(infOrigins.Length);
+                    for (int i = 0; i < infOrigins.Length; i++)
+                    {
+                        w.Write(infOrigins[i].Key);
+                        w.Write(infOrigins[i].Value);
+                    }
+
+                    var fallenBuildings = _fallenOriginBuildings.OrderBy(kv => kv.Key).ToArray();
+                    w.Write(fallenBuildings.Length);
+                    for (int i = 0; i < fallenBuildings.Length; i++)
+                    {
+                        w.Write(fallenBuildings[i].Key);
+                        w.Write(fallenBuildings[i].Value);
+                    }
                 }
                 return ms.ToArray();
             }
@@ -2092,7 +2311,7 @@ namespace TABCoopMod.Sync
                 using (var r = new BinaryReader(ms))
                 {
                     byte ver = r.ReadByte();
-                    if (ver < 1 || ver > 6) return false;
+                    if (ver < 1 || ver > 7) return false;
 
                     var mode = (CoopGameMode)r.ReadByte();
                     var defeatRule = (MultiFactionDefeatRule)r.ReadByte();
@@ -2118,10 +2337,12 @@ namespace TABCoopMod.Sync
                     lock (_sync)
                     {
                         _exiledPlayers.Clear();
+                        _hasExiledPlayers = false;
                         _handledDestroyedCcIds.Clear();
                         _lastKnownCcCells.Clear();
                         for (int i = 0; i < exiled.Count; i++)
                             _exiledPlayers.Add(exiled[i]);
+                        _hasExiledPlayers = _exiledPlayers.Count > 0;
                         _entityOwners.Clear();
                         foreach (var kv in map)
                             _entityOwners[kv.Key] = kv.Value;
@@ -2129,6 +2350,9 @@ namespace TABCoopMod.Sync
                         IsInitialized = initialized;
                         _subSwarmEventTargets.Clear();
                         _zombieSwarmTargets.Clear();
+                        _infectedOriginOwners.Clear();
+                        _hasInfectedOriginOwners = false;
+                        _fallenOriginBuildings.Clear();
                         _slotBindings.Clear();
                     }
 
@@ -2266,6 +2490,34 @@ namespace TABCoopMod.Sync
                     {
                         foreach (var kv in loadedCellMap)
                             _lastKnownCcCells[kv.Key] = kv.Value;
+                    }
+                    if (ver >= 7 && r.BaseStream.Position + 4 <= r.BaseStream.Length)
+                    {
+                        int infCount = r.ReadInt32();
+                        var infMap = new Dictionary<ulong, byte>(Math.Max(0, infCount));
+                        for (int i = 0; i < infCount && r.BaseStream.Position + 9 <= r.BaseStream.Length; i++)
+                        {
+                            ulong id = r.ReadUInt64();
+                            byte pid = r.ReadByte();
+                            if (id != 0UL && pid >= 1 && pid <= 3) infMap[id] = pid;
+                        }
+                        var fallenBldMap = new Dictionary<ulong, byte>();
+                        if (r.BaseStream.Position + 4 <= r.BaseStream.Length)
+                        {
+                            int fbCount = r.ReadInt32();
+                            for (int i = 0; i < fbCount && r.BaseStream.Position + 9 <= r.BaseStream.Length; i++)
+                            {
+                                ulong id = r.ReadUInt64();
+                                byte pid = r.ReadByte();
+                                if (id != 0UL && pid >= 1 && pid <= 3) fallenBldMap[id] = pid;
+                            }
+                        }
+                        lock (_sync)
+                        {
+                            foreach (var kv in infMap) _infectedOriginOwners[kv.Key] = kv.Value;
+                            _hasInfectedOriginOwners = _infectedOriginOwners.Count > 0;
+                            foreach (var kv in fallenBldMap) _fallenOriginBuildings[kv.Key] = kv.Value;
+                        }
                     }
                     CoopSessionManager.ApplySyncedBalancePreset(loadedPreset);
 
@@ -2464,8 +2716,18 @@ namespace TABCoopMod.Sync
                 {
                     sum += (kv.Key * 0xBF58476D1CE4E5B9UL) ^ ((ulong)kv.Value * 0x9E3779B97F4A7C15UL);
                 }
+                foreach (var kv in _infectedOriginOwners)
+                {
+                    sum += (kv.Key * 0x517CC1B727220A95UL) ^ ((ulong)kv.Value * 0x9E3779B97F4A7C15UL);
+                }
+                foreach (var kv in _fallenOriginBuildings)
+                {
+                    sum += (kv.Key * 0x2545F4914F6CDD1DUL) ^ ((ulong)kv.Value * 0x94D049BB133111EBUL);
+                }
                 mix ^= sum;
                 mix ^= (ulong)_entityOwners.Count * 0xD6E8FEB86659FD93UL;
+                mix ^= (ulong)_infectedOriginOwners.Count * 0x94D049BB133111EBUL;
+                mix ^= (ulong)_fallenOriginBuildings.Count * 0xBF58476D1CE4E5B9UL;
             }
             return mix;
         }

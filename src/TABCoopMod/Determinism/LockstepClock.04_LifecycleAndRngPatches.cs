@@ -880,16 +880,20 @@ namespace TABCoopMod.Determinism
             bool trackSpawnOwner = Sync.CoopSessionManager.IsMultiFactionActive || Sync.CoopSessionManager.IsArchonStickyOwnerSyncActive;
             byte capturedSpawnOwner = trackSpawnOwner ? Patches.FactionSpawnContext.ActiveSpawningOwner : (byte)0;
             byte capturedCmdPlayer = trackSpawnOwner ? Commands.CommandExecutor.ActiveCommandPlayerId : (byte)0;
-            if (hasScope || capturedSpawnerBucket != 0UL || capturedSpawnOwner != 0 || capturedCmdPlayer != 0)
+            byte capturedInfectionOrigin = Sync.CoopSessionManager.IsMultiFactionActive ? Patches.FactionSpawnContext.ActiveInfectionOriginOwner : (byte)0;
+            if (hasScope || capturedSpawnerBucket != 0UL || capturedSpawnOwner != 0 || capturedCmdPlayer != 0 || capturedInfectionOrigin != 0)
             {
                 wrapped = () =>
                 {
                     byte prevSpawnOwner = Patches.FactionSpawnContext.ActiveSpawningOwner;
                     byte prevCmdPlayer = Commands.CommandExecutor.ActiveCommandPlayerId;
+                    byte prevInfectionOrigin = Patches.FactionSpawnContext.ActiveInfectionOriginOwner;
                     if (capturedSpawnOwner != 0 && prevSpawnOwner == 0)
                         Patches.FactionSpawnContext.ActiveSpawningOwner = capturedSpawnOwner;
                     if (capturedCmdPlayer != 0 && prevCmdPlayer == 0)
                         Commands.CommandExecutor.ActiveCommandPlayerId = capturedCmdPlayer;
+                    if (capturedInfectionOrigin != 0 && prevInfectionOrigin == 0)
+                        Patches.FactionSpawnContext.ActiveInfectionOriginOwner = capturedInfectionOrigin;
                     if (hasScope)
                         LockstepClock.PushRngScope(capturedScopeId, LockstepClock.RngDomainTag.PostCallback);
                     if (capturedSpawnerBucket != 0UL)
@@ -901,6 +905,8 @@ namespace TABCoopMod.Determinism
                             LockstepClock.PopSpawnerGuidScope();
                         if (hasScope)
                             LockstepClock.PopRngScope();
+                        if (capturedInfectionOrigin != 0 && prevInfectionOrigin == 0)
+                            Patches.FactionSpawnContext.ActiveInfectionOriginOwner = prevInfectionOrigin;
                         if (capturedSpawnOwner != 0 && prevSpawnOwner == 0)
                             Patches.FactionSpawnContext.ActiveSpawningOwner = prevSpawnOwner;
                         if (capturedCmdPlayer != 0 && prevCmdPlayer == 0)

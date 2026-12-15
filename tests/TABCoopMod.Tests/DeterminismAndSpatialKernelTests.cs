@@ -1794,5 +1794,134 @@ namespace TABCoopMod.Tests
                 TABCoopMod.Sync.FactionOwnershipTracker.Reset();
             }
         }
+
+        [Fact]
+        public void FallenBaseInfectionZombies_TrackOriginSerializeV7AndIdentifyFallenSlots()
+        {
+            TestRuntimeBootstrap.EnsureVanillaGameBridgeInitialized();
+
+            const BindingFlags StaticAll = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+            var fExiled = typeof(TABCoopMod.Sync.FactionOwnershipTracker).GetField("_exiledPlayers", StaticAll);
+            var fHasExiled = typeof(TABCoopMod.Sync.FactionOwnershipTracker).GetField("_hasExiledPlayers", StaticAll);
+            var fFallenBld = typeof(TABCoopMod.Sync.FactionOwnershipTracker).GetField("_fallenOriginBuildings", StaticAll);
+            var fHasFallenCc = typeof(TABCoopMod.Sync.FactionOwnershipTracker).GetField("_hasFallenCcAreas", StaticAll);
+            var pInit = typeof(TABCoopMod.Sync.FactionOwnershipTracker).GetProperty("IsInitialized", StaticAll);
+            var pTransport = typeof(TABCoopMod.Sync.CoopSessionManager).GetProperty("Transport", StaticAll);
+            Assert.NotNull(fExiled);
+            Assert.NotNull(fHasExiled);
+            Assert.NotNull(fFallenBld);
+            Assert.NotNull(fHasFallenCc);
+            Assert.NotNull(pInit);
+            Assert.NotNull(pTransport);
+
+            TABCoopMod.Sync.CoopSessionManager.StopSession();
+            TABCoopMod.Sync.FactionOwnershipTracker.Reset();
+            try
+            {
+                pTransport.SetValue(null, new StubActiveTransport());
+                TABCoopMod.Sync.CoopSessionManager.ApplySyncedMultiFactionSettings(
+                    TABCoopMod.Sync.CoopGameMode.MultiFaction,
+                    TABCoopMod.Sync.MultiFactionDefeatRule.AllBasesLost);
+                Assert.True(TABCoopMod.Sync.CoopSessionManager.IsMultiFactionActive);
+                pInit.SetValue(null, true);
+
+                TABCoopMod.Sync.FactionOwnershipTracker.SetOwner(101UL, 1);
+                TABCoopMod.Sync.FactionOwnershipTracker.SetOwner(102UL, 2);
+                TABCoopMod.Sync.FactionOwnershipTracker.SetOwner(201UL, 1);
+                // Simulate P2 structure handed over to P1 after P2 exile
+                TABCoopMod.Sync.FactionOwnershipTracker.SetOwner(202UL, 1);
+                ((Dictionary<ulong, byte>)fFallenBld.GetValue(null))[202UL] = 2;
+
+                // Track infection-spawned zombies for P1 and P2 (IDs with UI high bit are rejected)
+                TABCoopMod.Sync.FactionOwnershipTracker.RegisterInfectionSpawnedZombie(3001UL, 1);
+                TABCoopMod.Sync.FactionOwnershipTracker.RegisterInfectionSpawnedZombie(3002UL, 2);
+                TABCoopMod.Sync.FactionOwnershipTracker.RegisterInfectionSpawnedZombie(0x8000000000000999UL, 2);
+                Assert.Equal(2, TABCoopMod.Sync.FactionOwnershipTracker.TrackedInfectionZombieCount);
+
+                Assert.Equal((byte)1, TABCoopMod.Sync.FactionOwnershipTracker.GetInfectionOriginOwnerForSpawner(new DXEntity { ID = 201UL }));
+                Assert.Equal((byte)2, TABCoopMod.Sync.FactionOwnershipTracker.GetInfectionOriginOwnerForSpawner(new DXEntity { ID = 202UL }));
+                Assert.Equal((byte)0, TABCoopMod.Sync.FactionOwnershipTracker.GetInfectionOriginOwnerForSpawner(new DXEntity { ID = 999UL }));
+
+                // Before any base falls, IsInfectionOriginBaseFallen returns false for all players
+                var cc1 = new DXEntity { ID = 101UL, CellX = 100, CellY = 100 };
+                var cc2 = new DXEntity { ID = 102UL, CellX = 300, CellY = 120 };
+                Assert.False(TABCoopMod.Sync.FactionOwnershipTracker.IsInfectionOriginBaseFallen(1, new[] { cc1, cc2 }, useCachedFinalSwarm: false));
+                Assert.False(TABCoopMod.Sync.FactionOwnershipTracker.IsInfectionOriginBaseFallen(2, new[] { cc1, cc2 }, useCachedFinalSwarm: false));
+
+                // When P2 CC falls (infected -> absent from healthyCcs, while cc1 survives), P2 is fallen and P1 stays healthy
+                fHasFallenCc.SetValue(null, true);
+                Assert.True(TABCoopMod.Sync.FactionOwnershipTracker.HasFallenBasesOrExiledPlayers);
+                Assert.False(TABCoopMod.Sync.FactionOwnershipTracker.IsInfectionOriginBaseFallen(1, new[] { cc1 }, useCachedFinalSwarm: false));
+                Assert.True(TABCoopMod.Sync.FactionOwnershipTracker.IsInfectionOriginBaseFallen(2, new[] { cc1 }, useCachedFinalSwarm: false));
+
+                // If ALL CCs fall (defeat), do not demote
+                Assert.False(TABCoopMod.Sync.FactionOwnershipTracker.IsInfectionOriginBaseFallen(2, Array.Empty<DXEntity>(), useCachedFinalSwarm: false));
+
+                // Mark P2 exiled and test v7 serialize -> reset -> deserialize roundtrip
+                ((HashSet<byte>)fExiled.GetValue(null)).Add(2);
+                fHasExiled.SetValue(null, true);
+                ulong hashBefore = TABCoopMod.Sync.FactionOwnershipTracker.ComputeOwnershipHash();
+
+                byte[] wire = TABCoopMod.Sync.FactionOwnershipTracker.SerializeToBytes();
+                Assert.Equal((byte)7, wire[0]);
+
+                TABCoopMod.Sync.FactionOwnershipTracker.Reset();
+                Assert.Equal(0, TABCoopMod.Sync.FactionOwnershipTracker.TrackedInfectionZombieCount);
+                Assert.False(TABCoopMod.Sync.FactionOwnershipTracker.HasFallenBasesOrExiledPlayers);
+
+                Assert.True(TABCoopMod.Sync.FactionOwnershipTracker.DeserializeFromBytes(wire));
+                Assert.True(TABCoopMod.Sync.FactionOwnershipTracker.HasFallenBasesOrExiledPlayers);
+                Assert.Equal(2, TABCoopMod.Sync.FactionOwnershipTracker.TrackedInfectionZombieCount);
+                Assert.True(TABCoopMod.Sync.FactionOwnershipTracker.TryGetInfectedOriginOwner(3001UL, out byte o1));
+                Assert.Equal((byte)1, o1);
+                Assert.True(TABCoopMod.Sync.FactionOwnershipTracker.TryGetInfectedOriginOwner(3002UL, out byte o2));
+                Assert.Equal((byte)2, o2);
+                Assert.Equal((byte)2, TABCoopMod.Sync.FactionOwnershipTracker.GetInfectionOriginOwnerForSpawner(new DXEntity { ID = 202UL }));
+                Assert.Equal(hashBefore, TABCoopMod.Sync.FactionOwnershipTracker.ComputeOwnershipHash());
+
+                // Reloaded exiled game identifies P2 as fallen even without live CC ruins
+                Assert.True(TABCoopMod.Sync.FactionOwnershipTracker.IsInfectionOriginBaseFallen(2, new[] { cc1 }, useCachedFinalSwarm: false));
+                Assert.False(TABCoopMod.Sync.FactionOwnershipTracker.IsInfectionOriginBaseFallen(1, new[] { cc1 }, useCachedFinalSwarm: false));
+
+                // Disposing tracked zombie and exiled building clears both maps cleanly
+                TABCoopMod.Sync.FactionOwnershipTracker.RemoveEntity(3002UL);
+                TABCoopMod.Sync.FactionOwnershipTracker.RemoveEntity(202UL);
+                Assert.False(TABCoopMod.Sync.FactionOwnershipTracker.TryGetInfectedOriginOwner(3002UL, out _));
+                Assert.True(TABCoopMod.Sync.FactionOwnershipTracker.TryGetInfectedOriginOwner(3001UL, out byte remO1));
+                Assert.Equal((byte)1, remO1);
+                Assert.Equal((byte)0, TABCoopMod.Sync.FactionOwnershipTracker.GetInfectionOriginOwnerForSpawner(new DXEntity { ID = 202UL }));
+                Assert.NotEqual(hashBefore, TABCoopMod.Sync.FactionOwnershipTracker.ComputeOwnershipHash());
+
+                TABCoopMod.Sync.FactionOwnershipTracker.RemoveEntity(3001UL);
+                Assert.Equal(0, TABCoopMod.Sync.FactionOwnershipTracker.TrackedInfectionZombieCount);
+            }
+            finally
+            {
+                TABCoopMod.Sync.CoopSessionManager.StopSession();
+                TABCoopMod.Sync.FactionOwnershipTracker.Reset();
+            }
+        }
+
+        private sealed class StubActiveTransport : TABCoopMod.Networking.INetworkTransport
+        {
+            private static readonly List<TABCoopMod.Networking.PeerInfo> EmptyPeers = new List<TABCoopMod.Networking.PeerInfo>(0);
+            public bool IsActive { get; private set; } = true;
+            public bool IsHost => true;
+            public byte LocalPlayerId => 1;
+            public IReadOnlyList<TABCoopMod.Networking.PeerInfo> ConnectedPeers => EmptyPeers;
+            public event Action<byte, TABCoopMod.Networking.PacketType, System.IO.BinaryReader> OnPacketReceived { add { } remove { } }
+            public event Action<TABCoopMod.Networking.PeerInfo> OnPeerConnected { add { } remove { } }
+            public event Action<byte> OnPeerDisconnected { add { } remove { } }
+            public event Action<string, string, string> OnVersionMismatch { add { } remove { } }
+            public void StartHost(int maxPlayers = 3) { }
+            public void ConnectToHost(string targetAddressOrSteamId) { }
+            public void SendToPeer(byte targetPlayerId, TABCoopMod.Networking.SendChannel channel, TABCoopMod.Networking.PacketType type, Action<System.IO.BinaryWriter> writePayload) { }
+            public void Broadcast(TABCoopMod.Networking.SendChannel channel, TABCoopMod.Networking.PacketType type, Action<System.IO.BinaryWriter> writePayload) { }
+            public void PollEvents() { }
+            public void SyncPeers(IEnumerable<TABCoopMod.Networking.PeerInfo> peers) { }
+            public void DisconnectPeer(byte playerId) { }
+            public void OnReturningToLobby() { }
+            public void Dispose() { IsActive = false; }
+        }
     }
 }
