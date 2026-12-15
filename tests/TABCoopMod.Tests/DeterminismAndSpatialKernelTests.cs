@@ -1670,5 +1670,129 @@ namespace TABCoopMod.Tests
             Assert.NotEqual(h1, TABCoopMod.Core.GameBridge.ComputeMayorAndBonusStateHashCore(mayorsA, bonusSpent));
             Assert.NotEqual(h1, TABCoopMod.Core.GameBridge.ComputeMayorAndBonusStateHashCore(mayorsA, null));
         }
+
+        [Fact]
+        public void MultiWaveSwarm_InfectedOrExiledBase_KeepsDispatchPlanUnchanged_AndRedirectsZombiesToHealthyBases()
+        {
+            TestRuntimeBootstrap.EnsureVanillaGameBridgeInitialized();
+
+            const BindingFlags StaticAll = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+            var fExiled = typeof(TABCoopMod.Sync.FactionOwnershipTracker).GetField("_exiledPlayers", StaticAll);
+            var fCcCells = typeof(TABCoopMod.Sync.FactionOwnershipTracker).GetField("_lastKnownCcCells", StaticAll);
+            var fSlots = typeof(TABCoopMod.Sync.FactionOwnershipTracker).GetField("_slotBindings", StaticAll);
+            Assert.NotNull(fExiled);
+            Assert.NotNull(fCcCells);
+            Assert.NotNull(fSlots);
+
+            TABCoopMod.Sync.FactionOwnershipTracker.Reset();
+            try
+            {
+                // 1. 3P baseline: P1(100,100), P2(310,120), P3(180,320)
+                TABCoopMod.Sync.FactionOwnershipTracker.SetGeneratedMapMetadata(
+                    TABCoopMod.Sync.MultiFactionSpawnMode.Separated,
+                    TABCoopMod.Sync.MutationTendency.Balanced,
+                    mapSeed: 20261215,
+                    archonPlayerCount: 3);
+                TABCoopMod.Sync.FactionOwnershipTracker.SetOwner(101UL, 1);
+                TABCoopMod.Sync.FactionOwnershipTracker.SetOwner(102UL, 2);
+                TABCoopMod.Sync.FactionOwnershipTracker.SetOwner(103UL, 3);
+
+                var ccCells = (System.Collections.Generic.Dictionary<byte, Point>)fCcCells.GetValue(null);
+                ccCells[1] = new Point(100, 100);
+                ccCells[2] = new Point(310, 120);
+                ccCells[3] = new Point(180, 320);
+
+                var edgeGensByDir = new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    ["N"] = new object(),
+                    ["E"] = new object(),
+                    ["S"] = new object(),
+                    ["W"] = new object()
+                };
+
+                var baselineSlots = MultiWaveSwarmContext.CollectSwarmPlayerSlots(out byte baseMask);
+                Assert.Equal(new byte[] { 1, 2, 3 }, baselineSlots);
+                Assert.Equal((byte)((1 << 1) | (1 << 2) | (1 << 3)), baseMask);
+
+                var baselineWaves = new List<(string Edges, string Pids, int Merge)>();
+                for (int w = 0; w < 10; w++)
+                {
+                    var p = MultiWaveSwarmContext.BuildDispatchPlan(5001, w, false, baselineSlots, edgeGensByDir, 416, out _);
+                    baselineWaves.Add((string.Join(",", p.EdgeDirs), string.Join(",", p.TargetPids), p.MergeFactor));
+                }
+
+                // 2. Simulate P2 base infected / exiled and verify v6 serialization roundtrip preserves slots & CC anchors
+                var exiled = (HashSet<byte>)fExiled.GetValue(null);
+                exiled.Add(2);
+                TABCoopMod.Sync.FactionOwnershipTracker.RemoveEntity(102UL);
+
+                byte[] wire = TABCoopMod.Sync.FactionOwnershipTracker.SerializeToBytes();
+                TABCoopMod.Sync.FactionOwnershipTracker.Reset();
+                Assert.True(TABCoopMod.Sync.FactionOwnershipTracker.DeserializeFromBytes(wire));
+
+                var afterSlots = MultiWaveSwarmContext.CollectSwarmPlayerSlots(out byte afterMask);
+                Assert.Equal(baselineSlots, afterSlots);
+                Assert.Equal(baseMask, afterMask);
+
+                Assert.True(TABCoopMod.Sync.FactionOwnershipTracker.TryGetSwarmAnchorCellForPlayer(2, out Point p2Cell));
+                Assert.Equal(new Point(310, 120), p2Cell);
+
+                for (int w = 0; w < 10; w++)
+                {
+                    var pAfter = MultiWaveSwarmContext.BuildDispatchPlan(5001, w, false, afterSlots, edgeGensByDir, 416, out _);
+                    Assert.Equal(baselineWaves[w].Edges, string.Join(",", pAfter.EdgeDirs));
+                    Assert.Equal(baselineWaves[w].Pids, string.Join(",", pAfter.TargetPids));
+                    Assert.Equal(baselineWaves[w].Merge, pAfter.MergeFactor);
+                }
+
+                // 3. Sparse swapped seats [2, 3] with P2 fallen must NOT invent P1
+                TABCoopMod.Sync.FactionOwnershipTracker.Reset();
+                var slotBindingsType = fSlots.FieldType;
+                var slotBindingEntryType = slotBindingsType.GetGenericArguments()[1];
+                object mkBinding(byte slot)
+                {
+                    object b = Activator.CreateInstance(slotBindingEntryType);
+                    slotBindingEntryType.GetField("Slot").SetValue(b, slot);
+                    slotBindingEntryType.GetField("SteamId64").SetValue(b, 76561198000000000UL + slot);
+                    slotBindingEntryType.GetField("PlayerName").SetValue(b, "P" + slot);
+                    return b;
+                }
+                var dictSlots = (System.Collections.IDictionary)fSlots.GetValue(null);
+                dictSlots[(byte)2] = mkBinding(2);
+                dictSlots[(byte)3] = mkBinding(3);
+                ((HashSet<byte>)fExiled.GetValue(null)).Add(2);
+                var sparseSlots = MultiWaveSwarmContext.CollectSwarmPlayerSlots(out byte sparseMask);
+                Assert.Equal(new byte[] { 2, 3 }, sparseSlots);
+                Assert.Equal((byte)((1 << 2) | (1 << 3)), sparseMask);
+
+                // 4. Zombie target redirection when P2 CC is infected (excluded from healthy CCs)
+                var cc1 = new DXEntity { ID = 101UL, CellX = 100, CellY = 100 };
+                var cc3 = new DXEntity { ID = 103UL, CellX = 180, CellY = 320 };
+                byte LookupOwner(ulong id) => id == 101UL ? (byte)1 : (id == 103UL ? (byte)3 : (byte)0);
+
+                // 2P case: only CC1 survives -> every zombie originally targeting P2 (pid=2) redirects to CC1
+                var zFarEven = new DXEntity { ID = 5000UL, CellX = 310, CellY = 120 };
+                var zFarOdd = new DXEntity { ID = 5001UL, CellX = 310, CellY = 120 };
+                Assert.Same(cc1, TABCoopMod.Sync.FactionOwnershipTracker.SelectTargetCommandCenterFromHealthyList(
+                    zFarOdd, new[] { cc1 }, assignedPid: 2, splitDistantById: true, LookupOwner));
+
+                // 3P case: CC1 & CC3 survive -> distant zombies targeting fallen P2 split across CC1 & CC3
+                var tEven = TABCoopMod.Sync.FactionOwnershipTracker.SelectTargetCommandCenterFromHealthyList(
+                    zFarEven, new[] { cc1, cc3 }, assignedPid: 2, splitDistantById: true, LookupOwner);
+                var tOdd = TABCoopMod.Sync.FactionOwnershipTracker.SelectTargetCommandCenterFromHealthyList(
+                    zFarOdd, new[] { cc1, cc3 }, assignedPid: 2, splitDistantById: true, LookupOwner);
+                Assert.Same(cc1, tEven);
+                Assert.Same(cc3, tOdd);
+
+                // Nearby zombie targeting fallen P2 picks nearest surviving CC (CC1)
+                var zNearCc1 = new DXEntity { ID = 5001UL, CellX = 110, CellY = 110 };
+                Assert.Same(cc1, TABCoopMod.Sync.FactionOwnershipTracker.SelectTargetCommandCenterFromHealthyList(
+                    zNearCc1, new[] { cc1, cc3 }, assignedPid: 2, splitDistantById: true, LookupOwner));
+            }
+            finally
+            {
+                TABCoopMod.Sync.FactionOwnershipTracker.Reset();
+            }
+        }
     }
 }

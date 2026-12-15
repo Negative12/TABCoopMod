@@ -67,6 +67,7 @@ namespace TABCoopMod.Sync
         private static readonly Dictionary<ulong, byte> _pendingCcOwners = new Dictionary<ulong, byte>();
         private static readonly HashSet<byte> _exiledPlayers = new HashSet<byte>();
         private static readonly HashSet<ulong> _handledDestroyedCcIds = new HashSet<ulong>();
+        private static readonly Dictionary<byte, Point> _lastKnownCcCells = new Dictionary<byte, Point>(3);
         private static readonly Dictionary<ulong, Rectangle> _fallenCcAreas = new Dictionary<ulong, Rectangle>();
         private static volatile Rectangle[] _fallenCcAreaSnapshot = Array.Empty<Rectangle>();
         private static volatile bool _hasFallenCcAreas;
@@ -537,6 +538,7 @@ namespace TABCoopMod.Sync
                 _entityOwners.Clear();
                 _exiledPlayers.Clear();
                 _handledDestroyedCcIds.Clear();
+                _lastKnownCcCells.Clear();
                 _fallenCcAreas.Clear();
                 RebuildFallenCcAreaSnapshotLocked();
                 _subSwarmEventTargets.Clear();
@@ -983,6 +985,58 @@ namespace TABCoopMod.Sync
             return false;
         }
 
+        /// <summary>
+        /// Returns all participating faction slots (1..3) in sorted order, including players whose
+        /// CommandCenter is currently infected or destroyed so periodic swarm stream count &amp; edges
+        /// remain invariant across base infection, repair, or destruction.
+        /// </summary>
+        public static List<byte> GetSwarmParticipatingSlotsSorted()
+        {
+            var set = new SortedSet<byte>();
+            lock (_sync)
+            {
+                foreach (byte pid in _slotBindings.Keys)
+                    if (pid >= 1 && pid <= 3) set.Add(pid);
+                foreach (byte pid in _exiledPlayers)
+                    if (pid >= 1 && pid <= 3) set.Add(pid);
+                foreach (byte pid in _lastKnownCcCells.Keys)
+                    if (pid >= 1 && pid <= 3) set.Add(pid);
+                foreach (byte owner in _entityOwners.Values)
+                    if (owner >= 1 && owner <= 3) set.Add(owner);
+            }
+            if (set.Count == 0)
+            {
+                int cnt = Math.Max(1, Math.Min(3, (int)ActivePlayerCount));
+                for (byte p = 1; p <= cnt; p++) set.Add(p);
+            }
+            return new List<byte>(set);
+        }
+
+        public static bool TryGetSwarmAnchorCellForPlayer(byte playerId, out Point cell)
+        {
+            cell = Point.Empty;
+            if (playerId < 1 || playerId > 3) return false;
+
+            // Check both healthy and infected live CommandCenters for this player first.
+            DXEntity cc = GetPrimaryCommandCenterForPlayer(playerId);
+            if (cc != null && !cc.Disposed)
+            {
+                cell = cc.Cell;
+                lock (_sync) _lastKnownCcCells[playerId] = cell;
+                return true;
+            }
+
+            lock (_sync)
+            {
+                if (_lastKnownCcCells.TryGetValue(playerId, out Point remembered))
+                {
+                    cell = remembered;
+                    return true;
+                }
+            }
+            return false;
+        }
+
         public static List<DXEntity> GetAliveCommandCentersForPlayer(byte playerId)
         {
             var result = new List<DXEntity>();
@@ -1027,6 +1081,7 @@ namespace TABCoopMod.Sync
                 _entityOwners.Clear();
                 _exiledPlayers.Clear();
                 _handledDestroyedCcIds.Clear();
+                _lastKnownCcCells.Clear();
 
                 var usedPids = new HashSet<byte>();
                 var assignedCcs = new byte[ccs.Count];
@@ -1053,6 +1108,7 @@ namespace TABCoopMod.Sync
                         usedPids.Add(pid);
                     }
                     _entityOwners[ccs[i].ID] = pid;
+                    _lastKnownCcCells[pid] = ccs[i].Cell;
                     ccOwners.Add((ccs[i], pid));
                 }
 
@@ -1167,9 +1223,13 @@ namespace TABCoopMod.Sync
             }
 
             byte deadOwner = GetOwner(destroyedCc.ID);
+            if (deadOwner >= 1 && deadOwner <= 3)
+            {
+                lock (_sync)
+                    _lastKnownCcCells[deadOwner] = destroyedCc.Cell;
+            }
             RememberInstanceOwnerBeforeDispose(destroyedCc);
             RemoveEntity(destroyedCc.ID);
-            Patches.MultiWaveSwarmContext.InvalidateCachedSwarmPlans();
 
             var allCcs = GameBridge.GetAllCommandCenters(aliveOnly: true);
             var remaining = new List<DXEntity>(allCcs.Count);
@@ -1347,26 +1407,38 @@ namespace TABCoopMod.Sync
         public static DXEntity PickTargetCommandCenterForZombie(DXEntity zombie, bool splitDistantById)
         {
             var ccs = GameBridge.GetAllCommandCenters(aliveOnly: true);
-            if (ccs.Count == 0) return null;
-            if (ccs.Count == 1) return ccs[0];
+            byte assignedPid = 0;
+            if (zombie != null)
+            {
+                lock (_sync)
+                {
+                    _zombieSwarmTargets.TryGetValue(zombie.ID, out assignedPid);
+                }
+            }
+            return SelectTargetCommandCenterFromHealthyList(zombie, ccs, assignedPid, splitDistantById, GetOwner);
+        }
 
+        internal static DXEntity SelectTargetCommandCenterFromHealthyList(
+            DXEntity zombie,
+            IList<DXEntity> ccs,
+            byte assignedPid,
+            bool splitDistantById,
+            Func<ulong, byte> ownerLookup)
+        {
+            if (ccs == null || ccs.Count == 0) return null;
+            if (ccs.Count == 1) return ccs[0];
             if (zombie == null) return ccs[0];
 
-            byte assignedPid;
-            lock (_sync)
-            {
-                _zombieSwarmTargets.TryGetValue(zombie.ID, out assignedPid);
-            }
-            if (assignedPid != 0)
+            if (assignedPid != 0 && ownerLookup != null)
             {
                 for (int i = 0; i < ccs.Count; i++)
                 {
-                    if (GetOwner(ccs[i].ID) == assignedPid)
+                    if (ownerLookup(ccs[i].ID) == assignedPid)
                         return ccs[i];
                 }
             }
 
-            int nearestIdx = SelectNearestCommandCenterIndex(zombie.CellX, zombie.CellY, ccs, GetOwner);
+            int nearestIdx = SelectNearestCommandCenterIndex(zombie.CellX, zombie.CellY, ccs, ownerLookup);
 
             if (splitDistantById)
             {
@@ -1944,7 +2016,7 @@ namespace TABCoopMod.Sync
             {
                 lock (_sync)
                 {
-                    w.Write((byte)5); // format version 5 appends ActiveBalancePreset & ActiveZombiePopPercent
+                    w.Write((byte)6); // format version 6 appends _lastKnownCcCells for swarm anchor invariance
                     w.Write((byte)CoopSessionManager.GameMode);
                     w.Write((byte)CoopSessionManager.DefeatRule);
                     w.Write(ActivePlayerCount);
@@ -1997,6 +2069,15 @@ namespace TABCoopMod.Sync
 
                     w.Write((byte)ActiveBalancePreset);
                     w.Write(ActiveZombiePopPercent);
+
+                    var ccCells = _lastKnownCcCells.Where(kv => kv.Key >= 1 && kv.Key <= 3).OrderBy(kv => kv.Key).ToArray();
+                    w.Write((byte)ccCells.Length);
+                    for (int i = 0; i < ccCells.Length; i++)
+                    {
+                        w.Write(ccCells[i].Key);
+                        w.Write(ccCells[i].Value.X);
+                        w.Write(ccCells[i].Value.Y);
+                    }
                 }
                 return ms.ToArray();
             }
@@ -2011,7 +2092,7 @@ namespace TABCoopMod.Sync
                 using (var r = new BinaryReader(ms))
                 {
                     byte ver = r.ReadByte();
-                    if (ver < 1 || ver > 5) return false;
+                    if (ver < 1 || ver > 6) return false;
 
                     var mode = (CoopGameMode)r.ReadByte();
                     var defeatRule = (MultiFactionDefeatRule)r.ReadByte();
@@ -2038,6 +2119,7 @@ namespace TABCoopMod.Sync
                     {
                         _exiledPlayers.Clear();
                         _handledDestroyedCcIds.Clear();
+                        _lastKnownCcCells.Clear();
                         for (int i = 0; i < exiled.Count; i++)
                             _exiledPlayers.Add(exiled[i]);
                         _entityOwners.Clear();
@@ -2157,6 +2239,33 @@ namespace TABCoopMod.Sync
                         IsModCreatedLevel = true;
                         ActiveBalancePreset = loadedPreset;
                         ActiveZombiePopPercent = loadedPopPct;
+                    }
+                    var loadedCcs = GameBridge.GetAllCommandCenters(aliveOnly: false);
+                    var loadedCellMap = new Dictionary<byte, Point>(3);
+                    for (int i = 0; i < loadedCcs.Count; i++)
+                    {
+                        var cc = loadedCcs[i];
+                        if (cc == null || cc.Disposed) continue;
+                        byte owner = GetOwner(cc.ID);
+                        if (owner >= 1 && owner <= 3 && !loadedCellMap.ContainsKey(owner))
+                            loadedCellMap[owner] = cc.Cell;
+                    }
+                    if (ver >= 6 && r.BaseStream.Position + 1 <= r.BaseStream.Length)
+                    {
+                        byte cellCount = r.ReadByte();
+                        for (int i = 0; i < cellCount && r.BaseStream.Position + 9 <= r.BaseStream.Length; i++)
+                        {
+                            byte pid = r.ReadByte();
+                            int cx = r.ReadInt32();
+                            int cy = r.ReadInt32();
+                            if (pid >= 1 && pid <= 3 && !loadedCellMap.ContainsKey(pid))
+                                loadedCellMap[pid] = new Point(cx, cy);
+                        }
+                    }
+                    lock (_sync)
+                    {
+                        foreach (var kv in loadedCellMap)
+                            _lastKnownCcCells[kv.Key] = kv.Value;
                     }
                     CoopSessionManager.ApplySyncedBalancePreset(loadedPreset);
 

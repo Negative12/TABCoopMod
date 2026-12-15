@@ -1014,7 +1014,6 @@ namespace TABCoopMod.Core
 
                 if (!Determinism.LockstepClock.LoadingLevel && !IsLoadingSaveLevel())
                 {
-                    Patches.MultiWaveSwarmContext.InvalidateCachedSwarmPlans();
                     Sync.FactionOwnershipTracker.RedirectZombiesAwayFromFallenCommandCenter(cc);
 
                     if (Sync.CoopSessionManager.IsMultiFactionActive && Sync.FactionContextManager.IsInitialized)
@@ -1060,8 +1059,6 @@ namespace TABCoopMod.Core
 
                 if (!Determinism.LockstepClock.LoadingLevel && !IsLoadingSaveLevel())
                 {
-                    Patches.MultiWaveSwarmContext.InvalidateCachedSwarmPlans();
-
                     if (!Sync.FactionOwnershipTracker.IsApplyingSyncedCcState)
                         Sync.CoopSessionManager.DispatchHostCommandCenterStateSync(cc.ID, 3);
 
@@ -1163,7 +1160,6 @@ namespace TABCoopMod.Core
                     {
                         Sync.FactionOwnershipTracker.UnregisterFallenCommandCenter(building.ID);
                         InvalidateCommandCenterCache();
-                        Patches.MultiWaveSwarmContext.InvalidateCachedSwarmPlans();
                     }
 
                     InvokeBuildingRefreshEnergy(building, true);
@@ -1205,10 +1201,7 @@ namespace TABCoopMod.Core
                     }
 
                     if (IsCommandCenter(building))
-                    {
                         InvalidateCommandCenterCache();
-                        Patches.MultiWaveSwarmContext.InvalidateCachedSwarmPlans();
-                    }
 
                     InvokeStructureUpdateEnabled(building);
                     return true;

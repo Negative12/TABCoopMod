@@ -52,6 +52,8 @@ namespace TABCoopMod.Tests
             stagedOccupants[42] = 2;
 
             FactionOwnershipTracker.SetOwner(999123UL, 2);
+            var ccCellsMap = (IDictionary)typeof(FactionOwnershipTracker).GetField("_lastKnownCcCells", StaticAll).GetValue(null);
+            ccCellsMap[(byte)2] = new System.Drawing.Point(140, 160);
             var bursts = (ICollection<ulong>)typeof(WorldSpawnScheduler).GetField("_scheduledBuildingBursts", StaticAll).GetValue(null);
             bursts.Add(777888UL);
 
@@ -92,6 +94,7 @@ namespace TABCoopMod.Tests
             Assert.Empty(orderedChunkMap);
             Assert.Empty(stagedOccupants);
             Assert.Equal((byte)0, FactionOwnershipTracker.GetOwner(999123UL));
+            Assert.Empty(ccCellsMap);
             Assert.Empty(bursts);
             Assert.Null(CustomMapAnalyzer.ActiveProfile);
             Assert.False(CoopSharedInnStore.ConsumeArmedSharedInnFlag(2));

@@ -41,7 +41,7 @@ namespace TABCoopMod.Patches
             public int MergeFactor = 1;
             public bool IsMerged => MergeFactor > 1;
             public bool IsLateCompressed;
-            public byte AlivePidMask;
+            public byte SwarmPidMask;
         }
 
         private static readonly object _sync = new object();
@@ -100,6 +100,11 @@ namespace TABCoopMod.Patches
             _activeLateCompressed = false;
         }
 
+        /// <summary>
+        /// Collects participating player slots (1..3) that currently have a healthy, uninfected CommandCenter.
+        /// Used by custom-map choice/reward systems; periodic swarm dispatching uses
+        /// <see cref="CollectSwarmPlayerSlots"/> so base infection does not shrink waves.
+        /// </summary>
         internal static List<byte> CollectAlivePlayerSlots(out byte aliveMask)
         {
             var alivePids = new List<byte>(3);
@@ -122,9 +127,33 @@ namespace TABCoopMod.Patches
         }
 
         /// <summary>
+        /// Collects all participating player slots (1..3) for swarm wave dispatching, keeping stream count
+        /// and spawn edges unchanged even if a CommandCenter is currently infected or destroyed.
+        /// Zombies targeting a fallen CommandCenter are redirected to surviving bases in
+        /// <see cref="FactionOwnershipTracker.PickTargetCommandCenterForZombie"/>.
+        /// </summary>
+        internal static List<byte> CollectSwarmPlayerSlots(out byte swarmMask)
+        {
+            var swarmPids = FactionOwnershipTracker.GetSwarmParticipatingSlotsSorted();
+            byte mask = 0;
+            for (int i = 0; i < swarmPids.Count; i++)
+            {
+                byte pid = swarmPids[i];
+                if (pid >= 1 && pid <= 3)
+                    mask |= (byte)(1 << pid);
+            }
+            if (swarmPids.Count == 0)
+            {
+                swarmPids.Add(1);
+                mask = (byte)(1 << 1);
+            }
+            swarmMask = mask;
+            return swarmPids;
+        }
+
+        /// <summary>
         /// Invalidates pre-cached single/multi-stream dispatch plans and ZXLevelEvent generator lists
-        /// whenever any CommandCenter is infected, repaired, or destroyed so upcoming waves immediately
-        /// reflect the live set of healthy player bases.
+        /// when an explicit reset or re-selection is requested.
         /// </summary>
         public static void InvalidateCachedSwarmPlans()
         {
@@ -417,8 +446,8 @@ namespace TABCoopMod.Patches
             _activeTriggerPlan = GetPlannedDispatch(levelEvent);
             if (_activeTriggerPlan != null)
             {
-                CollectAlivePlayerSlots(out byte liveMask);
-                if (_activeTriggerPlan.AlivePidMask != liveMask)
+                CollectSwarmPlayerSlots(out byte liveSwarmMask);
+                if (_activeTriggerPlan.SwarmPidMask != liveSwarmMask)
                     _activeTriggerPlan = null;
             }
             if (_activeTriggerPlan == null && levelEvent != null)
@@ -1054,21 +1083,19 @@ namespace TABCoopMod.Patches
         /// <summary>Waves 1-2 restrict each stream to the player's two nearest edges (no early cross-map borrowing).</summary>
         internal const int EarlyWaveMaxEdgeRank = 2;
 
-        internal static byte FindNearestAliveOwnerForEdge(string dirName, int mapNCells, List<byte> alivePids)
+        internal static byte FindNearestSwarmOwnerForEdge(string dirName, int mapNCells, List<byte> swarmPids)
         {
-            if (alivePids == null || alivePids.Count == 0)
+            if (swarmPids == null || swarmPids.Count == 0)
                 return 0;
 
-            byte bestPid = alivePids[0];
+            byte bestPid = swarmPids[0];
             int bestDist = int.MaxValue;
             int n = Math.Max(128, mapNCells);
-            for (int i = 0; i < alivePids.Count; i++)
+            for (int i = 0; i < swarmPids.Count; i++)
             {
-                byte pid = alivePids[i];
-                var ccs = FactionOwnershipTracker.GetAliveCommandCentersForPlayer(pid);
-                if (ccs == null || ccs.Count == 0)
+                byte pid = swarmPids[i];
+                if (!FactionOwnershipTracker.TryGetSwarmAnchorCellForPlayer(pid, out Point ccCell))
                     continue;
-                Point ccCell = ccs[0].Cell;
                 int d;
                 switch (dirName)
                 {
@@ -1164,14 +1191,14 @@ namespace TABCoopMod.Patches
             int eventId,
             int waveIdxZeroBased,
             bool isRoamingWave,
-            List<byte> alivePids,
+            List<byte> swarmPids,
             Dictionary<string, object> edgeGensByDir,
             int mapNCells,
             out List<object> orderedGenerators)
         {
             orderedGenerators = new List<object>();
             var plan = new PlannedDispatch();
-            if (isRoamingWave || alivePids == null || alivePids.Count == 0 || edgeGensByDir == null || edgeGensByDir.Count == 0)
+            if (isRoamingWave || swarmPids == null || swarmPids.Count == 0 || edgeGensByDir == null || edgeGensByDir.Count == 0)
                 return plan;
 
             // Deterministic PRNG driven purely by MapSeed + EventID + WaveIndex
@@ -1179,22 +1206,23 @@ namespace TABCoopMod.Patches
             var rng = new Random(seed);
 
             // Wave 1 & 2 (index 0, 1): 100% independent split generators
-            // Wave 3+ (index >= 2): 75% distinct / 20% 2-wave merge / 5% 3-wave full merge (when 3 alive)
+            // Wave 3+ (index >= 2): 75% distinct / 20% 2-wave merge / 5% 3-wave full merge (when 3 participating)
             int mergeMode = 0; // 0 = distinct, 1 = two-merge, 2 = three-merge
             if (waveIdxZeroBased >= 2)
             {
                 int roll = rng.Next(100);
-                if (alivePids.Count >= 3 && roll >= 95)
+                if (swarmPids.Count >= 3 && roll >= 95)
                     mergeMode = 2;
                 else if (roll >= 75)
                     mergeMode = 1;
             }
 
             var rankedByPid = new Dictionary<byte, List<string>>();
-            foreach (byte pid in alivePids)
+            foreach (byte pid in swarmPids)
             {
-                var ccs = FactionOwnershipTracker.GetAliveCommandCentersForPlayer(pid);
-                Point ccCell = ccs.Count > 0 ? ccs[0].Cell : new Point(mapNCells / 2, mapNCells / 2);
+                Point ccCell = FactionOwnershipTracker.TryGetSwarmAnchorCellForPlayer(pid, out Point knownCell)
+                    ? knownCell
+                    : new Point(mapNCells / 2, mapNCells / 2);
                 rankedByPid[pid] = RankEdgesByDistance(ccCell, mapNCells, edgeGensByDir);
             }
 
@@ -1202,23 +1230,23 @@ namespace TABCoopMod.Patches
             var dirByPid = new Dictionary<byte, string>();
             var used = new HashSet<string>(StringComparer.Ordinal);
 
-            if (mergeMode == 2 && alivePids.Count >= 3)
+            if (mergeMode == 2 && swarmPids.Count >= 3)
             {
-                byte anchorPid = alivePids[rng.Next(alivePids.Count)];
+                byte anchorPid = swarmPids[rng.Next(swarmPids.Count)];
                 string anchorDir = PickStreamEdge(rankedByPid[anchorPid], 4, null, rng);
                 if (anchorDir != null)
                 {
-                    plan.MergeFactor = alivePids.Count;
-                    foreach (byte pid in alivePids)
+                    plan.MergeFactor = swarmPids.Count;
+                    foreach (byte pid in swarmPids)
                         dirByPid[pid] = anchorDir;
                 }
             }
-            else if (mergeMode == 1 && alivePids.Count >= 2)
+            else if (mergeMode == 1 && swarmPids.Count >= 2)
             {
-                int idxA = rng.Next(alivePids.Count);
-                int idxB = (idxA + 1 + rng.Next(alivePids.Count - 1)) % alivePids.Count;
-                byte pidA = alivePids[idxA];
-                byte pidB = alivePids[idxB];
+                int idxA = rng.Next(swarmPids.Count);
+                int idxB = (idxA + 1 + rng.Next(swarmPids.Count - 1)) % swarmPids.Count;
+                byte pidA = swarmPids[idxA];
+                byte pidB = swarmPids[idxB];
                 string mergeDir = PickStreamEdge(rankedByPid[pidA], 4, null, rng);
                 if (mergeDir != null)
                 {
@@ -1230,7 +1258,7 @@ namespace TABCoopMod.Patches
             }
 
             // Remaining (distinct) streams: shuffle draw order so no slot always gets first pick.
-            var order = new List<byte>(alivePids);
+            var order = new List<byte>(swarmPids);
             for (int i = order.Count - 1; i > 0; i--)
             {
                 int j = rng.Next(i + 1);
@@ -1247,10 +1275,10 @@ namespace TABCoopMod.Patches
                 used.Add(dir);
             }
 
-            // Emit in alivePids order (EndTrigger maps Generators[i] <-> TargetPids[i]).
-            for (int i = 0; i < alivePids.Count; i++)
+            // Emit in swarmPids order (EndTrigger maps Generators[i] <-> TargetPids[i]).
+            for (int i = 0; i < swarmPids.Count; i++)
             {
-                byte pid = alivePids[i];
+                byte pid = swarmPids[i];
                 if (!dirByPid.TryGetValue(pid, out string dir)) continue;
                 if (!edgeGensByDir.TryGetValue(dir, out object gen)) continue;
                 plan.TargetPids.Add(pid);
@@ -1287,7 +1315,9 @@ namespace TABCoopMod.Patches
             res["edgeGeneratorCount"] = byDir.Count;
 
             var alivePids = CollectAlivePlayerSlots(out _);
+            var swarmPids = CollectSwarmPlayerSlots(out _);
             res["alivePlayers"] = alivePids.Count;
+            res["swarmPlayers"] = swarmPids.Count;
 
             int mapNCells = GameBridge.GridNCells > 0 ? GameBridge.GridNCells : 360;
             int mergedIn25 = 0;
@@ -1300,11 +1330,11 @@ namespace TABCoopMod.Patches
             {
                 for (int w = 0; w < 25; w++)
                 {
-                    var plan = BuildDispatchPlan(1000 + (w * 17), w, false, alivePids, byDir, mapNCells, out _);
+                    var plan = BuildDispatchPlan(1000 + (w * 17), w, false, swarmPids, byDir, mapNCells, out _);
                     foreach (string d in plan.EdgeDirs)
                         edgeHistogram[d] = (edgeHistogram.TryGetValue(d, out int c) ? c : 0) + 1;
                     int uniqueDirs = new HashSet<string>(plan.EdgeDirs, StringComparer.Ordinal).Count;
-                    bool isSplit = uniqueDirs == Math.Min(alivePids.Count, byDir.Count) && !plan.IsMerged;
+                    bool isSplit = uniqueDirs == Math.Min(swarmPids.Count, byDir.Count) && !plan.IsMerged;
                     if (w == 0) { w1Distinct = isSplit; w1Edges = string.Join(",", plan.EdgeDirs); }
                     if (w == 1) { w2Distinct = isSplit; w2Edges = string.Join(",", plan.EdgeDirs); }
                     if (w >= 2 && plan.IsMerged) mergedIn25++;
@@ -1555,7 +1585,7 @@ namespace TABCoopMod.Patches
                     else if (string.Equals(tag, "SPAWN_P3", StringComparison.OrdinalIgnoreCase)) taggedBySlot[3] = g;
                 }
 
-                var alivePids = MultiWaveSwarmContext.CollectAlivePlayerSlots(out byte aliveMask);
+                var swarmPids = MultiWaveSwarmContext.CollectSwarmPlayerSlots(out byte swarmMask);
 
                 int rawTriggered = GameBridge.GetLevelEventNTimesTriggered(__instance);
                 int nTriggered = MultiWaveSwarmContext.IsPickingCurrentTriggerWave(__instance)
@@ -1565,16 +1595,16 @@ namespace TABCoopMod.Patches
 
                 if (TABCoopMod.Sync.CustomMapAnalyzer.ActiveProfile?.HasHandCraftedMultiFactionPlaceholders == true
                     && taggedBySlot.Count > 0
-                    && alivePids.Count > 0)
+                    && swarmPids.Count > 0)
                 {
-                    var customPlan = new MultiWaveSwarmContext.PlannedDispatch { AlivePidMask = aliveMask };
-                    var customOrdered = new List<object>(alivePids.Count);
+                    var customPlan = new MultiWaveSwarmContext.PlannedDispatch { SwarmPidMask = swarmMask };
+                    var customOrdered = new List<object>(swarmPids.Count);
                     object fallbackGen = null;
                     foreach (var kv in taggedBySlot) { fallbackGen = kv.Value; break; }
 
-                    for (int i = 0; i < alivePids.Count; i++)
+                    for (int i = 0; i < swarmPids.Count; i++)
                     {
-                        byte pid = alivePids[i];
+                        byte pid = swarmPids[i];
                         if (!taggedBySlot.TryGetValue(pid, out object g))
                             g = fallbackGen;
                         if (g == null) continue;
@@ -1601,13 +1631,13 @@ namespace TABCoopMod.Patches
 
                 if (TABCoopMod.Sync.OneSixTwoZeroZeroManager.IsActive && __result is IList origSelected && origSelected.Count > 0)
                 {
-                    var keepPlan = new MultiWaveSwarmContext.PlannedDispatch { AlivePidMask = aliveMask };
+                    var keepPlan = new MultiWaveSwarmContext.PlannedDispatch { SwarmPidMask = swarmMask };
                     for (int i = 0; i < origSelected.Count; i++)
                     {
                         object g = origSelected[i];
                         if (g == null) continue;
                         string dir = GameBridge.GetUnitGeneratorName(g) ?? string.Empty;
-                        byte nearestPid = MultiWaveSwarmContext.FindNearestAliveOwnerForEdge(dir, mapNCells, alivePids);
+                        byte nearestPid = MultiWaveSwarmContext.FindNearestSwarmOwnerForEdge(dir, mapNCells, swarmPids);
                         if (nearestPid == 0) continue;
                         keepPlan.Generators.Add(g);
                         keepPlan.TargetPids.Add(nearestPid);
@@ -1622,11 +1652,11 @@ namespace TABCoopMod.Patches
                     eventId,
                     nTriggered,
                     false,
-                    alivePids,
+                    swarmPids,
                     byDir,
                     mapNCells,
                     out var orderedGenerators);
-                plan.AlivePidMask = aliveMask;
+                plan.SwarmPidMask = swarmMask;
 
                 if (orderedGenerators != null && orderedGenerators.Count > 0)
                 {
