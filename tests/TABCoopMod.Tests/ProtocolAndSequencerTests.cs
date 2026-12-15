@@ -317,11 +317,15 @@ namespace TABCoopMod.Tests
             try
             {
                 string safeDir = Path.Combine(tempRoot, "SafeQoL");
-                string unsafeDir = Path.Combine(tempRoot, "RulesMod");
+                string dataDir = Path.Combine(tempRoot, "RulesMod");
+                string dllDir = Path.Combine(tempRoot, "LogicDllMod");
                 Directory.CreateDirectory(safeDir);
-                Directory.CreateDirectory(unsafeDir);
+                Directory.CreateDirectory(dataDir);
+                Directory.CreateDirectory(dllDir);
                 File.WriteAllText(Path.Combine(safeDir, "notes.txt"), "safe");
-                File.WriteAllText(Path.Combine(unsafeDir, "ZXRules.dat"), "rules");
+                File.WriteAllText(Path.Combine(dataDir, "ZXRules.dat"), "rules");
+                File.WriteAllText(Path.Combine(dllDir, "ZXRules.dat"), "rules");
+                File.WriteAllBytes(Path.Combine(dllDir, "Custom.dll"), new byte[] { 0x4D, 0x5A, 0x01 });
 
                 const int workerCount = 8;
                 const int iterationsPerWorker = 40;
@@ -331,15 +335,19 @@ namespace TABCoopMod.Tests
                     {
                         // Vary id slightly so multiple threads race through cache-miss + LoggedAuditKeys.Add simultaneously.
                         string id = $"conc.mod.{i % 12}";
-                        bool rules = (i & 1) == 1;
+                        int bucket = i % 3;
+                        string dir = bucket == 0 ? safeDir : (bucket == 1 ? dataDir : dllDir);
+                        SubModSyncSafety expected = bucket == 0
+                            ? SubModSyncSafety.ClientSafe
+                            : (bucket == 1 ? SubModSyncSafety.CertifiedSynced : SubModSyncSafety.SyncAffecting);
                         SubModAuditRecord rec = ModLoaderSubModAuditor.AuditMod(
                             id,
                             "ConcMod-" + (i % 12),
                             "1.0." + (i % 4),
                             isCampaign: false,
-                            modPath: rules ? unsafeDir : safeDir,
+                            modPath: dir,
                             primaryModAssembly: null);
-                        Assert.Equal(rules ? SubModSyncSafety.SyncAffecting : SubModSyncSafety.ClientSafe, rec.Safety);
+                        Assert.Equal(expected, rec.Safety);
                     }
                 });
             }

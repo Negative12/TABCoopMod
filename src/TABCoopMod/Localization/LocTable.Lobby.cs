@@ -149,7 +149,8 @@ namespace TABCoopMod.Localization
             Add("lobby.client_hint_preset", "{0}\n  新生存预设: {1}", "{0}\n  Survival Preset: {1}");
 
             // Room Status Banners
-            Add("lobby.banner_ext_mods", "{0}\n请在主菜单【模组】界面禁用上述影响同步的模组（纯客户端辅助模组无需关闭）", "{0}\nPlease disable sync-affecting sub-mods in Main Menu [Mods] (client-only UI mods are allowed).");
+            Add("lobby.banner_ext_mods", "{0}\n双方一致后点准备/开局确认放行，或于【模组】禁用。", "{0}\nMatched peers: click Ready/Start to confirm, or disable in [Mods].");
+            Add("lobby.client_btn_confirm_mods", "确认风险并准备", "Confirm & Ready");
             Add("lobby.banner_ver_mismatch", "{0}\n请双方统一 Mod 版本与运行环境（禁用影响同步的子模组）后重连房间", "{0}\nAll players must match TABCoopMod version & runtime (and disable incompatible sub-mods).");
             Add("lobby.banner_steam_err_host", "请点击右侧 [大厅创建失败] 查看排查建议，或解散房间重试", "Click [Lobby Failed] on the right for troubleshooting steps, or disband and retry.");
             Add("lobby.banner_steam_err_client", "请确认 Steam 在线状态与网络连接正常，或退出后重新接受邀请", "Verify Steam is online and connected, or leave and accept the invite again.");
@@ -236,6 +237,36 @@ namespace TABCoopMod.Localization
             Add("bal.mf_van", "原版纯净 (多基地原版配比·零升格)", "Vanilla (Multi-base original ratios · No upgrades)");
             Add("bal.mf_bal_plus", "联机均衡+ (高压尸潮·极限特感与Boss挑战)", "Balanced+ (High-pressure waves · Extreme elites & Bosses)");
             Add("bal.mf_bal", "联机均衡 (默认·适度扩图与标准升格)", "Balanced (Default · Expanded map & standard upgrades)");
+
+            // Workshop Custom-Level Asset Preflight & Auto-Subscribe Dialog
+            Add("ws.dlg_title", "创意工坊地图资源确认", "Workshop Map Assets Required");
+            Add("ws.dlg_header", "房主开启了 Steam 创意工坊自定义地图：《{0}》", "Host started Steam Workshop map: {0}");
+            Add("ws.dlg_meta_audio", "工坊 ID: {0}  |  外部资源: {1} 个文件，约 {2:F1} MB（含自定义立绘与音频/配音）", "Workshop ID: {0}  |  External assets: {1} files, ~{2:F1} MB (custom portraits & audio)");
+            Add("ws.dlg_meta_img", "工坊 ID: {0}  |  外部资源: {1} 个文件，约 {2:F1} MB（含自定义立绘/剧情素材）", "Workshop ID: {0}  |  External assets: {1} files, ~{2:F1} MB (custom portraits & assets)");
+            Add("ws.dlg_desc", "本地尚未安装此工坊包。点击下方【一键订阅并下载】将通过 Steam 自动订阅并拉取完整立绘与配音（免重启游戏，下完自动进图）。", "This Workshop pack is not installed locally. Click [Subscribe & Download] to subscribe and download full portraits & audio via Steam (no restart needed).");
+            Add("ws.dlg_status_confirm", "等待你的选择：推荐一键订阅，确保剧情头像、BGM 与配音完整显示。", "Awaiting choice: subscribing is recommended for full portraits, BGM, and voice lines.");
+            Add("ws.dlg_status_subscribing", "正在向 Steam 提交订阅请求 (ID: {0})...", "Subscribing via Steam Workshop (ID: {0})...");
+            Add("ws.dlg_status_downloading", "正在从 Steam 下载工坊资源: {0}%  ({1:F1} / {2:F1} MB)", "Downloading from Steam Workshop: {0}%  ({1:F1} / {2:F1} MB)");
+            Add("ws.dlg_status_downloading_indet", "已订阅，正在等待 Steam 开始下载工坊资源...", "Subscribed; waiting for Steam Workshop download to start...");
+            Add("ws.dlg_status_installed", "工坊地图已下载完成！正在自动继续同步进图...", "Workshop map installed! Resuming match sync...");
+            Add("ws.dlg_status_overlay", "已打开 Steam 创意工坊页面。若你在页面手动订阅并下载完成，本窗口将自动检测并继续进图。", "Opened Steam Workshop page. Once downloaded via Steam, this dialog will auto-detect and proceed.");
+            Add("ws.dlg_status_offline", "Steam 当前未登录或处于离线状态，无法自动订阅。请手动下载或点击【跳过资源直接进图】。", "Steam is offline or not logged in. Please subscribe manually or click [Skip Assets & Join].");
+            Add("ws.dlg_status_stalled", "Steam 下载长时间无进度（可能需要开启加速器或检查网络）。可重试、打开工坊页或跳过直接进图。", "Steam download stalled with no progress. You may retry, open the Workshop page, or skip and join.");
+            Add("ws.dlg_status_err", "Steam 订阅/下载失败 ({0})。可重试、打开工坊页，或点击【跳过资源直接进图】。", "Steam subscribe/download failed ({0}). You may retry, open the Workshop page, or skip and join.");
+            Add("ws.btn_subscribe", "一键订阅并下载", "Subscribe & Download");
+            Add("ws.btn_retry", "重试订阅/下载", "Retry Download");
+            Add("ws.btn_downloading", "下载中...", "Downloading...");
+            Add("ws.btn_open_page", "打开工坊页面", "Open Workshop Page");
+            Add("ws.btn_skip", "跳过资源直接进图", "Skip Assets & Join");
+            Add("ws.host_title", "等待队友准备创意工坊地图《{0}》", "Waiting for Workshop Map: {0}");
+            Add("ws.host_peer_query", "P{0} {1}: 检查中", "P{0} {1}: Checking");
+            Add("ws.host_peer_confirm", "P{0} {1}: 等待确认订阅", "P{0} {1}: Confirming");
+            Add("ws.host_peer_subscribing", "P{0} {1}: 订阅中", "P{0} {1}: Subscribing");
+            Add("ws.host_peer_dl", "P{0} {1}: 下载 {2}% ({3:F1}/{4:F1}MB)", "P{0} {1}: DL {2}% ({3:F1}/{4:F1}MB)");
+            Add("ws.host_peer_ready", "P{0} {1}: 资源就绪", "P{0} {1}: Ready");
+            Add("ws.client_banner_wait", "创意工坊地图《{0}》需要确认订阅 ({1:F1} MB)", "Workshop map '{0}' requires subscription ({1:F1} MB)");
+            Add("ws.client_banner_dl", "正在下载创意工坊《{0}》: {1}% ({2:F1}/{3:F1} MB)", "Downloading Workshop '{0}': {1}% ({2:F1}/{3:F1} MB)");
+            Add("ws.client_banner_sub", "正在订阅创意工坊《{0}》...", "Subscribing to Workshop '{0}'...");
         }
     }
 }

@@ -548,6 +548,11 @@ namespace TABCoopMod.Determinism
                 Mix(empirePointsUsed);
                 Mix(GameBridge.IsCampaignSwarmDeploymentMode() ? 1L : 0L);
             }
+            ulong scriptVarsHash = ComputeScriptVariablesHash(GameBridge.GetCurrentLevelScriptVariables());
+            if (scriptVarsHash != 0UL)
+            {
+                Mix(unchecked((long)scriptVarsHash));
+            }
             digest.HardHash = hash;
 
             Mix(acc.PosChecksum);
@@ -606,6 +611,73 @@ namespace TABCoopMod.Determinism
             }
             catch { }
             return h;
+        }
+
+        /// <summary>
+        /// Order-independent 64-bit hash over map-authored ZXLevelState.ScriptVariables
+        /// (excluding TABCoop internal metadata / local UI probe keys prefixed with TABCoop / __TABCoop).
+        /// Detects custom-campaign quest/flag divergence immediately.
+        /// </summary>
+        public static ulong ComputeScriptVariablesHash(IDictionary<string, object> vars)
+        {
+            if (vars == null || vars.Count == 0)
+                return 0UL;
+
+            ulong acc = 0UL;
+            int count = 0;
+            try
+            {
+                foreach (var kv in vars)
+                {
+                    string key = kv.Key;
+                    if (string.IsNullOrEmpty(key)) continue;
+                    if (key.StartsWith("__TABCoop", StringComparison.OrdinalIgnoreCase)
+                        || key.StartsWith("TABCoop", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    ulong entryHash = HashStringFnv1a(key);
+                    entryHash ^= 0x9E3779B97F4A7C15UL;
+                    entryHash *= 1099511628211UL;
+                    entryHash ^= HashScriptVarValue(kv.Value);
+                    entryHash *= 1099511628211UL;
+                    entryHash ^= entryHash >> 31;
+
+                    // Additive mixing across entries makes the hash independent of Dictionary iteration order.
+                    acc = unchecked(acc + entryHash);
+                    count++;
+                }
+            }
+            catch { }
+
+            if (count == 0) return 0UL;
+            return unchecked(acc ^ ((ulong)(uint)count * 0xBF58476D1CE4E5B9UL));
+        }
+
+        private static ulong HashStringFnv1a(string s)
+        {
+            ulong h = 14695981039346656037UL;
+            if (s == null) return h;
+            for (int i = 0; i < s.Length; i++)
+            {
+                h ^= s[i];
+                h *= 1099511628211UL;
+            }
+            return h;
+        }
+
+        private static ulong HashScriptVarValue(object val)
+        {
+            if (val == null) return 0x1111111111111111UL;
+            if (val is bool b) return b ? 0x2222222222222223UL : 0x2222222222222222UL;
+            if (val is int iv) return unchecked((ulong)(long)iv ^ 0x3333333333333333UL);
+            if (val is long lv) return unchecked((ulong)lv ^ 0x4444444444444444UL);
+            if (val is float fv) return unchecked((ulong)(long)Math.Round(fv * 1000.0) ^ 0x5555555555555555UL);
+            if (val is double dv) return unchecked((ulong)(long)Math.Round(dv * 1000.0) ^ 0x6666666666666666UL);
+            if (val is string sv) return HashStringFnv1a(sv) ^ 0x7777777777777777UL;
+            try { return HashStringFnv1a(Convert.ToString(val, System.Globalization.CultureInfo.InvariantCulture)); }
+            catch { return 0x8888888888888888UL; }
         }
 
         private static bool IsProjectileName(string typeName)

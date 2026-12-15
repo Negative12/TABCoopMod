@@ -1585,7 +1585,7 @@ namespace TABCoopMod.UI
                         : ((isSteam && !lobbyValid) ? Loc.T("lobby.btn_creating_lobby") : Loc.T("lobby.btn_invite_steam")));
                 GameBridge.SetZXButtonSteamHue(_btnInviteSteam, hasLobbyErr ? 140 : 0);
 
-                bool canStart = CoopSessionManager.CanHostStartGame && !settingsLocked;
+                bool canStart = CoopSessionManager.CanHostAttemptStart && !settingsLocked;
                 bool hasSaves = GameBridge.HasAnySaveGames();
 
                 _btnHostLoadSave.Enabled = canStart && hasSaves;
@@ -1659,18 +1659,19 @@ namespace TABCoopMod.UI
                 var localPeer = CoopSessionManager.LocalPeer;
                 bool ready = localPeer != null && localPeer.IsReady;
                 bool joined = CoopSessionManager.Transport.LocalPlayerId != 0;
-                bool blockedByMismatch = CoopSessionManager.HasVersionMismatch || CoopSessionManager.HasLocalExternalModsConflict;
+                bool blockedByMismatch = CoopSessionManager.HasVersionMismatch;
+                bool needsModConfirm = !blockedByMismatch && CoopSessionManager.HasUnconfirmedSyncAffectingMods;
                 bool lockReadyDuringLoad = ready && (CoopSessionManager.IsInSyncedLevel || CoopSessionManager.RoomPhase == LobbyRoomPhase.HostLoadingLevel);
                 _btnClientReady.Enabled = joined && !lockReadyDuringLoad && (!blockedByMismatch || ready);
                 string readyBtnLabel = !joined
                     ? Loc.T("lobby.client_btn_connecting")
                     : (ready
                         ? Loc.T("lobby.client_btn_unready")
-                        : (CoopSessionManager.HasLocalExternalModsConflict
-                            ? Loc.T("lobby.client_btn_disable_mods")
-                            : (CoopSessionManager.HasVersionMismatch ? Loc.T("lobby.client_btn_ver_mismatch") : Loc.T("lobby.client_btn_ready"))));
+                        : (blockedByMismatch
+                            ? Loc.T("lobby.client_btn_ver_mismatch")
+                            : (needsModConfirm ? Loc.T("lobby.client_btn_confirm_mods") : Loc.T("lobby.client_btn_ready"))));
                 GameBridge.SetZXButtonSteamText(_btnClientReady, readyBtnLabel);
-                GameBridge.SetZXButtonSteamHue(_btnClientReady, (ready || blockedByMismatch) ? 0 : -30);
+                GameBridge.SetZXButtonSteamHue(_btnClientReady, (ready || blockedByMismatch || needsModConfirm) ? 0 : -30);
 
                 string defeatDesc = CoopSessionManager.DefeatRule == MultiFactionDefeatRule.AnyBaseLost
                     ? Loc.T("lobby.defeat_desc_any")
@@ -1878,21 +1879,21 @@ namespace TABCoopMod.UI
 
         private static void UpdateRoomBanner(bool isHost, int peerCount)
         {
-            if (CoopSessionManager.HasLocalExternalModsConflict)
-            {
-                SetBorder(_roomStatusBannerBg, Color.OrangeRed, 2);
-                SetDynamicText(_roomStatusBanner,
-                    Loc.F("lobby.banner_ext_mods", CoopSessionManager.LocalExternalModsSummary),
-                    textColor: Color.OrangeRed);
-                return;
-            }
-
             if (CoopSessionManager.HasVersionMismatch)
             {
                 SetBorder(_roomStatusBannerBg, Color.OrangeRed, 2);
                 SetDynamicText(_roomStatusBanner,
                     Loc.F("lobby.banner_ver_mismatch", CoopSessionManager.VersionMismatchSummary),
                     textColor: Color.OrangeRed);
+                return;
+            }
+
+            if (CoopSessionManager.HasUnconfirmedSyncAffectingMods)
+            {
+                SetBorder(_roomStatusBannerBg, Color.Orange, 2);
+                SetDynamicText(_roomStatusBanner,
+                    Loc.F("lobby.banner_ext_mods", CoopSessionManager.LocalExternalModsSummary),
+                    textColor: Color.Orange);
                 return;
             }
 
@@ -1911,6 +1912,8 @@ namespace TABCoopMod.UI
             string safeModsSuffix = string.IsNullOrEmpty(CoopSessionManager.LocalClientSafeModsSummary)
                 ? string.Empty
                 : $"\n{CoopSessionManager.LocalClientSafeModsSummary}";
+            if (CoopSessionManager.HasConfirmedSyncAffectingMods && !string.IsNullOrEmpty(CoopSessionManager.LocalExternalModsConfirmedSummary))
+                safeModsSuffix += $"\n{CoopSessionManager.LocalExternalModsConfirmedSummary}";
 
             if (isHost)
             {
@@ -2127,6 +2130,19 @@ namespace TABCoopMod.UI
             bool rollSeed,
             HostLaunchKind launchKind)
         {
+            if (CoopSessionManager.HasUnconfirmedSyncAffectingMods && CoopSessionManager.CanHostAttemptStart)
+            {
+                GameBridge.ShowYesNoMessageBox(
+                    Loc.T("sess.ext_mod_dlg_title"),
+                    CoopSessionManager.LocalExternalModsWarningDetail,
+                    onYes: () =>
+                    {
+                        CoopSessionManager.ConfirmLocalExternalSyncModsForSession();
+                        RefreshUI();
+                        OpenHostSingleplayerMenu(hostHint, openMenuAction, rollSeed, launchKind);
+                    });
+                return;
+            }
             if (!CoopSessionManager.CanHostStartGame) return;
 
             // Ensure any return-to-menu fade-out object (#=zbvwh$ickzalV) is detached before opening
@@ -2306,6 +2322,19 @@ namespace TABCoopMod.UI
         {
             var localPeer = CoopSessionManager.LocalPeer;
             bool curReady = localPeer != null && localPeer.IsReady;
+            if (!curReady && !CoopSessionManager.HasVersionMismatch && CoopSessionManager.HasUnconfirmedSyncAffectingMods)
+            {
+                GameBridge.ShowYesNoMessageBox(
+                    Loc.T("sess.ext_mod_dlg_title"),
+                    CoopSessionManager.LocalExternalModsWarningDetail,
+                    onYes: () =>
+                    {
+                        CoopSessionManager.ConfirmLocalExternalSyncModsForSession();
+                        CoopSessionManager.SetLocalReady(true);
+                        RefreshUI();
+                    });
+                return;
+            }
             CoopSessionManager.SetLocalReady(!curReady);
             RefreshUI();
         }

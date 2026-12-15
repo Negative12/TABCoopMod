@@ -51,6 +51,8 @@ namespace TABCoopMod.Sync
         private static readonly Dictionary<object, int> _windowToEpoch = new Dictionary<object, int>();
         private static int _activeCurrentEpochId;
         private static int _choiceEpochCounter;
+        private static bool _pausedByPopupChain;
+        private static bool _wasPausedBeforePopupChain;
 
         // NextChoiceMode override pushed by Log("TABCOOP:NextChoiceMode(...)")
         [ThreadStatic]
@@ -133,6 +135,8 @@ namespace TABCoopMod.Sync
                 _windowToEpoch.Clear();
                 _activeCurrentEpochId = 0;
                 _choiceEpochCounter = 0;
+                _pausedByPopupChain = false;
+                _wasPausedBeforePopupChain = false;
             }
             _nextChoiceModeOverride = null;
             _scriptExecutionDepth = 0;
@@ -150,6 +154,82 @@ namespace TABCoopMod.Sync
 
             for (int i = 0; i < windowsToClose.Count; i++)
                 CloseWindowSafely(windowsToClose[i]);
+        }
+
+        /// <summary>
+        /// Clears transient popup/script delegates before a mid-game snapshot reload so stale
+        /// modal callbacks from the pre-reload level cannot fire after ZXLevelState is replaced.
+        /// Preserves registered PerPlayerVar names (re-synced from the loaded save's ScriptVariables).
+        /// </summary>
+        public static void ResetTransientRuntimeStateForReload()
+        {
+            List<object> windowsToClose = new List<object>();
+            lock (_sync)
+            {
+                foreach (var kv in _pendingEpochs)
+                {
+                    if (kv.Value?.ActiveModalWindow != null)
+                        windowsToClose.Add(kv.Value.ActiveModalWindow);
+                }
+                _pendingEpochs.Clear();
+                _windowToEpoch.Clear();
+                _activeCurrentEpochId = 0;
+                _pausedByPopupChain = false;
+                _wasPausedBeforePopupChain = false;
+            }
+            _nextChoiceModeOverride = null;
+            _scriptExecutionDepth = 0;
+            _suppressInnerModalForResolvedPerPlayer = false;
+            _isClosingWindowFromReplay = false;
+            _isApplyingSharedMultiFactionReward = false;
+            _sharedMultiFactionPickerSlot = 0;
+            _targetFactionDepth = 0;
+            _suppressCodeVarGiveMirror = false;
+            HasCompletedEndScript = false;
+            _runningEndScript = false;
+            _scheduledStartForLevelState = null;
+            _perPlayerVarStack.Clear();
+
+            for (int i = 0; i < windowsToClose.Count; i++)
+                CloseWindowSafely(windowsToClose[i]);
+        }
+
+        /// <summary>
+        /// Clears pending lockstep choice epochs right as a level ends so ScriptOnGameWon/Lost
+        /// dialogs run cleanly without stale popup pause locks.
+        /// </summary>
+        public static void ClearPendingPopupsForLevelEnd()
+        {
+            List<object> windowsToClose = new List<object>();
+            lock (_sync)
+            {
+                foreach (var kv in _pendingEpochs)
+                {
+                    if (kv.Value?.ActiveModalWindow != null)
+                        windowsToClose.Add(kv.Value.ActiveModalWindow);
+                }
+                _pendingEpochs.Clear();
+                _windowToEpoch.Clear();
+                _activeCurrentEpochId = 0;
+                _pausedByPopupChain = false;
+                _wasPausedBeforePopupChain = false;
+            }
+
+            for (int i = 0; i < windowsToClose.Count; i++)
+                CloseWindowSafely(windowsToClose[i]);
+        }
+
+        private static bool CapturePauseStateForPopupChain()
+        {
+            lock (_sync)
+            {
+                if (!_pausedByPopupChain)
+                {
+                    _wasPausedBeforePopupChain = LockstepClock.PausedBySession;
+                    _pausedByPopupChain = true;
+                }
+                return _wasPausedBeforePopupChain;
+            }
         }
 
         public static void EnterScriptScope()
@@ -530,12 +610,10 @@ namespace TABCoopMod.Sync
             }
 
             _scheduledStartForLevelState = ls;
-            if (LockstepClock.IsLogicWorkerActive() && DXGame.Current != null)
+            if (DXGame.Current != null)
             {
-                DXGame.Current.InvokeOnStartFrame(TryRunStartupScriptOnce);
-            }
-            else if (DXGame.Current != null && System.Threading.Thread.CurrentThread.ManagedThreadId != LockstepClock.MainThreadId)
-            {
+                // Always defer via PostMethods_OnStartFrame so main-thread catchup ticks and
+                // DedicatedSimWorker ticks execute ScriptOnGameStart at the exact same tick boundary.
                 DXGame.Current.InvokeOnStartFrame(TryRunStartupScriptOnce);
             }
             else
@@ -617,7 +695,7 @@ namespace TABCoopMod.Sync
         {
             if (!CoopSessionManager.IsSessionActive)
                 return false;
-            if (_runningEndScript || GameBridge.IsLevelEnded())
+            if (_runningEndScript || GameBridge.IsLevelEnded() || CoopSessionManager.IsLevelEndedSynced)
                 return false; // End-game story dialogs run locally after _levelEndedSynced stops turn loop
             if (!CoopSessionManager.IsInSyncedLevel && !IsRunningSyncedCustomScript)
                 return false;
@@ -708,7 +786,7 @@ namespace TABCoopMod.Sync
             {
                 EpochId = epochId,
                 IsPerPlayer = true,
-                WasPausedBefore = LockstepClock.PausedBySession,
+                WasPausedBefore = CapturePauseStateForPopupChain(),
                 OnPerPlayerComplete = onFinish
             };
             for (int i = 0; i < aliveSlots.Count; i++)
@@ -772,7 +850,7 @@ namespace TABCoopMod.Sync
             {
                 EpochId = epochId,
                 IsPerPlayer = true,
-                WasPausedBefore = LockstepClock.PausedBySession,
+                WasPausedBefore = CapturePauseStateForPopupChain(),
                 OnPerPlayerComplete = onFinish
             };
             var actionMap = new Dictionary<byte, object>(aliveSlots.Count);
@@ -883,7 +961,7 @@ namespace TABCoopMod.Sync
                 EpochId = epochId,
                 IsPerPlayer = false,
                 HostOnly = hostOnlyDifficulty,
-                WasPausedBefore = LockstepClock.PausedBySession,
+                WasPausedBefore = CapturePauseStateForPopupChain(),
                 OnSharedAccept = origOnOption,
                 OnSharedCancel = origOnCancel,
                 OnSharedOk = origOnOk,
@@ -1463,7 +1541,18 @@ namespace TABCoopMod.Sync
 
         private static void RestorePauseAfterEpoch(PendingChoiceEpoch epoch)
         {
-            if (!HasActiveBlockingPopup && !epoch.WasPausedBefore)
+            if (HasActiveBlockingPopup)
+                return;
+
+            bool shouldUnpause;
+            lock (_sync)
+            {
+                shouldUnpause = _pausedByPopupChain ? !_wasPausedBeforePopupChain : !epoch.WasPausedBefore;
+                _pausedByPopupChain = false;
+                _wasPausedBeforePopupChain = false;
+            }
+
+            if (shouldUnpause)
             {
                 LockstepClock.SetSessionPause(false);
                 if (DXGame.Current != null && DXGame.Current.Paused)

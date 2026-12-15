@@ -83,6 +83,7 @@ namespace TABCoopMod.Sync
             IsSessionActive && !IsInSyncedLevel &&
             (_hostSnapshotReloadPending || _awaitingSnapshotLoad || _awaitingClientSnapshotAck
              || _pendingClientSnapshotLoadPath != null || _pendingHostSnapshotExport
+             || CustomLevelAssetSync.IsHostPreflightBlocking
              || GameBridge.CurrentLevelState != null);
         public static bool IsGameplayInputLocked => IsInSyncBarrier;
         public static int CurrentSessionSeed { get; private set; } = SyncSeed;
@@ -326,7 +327,19 @@ namespace TABCoopMod.Sync
         public static string VersionMismatchSummary { get; private set; } = string.Empty;
         public static bool HasLocalExternalModsConflict { get; private set; }
         public static string LocalExternalModsSummary { get; private set; } = string.Empty;
+        public static string LocalExternalModsConfirmedSummary { get; private set; } = string.Empty;
+        public static string LocalExternalModsWarningDetail { get; private set; } = string.Empty;
         public static string LocalClientSafeModsSummary { get; private set; } = string.Empty;
+        private static string _localSyncModsSignature = string.Empty;
+        private static string _confirmedSyncModsSignature = string.Empty;
+        public static bool HasUnconfirmedSyncAffectingMods =>
+            HasLocalExternalModsConflict
+            && !string.IsNullOrEmpty(_localSyncModsSignature)
+            && !string.Equals(_confirmedSyncModsSignature, _localSyncModsSignature, StringComparison.Ordinal);
+        public static bool HasConfirmedSyncAffectingMods =>
+            HasLocalExternalModsConflict
+            && !string.IsNullOrEmpty(_localSyncModsSignature)
+            && string.Equals(_confirmedSyncModsSignature, _localSyncModsSignature, StringComparison.Ordinal);
         private static readonly HashSet<string> _versionMismatchAlertedKeys = new HashSet<string>();
         private static string _pendingVersionMismatchAlert;
         private static bool _externalModsBannerLogged;

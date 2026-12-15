@@ -144,7 +144,7 @@ namespace TABCoopMod.Sync
                     if (!ready && (IsInSyncedLevel || RoomPhase == LobbyRoomPhase.HostLoadingLevel))
                         break;
                     RefreshLocalExternalModsConflict();
-                    if (ready && (HasVersionMismatch || HasLocalExternalModsConflict))
+                    if (ready && HasVersionMismatch)
                         ready = false;
                     foreach (var p in _lobbyRoster)
                     {
@@ -1445,6 +1445,14 @@ namespace TABCoopMod.Sync
 
                 case PacketType.CustomLevelAssetBundle:
                     CustomLevelAssetSync.HandleAssetBundlePacket(senderId, r);
+                    break;
+
+                case PacketType.CustomLevelAssetChunk:
+                    CustomLevelAssetSync.HandleAssetChunkPacket(senderId, r);
+                    break;
+
+                case PacketType.CustomLevelAssetPreflight:
+                    CustomLevelAssetSync.HandlePreflightPacket(senderId, r);
                     break;
 
                 case PacketType.TacticalPing:

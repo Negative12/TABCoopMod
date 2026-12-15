@@ -18,6 +18,14 @@ namespace TABCoopMod.Core
         CertifiedSynced = 2
     }
 
+    public enum SubModSyncRiskTier : byte
+    {
+        None = 0,
+        TierA_PureData = 1,
+        TierB_LogicDll = 2,
+        TierC_HighRiskDll = 3
+    }
+
     public sealed class SubModAuditRecord
     {
         public string Id;
@@ -25,6 +33,7 @@ namespace TABCoopMod.Core
         public string Version;
         public string ModPath;
         public SubModSyncSafety Safety;
+        public SubModSyncRiskTier RiskTier;
         public string Reason;
         public string ContentDigestHex;
     }
@@ -131,9 +140,25 @@ namespace TABCoopMod.Core
                 if (!Directory.Exists(path))
                     return -1L;
                 long stamp = Directory.GetLastWriteTimeUtc(path).Ticks;
-                string rules = Path.Combine(path, "ZXRules.dat");
-                if (File.Exists(rules))
-                    stamp ^= File.GetLastWriteTimeUtc(rules).Ticks * 397L;
+                foreach (string keyFile in new[] { "ZXRules.dat", "ZXCampaign.dat", "ModInfo.xml", "manifest.json", "ModInfo.json" })
+                {
+                    string fp = Path.Combine(path, keyFile);
+                    if (File.Exists(fp))
+                        stamp ^= File.GetLastWriteTimeUtc(fp).Ticks * 397L;
+                }
+                try
+                {
+                    int simFileCount = 0;
+                    foreach (string ext in new[] { "*.dat", "*.dxprj", "*.zxlvl", "*.dxlevel", "*.dll" })
+                    {
+                        string[] matches = Directory.GetFiles(path, ext, SearchOption.AllDirectories);
+                        simFileCount += matches.Length;
+                        for (int i = 0; i < matches.Length; i++)
+                            stamp ^= File.GetLastWriteTimeUtc(matches[i]).Ticks * (31L + i);
+                    }
+                    stamp ^= (long)simFileCount * 1000003L;
+                }
+                catch { }
                 return stamp;
             }
             catch
@@ -217,7 +242,9 @@ namespace TABCoopMod.Core
             {
                 string tag = record.Safety == SubModSyncSafety.ClientSafe
                     ? "ClientSafe (ALLOWED)"
-                    : (record.Safety == SubModSyncSafety.CertifiedSynced ? $"CertifiedSynced (SYNC-MATCHED #{record.ContentDigestHex})" : "SyncAffecting (BLOCKED)");
+                    : (record.Safety == SubModSyncSafety.CertifiedSynced
+                        ? $"CertifiedSynced ({record.RiskTier}, AUTO-MATCHED #{record.ContentDigestHex})"
+                        : $"SyncAffecting ({record.RiskTier}, CONFIRM-MATCHED #{record.ContentDigestHex})");
                 ModLogger.Info($"[SubModAuditor] '{record.Name}' ({record.Id} v{record.Version}) -> {tag}: {record.Reason}");
             }
 
@@ -330,14 +357,11 @@ namespace TABCoopMod.Core
             List<Assembly> modAssemblies,
             List<OwnedPatchTarget> ownedTargets)
         {
-            // Stage 1: Manifest & Data Table / Project / Level File Check
-            if (isCampaign)
-                return Block(id, name, version, modPath, Loc.T("audit.campaign_mod"));
-
+            // Built-in explicitly certified mods
             if (string.Equals(id, "16200ZXRules", StringComparison.OrdinalIgnoreCase))
             {
                 string digest = ComputeSubModDigestHex(id, version, modPath, modAssemblies);
-                return Certified(id, name, version, modPath, digest, Loc.T("audit.cert_16200"));
+                return Certified(id, name, version, modPath, digest, Loc.T("audit.cert_16200"), SubModSyncRiskTier.None);
             }
 
             if (string.Equals(id, "AdvancedMapSettings", StringComparison.OrdinalIgnoreCase))
@@ -346,43 +370,81 @@ namespace TABCoopMod.Core
                 return Allow(id, name, version, modPath, Loc.T("audit.cert_adv_map"), digest);
             }
 
+            // Stage 1: Scan directory for simulation data tables / project / campaign / level files
+            bool hasRulesDat = false;
+            bool hasCampaignDat = false;
+            bool hasDxPrj = false;
+            bool hasLevelFiles = false;
+            bool hasOtherDat = false;
+            string dataScanError = null;
+
             if (!string.IsNullOrEmpty(modPath) && Directory.Exists(modPath))
             {
-                if (File.Exists(Path.Combine(modPath, "ZXRules.dat")))
-                    return Block(id, name, version, modPath, Loc.T("audit.rules_dat"));
-                if (File.Exists(Path.Combine(modPath, "ZXCampaign.dat")))
-                    return Block(id, name, version, modPath, Loc.T("audit.campaign_dat"));
-
+                hasRulesDat = File.Exists(Path.Combine(modPath, "ZXRules.dat"));
+                hasCampaignDat = File.Exists(Path.Combine(modPath, "ZXCampaign.dat"));
                 try
                 {
-                    if (Directory.GetFiles(modPath, "*.dxprj", SearchOption.AllDirectories).Length > 0)
-                        return Block(id, name, version, modPath, Loc.T("audit.dxprj"));
-                    if (Directory.GetFiles(modPath, "*.zxlvl", SearchOption.AllDirectories).Length > 0)
-                        return Block(id, name, version, modPath, Loc.T("audit.zxlvl"));
+                    hasDxPrj = Directory.GetFiles(modPath, "*.dxprj", SearchOption.AllDirectories).Length > 0;
+                    hasLevelFiles = Directory.GetFiles(modPath, "*.zxlvl", SearchOption.AllDirectories).Length > 0
+                        || Directory.GetFiles(modPath, "*.dxlevel", SearchOption.AllDirectories).Length > 0;
+                    if (!hasRulesDat && !hasCampaignDat)
+                        hasOtherDat = Directory.GetFiles(modPath, "*.dat", SearchOption.AllDirectories).Length > 0;
                 }
                 catch (Exception ex)
                 {
-                    return Block(id, name, version, modPath, Loc.F("audit.scan_err", ex.GetType().Name));
+                    dataScanError = Loc.F("audit.scan_err", ex.GetType().Name);
                 }
             }
 
+            bool hasSimData = isCampaign || hasRulesDat || hasCampaignDat || hasDxPrj || hasLevelFiles || hasOtherDat;
+            string dataReason = isCampaign
+                ? Loc.T("audit.tier_a_campaign")
+                : (hasRulesDat
+                    ? Loc.T("audit.tier_a_rules")
+                    : (hasCampaignDat
+                        ? Loc.T("audit.tier_a_campaign_dat")
+                        : (hasDxPrj
+                            ? Loc.T("audit.tier_a_dxprj")
+                            : (hasLevelFiles ? Loc.T("audit.tier_a_zxlvl") : Loc.T("audit.tier_a_data")))));
+
+            // Tier A: Pure data / campaign / rules pack with ZERO C# DLLs -> auto-allowed when both peers match digest!
             if (diskDllCount == 0 && modAssemblies.Count == 0)
             {
-                return Allow(id, name, version, modPath, Loc.T("audit.client_assets"));
+                if (!string.IsNullOrEmpty(dataScanError))
+                {
+                    string errDigest = ComputeSubModDigestHex(id, version, modPath, modAssemblies);
+                    return WarnConfirm(id, name, version, modPath, errDigest, SubModSyncRiskTier.TierC_HighRiskDll, dataScanError);
+                }
+                if (!hasSimData)
+                    return Allow(id, name, version, modPath, Loc.T("audit.client_assets"));
+
+                string dataDigest = ComputeSubModDigestHex(id, version, modPath, modAssemblies);
+                return Certified(id, name, version, modPath, dataDigest, dataReason, SubModSyncRiskTier.TierA_PureData);
             }
+
+            // Mod contains C# DLL(s): always compute full digest (data + DLL bytes) so handshake enforces strict alignment.
+            string fullDigest = ComputeSubModDigestHex(id, version, modPath, modAssemblies);
+            if (!string.IsNullOrEmpty(dataScanError))
+                return WarnConfirm(id, name, version, modPath, fullDigest, SubModSyncRiskTier.TierC_HighRiskDll, dataScanError);
 
             if (modAssemblies.Count < diskDllCount || modAssemblies.Count == 0)
             {
-                return Block(id, name, version, modPath, Loc.T("audit.unloaded_dll"));
+                string unloadReason = hasSimData
+                    ? $"{dataReason}; {Loc.T("audit.unloaded_dll")}"
+                    : Loc.T("audit.unloaded_dll");
+                return WarnConfirm(id, name, version, modPath, fullDigest, SubModSyncRiskTier.TierC_HighRiskDll, unloadReason);
             }
 
-            // Stage 2A: Custom Simulation Subclasses Check
+            // Stage 2A: Custom Simulation Subclasses Check -> Tier C (High Risk)
             Type tEntity = typeof(DXVision.DXEntity);
             Type tComp = typeof(DXVision.DXComponent);
             Type tCmd = GameBridge.TypeZXCommand;
             Type tMayor = GameBridge.GameAssembly?.GetType("ZX.ZXMayor");
 
             var allModTypes = new List<Type>(32);
+            string firstHighRiskReason = null;
+            string firstLogicReason = null;
+
             for (int a = 0; a < modAssemblies.Count; a++)
             {
                 Type[] types;
@@ -396,7 +458,7 @@ namespace TABCoopMod.Core
                 }
                 catch (Exception ex)
                 {
-                    return Block(id, name, version, modPath, Loc.F("audit.meta_err", ex.GetType().Name));
+                    return WarnConfirm(id, name, version, modPath, fullDigest, SubModSyncRiskTier.TierC_HighRiskDll, Loc.F("audit.meta_err", ex.GetType().Name));
                 }
 
                 if (types == null)
@@ -409,12 +471,13 @@ namespace TABCoopMod.Core
                         continue;
                     allModTypes.Add(t);
 
-                    if ((tEntity != null && t.IsSubclassOf(tEntity))
-                        || (tComp != null && t.IsSubclassOf(tComp))
-                        || (tCmd != null && t.IsSubclassOf(tCmd))
-                        || (tMayor != null && t.IsSubclassOf(tMayor)))
+                    if (firstHighRiskReason == null
+                        && ((tEntity != null && t.IsSubclassOf(tEntity))
+                            || (tComp != null && t.IsSubclassOf(tComp))
+                            || (tCmd != null && t.IsSubclassOf(tCmd))
+                            || (tMayor != null && t.IsSubclassOf(tMayor))))
                     {
-                        return Block(id, name, version, modPath, Loc.F("audit.custom_types", t.Name));
+                        firstHighRiskReason = Loc.F("audit.custom_types", t.Name);
                     }
                 }
             }
@@ -423,14 +486,18 @@ namespace TABCoopMod.Core
             for (int i = 0; i < ownedTargets.Count; i++)
             {
                 var item = ownedTargets[i];
-                if (!IsClientSafeHarmonyTarget(item.Target, item.HasTranspiler, out string hookReason))
+                if (!IsClientSafeHarmonyTarget(item.Target, item.HasTranspiler, out string hookReason, out bool hookHighRisk))
                 {
-                    return Block(id, name, version, modPath, hookReason);
+                    if (hookHighRisk && firstHighRiskReason == null)
+                        firstHighRiskReason = hookReason;
+                    else if (firstLogicReason == null)
+                        firstLogicReason = hookReason;
                 }
             }
 
             // Stage 2C: CIL Bytecode Call & Field-Write Audit across all sub-mod methods
             const BindingFlags MethodFlags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly;
+            string firstNonDetReason = null;
             for (int i = 0; i < allModTypes.Count; i++)
             {
                 Type modType = allModTypes[i];
@@ -439,26 +506,64 @@ namespace TABCoopMod.Core
 
                 foreach (MethodInfo mi in modType.GetMethods(MethodFlags))
                 {
-                    if (!AuditMethodCil(mi, modAssemblies, out string cilReason))
-                        return Block(id, name, version, modPath, cilReason);
+                    if (!AuditMethodCil(mi, modAssemblies, out string cilReason, out bool cilHighRisk, ref firstNonDetReason))
+                    {
+                        if (cilHighRisk && firstHighRiskReason == null)
+                            firstHighRiskReason = cilReason;
+                        else if (firstLogicReason == null)
+                            firstLogicReason = cilReason;
+                    }
                 }
                 foreach (ConstructorInfo ci in modType.GetConstructors(MethodFlags))
                 {
-                    if (!AuditMethodCil(ci, modAssemblies, out string cilReason))
-                        return Block(id, name, version, modPath, cilReason);
+                    if (!AuditMethodCil(ci, modAssemblies, out string cilReason, out bool cilHighRisk, ref firstNonDetReason))
+                    {
+                        if (cilHighRisk && firstHighRiskReason == null)
+                            firstHighRiskReason = cilReason;
+                        else if (firstLogicReason == null)
+                            firstLogicReason = cilReason;
+                    }
                 }
+            }
+
+            if (firstHighRiskReason != null)
+            {
+                string combined = isCampaign ? $"{Loc.T("audit.campaign_mod")} · {firstHighRiskReason}" : firstHighRiskReason;
+                return WarnConfirm(id, name, version, modPath, fullDigest, SubModSyncRiskTier.TierC_HighRiskDll, combined);
+            }
+
+            // Escalate simulation-affecting mods to Tier C if they also call unseeded System.Random / Parallel;
+            // pure client UI/audio mods (e.g. randomizing victory audio lines) stay ClientSafe.
+            if ((firstLogicReason != null || hasSimData) && firstNonDetReason != null)
+            {
+                string combined = isCampaign ? $"{Loc.T("audit.campaign_mod")} · {firstNonDetReason}" : firstNonDetReason;
+                return WarnConfirm(id, name, version, modPath, fullDigest, SubModSyncRiskTier.TierC_HighRiskDll, combined);
+            }
+
+            if (firstLogicReason != null)
+            {
+                string combined = isCampaign ? $"{Loc.T("audit.campaign_mod")} · {firstLogicReason}" : firstLogicReason;
+                return WarnConfirm(id, name, version, modPath, fullDigest, SubModSyncRiskTier.TierB_LogicDll, combined);
+            }
+
+            // DLL passed pure client-UI audit, yet mod also ships campaign/rules data tables -> Tier B (confirm + digest match)
+            if (hasSimData)
+            {
+                return WarnConfirm(id, name, version, modPath, fullDigest, SubModSyncRiskTier.TierB_LogicDll, dataReason);
             }
 
             return Allow(id, name, version, modPath, Loc.T("audit.client_ui_mod"));
         }
 
-        private static bool IsClientSafeHarmonyTarget(MethodBase target, bool hasTranspiler, out string reason)
+        private static bool IsClientSafeHarmonyTarget(MethodBase target, bool hasTranspiler, out string reason, out bool isHighRisk)
         {
             reason = null;
+            isHighRisk = false;
             Type decl = target?.DeclaringType;
             if (decl == null)
             {
                 reason = Loc.T("audit.hook_unknown");
+                isHighRisk = true;
                 return false;
             }
 
@@ -488,6 +593,7 @@ namespace TABCoopMod.Core
                 if (!hasTranspiler && (target.Name == "W" || target.Name == "PlayMusic" || target.Name == "PlaySound"))
                     return true;
                 reason = Loc.F("audit.hook_core", decl.Name, target.Name);
+                isHighRisk = true;
                 return false;
             }
 
@@ -496,16 +602,19 @@ namespace TABCoopMod.Core
                 if (!hasTranspiler && SafeGameLevelHookMethods.Contains(target.Name))
                     return true;
                 reason = Loc.F("audit.hook_level", decl.Name, target.Name);
+                isHighRisk = hasTranspiler;
                 return false;
             }
 
             reason = Loc.F("audit.hook_sim", decl.Name, target.Name);
+            isHighRisk = hasTranspiler;
             return false;
         }
 
-        private static bool AuditMethodCil(MethodBase method, List<Assembly> selfAssemblies, out string reason)
+        private static bool AuditMethodCil(MethodBase method, List<Assembly> selfAssemblies, out string reason, out bool isHighRisk, ref string firstNonDetReason)
         {
             reason = null;
+            isHighRisk = false;
             if (method == null || method.IsAbstract)
                 return true;
 
@@ -535,6 +644,7 @@ namespace TABCoopMod.Core
             }
             catch { }
 
+            string firstMediumReason = null;
             int pos = 0;
             while (pos < il.Length)
             {
@@ -572,32 +682,51 @@ namespace TABCoopMod.Core
                         break;
 
                     case OperandType.InlineSwitch:
-                        if (pos + 4 > il.Length) return true;
+                        if (pos + 4 > il.Length) goto FinishMethod;
                         int count = BitConverter.ToInt32(il, pos);
                         pos += 4 + (count * 4);
                         break;
 
                     case OperandType.InlineField:
-                        if (pos + 4 > il.Length) return true;
+                        if (pos + 4 > il.Length) goto FinishMethod;
                         int fieldToken = BitConverter.ToInt32(il, pos);
                         pos += 4;
                         if (op == OpCodes.Stfld || op == OpCodes.Stsfld || op == OpCodes.Ldflda || op == OpCodes.Ldsflda)
                         {
                             FieldInfo fi = null;
                             try { fi = module.ResolveField(fieldToken, typeGenArgs, methodGenArgs); } catch { }
-                            if (fi != null && !IsSafeFieldStoreOrAddr(fi, op, selfAssemblies, out reason))
-                                return false;
+                            if (fi != null && !IsSafeFieldStoreOrAddr(fi, op, selfAssemblies, out string fieldReason))
+                            {
+                                if (firstMediumReason == null)
+                                    firstMediumReason = fieldReason;
+                            }
                         }
                         break;
 
                     case OperandType.InlineMethod:
-                        if (pos + 4 > il.Length) return true;
+                        if (pos + 4 > il.Length) goto FinishMethod;
                         int methodToken = BitConverter.ToInt32(il, pos);
                         pos += 4;
                         MethodBase callee = null;
                         try { callee = module.ResolveMethod(methodToken, typeGenArgs, methodGenArgs); } catch { }
-                        if (callee != null && !IsSafeMethodCall(callee, selfAssemblies, out reason))
-                            return false;
+                        if (callee != null && !IsSafeMethodCall(callee, selfAssemblies, out string callReason, out bool callHighRisk, out bool isNonDetOnly))
+                        {
+                            if (isNonDetOnly)
+                            {
+                                if (firstNonDetReason == null)
+                                    firstNonDetReason = callReason;
+                            }
+                            else if (callHighRisk)
+                            {
+                                reason = callReason;
+                                isHighRisk = true;
+                                return false;
+                            }
+                            else if (firstMediumReason == null)
+                            {
+                                firstMediumReason = callReason;
+                            }
+                        }
                         break;
 
                     default:
@@ -607,6 +736,13 @@ namespace TABCoopMod.Core
                 }
             }
 
+        FinishMethod:
+            if (firstMediumReason != null)
+            {
+                reason = firstMediumReason;
+                isHighRisk = false;
+                return false;
+            }
             return true;
         }
 
@@ -648,9 +784,11 @@ namespace TABCoopMod.Core
             return false;
         }
 
-        private static bool IsSafeMethodCall(MethodBase callee, List<Assembly> selfAssemblies, out string reason)
+        private static bool IsSafeMethodCall(MethodBase callee, List<Assembly> selfAssemblies, out string reason, out bool isHighRisk, out bool isNonDetOnly)
         {
             reason = null;
+            isHighRisk = false;
+            isNonDetOnly = false;
             Type decl = callee.DeclaringType;
             if (decl == null)
                 return true;
@@ -659,16 +797,31 @@ namespace TABCoopMod.Core
             if (typeof(MethodBase).IsAssignableFrom(decl) && callee.Name == "Invoke")
             {
                 reason = Loc.T("audit.dyn_invoke");
+                isHighRisk = true;
                 return false;
             }
             if (typeof(FieldInfo).IsAssignableFrom(decl) && callee.Name.StartsWith("SetValue", StringComparison.Ordinal))
             {
                 reason = Loc.T("audit.dyn_field");
+                isHighRisk = true;
                 return false;
             }
             if (typeof(PropertyInfo).IsAssignableFrom(decl) && callee.Name.StartsWith("SetValue", StringComparison.Ordinal))
             {
                 reason = Loc.T("audit.dyn_prop");
+                isHighRisk = true;
+                return false;
+            }
+
+            // Unseeded System.Random / Parallel calls inside simulation mods are high-risk desync vectors
+            // (pure client UI/audio mods without sim hooks/writes are exempt in PerformAudit).
+            string declFull = decl.FullName ?? decl.Name;
+            if ((declFull == "System.Random" && callee.IsConstructor && callee.GetParameters().Length == 0)
+                || declFull == "System.Threading.Tasks.Parallel")
+            {
+                reason = Loc.F("audit.nondet_runtime", decl.Name, callee.Name);
+                isHighRisk = true;
+                isNonDetOnly = true;
                 return false;
             }
 
@@ -692,18 +845,21 @@ namespace TABCoopMod.Core
             if (fullName == "DXVision.DXRandom" || fullName == "DXVision.DXGuid" || fullName == "DXVision.DXEntityPool")
             {
                 reason = Loc.F("audit.det_api", decl.Name, mName);
+                isHighRisk = true;
                 return false;
             }
 
             if (fullName == "DXVision.DXEntityTemplate" && mName == "CreateInstance")
             {
                 reason = Loc.T("audit.entity_create");
+                isHighRisk = true;
                 return false;
             }
 
             if (fullName == "DXVision.DXGame" && (mName == "set_Paused" || mName == "set_GameSpeed"))
             {
                 reason = Loc.F("audit.clock_mutate", mName);
+                isHighRisk = true;
                 return false;
             }
 
@@ -737,6 +893,7 @@ namespace TABCoopMod.Core
                     return true;
 
                 reason = Loc.F("audit.bypass_cmd", decl.Name, mName);
+                isHighRisk = true;
                 return false;
             }
 
@@ -809,12 +966,13 @@ namespace TABCoopMod.Core
                 Version = version,
                 ModPath = path,
                 Safety = SubModSyncSafety.ClientSafe,
+                RiskTier = SubModSyncRiskTier.None,
                 Reason = reason,
                 ContentDigestHex = contentDigestHex ?? string.Empty
             };
         }
 
-        private static SubModAuditRecord Certified(string id, string name, string version, string path, string contentDigestHex, string reason)
+        private static SubModAuditRecord Certified(string id, string name, string version, string path, string contentDigestHex, string reason, SubModSyncRiskTier tier = SubModSyncRiskTier.None)
         {
             return new SubModAuditRecord
             {
@@ -823,12 +981,13 @@ namespace TABCoopMod.Core
                 Version = version,
                 ModPath = path,
                 Safety = SubModSyncSafety.CertifiedSynced,
+                RiskTier = tier,
                 Reason = reason,
                 ContentDigestHex = contentDigestHex ?? string.Empty
             };
         }
 
-        private static SubModAuditRecord Block(string id, string name, string version, string path, string reason)
+        private static SubModAuditRecord WarnConfirm(string id, string name, string version, string path, string contentDigestHex, SubModSyncRiskTier tier, string reason)
         {
             return new SubModAuditRecord
             {
@@ -837,8 +996,9 @@ namespace TABCoopMod.Core
                 Version = version,
                 ModPath = path,
                 Safety = SubModSyncSafety.SyncAffecting,
+                RiskTier = tier,
                 Reason = reason,
-                ContentDigestHex = string.Empty
+                ContentDigestHex = contentDigestHex ?? string.Empty
             };
         }
 
@@ -853,17 +1013,21 @@ namespace TABCoopMod.Core
             {
                 try
                 {
-                    var files = new List<string>();
-                    foreach (string name in new[] { "ModInfo.xml", "manifest.json", "ZXRules.dat" })
+                    var uniqueFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (string name in new[] { "ModInfo.xml", "manifest.json", "ModInfo.json" })
                     {
                         string p = Path.Combine(modPath, name);
                         if (File.Exists(p))
-                            files.Add(p);
+                            uniqueFiles.Add(Path.GetFullPath(p));
                     }
-                    string[] dlls = Directory.GetFiles(modPath, "*.dll", SearchOption.AllDirectories);
-                    Array.Sort(dlls, StringComparer.OrdinalIgnoreCase);
-                    for (int i = 0; i < dlls.Length; i++)
-                        files.Add(dlls[i]);
+                    foreach (string pattern in new[] { "*.dat", "*.dxprj", "*.zxlvl", "*.dxlevel", "*.dll" })
+                    {
+                        string[] matches = Directory.GetFiles(modPath, pattern, SearchOption.AllDirectories);
+                        for (int i = 0; i < matches.Length; i++)
+                            uniqueFiles.Add(Path.GetFullPath(matches[i]));
+                    }
+                    var files = new List<string>(uniqueFiles);
+                    files.Sort(StringComparer.OrdinalIgnoreCase);
 
                     string rootPrefix = Path.GetFullPath(modPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
                     byte[] buf = new byte[8192];

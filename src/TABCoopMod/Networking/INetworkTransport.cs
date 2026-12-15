@@ -49,6 +49,8 @@ namespace TABCoopMod.Networking
         CampaignHubAction = 0x1B,
         CampaignHubCamera = 0x1C,
         CustomLevelAssetBundle = 0x1D,
+        CustomLevelAssetChunk = 0x1E,
+        CustomLevelAssetPreflight = 0x1F,
         ClientInputReport = 0x20,
         TurnInputBroadcast = 0x21,
         HostPauseKeepalive = 0x22,

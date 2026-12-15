@@ -46,6 +46,8 @@ namespace TABCoopMod.Patches
     [HarmonyPatch]
     public static class CustomLevelInitScaleAndSdkPatch
     {
+        private static bool _lastLevelHadCustomCcCommand;
+
         public static MethodBase TargetMethod()
         {
             return GameBridge.TypeZXSystemGameLevel != null
@@ -58,11 +60,12 @@ namespace TABCoopMod.Patches
         {
             if (__0 == null) return;
             object ext = GameBridge.GetLevelExtension(__0);
-            if (ext == null) return;
-
-            string customCmdId = GameBridge.GetExtensionCustomCommandId(ext);
-            if (!string.IsNullOrWhiteSpace(customCmdId))
+            string customCmdId = ext != null ? GameBridge.GetExtensionCustomCommandId(ext) : null;
+            bool hasCustomCmd = !string.IsNullOrWhiteSpace(customCmdId);
+            if (hasCustomCmd || _lastLevelHadCustomCcCommand)
                 GameBridge.ClearCommandCenterCachedCommands();
+            _lastLevelHadCustomCcCommand = hasCustomCmd;
+            if (ext == null) return;
 
             if (!CoopSessionManager.IsSessionActive)
             {

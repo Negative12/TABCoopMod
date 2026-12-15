@@ -620,6 +620,16 @@ namespace TABCoopMod.Testing
             if (m2 != null) yield return m2;
             MethodInfo m3 = AccessTools.Method(typeof(DXPlatform_DirectX), nameof(DXPlatform_DirectX.MessageBoxFinishTask));
             if (m3 != null) yield return m3;
+
+            if (ModLoaderCompat.IsModLoaderRuntime && GameBridge.GameAssembly != null)
+            {
+                Type tModMgr = GameBridge.GameAssembly.GetType("AX.ModLoader.ModManager");
+                MethodInfo mAbn = tModMgr != null
+                    ? AccessTools.Method(tModMgr, "HandlePreviousAbnormalExit")
+                    : null;
+                if (mAbn != null)
+                    yield return mAbn;
+            }
         }
 
         [HarmonyPrefix]

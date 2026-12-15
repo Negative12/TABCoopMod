@@ -38,6 +38,8 @@ namespace TABCoopMod.Core
         public static Type TypeZXCustomCommand { get; private set; }
         public static Type TypeZXCustomCommandInfo { get; private set; }
         public static Type TypeCNameID { get; private set; }
+        public static Type TypeCScriptOnEnter { get; private set; }
+        public static Type TypeZXActionPlaySound { get; private set; }
 
         private static MethodInfo _mZxGameGetCustomLevelString;
         private static FieldInfo _fZxGameLastCustomStringsFile;
@@ -119,6 +121,10 @@ namespace TABCoopMod.Core
         private static PropertyInfo _pCustomCmdInfoScript;
         private static PropertyInfo _pActionCanExecute;
         private static PropertyInfo _pCNameIdNameId;
+        private static PropertyInfo _pNeutralJoinableScriptOnJoin;
+        private static PropertyInfo _pScriptOnEnterConfig;
+        private static PropertyInfo _pScriptOnEnterConfigScript;
+        private static PropertyInfo _pPlaySoundCustomFile;
         private static PropertyInfo _pLevelStateCustomLevelFileInfo;
         private static PropertyInfo _pLevelStateScriptVariables;
         private static PropertyInfo _pLevelStateLevelEvents;
@@ -152,6 +158,8 @@ namespace TABCoopMod.Core
             TypeZXCustomCommand = GameAssembly.GetType("ZX.Commands.ZXCustomCommand");
             TypeZXCustomCommandInfo = GameAssembly.GetType("ZX.Commands.ZXCustomCommandInfo");
             TypeCNameID = GameAssembly.GetType("ZX.Components.CNameID");
+            TypeCScriptOnEnter = GameAssembly.GetType("ZX.Components.CScriptOnEnter");
+            TypeZXActionPlaySound = GameAssembly.GetType("ZX.Editor.ZXAction_PlaySound");
 
             _mZxGameGetCustomLevelString = TypeZXGame != null
                 ? AccessTools.Method(TypeZXGame, ObfuscatedSymbols.Method_ZXGame_GetCustomLevelString, new[] { typeof(string) })
@@ -308,6 +316,10 @@ namespace TABCoopMod.Core
             _pCustomCmdInfoId = TypeZXCustomCommandInfo?.GetProperty("ID", BindingFlags.Public | BindingFlags.Instance);
             _pCustomCmdInfoScript = TypeZXCustomCommandInfo?.GetProperty("Script", BindingFlags.Public | BindingFlags.Instance);
             _pCNameIdNameId = TypeCNameID?.GetProperty("NameID", BindingFlags.Public | BindingFlags.Instance);
+            _pNeutralJoinableScriptOnJoin = TypeCNeutralJoinable?.GetProperty("ScriptOnJoin", BindingFlags.Public | BindingFlags.Instance);
+            _pScriptOnEnterConfig = TypeCScriptOnEnter?.GetProperty("Configuration", BindingFlags.Public | BindingFlags.Instance);
+            _pScriptOnEnterConfigScript = _pScriptOnEnterConfig?.PropertyType?.GetProperty("Script", BindingFlags.Public | BindingFlags.Instance);
+            _pPlaySoundCustomFile = TypeZXActionPlaySound?.GetProperty("CustomSoundFile", BindingFlags.Public | BindingFlags.Instance);
 
             _pLevelStateCustomLevelFileInfo = typeof(ZXLevelState).GetProperty("CustomLevelFileInfo", BindingFlags.Public | BindingFlags.Instance);
             _pLevelStateScriptVariables = typeof(ZXLevelState).GetProperty("ScriptVariables", BindingFlags.Public | BindingFlags.Instance);
@@ -406,6 +418,67 @@ namespace TABCoopMod.Core
                 return info != null ? _pCustomCmdInfoId.GetValue(info, null) as string : null;
             }
             catch { return null; }
+        }
+
+        public static object GetExtensionCustomCommandScript(object levelExtension)
+        {
+            if (levelExtension == null || _pExtCustomCcCmd == null || _pCustomCmdInfoScript == null) return null;
+            try
+            {
+                object info = _pExtCustomCcCmd.GetValue(levelExtension, null);
+                return info != null ? _pCustomCmdInfoScript.GetValue(info, null) : null;
+            }
+            catch { return null; }
+        }
+
+        public static string GetPlaySoundActionCustomFile(object actionObj)
+        {
+            if (actionObj == null || _pPlaySoundCustomFile == null || TypeZXActionPlaySound == null)
+                return null;
+            if (!TypeZXActionPlaySound.IsInstanceOfType(actionObj))
+                return null;
+            try { return _pPlaySoundCustomFile.GetValue(actionObj, null) as string; }
+            catch { return null; }
+        }
+
+        public static IEnumerable<object> EnumerateLevelEntityCustomScripts()
+        {
+            var game = DXGame.Current;
+            if (game == null) yield break;
+            if (TypeCNeutralJoinable == null && TypeCScriptOnEnter == null) yield break;
+
+            IEnumerable<DXEntity> entities = GetEntitiesList(game) as IEnumerable<DXEntity> ?? game.Entities;
+            if (entities == null) yield break;
+
+            foreach (DXEntity ent in entities)
+            {
+                if (ent == null || ent.Disposed) continue;
+                if (TypeCNeutralJoinable != null && _pNeutralJoinableScriptOnJoin != null)
+                {
+                    object comp = FindComponent(ent, TypeCNeutralJoinable);
+                    if (comp != null)
+                    {
+                        object sc = null;
+                        try { sc = _pNeutralJoinableScriptOnJoin.GetValue(comp, null); } catch { }
+                        if (sc != null) yield return sc;
+                    }
+                }
+                if (TypeCScriptOnEnter != null && _pScriptOnEnterConfig != null && _pScriptOnEnterConfigScript != null)
+                {
+                    object comp = FindComponent(ent, TypeCScriptOnEnter);
+                    if (comp != null)
+                    {
+                        object sc = null;
+                        try
+                        {
+                            object cfg = _pScriptOnEnterConfig.GetValue(comp, null);
+                            if (cfg != null) sc = _pScriptOnEnterConfigScript.GetValue(cfg, null);
+                        }
+                        catch { }
+                        if (sc != null) yield return sc;
+                    }
+                }
+            }
         }
 
         public static object GetExtensionScript(object levelExtension, string kind)
@@ -544,9 +617,27 @@ namespace TABCoopMod.Core
                     folderName = DXHelper_Path.GetLastDirectoryName(fn);
                 object sid = _pFileInfoSteamId?.GetValue(fileInfo, null);
                 if (sid != null) steamId = Convert.ToUInt64(sid);
+                if (steamId == 0UL)
+                    steamId = TryExtractWorkshopSteamIdFromPath(fn) ?? TryExtractWorkshopSteamIdFromPath(contentPath) ?? 0UL;
                 title = _pFileInfoTitle?.GetValue(fileInfo, null) as string;
             }
             catch { }
+        }
+
+        internal static ulong? TryExtractWorkshopSteamIdFromPath(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return null;
+            string norm = path.Replace('/', '\\');
+            const string marker = "\\workshop\\content\\644930\\";
+            int idx = norm.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
+            if (idx < 0) return null;
+            int start = idx + marker.Length;
+            int end = start;
+            while (end < norm.Length && norm[end] >= '0' && norm[end] <= '9')
+                end++;
+            if (end > start && ulong.TryParse(norm.Substring(start, end - start), out ulong parsed) && parsed > 0UL)
+                return parsed;
+            return null;
         }
 
         public static void InvalidateCustomLevelStringsCache()

@@ -8,11 +8,21 @@ namespace TABCoopMod.Localization
             Add("mod.ver_unknown", "未知版本", "Unknown Version");
             Add("mod.ver_legacy", "<=0.1.1 (未知旧版本)", "<=0.1.1 (Legacy Version)");
             Add("mod.ver_vanilla", "v{0} (Steam 原版)", "v{0} (Steam Vanilla)");
+            Add("mod.ver_vanilla_rules", "v{0} (原版 + 自定义规则覆写 #{1})", "v{0} (Vanilla + Custom Rules #{1})");
             Add("mod.ver_ml_sync", "v{0} [ModLoader v{1} | 同步扩展: {2}]", "v{0} [ModLoader v{1} | Sync Ext: {2}]");
-            Add("mod.ver_ml_mods", "v{0} [ModLoader v{1}, 已启用 {2} 个影响同步的子Mod]", "v{0} [ModLoader v{1}, {2} sync-affecting sub-mod(s)]");
-            Add("mod.ver_ml_both", "v{0} [ModLoader v{1} | 同步扩展: {2}, +{3}个未认证子Mod]", "v{0} [ModLoader v{1} | Sync Ext: {2}, +{3} uncertified sub-mod(s)]");
+            Add("mod.ver_ml_mods", "v{0} [ModLoader v{1} | 脚本模组: {2}]", "v{0} [ModLoader v{1} | Script Mods: {2}]");
+            Add("mod.ver_ml_both", "v{0} [ModLoader v{1} | 同步扩展: {2} | 脚本模组: {3}]", "v{0} [ModLoader v{1} | Sync Ext: {2} | Script Mods: {3}]");
 
             Add("audit.campaign_mod", "战役改装模组", "Campaign overhaul mod");
+            Add("audit.tier_a_campaign", "纯数据战役改装包 (双端一致自动放行)", "Pure data campaign pack (auto-allowed when matched)");
+            Add("audit.tier_a_rules", "纯数据规则包 ZXRules.dat (双端一致自动放行)", "Pure data ZXRules.dat pack (auto-allowed when matched)");
+            Add("audit.tier_a_campaign_dat", "纯数据战役表 ZXCampaign.dat (双端一致自动放行)", "Pure data ZXCampaign.dat pack (auto-allowed when matched)");
+            Add("audit.tier_a_dxprj", "纯数据实体模板 .dxprj (双端一致自动放行)", "Pure data .dxprj templates (auto-allowed when matched)");
+            Add("audit.tier_a_zxlvl", "纯数据关卡包 .zxlvl/.dxlevel (双端一致自动放行)", "Pure data level pack (auto-allowed when matched)");
+            Add("audit.tier_a_data", "纯数据内容包 (双端一致自动放行)", "Pure data content pack (auto-allowed when matched)");
+            Add("audit.tier_b_tag", "中风险", "Medium Risk");
+            Add("audit.tier_c_tag", "高风险", "High Risk");
+            Add("audit.nondet_runtime", "调用非确定性系统接口 {0}.{1}", "Calls non-deterministic runtime API {0}.{1}");
             Add("audit.cert_16200", "认证 16200 难度规则包 (需全员一致)", "Certified 16200 difficulty ruleset (must match all peers)");
             Add("audit.cert_adv_map", "认证地图参数扩展 (仅建图生效, 联机受 362 尺寸锁定)", "Certified map settings ext (map-gen only, 362 cap in co-op)");
             Add("audit.rules_dat", "修改规则数据表 ZXRules.dat", "Modifies ZXRules.dat");
@@ -42,9 +52,13 @@ namespace TABCoopMod.Localization
             Add("audit.world_mutate", "修改游戏世界状态 {0}.{1}", "Mutates world state {0}.{1}");
 
             // CoopSessionManager: Sub-mods & Version Mismatch
-            Add("sess.ext_mod_one", "⚠ 检测到影响同步的子模组：{0}（{1}）", "! Sync-affecting sub-mod detected: {0} ({1})");
-            Add("sess.ext_mod_few", "⚠ 检测到影响同步的子模组：{0}", "! Sync-affecting sub-mods detected: {0}");
-            Add("sess.ext_mod_many", "⚠ 检测到影响同步的子模组：{0}、{1} 等 {2} 个", "! {2} sync-affecting sub-mods detected: {0}, {1}...");
+            Add("sess.ext_mod_one", "⚠ 脚本模组：{0}（{1}）", "! Script mod: {0} ({1})");
+            Add("sess.ext_mod_few", "⚠ 脚本模组：{0}", "! Script mods: {0}");
+            Add("sess.ext_mod_many", "⚠ 脚本模组：{0}、{1} 等 {2} 个", "! {2} script mods: {0}, {1}...");
+            Add("sess.ext_mod_more", "……以及另外 {0} 个未认证脚本模组", "...and {0} more uncertified script mod(s)");
+            Add("sess.ext_mod_confirmed", "⚠ 已确认放行脚本模组：{0}", "! Risk acknowledged for script mod(s): {0}");
+            Add("sess.ext_mod_dlg_title", "未认证脚本模组联机风险警告", "Uncertified Script Mod Sync Warning");
+            Add("sess.ext_mod_dlg_body", "检测到以下修改游戏内容的 C# 脚本模组（摘要已纳入握手，须全员一致）：\n\n{0}\n\n[中风险] 修改战斗/经济/战役逻辑，双端一致通常可玩，但可能偶发局部偏差；\n[高风险] 含自定义单位/热键/时钟或随机接口，可能触发频繁重同步或功能异常。\n\n确认了解风险并在本次联机会话中放行吗？", "The following C# script mod(s) modify game simulation (all peers must match digest):\n\n{0}\n\n[Medium Risk] Alters gameplay/campaign logic; usually playable when matched.\n[High Risk] Custom entities/hotkeys/clock/RNG APIs; may cause Auto-Resync or bugs.\n\nAcknowledge the risk and allow these mod(s) for this session?");
             Add("sess.safe_mods", "✓ 已自动放行客户端辅助模组：{0}", "OK Client-only sub-mods allowed: {0}");
             Add("sess.safe_mods_many", "{0}、{1} 等 {2} 个", "{0}, {1} (+{2} more)");
             Add("sess.list_sep", "、", ", ");

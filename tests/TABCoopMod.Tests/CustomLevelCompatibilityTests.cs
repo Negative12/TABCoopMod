@@ -181,5 +181,202 @@ namespace TABCoopMod.Tests
             CustomLevelRuntimeManager.Reset();
             CoopSharedInnStore.Reset();
         }
+
+        [Fact]
+        public void CustomLevelAssetSync_WorkshopPromptDecision_ClassifiesHeavyAudioAndSmallPacks()
+        {
+            Assert.False(CustomLevelAssetSync.ShouldPromptWorkshopSubscribe(0UL, 40L * 1024 * 1024, 80, hasAudioAssets: true));
+            Assert.False(CustomLevelAssetSync.ShouldPromptWorkshopSubscribe(1680760154UL, 0L, 0, hasAudioAssets: false));
+
+            // Heavy story campaigns (28 Years Later EN/ZH profile)
+            Assert.True(CustomLevelAssetSync.ShouldPromptWorkshopSubscribe(1680760154UL, 34L * 1024 * 1024, 67, hasAudioAssets: true));
+            Assert.True(CustomLevelAssetSync.ShouldPromptWorkshopSubscribe(1710713634UL, 37L * 1024 * 1024, 85, hasAudioAssets: true));
+
+            // Tiny Strings.csv-only Workshop map stays silent & fast via 1-chunk transfer
+            Assert.False(CustomLevelAssetSync.ShouldPromptWorkshopSubscribe(1559552741UL, 40L * 1024, 1, hasAudioAssets: false));
+
+            // Threshold triggers: custom audio, >= 512 KB, or >= 4 external files
+            Assert.True(CustomLevelAssetSync.ShouldPromptWorkshopSubscribe(123456UL, 64L * 1024, 1, hasAudioAssets: true));
+            Assert.True(CustomLevelAssetSync.ShouldPromptWorkshopSubscribe(123456UL, 600L * 1024, 2, hasAudioAssets: false));
+            Assert.True(CustomLevelAssetSync.ShouldPromptWorkshopSubscribe(123456UL, 120L * 1024, 4, hasAudioAssets: false));
+        }
+
+        [Fact]
+        public void CustomLevelAssetSync_ChunkedTransfer_RoundTripsMultiMegabyteBundleWithin32KBFrames()
+        {
+            CustomLevelAssetSync.Reset();
+            try
+            {
+                // Build a 4.6 MB bundle (far above Steam P2P's 1 MB reliable packet limit)
+                // including a 2.2 MB PNG (matching Phase8.png) to verify both 4 MB single-file cap & chunk reassembly.
+                byte[] stringsBytes = System.Text.Encoding.UTF8.GetBytes("ID,EN,ZH\nTITLE,28 Years Later,28年后\n");
+                byte[] bigPng = new byte[2300 * 1024];
+                byte[] extraPng = new byte[2200 * 1024];
+                for (int i = 0; i < bigPng.Length; i += 97) bigPng[i] = (byte)(i & 0xFF);
+                for (int i = 0; i < extraPng.Length; i += 89) extraPng[i] = (byte)((i * 3) & 0xFF);
+
+                var entries = new List<CustomLevelAssetSync.AssetBundleEntry>
+                {
+                    new CustomLevelAssetSync.AssetBundleEntry { Rel = "Strings.csv", Bytes = stringsBytes },
+                    new CustomLevelAssetSync.AssetBundleEntry { Rel = "Phase8.png", Bytes = bigPng },
+                    new CustomLevelAssetSync.AssetBundleEntry { Rel = "Caliban.png", Bytes = extraPng }
+                };
+
+                byte[] payload = CustomLevelAssetSync.SerializeBundleEntries(1680760154UL, "28YL_P12", entries);
+                Assert.NotNull(payload);
+                Assert.True(payload.Length > 4 * 1024 * 1024);
+
+                List<byte[]> chunks = CustomLevelAssetSync.SplitPayloadIntoChunks(payload, CustomLevelAssetSync.AssetChunkSizeBytes);
+                Assert.True(chunks.Count > 100);
+                foreach (byte[] c in chunks)
+                    Assert.InRange(c.Length, 1, CustomLevelAssetSync.AssetChunkSizeBytes);
+
+                // Feed chunks in reversed order into HandleAssetChunkPacket to verify order-independent reassembly
+                MethodInfo handleChunk = typeof(CustomLevelAssetSync).GetMethod(
+                    "HandleAssetChunkPacket",
+                    BindingFlags.NonPublic | BindingFlags.Static);
+                Assert.NotNull(handleChunk);
+
+                for (int idx = chunks.Count - 1; idx >= 0; idx--)
+                {
+                    using (var ms = new MemoryStream())
+                    using (var w = new BinaryWriter(ms))
+                    {
+                        w.Write(7); // bundleId
+                        w.Write(payload.Length);
+                        w.Write(chunks.Count);
+                        w.Write(idx);
+                        w.Write(chunks[idx].Length);
+                        w.Write(chunks[idx]);
+                        w.Flush();
+                        ms.Position = 0;
+                        using (var r = new BinaryReader(ms))
+                        {
+                            handleChunk.Invoke(null, new object[] { (byte)1, r });
+                        }
+                    }
+                }
+
+                FieldInfo cacheDirField = typeof(CustomLevelAssetSync).GetField("_clientActiveCacheDir", BindingFlags.NonPublic | BindingFlags.Static);
+                string cacheDir = cacheDirField?.GetValue(null) as string;
+                Assert.False(string.IsNullOrEmpty(cacheDir));
+                Assert.True(Directory.Exists(cacheDir));
+                Assert.Equal(stringsBytes, File.ReadAllBytes(Path.Combine(cacheDir, "Strings.csv")));
+                Assert.Equal(bigPng.Length, new FileInfo(Path.Combine(cacheDir, "Phase8.png")).Length);
+                Assert.Equal(extraPng.Length, new FileInfo(Path.Combine(cacheDir, "Caliban.png")).Length);
+            }
+            finally
+            {
+                CustomLevelAssetSync.Reset();
+            }
+        }
+
+        [Fact]
+        public void CustomLevelAssetSync_InspectContentDirectory_ExcludesTabLevelAndDetectsAudio()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "TABCoopMod_AssetInspect_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                File.WriteAllBytes(Path.Combine(tempDir, "CustomLevel.TABLevel"), new byte[1024 * 1024]);
+                File.WriteAllBytes(Path.Combine(tempDir, "Portrait.png"), new byte[120 * 1024]);
+                File.WriteAllBytes(Path.Combine(tempDir, "Strings.csv"), new byte[4 * 1024]);
+                File.WriteAllBytes(Path.Combine(tempDir, "R12.mp3"), new byte[512 * 1024]);
+
+                CustomLevelAssetSync.InspectContentDirectoryExternalAssets(tempDir, out int fileCount, out long totalBytes, out bool hasAudio);
+                Assert.Equal(3, fileCount);
+                Assert.Equal((120 + 4 + 512) * 1024L, totalBytes);
+                Assert.True(hasAudio);
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        [Fact]
+        public void StateHasher_ComputeScriptVariablesHash_IsOrderIndependentAndSkipsTabCoopInternalKeys()
+        {
+            var hostVars = new Dictionary<string, object>
+            {
+                ["Question"] = 12,
+                ["Q1"] = 2,
+                ["Ava"] = 1,
+                ["Hard"] = 1,
+                ["TABCoopInvokerPid"] = 1,
+                ["TABCoop_DetState"] = "host-blob-A",
+                ["__TABCoop_ChoiceEpoch"] = 3
+            };
+            var clientVars = new Dictionary<string, object>
+            {
+                ["__TABCoop_ChoiceEpoch"] = 99,
+                ["TABCoopInvokerPid"] = 2,
+                ["Hard"] = 1,
+                ["Ava"] = 1,
+                ["Q1"] = 2,
+                ["Question"] = 12,
+                ["TABCoop_DetState"] = "client-blob-B"
+            };
+
+            ulong h1 = TABCoopMod.Determinism.StateHasher.ComputeScriptVariablesHash(hostVars);
+            ulong h2 = TABCoopMod.Determinism.StateHasher.ComputeScriptVariablesHash(clientVars);
+            Assert.NotEqual(0UL, h1);
+            Assert.Equal(h1, h2);
+
+            clientVars["Q1"] = 1;
+            ulong h3 = TABCoopMod.Determinism.StateHasher.ComputeScriptVariablesHash(clientVars);
+            Assert.NotEqual(h1, h3);
+        }
+
+        [Fact]
+        public void CustomLevelRuntimeManager_ReloadResetAndBindings_WorkCleanly()
+        {
+            TestRuntimeBootstrap.EnsureVanillaGameBridgeInitialized();
+            Assert.NotNull(GameBridge.TypeCNeutralJoinable);
+            Assert.NotNull(GameBridge.TypeCScriptOnEnter);
+            Assert.NotNull(GameBridge.TypeZXActionPlaySound);
+
+            CustomLevelRuntimeManager.Reset();
+            try
+            {
+                Assert.True(CustomLevelRuntimeManager.TryExecuteAuthorSdkLogSyscall("TABCOOP:PerPlayerVar(HeroTier)"));
+
+                var pendingField = typeof(CustomLevelRuntimeManager).GetField("_pendingEpochs", BindingFlags.NonPublic | BindingFlags.Static);
+                var pendingDict = (System.Collections.IDictionary)pendingField.GetValue(null);
+                Type epochType = typeof(CustomLevelRuntimeManager).GetNestedType("PendingChoiceEpoch", BindingFlags.NonPublic);
+                pendingDict[1] = Activator.CreateInstance(epochType);
+
+                Assert.True(CustomLevelRuntimeManager.HasActiveBlockingPopup);
+
+                CustomLevelRuntimeManager.ResetTransientRuntimeStateForReload();
+                Assert.False(CustomLevelRuntimeManager.HasActiveBlockingPopup);
+                Assert.Contains("HeroTier", CustomLevelRuntimeManager.GetRegisteredPerPlayerVarSnapshot());
+
+                // Chained modals opened while modal #1 paused the session must inherit the pre-chain
+                // unpaused state instead of leaving the game stuck paused after modal #2 closes.
+                var capturePause = typeof(CustomLevelRuntimeManager).GetMethod(
+                    "CapturePauseStateForPopupChain", BindingFlags.NonPublic | BindingFlags.Static);
+                var restorePause = typeof(CustomLevelRuntimeManager).GetMethod(
+                    "RestorePauseAfterEpoch", BindingFlags.NonPublic | BindingFlags.Static);
+                TABCoopMod.Determinism.LockstepClock.SetSessionPause(false);
+
+                bool wasPaused1 = (bool)capturePause.Invoke(null, null);
+                Assert.False(wasPaused1);
+                TABCoopMod.Determinism.LockstepClock.SetSessionPause(true); // Modal #1 engages pause
+
+                bool wasPaused2 = (bool)capturePause.Invoke(null, null); // Modal #2 chains while paused by Modal #1
+                Assert.False(wasPaused2);
+
+                object ep2 = Activator.CreateInstance(epochType);
+                epochType.GetField("WasPausedBefore")?.SetValue(ep2, wasPaused2);
+                restorePause.Invoke(null, new[] { ep2 });
+                Assert.False(TABCoopMod.Determinism.LockstepClock.PausedBySession);
+            }
+            finally
+            {
+                TABCoopMod.Determinism.LockstepClock.SetSessionPause(false);
+                CustomLevelRuntimeManager.Reset();
+            }
+        }
     }
 }

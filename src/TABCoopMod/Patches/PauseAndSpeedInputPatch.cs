@@ -27,6 +27,7 @@ namespace TABCoopMod.Patches
             if (LockstepClock.LoadingLevel) return false;
             if (DXGame.Current == null) return false;
             if (DXModalScreen.IsInModal) return false;
+            if (CustomLevelRuntimeManager.HasActiveBlockingPopup) return false;
             return true;
         }
 
@@ -64,7 +65,8 @@ namespace TABCoopMod.Patches
                     && CoopSessionManager.IsSessionActive
                     && CoopSessionManager.IsInSyncedLevel
                     && !LockstepClock.LoadingLevel
-                    && !DXModalScreen.IsInModal)
+                    && !DXModalScreen.IsInModal
+                    && !CustomLevelRuntimeManager.HasActiveBlockingPopup)
                 {
                     CoopSessionManager.RequestManualResync();
                     __result = true;

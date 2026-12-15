@@ -66,6 +66,7 @@ namespace TABCoopMod.Sync
                 UI.AllyOverlayRenderer.UpdateUnitFactionRings();
             UI.PerfOverlayRenderer.Tick();
             UI.SnapshotProgressOverlay.Tick();
+            CustomLevelAssetSync.Tick();
 
             if (!string.IsNullOrEmpty(_pendingVersionMismatchAlert)
                 && !TestHarnessConfig.Enabled
@@ -107,8 +108,17 @@ namespace TABCoopMod.Sync
             // postfix; client load never runs inside packet delivery.
             if (_pendingHostSnapshotExport)
             {
-                _pendingHostSnapshotExport = false;
-                BroadcastCurrentLevelSnapshot();
+                if (CustomLevelAssetSync.EnsureHostPreflightReadyForSnapshot())
+                {
+                    _pendingHostSnapshotExport = false;
+                    BroadcastCurrentLevelSnapshot();
+                }
+                else
+                {
+                    LockstepClock.SetSessionPause(true);
+                    if (DXGame.Current != null && DXGame.Current.InputEnabled)
+                        DXGame.Current.InputEnabled = false;
+                }
             }
             if (_pendingClientSnapshotLoadPath != null
                 && GameBridge.CurrentGameSystem != null
@@ -363,7 +373,7 @@ namespace TABCoopMod.Sync
 
         private static void OnClientLevelEndedReceived(bool won, int endTick)
         {
-            if (_levelEndedSynced || GameBridge.IsLevelEnded())
+            if (_levelEndedSynced || GameBridge.IsGameEndScreenAlreadyShown())
                 return;
 
             _levelEndedSynced = true;
@@ -373,13 +383,28 @@ namespace TABCoopMod.Sync
             LockstepClock.SetSessionPause(false);
             PauseSyncController.CancelCountdown();
 
-            ModLogger.Info($"[CoopSessionManager] Client received LevelEnded(won={won}, endTick={endTick}) from Host -> showing GameEnd modal.");
+            ModLogger.Info($"[CoopSessionManager] Client received LevelEnded(won={won}, endTick={endTick}) from Host -> running end script / GameEnd modal.");
+            CustomLevelRuntimeManager.ClearPendingPopupsForLevelEnd();
             IsReceivingRemoteLevelEnd = true;
             try
             {
                 if (DXVision.GUI.DXModalScreen.IsInModal)
                     DXVision.GUI.DXModalScreen.CloseAll();
-                GameBridge.ShowSyncedGameEnd(won);
+                if (!CustomLevelRuntimeManager.TryBeginSyncedEndScript(won, () =>
+                {
+                    IsReceivingRemoteLevelEnd = true;
+                    try
+                    {
+                        GameBridge.ShowSyncedGameEnd(won);
+                    }
+                    finally
+                    {
+                        IsReceivingRemoteLevelEnd = false;
+                    }
+                }))
+                {
+                    GameBridge.ShowSyncedGameEnd(won);
+                }
             }
             finally
             {

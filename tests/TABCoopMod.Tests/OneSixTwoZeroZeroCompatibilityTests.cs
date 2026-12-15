@@ -46,9 +46,22 @@ namespace TABCoopMod.Tests
                 var mapRec = ModLoaderSubModAuditor.AuditMod("AdvancedMapSettings", "高级地图设置", "1.0.2", false, mapCfgDir, null);
                 Assert.Equal(SubModSyncSafety.ClientSafe, mapRec.Safety);
 
+                // Pure-data sub-mod (Tier A, no C# DLL) -> auto-allowed via CertifiedSynced with content digest.
                 File.WriteAllBytes(Path.Combine(unknownDir, "ZXRules.dat"), new byte[] { 1, 2, 3 });
-                var unkRec = ModLoaderSubModAuditor.AuditMod("UnknownRules", "未知改包", "1.0.0", false, unknownDir, null);
-                Assert.Equal(SubModSyncSafety.SyncAffecting, unkRec.Safety);
+                var tierARec = ModLoaderSubModAuditor.AuditMod("UnknownRules", "未知改包", "1.0.0", false, unknownDir, null);
+                Assert.Equal(SubModSyncSafety.CertifiedSynced, tierARec.Safety);
+                Assert.Equal(SubModSyncRiskTier.TierA_PureData, tierARec.RiskTier);
+                Assert.False(string.IsNullOrEmpty(tierARec.ContentDigestHex));
+
+                // Sub-mod with C# DLL (Tier B/C) -> SyncAffecting requiring digest match + confirmation dialog.
+                string dllModDir = Path.Combine(root, "CustomDllMod");
+                Directory.CreateDirectory(dllModDir);
+                File.WriteAllBytes(Path.Combine(dllModDir, "ZXRules.dat"), new byte[] { 1, 2, 3 });
+                File.WriteAllBytes(Path.Combine(dllModDir, "CustomLogic.dll"), new byte[] { 0x4D, 0x5A, 0x90 });
+                var dllRec = ModLoaderSubModAuditor.AuditMod("CustomDllMod", "自定义脚本模组", "1.0.0", false, dllModDir, null);
+                Assert.Equal(SubModSyncSafety.SyncAffecting, dllRec.Safety);
+                Assert.Equal(SubModSyncRiskTier.TierC_HighRiskDll, dllRec.RiskTier);
+                Assert.False(string.IsNullOrEmpty(dllRec.ContentDigestHex));
             }
             finally
             {

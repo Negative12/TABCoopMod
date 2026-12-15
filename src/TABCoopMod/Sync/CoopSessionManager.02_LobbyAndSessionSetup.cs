@@ -60,7 +60,33 @@ namespace TABCoopMod.Sync
             && RoomPhase == LobbyRoomPhase.InLobby
             && AreAllClientsReady
             && !HasVersionMismatch
-            && !HasLocalExternalModsConflict;
+            && !HasUnconfirmedSyncAffectingMods;
+
+        /// <summary>
+        /// True when Host can click Start buttons (either immediately ready, or ready pending explicit
+        /// Tier B/C script-mod risk confirmation popup when both peers' digests already match).
+        /// </summary>
+        public static bool CanHostAttemptStart =>
+            IsSessionActive
+            && Transport.IsHost
+            && RoomPhase == LobbyRoomPhase.InLobby
+            && AreAllClientsReady
+            && !HasVersionMismatch;
+
+        /// <summary>
+        /// Records explicit user confirmation for the exact currently active set of Tier B/C
+        /// sync-affecting DLL sub-mods in this co-op session (all peers still must match digests).
+        /// </summary>
+        public static void ConfirmLocalExternalSyncModsForSession()
+        {
+            if (ModLoaderCompat.IsModLoaderRuntime)
+                RefreshLocalExternalModsConflict();
+            if (!HasLocalExternalModsConflict || string.IsNullOrEmpty(_localSyncModsSignature))
+                return;
+            _confirmedSyncModsSignature = _localSyncModsSignature;
+            ModLogger.Warn($"[CoopSessionManager] User explicitly acknowledged risk and allowed dual-peer aligned script sub-mod(s): {_confirmedSyncModsSignature}");
+            LobbyStateChanged?.Invoke();
+        }
 
         public static void RefreshLocalExternalModsConflictIfDue()
         {
@@ -86,7 +112,11 @@ namespace TABCoopMod.Sync
             {
                 HasLocalExternalModsConflict = false;
                 LocalExternalModsSummary = string.Empty;
+                LocalExternalModsConfirmedSummary = string.Empty;
+                LocalExternalModsWarningDetail = string.Empty;
                 LocalClientSafeModsSummary = string.Empty;
+                _localSyncModsSignature = string.Empty;
+                _confirmedSyncModsSignature = string.Empty;
                 return;
             }
 
@@ -102,23 +132,55 @@ namespace TABCoopMod.Sync
             }
 
             bool hasConflict = syncMods.Count > 0;
+            string nextSig = ModLoaderCompat.ComputeSyncModsSignature(syncMods);
+            if (!hasConflict || !string.Equals(_localSyncModsSignature, nextSig, StringComparison.Ordinal))
+            {
+                // Active Tier B/C mod set changed or cleared -> require fresh explicit confirmation.
+                if (!string.Equals(_confirmedSyncModsSignature, nextSig, StringComparison.Ordinal))
+                    _confirmedSyncModsSignature = string.Empty;
+            }
+
             string nextSummary = string.Empty;
+            string nextConfirmedSummary = string.Empty;
+            string nextWarningDetail = string.Empty;
             if (hasConflict)
             {
                 if (syncMods.Count == 1)
                 {
                     nextSummary = Loc.F("sess.ext_mod_one", syncMods[0].Name, syncMods[0].Reason);
+                    nextConfirmedSummary = Loc.F("sess.ext_mod_confirmed", syncMods[0].Name);
                 }
                 else if (syncMods.Count <= 3)
                 {
                     var names = new List<string>(syncMods.Count);
                     for (int i = 0; i < syncMods.Count; i++) names.Add(syncMods[i].Name);
-                    nextSummary = Loc.F("sess.ext_mod_few", string.Join(Loc.T("sess.list_sep"), names));
+                    string joined = string.Join(Loc.T("sess.list_sep"), names);
+                    nextSummary = Loc.F("sess.ext_mod_few", joined);
+                    nextConfirmedSummary = Loc.F("sess.ext_mod_confirmed", joined);
                 }
                 else
                 {
                     nextSummary = Loc.F("sess.ext_mod_many", syncMods[0].Name, syncMods[1].Name, syncMods.Count);
+                    nextConfirmedSummary = Loc.F("sess.ext_mod_confirmed", $"{syncMods[0].Name}, {syncMods[1].Name} (+{syncMods.Count - 2})");
                 }
+
+                const int maxDetailMods = 4;
+                int shownCount = Math.Min(syncMods.Count, maxDetailMods);
+                var lines = new List<string>(shownCount + 1);
+                for (int i = 0; i < shownCount; i++)
+                {
+                    var m = syncMods[i];
+                    string tierTag = m.RiskTier == SubModSyncRiskTier.TierB_LogicDll
+                        ? Loc.T("audit.tier_b_tag")
+                        : Loc.T("audit.tier_c_tag");
+                    string shortDig = !string.IsNullOrEmpty(m.ContentDigestHex) && m.ContentDigestHex.Length >= 8
+                        ? m.ContentDigestHex.Substring(0, 8)
+                        : (m.ContentDigestHex ?? "0");
+                    lines.Add($"• {m.Name} v{m.Version} (#{shortDig}) [{tierTag}]\n{m.Reason}");
+                }
+                if (syncMods.Count > maxDetailMods)
+                    lines.Add(Loc.F("sess.ext_mod_more", syncMods.Count - maxDetailMods));
+                nextWarningDetail = Loc.F("sess.ext_mod_dlg_body", string.Join("\n", lines));
             }
 
             string nextSafeSummary = string.Empty;
@@ -131,10 +193,14 @@ namespace TABCoopMod.Sync
             }
 
             bool changed = HasLocalExternalModsConflict != hasConflict
+                || !string.Equals(_localSyncModsSignature, nextSig, StringComparison.Ordinal)
                 || !string.Equals(LocalExternalModsSummary, nextSummary, StringComparison.Ordinal)
                 || !string.Equals(LocalClientSafeModsSummary, nextSafeSummary, StringComparison.Ordinal);
             HasLocalExternalModsConflict = hasConflict;
+            _localSyncModsSignature = nextSig;
             LocalExternalModsSummary = nextSummary;
+            LocalExternalModsConfirmedSummary = nextConfirmedSummary;
+            LocalExternalModsWarningDetail = nextWarningDetail;
             LocalClientSafeModsSummary = nextSafeSummary;
 
             if (hasConflict && !_externalModsBannerLogged)
@@ -142,13 +208,13 @@ namespace TABCoopMod.Sync
                 _externalModsBannerLogged = true;
                 var detailList = new List<string>(syncMods.Count);
                 for (int i = 0; i < syncMods.Count; i++)
-                    detailList.Add($"{syncMods[i].Name} [{syncMods[i].Reason}]");
-                ModLogger.Warn($"[CoopSessionManager] Blocking multiplayer ready/start due to sync-affecting sub-mods: {string.Join("; ", detailList)}");
+                    detailList.Add($"{syncMods[i].Name} [{syncMods[i].RiskTier}: {syncMods[i].Reason}]");
+                ModLogger.Warn($"[CoopSessionManager] Uncertified Tier B/C script sub-mods active (require dual-peer digest match + user confirmation): {string.Join("; ", detailList)}");
             }
             else if (!hasConflict && _externalModsBannerLogged)
             {
                 _externalModsBannerLogged = false;
-                ModLogger.Info("[CoopSessionManager] No sync-affecting ModLoader sub-mods active; multiplayer gate unlocked.");
+                ModLogger.Info("[CoopSessionManager] No uncertified Tier B/C ModLoader sub-mods active.");
             }
 
             if (changed && IsSessionActive && Transport != null)
@@ -158,7 +224,7 @@ namespace TABCoopMod.Sync
                     if (UnwrapTransport(Transport) is SteamP2PTransport steam)
                         steam.RefreshLobbyVersionMetadata();
                 }
-                else if (hasConflict && LocalPeer != null && LocalPeer.IsReady)
+                else if (HasUnconfirmedSyncAffectingMods && LocalPeer != null && LocalPeer.IsReady)
                 {
                     SetLocalReady(false);
                 }
@@ -198,9 +264,9 @@ namespace TABCoopMod.Sync
             if (localId == 0) return;
 
             RefreshLocalExternalModsConflict();
-            if (ready && (HasVersionMismatch || HasLocalExternalModsConflict))
+            if (ready && (HasVersionMismatch || HasUnconfirmedSyncAffectingMods))
             {
-                ModLogger.Warn("[CoopSessionManager] Refusing SetLocalReady(true) due to version/environment mismatch or active external sub-mods.");
+                ModLogger.Warn("[CoopSessionManager] Refusing SetLocalReady(true) due to version/environment mismatch or unconfirmed script sub-mods.");
                 LobbyStateChanged?.Invoke();
                 return;
             }
@@ -1007,6 +1073,7 @@ namespace TABCoopMod.Sync
             _pendingVersionMismatchAlert = null;
             _externalModsBannerLogged = false;
             _lastExternalModsAuditTicks = -100000.0;
+            _confirmedSyncModsSignature = string.Empty;
             RefreshLocalExternalModsConflict();
             SteamLobbyError = string.Empty;
             _pendingSteamLobbyErrorAlert = null;
@@ -1532,6 +1599,7 @@ namespace TABCoopMod.Sync
                 _peerLastPosSyncSentTicks.Remove(playerId);
                 _peerLastFullPosAlignSentTicks.Remove(playerId);
                 _clientSnapshotAckPeers.Remove(playerId);
+                CustomLevelAssetSync.OnPeerDisconnected(playerId);
                 if (playerId == _lateJoinPeerId)
                 {
                     bool abortedLateJoinExport = _lateJoinInProgress && _pendingHostSnapshotExport;

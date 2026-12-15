@@ -1058,6 +1058,15 @@ namespace TABCoopMod.Testing
                 ["roomPhase"] = Sync.CoopSessionManager.RoomPhase.ToString(),
                 ["settingsLocked"] = Sync.CoopSessionManager.AreLobbySettingsLocked,
                 ["canStart"] = Sync.CoopSessionManager.CanHostStartGame,
+                ["canAttemptStart"] = Sync.CoopSessionManager.CanHostAttemptStart,
+                ["handshakeVersionTag"] = ModInfo.HandshakeVersionTag,
+                ["hasVersionMismatch"] = Sync.CoopSessionManager.HasVersionMismatch,
+                ["versionMismatchSummary"] = Sync.CoopSessionManager.VersionMismatchSummary ?? "",
+                ["hasExternalModsConflict"] = Sync.CoopSessionManager.HasLocalExternalModsConflict,
+                ["hasUnconfirmedSyncMods"] = Sync.CoopSessionManager.HasUnconfirmedSyncAffectingMods,
+                ["hasConfirmedSyncMods"] = Sync.CoopSessionManager.HasConfirmedSyncAffectingMods,
+                ["externalModsSummary"] = Sync.CoopSessionManager.LocalExternalModsSummary ?? "",
+                ["externalModsWarningDetail"] = Sync.CoopSessionManager.LocalExternalModsWarningDetail ?? "",
                 ["balancePreset"] = Sync.CoopSessionManager.BalancePreset.ToString(),
                 ["effectiveBalancePreset"] = Patches.MultiWaveSwarmContext.ResolveEffectiveBalancePreset().ToString(),
                 ["isModCreatedLevel"] = Sync.FactionOwnershipTracker.IsModCreatedLevel,
@@ -1090,6 +1099,23 @@ namespace TABCoopMod.Testing
                     var modal = DXVision.GUI.DXModalScreen.CurrentModalObject;
                     if (modal != null) GameBridge.CloseZXWindow(modal);
                     return new Dictionary<string, object> { ["ok"] = modal != null };
+                case "refresh_ext_mods":
+                    Sync.CoopSessionManager.RefreshLocalExternalModsConflict();
+                    return new Dictionary<string, object>
+                    {
+                        ["ok"] = true,
+                        ["handshakeVersionTag"] = ModInfo.HandshakeVersionTag,
+                        ["hasConflict"] = Sync.CoopSessionManager.HasLocalExternalModsConflict,
+                        ["hasUnconfirmed"] = Sync.CoopSessionManager.HasUnconfirmedSyncAffectingMods
+                    };
+                case "confirm_ext_mods":
+                    Sync.CoopSessionManager.ConfirmLocalExternalSyncModsForSession();
+                    return new Dictionary<string, object>
+                    {
+                        ["ok"] = true,
+                        ["confirmed"] = Sync.CoopSessionManager.HasConfirmedSyncAffectingMods,
+                        ["hasUnconfirmed"] = Sync.CoopSessionManager.HasUnconfirmedSyncAffectingMods
+                    };
                 case "disconnect_pause":
                     Sync.CoopSessionManager.TogglePauseForDisconnectWait();
                     return new Dictionary<string, object>

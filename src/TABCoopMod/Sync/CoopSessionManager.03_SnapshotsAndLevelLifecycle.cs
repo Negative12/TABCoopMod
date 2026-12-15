@@ -241,6 +241,7 @@ namespace TABCoopMod.Sync
                 long idCounter = LockstepClock.CurrentSyncedEntityIdCounter;
 
                 ResetSyncTrackingState();
+                CustomLevelRuntimeManager.ResetTransientRuntimeStateForReload();
                 _pendingTurnCommands.Clear();
                 _hostTurnBuffer.Clear();
                 _hostSymmetricQueue.Clear();
@@ -528,6 +529,9 @@ namespace TABCoopMod.Sync
         {
             state = default;
             if (!IsSessionActive || Transport == null) return false;
+
+            if (CustomLevelAssetSync.TryGetProgressUiState(out state))
+                return true;
 
             double now = DXHelper_Environment.Ticks;
             if (Transport.IsHost)
@@ -2162,6 +2166,7 @@ namespace TABCoopMod.Sync
             RenderVisualInterpolationPatch.ExitVisualSceneUpdate(DXGame.Current);
             RenderVisualInterpolationPatch.Reset();
             ResetSyncTrackingState();
+            CustomLevelRuntimeManager.ResetTransientRuntimeStateForReload();
             AllyStates.Clear();
             _localOutgoingQueue.Clear();
             _hostTurnBuffer.Clear();

@@ -2130,6 +2130,7 @@ namespace TABCoopMod.Sync
                     DXGame.Current.InputEnabled = false;
                 }
                 ResetSyncTrackingState();
+                CustomLevelRuntimeManager.ResetTransientRuntimeStateForReload();
 
                 if (!GameBridge.IsSaveLoadable(savPath))
                 {

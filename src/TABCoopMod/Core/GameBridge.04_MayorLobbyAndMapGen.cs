@@ -408,6 +408,16 @@ namespace TABCoopMod.Core
         {
             if (CurrentLevelState == null) return false;
             if (GetLevelEndStatus() != 0) return true;
+            return IsGameEndScreenAlreadyShown();
+        }
+
+        /// <summary>
+        /// True only once ZXSystemGameLevel's internal end-screen guard flag is set.
+        /// Distinct from IsLevelEnded() because custom ZXLevelEvents set ZXLevelState.EndStatus
+        /// before TriggerGameEnd runs; Client must still show ScriptOnGameWon/Lost and SurvivalEnd.
+        /// </summary>
+        public static bool IsGameEndScreenAlreadyShown()
+        {
             try
             {
                 object lvlSys = LevelSystemInstance;
@@ -466,7 +476,7 @@ namespace TABCoopMod.Core
                 object ls = CurrentLevelState;
                 object lvlSys = LevelSystemInstance;
                 if (ls == null || lvlSys == null) return false;
-                if (IsLevelEnded()) return false;
+                if (IsGameEndScreenAlreadyShown()) return false;
 
                 if (_propLevelStateEndStatus != null)
                 {

@@ -126,7 +126,7 @@ namespace TABCoopMod.Tests
 
                 Assert.Equal(SubModSyncSafety.ClientSafe, safeRec.Safety);
 
-                // Drop a simulation data table file (.dat / .dxprj) into dataDir
+                // Drop a pure simulation data table file (.dat, no C# DLL) -> Tier A CertifiedSynced with full digest
                 File.WriteAllBytes(Path.Combine(dataDir, "ZXRules.dat"), new byte[] { 0x50, 0x4B, 0x03, 0x04 });
                 SubModAuditRecord dataRec = ModLoaderSubModAuditor.AuditMod(
                     id: "test.balance.rules",
@@ -136,7 +136,26 @@ namespace TABCoopMod.Tests
                     modPath: dataDir,
                     primaryModAssembly: null);
 
-                Assert.Equal(SubModSyncSafety.SyncAffecting, dataRec.Safety);
+                Assert.Equal(SubModSyncSafety.CertifiedSynced, dataRec.Safety);
+                Assert.Equal(SubModSyncRiskTier.TierA_PureData, dataRec.RiskTier);
+                Assert.False(string.IsNullOrEmpty(dataRec.ContentDigestHex));
+
+                // Drop a C# DLL alongside data -> Tier C SyncAffecting with full digest requiring confirmation
+                string dllDir = Path.Combine(tempRoot, "PlasmaOverhaulMod");
+                Directory.CreateDirectory(dllDir);
+                File.WriteAllBytes(Path.Combine(dllDir, "ZXCampaign.dat"), new byte[] { 1, 2, 3 });
+                File.WriteAllBytes(Path.Combine(dllDir, "Plasma.dll"), new byte[] { 0x4D, 0x5A, 0x90, 0x00 });
+                SubModAuditRecord dllRec = ModLoaderSubModAuditor.AuditMod(
+                    id: "test.plasma.overhaul",
+                    displayName: "Dawn of Plasma",
+                    version: "2.1.0",
+                    isCampaign: true,
+                    modPath: dllDir,
+                    primaryModAssembly: null);
+
+                Assert.Equal(SubModSyncSafety.SyncAffecting, dllRec.Safety);
+                Assert.Equal(SubModSyncRiskTier.TierC_HighRiskDll, dllRec.RiskTier);
+                Assert.Equal(16, dllRec.ContentDigestHex.Length);
             }
             finally
             {
@@ -273,7 +292,7 @@ namespace TABCoopMod.Tests
                     primaryModAssembly: null);
                 Assert.Same(first, second);
 
-                // Modifying the directory (adding ZXRules.dat) must invalidate fast cache cleanly.
+                // Modifying the directory (adding ZXRules.dat) must invalidate fast cache cleanly -> Tier A CertifiedSynced.
                 File.WriteAllBytes(Path.Combine(tempRoot, "ZXRules.dat"), new byte[] { 0x50, 0x4B, 0x03, 0x04 });
                 Directory.SetLastWriteTimeUtc(tempRoot, DateTime.UtcNow.AddSeconds(2));
 
@@ -284,7 +303,23 @@ namespace TABCoopMod.Tests
                     isCampaign: false,
                     modPath: tempRoot,
                     primaryModAssembly: null);
-                Assert.Equal(SubModSyncSafety.SyncAffecting, third.Safety);
+                Assert.Equal(SubModSyncSafety.CertifiedSynced, third.Safety);
+                Assert.Equal(SubModSyncRiskTier.TierA_PureData, third.RiskTier);
+
+                // Adding a C# DLL must also invalidate cache and escalate to SyncAffecting (confirm required).
+                File.WriteAllBytes(Path.Combine(tempRoot, "Hook.dll"), new byte[] { 0x4D, 0x5A, 0x02 });
+                Directory.SetLastWriteTimeUtc(tempRoot, DateTime.UtcNow.AddSeconds(4));
+
+                SubModAuditRecord fourth = ModLoaderSubModAuditor.AuditMod(
+                    id: "test.fastcache",
+                    displayName: "Fast Cache Probe",
+                    version: "1.0.0",
+                    isCampaign: false,
+                    modPath: tempRoot,
+                    primaryModAssembly: null);
+                Assert.Equal(SubModSyncSafety.SyncAffecting, fourth.Safety);
+                Assert.Equal(SubModSyncRiskTier.TierC_HighRiskDll, fourth.RiskTier);
+                Assert.NotEqual(third.ContentDigestHex, fourth.ContentDigestHex);
             }
             finally
             {
@@ -547,6 +582,158 @@ namespace TABCoopMod.Tests
                 Assert.Equal(-1, (int)typeof(MayorSyncPatch).GetField("_recoveredChoosingForCount", StaticAll).GetValue(null));
                 Assert.Null(typeof(MayorSyncPatch).GetField("_lastLocalUiSelectedMayorId", StaticAll).GetValue(null));
                 Assert.False(MayorSyncPatch.ConsumeLocalUiSelectedMayor("Mayor_Dirty"));
+            }
+            finally
+            {
+                CoopSessionManager.StopSession();
+            }
+        }
+
+        [Fact]
+        public void ModLoaderSubModAuditor_TierACampaignAndDataPacks_AutoCertifyWithSensitiveDigest()
+        {
+            string tempRoot = Path.Combine(Path.GetTempPath(), "TABCoopMod_TierATests_" + Guid.NewGuid().ToString("N"));
+            string campaignDir = Path.Combine(tempRoot, "MaoYuCampaignPack");
+            string dxprjDir = Path.Combine(tempRoot, "CustomPrjPack");
+            string dllCampaignDir = Path.Combine(tempRoot, "PlasmaDllCampaign");
+            Directory.CreateDirectory(campaignDir);
+            Directory.CreateDirectory(dxprjDir);
+            Directory.CreateDirectory(dllCampaignDir);
+
+            try
+            {
+                // Pure campaign pack (isCampaign=true, ZXCampaign.dat + .zxlvl, zero DLLs) -> Tier A CertifiedSynced.
+                File.WriteAllText(Path.Combine(campaignDir, "ModInfo.xml"), "<ModInfo Id=\"MaoYu\" Version=\"1.0\" />");
+                File.WriteAllBytes(Path.Combine(campaignDir, "ZXCampaign.dat"), new byte[] { 10, 20, 30, 40 });
+                File.WriteAllBytes(Path.Combine(campaignDir, "Mission1.zxlvl"), new byte[] { 1, 2, 3 });
+
+                var camp1 = ModLoaderSubModAuditor.AuditMod("MaoYu", "猫鱼战役", "1.0", isCampaign: true, modPath: campaignDir, primaryModAssembly: null);
+                Assert.Equal(SubModSyncSafety.CertifiedSynced, camp1.Safety);
+                Assert.Equal(SubModSyncRiskTier.TierA_PureData, camp1.RiskTier);
+                Assert.Equal(16, camp1.ContentDigestHex.Length);
+
+                // Mutating mission .zxlvl bytes must invalidate cache and produce a different digest.
+                File.WriteAllBytes(Path.Combine(campaignDir, "Mission1.zxlvl"), new byte[] { 1, 2, 99 });
+                File.SetLastWriteTimeUtc(Path.Combine(campaignDir, "Mission1.zxlvl"), DateTime.UtcNow.AddSeconds(3));
+                var camp2 = ModLoaderSubModAuditor.AuditMod("MaoYu", "猫鱼战役", "1.0", isCampaign: true, modPath: campaignDir, primaryModAssembly: null);
+                Assert.Equal(SubModSyncSafety.CertifiedSynced, camp2.Safety);
+                Assert.NotEqual(camp1.ContentDigestHex, camp2.ContentDigestHex);
+
+                // Pure .dxprj mod (no DLLs) -> Tier A CertifiedSynced.
+                File.WriteAllBytes(Path.Combine(dxprjDir, "World.dxprj"), new byte[] { 5, 6, 7, 8 });
+                var prjRec = ModLoaderSubModAuditor.AuditMod("PrjPack", "PrjPack", "1.2", isCampaign: false, modPath: dxprjDir, primaryModAssembly: null);
+                Assert.Equal(SubModSyncSafety.CertifiedSynced, prjRec.Safety);
+                Assert.Equal(SubModSyncRiskTier.TierA_PureData, prjRec.RiskTier);
+                Assert.Equal(16, prjRec.ContentDigestHex.Length);
+
+                // Campaign overhaul WITH C# DLL -> Tier C SyncAffecting (requires warning confirmation + digest match).
+                File.WriteAllBytes(Path.Combine(dllCampaignDir, "ZXRules.dat"), new byte[] { 1, 2 });
+                File.WriteAllBytes(Path.Combine(dllCampaignDir, "DawnOfPlasma.dll"), new byte[] { 0x4D, 0x5A, 0x90 });
+                var plasmaRec = ModLoaderSubModAuditor.AuditMod("DawnOfPlasma", "等离子纪元", "2.0", isCampaign: true, modPath: dllCampaignDir, primaryModAssembly: null);
+                Assert.Equal(SubModSyncSafety.SyncAffecting, plasmaRec.Safety);
+                Assert.Equal(SubModSyncRiskTier.TierC_HighRiskDll, plasmaRec.RiskTier);
+                Assert.Equal(16, plasmaRec.ContentDigestHex.Length);
+            }
+            finally
+            {
+                try { Directory.Delete(tempRoot, recursive: true); } catch { }
+            }
+        }
+
+        [Fact]
+        public void ModLoaderCompat_VanillaRulesDigestAndHandshakeDisplay_HandleAllFormats()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "TABCoopMod_VanillaRulesTest_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                // Empty dir has no modified files -> null (preserves pure vanilla wire tag).
+                Assert.Null(ModLoaderCompat.ComputeCustomVanillaRulesDigestHex(tempDir));
+
+                // Official Steam install (if present and unmodified) must also return null.
+                const string steamDir = @"D:\Program Files (x86)\Steam\steamapps\common\They Are Billions";
+                if (Directory.Exists(steamDir) && File.Exists(Path.Combine(steamDir, "ZXRules.dat")))
+                {
+                    Assert.Null(ModLoaderCompat.ComputeCustomVanillaRulesDigestHex(steamDir));
+                }
+
+                // Overwritten ZXRules.dat produces deterministic 8-hex digest and changes on mutation.
+                File.WriteAllBytes(Path.Combine(tempDir, "ZXRules.dat"), new byte[] { 1, 2, 3, 4, 5 });
+                string dig1 = ModLoaderCompat.ComputeCustomVanillaRulesDigestHex(tempDir);
+                Assert.NotNull(dig1);
+                Assert.Equal(8, dig1.Length);
+
+                File.WriteAllBytes(Path.Combine(tempDir, "ZXCampaign.dat"), new byte[] { 9, 8, 7 });
+                string dig2 = ModLoaderCompat.ComputeCustomVanillaRulesDigestHex(tempDir);
+                Assert.NotNull(dig2);
+                Assert.NotEqual(dig1, dig2);
+
+                // Verify display formatting for Vanilla+Rules, ModLoader+Sync, ModLoader+Mods, Both, and Legacy +Mods(N).
+                string dVanillaRules = ModLoaderCompat.FormatVersionTagDisplay("0.5.7+Rules#ABCD1234");
+                Assert.Contains("0.5.7", dVanillaRules);
+                Assert.Contains("ABCD1234", dVanillaRules);
+
+                string dSync = ModLoaderCompat.FormatVersionTagDisplay("0.5.7+TABModLoader-1.1.9+Sync[MaoYu@1.0#1122334455667788]");
+                Assert.Contains("MaoYu@1.0#1122334455667788", dSync);
+
+                string dMods = ModLoaderCompat.FormatVersionTagDisplay("0.5.7+TABModLoader-1.1.9+Mods[Plasma@2.0#AABBCCDDEEFF0011]");
+                Assert.Contains("Plasma@2.0#AABBCCDDEEFF0011", dMods);
+
+                string dBoth = ModLoaderCompat.FormatVersionTagDisplay("0.5.7+TABModLoader-1.1.9+Sync[MaoYu@1.0#1111]+Mods[Plasma@2.0#2222]");
+                Assert.Contains("MaoYu@1.0#1111", dBoth);
+                Assert.Contains("Plasma@2.0#2222", dBoth);
+
+                string dLegacy = ModLoaderCompat.FormatVersionTagDisplay("0.5.7+TABModLoader-1.1.9+Mods(2)");
+                Assert.Contains("2", dLegacy);
+
+                Assert.True(ModLoaderCompat.IsEnvironmentOnlyMismatch("0.5.7", "0.5.7+Rules#ABCD1234"));
+                Assert.True(ModLoaderCompat.IsEnvironmentOnlyMismatch(
+                    "0.5.7+TABModLoader-1.1.9+Mods[Plasma@2.0#AAAA]",
+                    "0.5.7+TABModLoader-1.1.9+Mods[Plasma@2.0#BBBB]"));
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        [Fact]
+        public void CoopSessionManager_SyncAffectingModConfirmation_GatesStartAndResetsOnStopSession()
+        {
+            const BindingFlags StaticAll = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+            CoopSessionManager.StopSession();
+            try
+            {
+                var propConflict = typeof(CoopSessionManager).GetProperty(nameof(CoopSessionManager.HasLocalExternalModsConflict), StaticAll);
+                var fieldLocalSig = typeof(CoopSessionManager).GetField("_localSyncModsSignature", StaticAll);
+                var fieldConfirmedSig = typeof(CoopSessionManager).GetField("_confirmedSyncModsSignature", StaticAll);
+
+                // Simulate a loaded Tier B/C DLL mod before confirmation.
+                propConflict.SetValue(null, true, null);
+                fieldLocalSig.SetValue(null, "DawnOfPlasma@2.0#AABBCCDDEEFF0011");
+                fieldConfirmedSig.SetValue(null, string.Empty);
+
+                Assert.True(CoopSessionManager.HasUnconfirmedSyncAffectingMods);
+                Assert.False(CoopSessionManager.HasConfirmedSyncAffectingMods);
+                Assert.False(CoopSessionManager.CanHostStartGame);
+
+                // Confirming unlocks the current mod signature for this session.
+                CoopSessionManager.ConfirmLocalExternalSyncModsForSession();
+                Assert.False(CoopSessionManager.HasUnconfirmedSyncAffectingMods);
+                Assert.True(CoopSessionManager.HasConfirmedSyncAffectingMods);
+
+                // If the mod set changes (different digest), confirmation is automatically invalidated.
+                fieldLocalSig.SetValue(null, "DawnOfPlasma@2.0#9999888877776666");
+                Assert.True(CoopSessionManager.HasUnconfirmedSyncAffectingMods);
+                Assert.False(CoopSessionManager.HasConfirmedSyncAffectingMods);
+
+                // Confirm again, then StopSession() must clear confirmation state completely.
+                CoopSessionManager.ConfirmLocalExternalSyncModsForSession();
+                Assert.True(CoopSessionManager.HasConfirmedSyncAffectingMods);
+
+                CoopSessionManager.StopSession();
+                Assert.Equal(string.Empty, (string)fieldConfirmedSig.GetValue(null));
+                Assert.False(CoopSessionManager.HasConfirmedSyncAffectingMods);
             }
             finally
             {
