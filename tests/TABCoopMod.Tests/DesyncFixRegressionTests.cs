@@ -1,7 +1,12 @@
 using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Linq;
 using System.Reflection;
 using System.Runtime.Serialization;
 using System.Threading;
+using DXPlatform_Desktop;
 using DXVision;
 using HarmonyLib;
 using TABCoopMod.Core;
@@ -150,6 +155,116 @@ namespace TABCoopMod.Tests
             Exception returned = ShowCampaignEndSyncPatch.Finalizer(sampleEx, false);
             Assert.Same(sampleEx, returned);
             Assert.Null(ShowCampaignEndSyncPatch.Finalizer(null, true));
+        }
+
+        private sealed class FakeMiniMapAndUploader
+        {
+            public bool ReachedAfterLockBits;
+            public bool ThrowInsideUpload;
+            public bool ThrowUnrelatedAfterLock;
+
+            public void SimulatedGpuUpload(Bitmap bmp)
+            {
+                BitmapData data = bmp.LockBits(new Rectangle(0, 0, bmp.Width, bmp.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+                if (ThrowInsideUpload)
+                    throw new InvalidOperationException("simulated D3D texture failure");
+                bmp.UnlockBits(data);
+            }
+
+            public void SimulatedMiniMapLayerUpdate(Bitmap bmp)
+            {
+                Assert.True(Monitor.IsEntered(DXGame.SyncDrawing));
+                BitmapData data = bmp.LockBits(new Rectangle(0, 0, bmp.Width, bmp.Height), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+                ReachedAfterLockBits = true;
+                if (ThrowUnrelatedAfterLock)
+                    throw new InvalidOperationException("unrelated non-lock exception");
+                bmp.UnlockBits(data);
+            }
+        }
+
+        [Fact]
+        public void MiniMapBitmapGuard_ResolvesTargets_PreventsLockLeaks_AndSuppressesLockBitsFailure()
+        {
+            TestRuntimeBootstrap.EnsureVanillaGameBridgeInitialized();
+
+            // 1. Verify target discovery on both DXRender_SlimDX and obfuscated ZX.GUI.OMiniMap.
+            List<MethodBase> renderTargets = DxRenderTextureUploadBitmapLockGuardPatch.TargetMethods().ToList();
+            Assert.Equal(5, renderTargets.Count);
+            Assert.All(renderTargets, m => Assert.Equal(typeof(DXRender_SlimDX), m.DeclaringType));
+
+            List<MethodBase> miniMapTargets = OMiniMapLayerBitmapGuardPatch.TargetMethods().ToList();
+            Assert.Equal(4, miniMapTargets.Count);
+            Assert.All(miniMapTargets, m => Assert.Equal("ZX.GUI.OMiniMap", m.DeclaringType?.FullName));
+
+            // 2. Patch synthetic methods with the exact Prefix + Transpiler + Finalizer hooks to test runtime IL behavior.
+            var harmony = new Harmony("tabcoop.tests.minimapbitmapguard");
+            MethodInfo mUpload = AccessTools.Method(typeof(FakeMiniMapAndUploader), nameof(FakeMiniMapAndUploader.SimulatedGpuUpload));
+            MethodInfo mLayer = AccessTools.Method(typeof(FakeMiniMapAndUploader), nameof(FakeMiniMapAndUploader.SimulatedMiniMapLayerUpdate));
+            Assert.NotNull(mUpload);
+            Assert.NotNull(mLayer);
+
+            try
+            {
+                harmony.Patch(
+                    mUpload,
+                    prefix: new HarmonyMethod(typeof(DxRenderTextureUploadBitmapLockGuardPatch), nameof(DxRenderTextureUploadBitmapLockGuardPatch.Prefix)),
+                    transpiler: new HarmonyMethod(typeof(DxRenderTextureUploadBitmapLockGuardPatch), nameof(DxRenderTextureUploadBitmapLockGuardPatch.Transpile)),
+                    finalizer: new HarmonyMethod(typeof(DxRenderTextureUploadBitmapLockGuardPatch), nameof(DxRenderTextureUploadBitmapLockGuardPatch.Finalizer)));
+
+                harmony.Patch(
+                    mLayer,
+                    prefix: new HarmonyMethod(typeof(OMiniMapLayerBitmapGuardPatch), nameof(OMiniMapLayerBitmapGuardPatch.Prefix)),
+                    transpiler: new HarmonyMethod(typeof(OMiniMapLayerBitmapGuardPatch), nameof(OMiniMapLayerBitmapGuardPatch.Transpile)),
+                    finalizer: new HarmonyMethod(typeof(OMiniMapLayerBitmapGuardPatch), nameof(OMiniMapLayerBitmapGuardPatch.Finalizer)));
+
+                using (var bmp = new Bitmap(16, 16, PixelFormat.Format32bppArgb))
+                {
+                    var sim = new FakeMiniMapAndUploader { ThrowInsideUpload = true };
+
+                    // Simulated Texture failure inside GPU upload propagates cleanly to LoadImage's catch,
+                    // while Finalizer guarantees Bitmap.UnlockBits already released the GDI+ lock.
+                    var uploadEx = Assert.Throws<InvalidOperationException>(() => sim.SimulatedGpuUpload(bmp));
+                    Assert.Equal("simulated D3D texture failure", uploadEx.Message);
+
+                    // Next minimap layer update must succeed instead of hitting "Bitmap region is already locked".
+                    sim.SimulatedMiniMapLayerUpdate(bmp);
+                    Assert.True(sim.ReachedAfterLockBits);
+                    Assert.False(Monitor.IsEntered(DXGame.SyncDrawing));
+
+                    // If an external lock IS already active, OMiniMap layer update must skip gracefully without crashing.
+                    sim.ReachedAfterLockBits = false;
+                    BitmapData externalLock = bmp.LockBits(new Rectangle(0, 0, 16, 16), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+                    try
+                    {
+                        sim.SimulatedMiniMapLayerUpdate(bmp);
+                        Assert.False(sim.ReachedAfterLockBits);
+                        Assert.False(Monitor.IsEntered(DXGame.SyncDrawing));
+                    }
+                    finally
+                    {
+                        bmp.UnlockBits(externalLock);
+                    }
+
+                    // An unrelated exception after LockBits must still unwind the Bitmap lock, release SyncDrawing,
+                    // and propagate instead of being swallowed as a GDI+ LockBits failure.
+                    sim.ReachedAfterLockBits = false;
+                    sim.ThrowUnrelatedAfterLock = true;
+                    var logicEx = Assert.Throws<InvalidOperationException>(() => sim.SimulatedMiniMapLayerUpdate(bmp));
+                    Assert.Equal("unrelated non-lock exception", logicEx.Message);
+                    Assert.True(sim.ReachedAfterLockBits);
+                    Assert.False(Monitor.IsEntered(DXGame.SyncDrawing));
+
+                    // Bitmap must remain unlocked after the unrelated failure.
+                    sim.ThrowUnrelatedAfterLock = false;
+                    sim.ReachedAfterLockBits = false;
+                    sim.SimulatedMiniMapLayerUpdate(bmp);
+                    Assert.True(sim.ReachedAfterLockBits);
+                }
+            }
+            finally
+            {
+                harmony.UnpatchAll(harmony.Id);
+            }
         }
     }
 }
