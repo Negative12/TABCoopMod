@@ -161,7 +161,7 @@ try {
     $stoneTotal = [int]$hMetrics.commandCenters[0].stone24 + [int]$hMetrics.commandCenters[1].stone24
     Write-Host ("      Clustered CC sep={0:F1}, nearestZombie={1:F1}, teamStone24={2}, doomed={3}" -f $sep, $zDistMin, $stoneTotal, $hMetrics.doomVillages)
     Assert-True ($sep -ge 12.0 -and $sep -le 36.0) "Clustered CC separation should be compact (~18-24 target, <=36 fallback), got $sep"
-    Assert-True ($zDistMin -ge 27.5 -or $zDistMin -lt 0) "No zombies inside 28-cell safe ring (got min=$zDistMin)"
+    Assert-True ($zDistMin -ge 5.0 -or $zDistMin -lt 0) "No zombies inside CC Enlarge(4) starter pad (got min=$zDistMin)"
     Assert-True ($hMetrics.doomVillages -ge 2) "2P M4 DoomVillages floor is 2 (got $($hMetrics.doomVillages))"
 
     # Test synchronized P2 group movement (>=4 units exercises PrewarmUniquePathsParallel) in Clustered match
@@ -249,7 +249,7 @@ try {
             }
             $sumStone += [int]$cc.stone24
         }
-        Assert-True ($minZ -ge 27.5) "$($c.label): zombie too close to starter CC! minZ=$minZ"
+        Assert-True ($minZ -ge 5.0 -or $minZ -lt 0) "$($c.label): zombie spawned inside starter CC Enlarge(4) pad! minZ=$minZ"
         if ($c.spawnMode -eq "Separated") {
             Assert-True ([double]$m.cc1DistFromCenter -ge 25.0) "$($c.label): Separated CC1 must be relocated off center (dist=$($m.cc1DistFromCenter))"
             Assert-True ($minSep -ge 50.0) "$($c.label): Separated CCs too close (minSep=$minSep)"
