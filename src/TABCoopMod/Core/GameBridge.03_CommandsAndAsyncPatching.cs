@@ -899,6 +899,18 @@ namespace TABCoopMod.Core
         /// remote PlaceBuilding commands sees the deterministic shared energy grid rather than
         /// whichever power building the local player happens to be hovering.
         /// </summary>
+        private static long _lastCursorPreviewWarnTs;
+
+        private static void LogCursorPreviewWarning(string phase, Exception rawEx)
+        {
+            Exception root = rawEx?.InnerException ?? rawEx;
+            if (root == null) return;
+            ModLogger.WarnThrottled(
+                ref _lastCursorPreviewWarnTs,
+                5000.0,
+                $"[GameBridge] {phase} failed: {root.GetType().Name}: {root.Message}");
+        }
+
         public static object SuspendLocalBuildCursorEnergyPreview()
         {
             if (_fieldLevelSysBuildAreaCursor == null || _fieldCursorLastEnergyCell == null || _methodCursorClearEnergyPreview == null)
@@ -917,8 +929,9 @@ namespace TABCoopMod.Core
                 _methodCursorClearEnergyPreview.Invoke(cursor, null);
                 return cursor;
             }
-            catch
+            catch (Exception ex)
             {
+                LogCursorPreviewWarning(nameof(SuspendLocalBuildCursorEnergyPreview), ex);
                 return null;
             }
         }
@@ -934,7 +947,10 @@ namespace TABCoopMod.Core
                 if (cursor is DXObject obj && obj.Scene != null)
                     _methodCursorUpdateVisual.Invoke(cursor, null);
             }
-            catch { }
+            catch (Exception ex)
+            {
+                LogCursorPreviewWarning(nameof(RestoreLocalBuildCursorEnergyPreview), ex);
+            }
         }
 
         // ====================================================================

@@ -416,6 +416,43 @@ namespace TABCoopMod.Determinism
             }
         }
 
+        private static bool WaitForDedicatedSimWorkerWithWatchdog(DXGame game, string waitSite)
+        {
+            const int WatchdogSliceMs = 5000;
+            if (_simWorkDone.IsSet)
+                return true;
+
+            long waitStartTs = System.Diagnostics.Stopwatch.GetTimestamp();
+            while (!_simWorkDone.Wait(WatchdogSliceMs))
+            {
+                if (game == null || game.Disposing || _simWorkerStopRequested)
+                    return false;
+
+                double waitedSec = (System.Diagnostics.Stopwatch.GetTimestamp() - waitStartTs)
+                    / (double)System.Diagnostics.Stopwatch.Frequency;
+                Thread worker = _dedicatedSimThread;
+                bool workerAlive = worker != null && worker.IsAlive;
+                string workerState = worker != null ? worker.ThreadState.ToString() : "null";
+                int iaTick = -1;
+                try { iaTick = game.IAIterationInt; } catch { }
+
+                ModLogger.WarnImmediate(
+                    $"[LockstepClock] MainThread stalled {waitedSec:F1}s waiting for DedicatedSimWorker at {waitSite} " +
+                    $"(tick={iaTick}, workerAlive={workerAlive}, workerState={workerState}, " +
+                    $"asyncInFlight={_asyncTickInFlight}, physChained={_asyncPhysicsChained}, " +
+                    $"inPhysStep={LockstepClock.InPhysicsStep}, loading={LockstepClock.LoadingLevel}, paused={LockstepClock.PausedBySession}).");
+
+                if (!workerAlive)
+                {
+                    ModLogger.Error($"[LockstepClock] DedicatedSimWorker exited unexpectedly while waiting at {waitSite}; releasing main-thread wait.");
+                    _simWorkDone.Set();
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
         internal static void ResetAsyncTickState()
         {
             if (_dedicatedAsyncActive)
@@ -1019,25 +1056,35 @@ namespace TABCoopMod.Determinism
                         EnsureDedicatedSimWorkerStarted();
                         if (_fastRunLogicLambda != null && _dedicatedSimThread != null && _dedicatedSimThread.IsAlive)
                         {
-                            _simWorkDone.Wait();
-                            _asyncTickInFlight = true;
-                            _dedicatedAsyncActive = true;
-                            _asyncPhysicsChained = false;
-                            _asyncPhysicsStepped = false;
-                            _asyncLaunchTs = System.Diagnostics.Stopwatch.GetTimestamp();
-                            LockstepClock.LogicTickActive = true;
-                            LockstepClock.InDeterministicContext = false;
-                            LockstepClock.AllowPhysicsThisFrame = false;
-                            LockstepClock.AdvanceStepDeterministicGameTime(__instance);
-                            DiagLastRanTicks = 1;
+                            if (!WaitForDedicatedSimWorkerWithWatchdog(__instance, "UpdateGameLogic_Prefix"))
+                            {
+                                if (__instance == null || __instance.Disposing || _simWorkerStopRequested)
+                                {
+                                    _pendingPostRenderCatchupTicks = 0;
+                                    return false;
+                                }
+                            }
+                            else if (_dedicatedSimThread != null && _dedicatedSimThread.IsAlive)
+                            {
+                                _asyncTickInFlight = true;
+                                _dedicatedAsyncActive = true;
+                                _asyncPhysicsChained = false;
+                                _asyncPhysicsStepped = false;
+                                _asyncLaunchTs = System.Diagnostics.Stopwatch.GetTimestamp();
+                                LockstepClock.LogicTickActive = true;
+                                LockstepClock.InDeterministicContext = false;
+                                LockstepClock.AllowPhysicsThisFrame = false;
+                                LockstepClock.AdvanceStepDeterministicGameTime(__instance);
+                                DiagLastRanTicks = 1;
 
-                            var tcs = new TaskCompletionSource<object>();
-                            _fTaskLogic?.SetValue(__instance, tcs.Task);
-                            _dedicatedPendingGame = __instance;
-                            _dedicatedTcs = tcs;
-                            _simWorkDone.Reset();
-                            _simWorkReady.Set();
-                            return false;
+                                var tcs = new TaskCompletionSource<object>();
+                                _fTaskLogic?.SetValue(__instance, tcs.Task);
+                                _dedicatedPendingGame = __instance;
+                                _dedicatedTcs = tcs;
+                                _simWorkDone.Reset();
+                                _simWorkReady.Set();
+                                return false;
+                            }
                         }
 
                         _asyncTickInFlight = true;
@@ -1438,7 +1485,12 @@ namespace TABCoopMod.Determinism
                 _asyncWaitStartTs = System.Diagnostics.Stopwatch.GetTimestamp();
             if (_dedicatedAsyncActive && !_inFinalizeAsyncTick)
             {
-                _simWorkDone.Wait();
+                if (!WaitForDedicatedSimWorkerWithWatchdog(__instance, "WaitForGameLogic_Prefix"))
+                {
+                    try { _dedicatedTcs?.TrySetResult(null); } catch { }
+                    _dedicatedPendingGame = null;
+                    _dedicatedTcs = null;
+                }
                 _fTaskLogic?.SetValue(__instance, null);
             }
         }

@@ -482,6 +482,7 @@ namespace TABCoopMod.Determinism
             ResetLogicTimeOrigin();
             InvalidateAllStage4Caches();
             DeterministicSandboxPatches.ResetAsyncTickState();
+            Patches.MiniMapTextureReloadQueue.Clear();
             LoadingLevel = false;
             HasPendingPostLoadCalibration = false;
             PendingSnapshotEntityIdCounter = 0;

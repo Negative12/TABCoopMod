@@ -260,6 +260,23 @@ namespace TABCoopMod.Core
         public static void InfoImmediate(string message) => Write("INFO", message, immediate: true);
         public static void WarnImmediate(string message) => Write("WARN", message, immediate: true);
 
+        /// <summary>
+        /// Emits a WARN log entry at most once per <paramref name="intervalMs"/> milliseconds
+        /// using lock-free CompareExchange on the caller-supplied Stopwatch timestamp.
+        /// </summary>
+        public static void WarnThrottled(ref long lastTimestamp, double intervalMs, string message)
+        {
+            long nowTs = Stopwatch.GetTimestamp();
+            long prevTs = Interlocked.Read(ref lastTimestamp);
+            double elapsedMs = prevTs == 0
+                ? double.MaxValue
+                : (nowTs - prevTs) * 1000.0 / Stopwatch.Frequency;
+            if (elapsedMs >= intervalMs && Interlocked.CompareExchange(ref lastTimestamp, nowTs, prevTs) == prevTs)
+            {
+                Warn(message);
+            }
+        }
+
         public static void Error(string message, Exception ex = null)
         {
             if (ex != null)

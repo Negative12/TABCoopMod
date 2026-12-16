@@ -608,4 +608,55 @@ namespace TABCoopMod.Patches
             }
         }
     }
+
+    /// <summary>
+    /// Guards ZXSystemMapLayers.UpdateEnergyCells against leaking its non-reentrant DXSimpleLock
+    /// if an exception escapes between Enter() and Exit(), preventing permanent spinlock hangs.
+    /// </summary>
+    [HarmonyPatch]
+    public static class MapDrawerEnergyLockGuardPatch
+    {
+        private static long _lastWarnTs;
+
+        public static MethodBase TargetMethod()
+        {
+            Type t = GameBridge.GameAssembly?.GetType(ObfuscatedSymbols.Type_ZXSystemMapLayers);
+            if (t == null || GameBridge.TypeZXEntity == null) return null;
+            return AccessTools.Method(
+                t,
+                ObfuscatedSymbols.Method_MapLayers_UpdateEnergyCells,
+                new[] { GameBridge.TypeZXEntity, typeof(Point), typeof(int), typeof(int), typeof(bool) });
+        }
+
+        [HarmonyPrefix]
+        public static void Prefix(object __instance, out DXSimpleLock __state)
+        {
+            DXSimpleLock energyLock = GameBridge.GetMapLayersEnergyLock(__instance);
+            // Only unwind the lock in Finalizer if it was available when entering this call.
+            __state = (energyLock != null && energyLock.Available) ? energyLock : null;
+        }
+
+        [HarmonyFinalizer]
+        public static Exception Finalizer(Exception __exception, DXSimpleLock __state)
+        {
+            if (__exception == null)
+                return null;
+
+            if (__state != null && !__state.Available)
+            {
+                __state.Exit();
+                ModLogger.WarnImmediate(
+                    $"[MapLayers] Released leaked DXSimpleLock after exception in UpdateEnergyCells: {__exception.GetType().Name}: {__exception.Message}");
+            }
+            else
+            {
+                ModLogger.WarnThrottled(
+                    ref _lastWarnTs,
+                    5000.0,
+                    $"[MapLayers] Exception in UpdateEnergyCells (lockAvailable={__state?.Available}): {__exception.GetType().Name}: {__exception.Message}");
+            }
+
+            return __exception;
+        }
+    }
 }

@@ -393,4 +393,206 @@ namespace TABCoopMod.Patches
                 contextTag: "OMiniMapBitmapGuard");
         }
     }
+
+    /// <summary>
+    /// Thread-safe deduplicated queue of DXImage instances whose ReLoadInGPU() was invoked from
+    /// a background thread (e.g., RenderRootChildren TPL workers updating OMiniMap layers).
+    /// SlimDX Direct3D9 devices created without CreateFlags.Multithreaded can deadlock internally
+    /// on off-thread GPU resource destroy/create calls; deferring them until DXScene.DrawScene
+    /// executes on the main thread preserves same-frame rendering without off-thread D3D9 calls.
+    /// </summary>
+    public static class MiniMapTextureReloadQueue
+    {
+        private static readonly object _queueLock = new object();
+        private static readonly List<DXImage> _pending = new List<DXImage>(8);
+        private static int _hasPending;
+        private static int _totalDeferredCount;
+        private static int _totalFlushedCount;
+        private static long _lastErrorLogTs;
+
+        [ThreadStatic]
+        private static bool _inFlushOnCurrentThread;
+
+        public static int PendingCount
+        {
+            get
+            {
+                lock (_queueLock)
+                    return _pending.Count;
+            }
+        }
+
+        public static int TotalDeferredCount => System.Threading.Volatile.Read(ref _totalDeferredCount);
+        public static int TotalFlushedCount => System.Threading.Volatile.Read(ref _totalFlushedCount);
+        internal static bool IsFlushingOnCurrentThread => _inFlushOnCurrentThread;
+
+        public static bool ShouldDeferCurrentThread(int mainThreadId, int currentThreadId, DXGame game)
+        {
+            return !_inFlushOnCurrentThread
+                && mainThreadId != 0
+                && currentThreadId != mainThreadId
+                && game != null
+                && !game.Disposing;
+        }
+
+        public static void Enqueue(DXImage image)
+        {
+            if (image == null)
+                return;
+
+            lock (_queueLock)
+            {
+                for (int i = 0; i < _pending.Count; i++)
+                {
+                    if (ReferenceEquals(_pending[i], image))
+                        return;
+                }
+
+                _pending.Add(image);
+                System.Threading.Volatile.Write(ref _hasPending, 1);
+                Interlocked.Increment(ref _totalDeferredCount);
+            }
+        }
+
+        public static int FlushPendingOnMainThread(Action<DXImage> reloadAction = null)
+        {
+            if (System.Threading.Volatile.Read(ref _hasPending) == 0)
+                return 0;
+
+            DXImage[] batch;
+            lock (_queueLock)
+            {
+                if (_pending.Count == 0)
+                {
+                    System.Threading.Volatile.Write(ref _hasPending, 0);
+                    return 0;
+                }
+
+                batch = _pending.ToArray();
+                _pending.Clear();
+                System.Threading.Volatile.Write(ref _hasPending, 0);
+            }
+
+            int flushed = 0;
+            bool prevInFlush = _inFlushOnCurrentThread;
+            _inFlushOnCurrentThread = true;
+            try
+            {
+                for (int i = 0; i < batch.Length; i++)
+                {
+                    DXImage img = batch[i];
+                    if (img == null)
+                        continue;
+
+                    try
+                    {
+                        if (reloadAction != null)
+                            reloadAction(img);
+                        else
+                            img.ReLoadInGPU();
+
+                        flushed++;
+                        Interlocked.Increment(ref _totalFlushedCount);
+                    }
+                    catch (Exception ex)
+                    {
+                        LogThrottledFlushError(ex);
+                    }
+                }
+            }
+            finally
+            {
+                _inFlushOnCurrentThread = prevInFlush;
+            }
+
+            return flushed;
+        }
+
+        public static void Clear()
+        {
+            lock (_queueLock)
+            {
+                _pending.Clear();
+                System.Threading.Volatile.Write(ref _hasPending, 0);
+            }
+        }
+
+        internal static void ResetCountersForTests()
+        {
+            Clear();
+            Interlocked.Exchange(ref _totalDeferredCount, 0);
+            Interlocked.Exchange(ref _totalFlushedCount, 0);
+            Interlocked.Exchange(ref _lastErrorLogTs, 0);
+        }
+
+        private static void LogThrottledFlushError(Exception ex)
+        {
+            ModLogger.WarnThrottled(
+                ref _lastErrorLogTs,
+                5000.0,
+                $"[MiniMapTextureReloadQueue] Deferred ReLoadInGPU failed on main thread: {ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Redirects off-thread DXImage.ReLoadInGPU() calls (such as OMiniMap updates on TPL workers
+    /// during DXScene.RenderObject) onto MiniMapTextureReloadQueue so D3D9 texture unload/load
+    /// only executes on the device-owning main thread before DrawScene.
+    /// </summary>
+    [HarmonyPatch]
+    public static class DxImageReLoadInGpuDeferPatch
+    {
+        public static MethodBase TargetMethod()
+        {
+            return AccessTools.Method(typeof(DXImage), nameof(DXImage.ReLoadInGPU), Type.EmptyTypes);
+        }
+
+        [HarmonyPrefix]
+        public static bool Prefix(DXImage __instance)
+        {
+            if (__instance == null)
+                return true;
+
+            if (!MiniMapTextureReloadQueue.ShouldDeferCurrentThread(
+                    Determinism.LockstepClock.MainThreadId,
+                    Thread.CurrentThread.ManagedThreadId,
+                    DXGame.Current))
+            {
+                return true;
+            }
+
+            MiniMapTextureReloadQueue.Enqueue(__instance);
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Drains any deferred DXImage GPU texture reloads on the main thread right when
+    /// DXScene.RenderObject(RootObject) finishes (after all RenderRootChildren workers have
+    /// joined and right before DXScene.DrawScene() draws the current frame).
+    /// Hooked on RenderObject instead of DrawScene because DrawScene contains C# exception
+    /// filters that MonoMod cannot rewrite.
+    /// </summary>
+    [HarmonyPatch]
+    public static class DxSceneRenderObjectGpuFlushPatch
+    {
+        public static MethodBase TargetMethod()
+        {
+            return AccessTools.Method(typeof(DXScene), "RenderObject", new[] { typeof(DXObject) });
+        }
+
+        [HarmonyPostfix]
+        public static void Postfix(DXScene __instance, DXObject __0)
+        {
+            if (__instance == null || __0 == null || !ReferenceEquals(__0, __instance.RootObject))
+                return;
+
+            int mainId = Determinism.LockstepClock.MainThreadId;
+            bool onMainThread = mainId != 0
+                ? Thread.CurrentThread.ManagedThreadId == mainId
+                : (DXGame.Current == null || DXGame.Current.IsDrawingThread);
+            if (onMainThread)
+                MiniMapTextureReloadQueue.FlushPendingOnMainThread();
+        }
+    }
 }

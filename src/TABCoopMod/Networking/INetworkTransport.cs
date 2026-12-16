@@ -150,6 +150,151 @@ namespace TABCoopMod.Networking
         void OnReturningToLobby();
     }
 
+    internal enum TcpRxFeedStatus
+    {
+        NeedMoreData = 0,
+        FrameReady = 1,
+        InvalidFrame = 2,
+        EndOfStream = 3
+    }
+
+    /// <summary>
+    /// Incremental non-blocking TCP frame reassembler for 8-byte 'TB' headers and variable payloads.
+    /// Reads only up to currently available bytes per poll tick so partial TCP segments can never
+    /// stall the game main thread waiting synchronously inside NetworkStream.Read.
+    /// </summary>
+    internal sealed class TcpRxFrameBuffer
+    {
+        public const int HeaderSize = 8;
+        public const int MaxPayloadBytes = 16 * 1024 * 1024;
+
+        private readonly byte[] _header = new byte[HeaderSize];
+        private int _headerOffset;
+        private byte[] _payload;
+        private int _payloadOffset;
+        private int _payloadLength = -1;
+        private PacketType _pktType;
+        private byte _senderId;
+        private string _lastError = string.Empty;
+
+        public string LastError => _lastError;
+        public bool HasPartialFrame => _headerOffset > 0;
+
+        public void Reset()
+        {
+            _headerOffset = 0;
+            _payload = null;
+            _payloadOffset = 0;
+            _payloadLength = -1;
+            _pktType = 0;
+            _senderId = 0;
+            _lastError = string.Empty;
+        }
+
+        public TcpRxFeedStatus TryReadNextFrame(
+            Socket socket,
+            NetworkStream stream,
+            byte defaultSenderId,
+            out byte senderId,
+            out PacketType pktType,
+            out byte[] payload)
+        {
+            if (socket == null || stream == null)
+            {
+                senderId = 0;
+                pktType = 0;
+                payload = null;
+                _lastError = "Socket or NetworkStream is null.";
+                return TcpRxFeedStatus.EndOfStream;
+            }
+
+            return FeedAvailable(
+                (buf, off, count) => stream.Read(buf, off, count),
+                () => socket.Available,
+                defaultSenderId,
+                out senderId,
+                out pktType,
+                out payload);
+        }
+
+        internal TcpRxFeedStatus FeedAvailable(
+            Func<byte[], int, int, int> readChunk,
+            Func<int> getAvailableBytes,
+            byte defaultSenderId,
+            out byte senderId,
+            out PacketType pktType,
+            out byte[] payload)
+        {
+            senderId = 0;
+            pktType = 0;
+            payload = null;
+
+            while (_headerOffset < HeaderSize)
+            {
+                int avail = getAvailableBytes();
+                if (avail <= 0)
+                    return TcpRxFeedStatus.NeedMoreData;
+
+                int toRead = Math.Min(HeaderSize - _headerOffset, avail);
+                int n = readChunk(_header, _headerOffset, toRead);
+                if (n <= 0)
+                    return TcpRxFeedStatus.EndOfStream;
+
+                _headerOffset += n;
+                if (_headerOffset == HeaderSize)
+                {
+                    if (_header[0] != 0x54 || _header[1] != 0x42)
+                    {
+                        _lastError = $"Invalid frame magic: 0x{_header[0]:X2} 0x{_header[1]:X2}";
+                        return TcpRxFeedStatus.InvalidFrame;
+                    }
+
+                    _pktType = (PacketType)_header[2];
+                    _senderId = _header[3] != 0 ? _header[3] : defaultSenderId;
+                    _payloadLength = BitConverter.ToInt32(_header, 4);
+
+                    if (_payloadLength < 0 || _payloadLength > MaxPayloadBytes)
+                    {
+                        _lastError = $"Invalid frame payload length: {_payloadLength}";
+                        return TcpRxFeedStatus.InvalidFrame;
+                    }
+
+                    if (_payloadLength == 0)
+                    {
+                        senderId = _senderId;
+                        pktType = _pktType;
+                        payload = Array.Empty<byte>();
+                        Reset();
+                        return TcpRxFeedStatus.FrameReady;
+                    }
+
+                    _payload = new byte[_payloadLength];
+                    _payloadOffset = 0;
+                }
+            }
+
+            while (_payloadOffset < _payloadLength)
+            {
+                int avail = getAvailableBytes();
+                if (avail <= 0)
+                    return TcpRxFeedStatus.NeedMoreData;
+
+                int toRead = Math.Min(_payloadLength - _payloadOffset, avail);
+                int n = readChunk(_payload, _payloadOffset, toRead);
+                if (n <= 0)
+                    return TcpRxFeedStatus.EndOfStream;
+
+                _payloadOffset += n;
+            }
+
+            senderId = _senderId;
+            pktType = _pktType;
+            payload = _payload;
+            Reset();
+            return TcpRxFeedStatus.FrameReady;
+        }
+    }
+
     /// <summary>
     /// Local TCP Loopback Transport (127.0.0.1:27099) for AI Agent automated dual-instance testing
     /// and local multi-window debugging without Steam Lobby overhead.
@@ -166,6 +311,7 @@ namespace TABCoopMod.Networking
             public readonly byte PeerId;
             public readonly TcpClient Client;
             public readonly NetworkStream Stream;
+            public readonly TcpRxFrameBuffer RxBuffer;
 
             private readonly object _sync = new object();
             private readonly Queue<byte[]> _cmdQueue = new Queue<byte[]>(16);
@@ -186,6 +332,7 @@ namespace TABCoopMod.Networking
 
             public long PendingBulkBytes => Math.Max(0L, Interlocked.Read(ref _pendingBulkBytes));
             public bool IsFaulted => _faulted;
+            public bool IsDisposed => _disposed;
 
             public double GetCurrentStallMs(long nowTs)
             {
@@ -198,11 +345,12 @@ namespace TABCoopMod.Networking
                 return Math.Max(writeMs, cmdMs);
             }
 
-            public TcpPeerSendWorker(byte peerId, TcpClient client, NetworkStream stream, bool isLanMode)
+            public TcpPeerSendWorker(byte peerId, TcpClient client, NetworkStream stream, bool isLanMode, TcpRxFrameBuffer rxBuffer = null)
             {
                 PeerId = peerId;
                 Client = client;
                 Stream = stream;
+                RxBuffer = rxBuffer ?? new TcpRxFrameBuffer();
                 _workerStartTs = Stopwatch.GetTimestamp();
                 if (int.TryParse(Environment.GetEnvironmentVariable("TABCOOP_TEST_TCP_BULK_KBPS"), out int limitKbps) && limitKbps > 0)
                     _testBulkLimitBps = limitKbps * 1024;
@@ -465,8 +613,24 @@ namespace TABCoopMod.Networking
                     Interlocked.Exchange(ref _pendingBulkBytes, 0);
                     Monitor.PulseAll(_sync);
                 }
+                RxBuffer?.Reset();
                 try { Stream?.Close(); } catch { }
                 try { Client?.Close(); } catch { }
+            }
+        }
+
+        private sealed class PendingAcceptConnection
+        {
+            public readonly TcpClient Client;
+            public readonly NetworkStream Stream;
+            public readonly long AcceptedAtTicks;
+            public readonly TcpRxFrameBuffer RxBuffer = new TcpRxFrameBuffer();
+
+            public PendingAcceptConnection(TcpClient client, NetworkStream stream, long acceptedAtTicks)
+            {
+                Client = client;
+                Stream = stream;
+                AcceptedAtTicks = acceptedAtTicks;
             }
         }
 
@@ -493,7 +657,7 @@ namespace TABCoopMod.Networking
         private LanRoomDiscovery.HostDiscoveryResponder _discoveryResponder;
         private ulong _roomInstanceId;
         private readonly object _discoverySnapshotLock = new object();
-        private readonly List<(TcpClient Client, NetworkStream Stream, long AcceptedAtTicks)> _pendingAccepts = new List<(TcpClient, NetworkStream, long)>();
+        private readonly List<PendingAcceptConnection> _pendingAccepts = new List<PendingAcceptConnection>();
         private readonly List<TcpPeerSendWorker> _clients = new List<TcpPeerSendWorker>();
         private TcpClient _clientToHost;
         private NetworkStream _streamToHost;
@@ -1090,7 +1254,7 @@ namespace TABCoopMod.Networking
                     {
                         var tcp = _listener.AcceptTcpClient();
                         tcp.NoDelay = true;
-                        _pendingAccepts.Add((tcp, tcp.GetStream(), DateTime.UtcNow.Ticks));
+                        _pendingAccepts.Add(new PendingAcceptConnection(tcp, tcp.GetStream(), DateTime.UtcNow.Ticks));
                     }
 
                     long nowTicks = DateTime.UtcNow.Ticks;
@@ -1103,15 +1267,25 @@ namespace TABCoopMod.Networking
                             continue;
                         }
 
-                        if (!pending.Stream.DataAvailable)
+                        var rxStatus = pending.RxBuffer.TryReadNextFrame(
+                            pending.Client.Client,
+                            pending.Stream,
+                            defaultSenderId: 0,
+                            out byte senderId,
+                            out var pktType,
+                            out byte[] payload);
+
+                        if (rxStatus == TcpRxFeedStatus.NeedMoreData)
                         {
                             if (nowTicks - pending.AcceptedAtTicks > TimeSpan.FromSeconds(3).Ticks || IsSocketDisconnected(pending.Client))
                                 ClosePending(i);
                             continue;
                         }
 
-                        if (!TryReadSingleFrame(pending.Stream, out var pktType, out byte senderId, out byte[] payload))
+                        if (rxStatus != TcpRxFeedStatus.FrameReady)
                         {
+                            if (rxStatus == TcpRxFeedStatus.InvalidFrame)
+                                ModLogger.Warn($"[LocalTcpLoopbackTransport] Dropping malformed pending accept: {pending.RxBuffer.LastError}");
                             ClosePending(i);
                             continue;
                         }
@@ -1149,7 +1323,7 @@ namespace TABCoopMod.Networking
                             }
 
                             _pendingAccepts.RemoveAt(i);
-                            var worker = new TcpPeerSendWorker(assignedId, pending.Client, pending.Stream, IsLanMode);
+                            var worker = new TcpPeerSendWorker(assignedId, pending.Client, pending.Stream, IsLanMode, pending.RxBuffer);
                             _clients.Add(worker);
                             ModLogger.Info($"[LocalTcpLoopbackTransport] Accepted client connection -> Assigned PlayerId={assignedId}");
 
@@ -1170,7 +1344,7 @@ namespace TABCoopMod.Networking
                             }
                             if (!stillConnected) continue;
 
-                            if (worker.IsFaulted || !ReadAvailableFrames(pending.Stream, assignedId))
+                            if (worker.IsFaulted || !ReadAvailableFrames(worker, assignedId))
                             {
                                 RemoveClientById(assignedId);
                             }
@@ -1183,7 +1357,7 @@ namespace TABCoopMod.Networking
                     for (int i = _clients.Count - 1; i >= 0; i--)
                     {
                         var entry = _clients[i];
-                        if (entry.IsFaulted || !ReadAvailableFrames(entry.Stream, entry.PeerId) || IsSocketDisconnected(entry.Client))
+                        if (entry.IsFaulted || !ReadAvailableFrames(entry, entry.PeerId) || IsSocketDisconnected(entry.Client))
                         {
                             byte deadId = entry.PeerId;
                             entry.Dispose();
@@ -1198,10 +1372,10 @@ namespace TABCoopMod.Networking
                         }
                     }
                 }
-                else if (_streamToHost != null)
+                else if (_streamToHost != null && _hostSendWorker != null)
                 {
-                    if ((_hostSendWorker != null && _hostSendWorker.IsFaulted)
-                        || !ReadAvailableFrames(_streamToHost, 1)
+                    if (_hostSendWorker.IsFaulted
+                        || !ReadAvailableFrames(_hostSendWorker, 1)
                         || IsSocketDisconnected(_clientToHost))
                     {
                         ModLogger.Warn("[LocalTcpLoopbackTransport] Disconnected from Host.");
@@ -1448,13 +1622,19 @@ namespace TABCoopMod.Networking
             pktType = 0;
             senderId = 0;
             payload = null;
+            if (stream == null)
+                return false;
+
             try
             {
-                byte[] header = new byte[8];
+                if (stream.CanTimeout && (stream.ReadTimeout == Timeout.Infinite || stream.ReadTimeout <= 0))
+                    stream.ReadTimeout = 3000;
+
+                byte[] header = new byte[TcpRxFrameBuffer.HeaderSize];
                 int read = 0;
-                while (read < 8)
+                while (read < TcpRxFrameBuffer.HeaderSize)
                 {
-                    int n = stream.Read(header, read, 8 - read);
+                    int n = stream.Read(header, read, TcpRxFrameBuffer.HeaderSize - read);
                     if (n <= 0) return false;
                     read += n;
                 }
@@ -1479,46 +1659,42 @@ namespace TABCoopMod.Networking
             }
         }
 
-        private bool ReadAvailableFrames(NetworkStream stream, byte defaultSenderId)
+        private bool ReadAvailableFrames(TcpPeerSendWorker peerWorker, byte defaultSenderId)
         {
+            if (peerWorker == null || peerWorker.IsDisposed || peerWorker.IsFaulted)
+                return false;
+
+            var socket = peerWorker.Client?.Client;
+            var stream = peerWorker.Stream;
+            var rxBuffer = peerWorker.RxBuffer;
+            if (socket == null || stream == null || rxBuffer == null)
+                return false;
+
             try
             {
-                while (stream.DataAvailable)
+                while (IsActive && !peerWorker.IsDisposed && !peerWorker.IsFaulted)
                 {
-                    byte[] header = new byte[8];
-                    int read = 0;
-                    while (read < 8)
-                    {
-                        int n = stream.Read(header, read, 8 - read);
-                        if (n <= 0) return false;
-                        read += n;
-                    }
+                    var status = rxBuffer.TryReadNextFrame(
+                        socket,
+                        stream,
+                        defaultSenderId,
+                        out byte senderId,
+                        out PacketType pktType,
+                        out byte[] payload);
 
-                    if (header[0] != 0x54 || header[1] != 0x42)
+                    if (status == TcpRxFeedStatus.NeedMoreData)
+                        return true;
+
+                    if (status == TcpRxFeedStatus.EndOfStream)
+                        return false;
+
+                    if (status == TcpRxFeedStatus.InvalidFrame)
                     {
-                        ModLogger.Warn("[LocalTcpLoopbackTransport] Invalid frame magic!");
+                        ModLogger.Warn($"[LocalTcpLoopbackTransport] {rxBuffer.LastError}; closing stream.");
                         return false;
                     }
 
-                    var pktType = (PacketType)header[2];
-                    byte senderId = header[3] != 0 ? header[3] : defaultSenderId;
-                    int payloadLen = BitConverter.ToInt32(header, 4);
-                    if (payloadLen < 0 || payloadLen > 16 * 1024 * 1024)
-                    {
-                        ModLogger.Warn($"[LocalTcpLoopbackTransport] Invalid TCP frame payloadLen={payloadLen}; closing stream.");
-                        return false;
-                    }
-
-                    byte[] payload = new byte[payloadLen];
-                    int offset = 0;
-                    while (offset < payloadLen)
-                    {
-                        int n = stream.Read(payload, offset, payloadLen - offset);
-                        if (n <= 0) return false;
-                        offset += n;
-                    }
-
-                    using (var ms = new MemoryStream(payload, false))
+                    using (var ms = new MemoryStream(payload ?? Array.Empty<byte>(), false))
                     using (var reader = new BinaryReader(ms))
                     {
                         HandleInternalOrDispatch(senderId, pktType, reader);
