@@ -802,6 +802,10 @@ namespace TABCoopMod.Sync
                 ? TestHarnessConfig.DeterministicPhysics
                 : ExperimentalPhysicsOverride;
             ExperimentalPhysicsOverride = SyncedDeterministicPhysics;
+            SyncedExperimentalParallelLogic = TestHarnessConfig.HasExperimentalParallelLogicEnv
+                ? TestHarnessConfig.ExperimentalParallelLogic
+                : ExperimentalParallelLogic;
+            ExperimentalParallelLogic = SyncedExperimentalParallelLogic;
             SyncedZombieDormancy = !TestHarnessConfig.DisableZombieDormancy;
             SyncedBehaviourLod = !TestHarnessConfig.DisableBehaviourLod;
             SyncedPhys1Bypass = !TestHarnessConfig.DisablePhys1Bypass;
@@ -884,7 +888,8 @@ namespace TABCoopMod.Sync
             byte swarmOptFlags = (byte)(
                 (SyncedOptWaveMetering ? 1 : 0)
                 | (SyncedOptFarKinematic ? 2 : 0)
-                | (SyncedOptRoamerStagger ? 4 : 0));
+                | (SyncedOptRoamerStagger ? 4 : 0)
+                | (SyncedExperimentalParallelLogic ? SessionStartSwarmFlag_ExpParLogic : 0));
             ushort waveCapDiv10 = (ushort)Math.Max(400, Math.Min(65535, SyncedWaveActiveCap / 10));
             ushort farKinMinDiv10 = (ushort)Math.Max(0, Math.Min(65535, SyncedFarKinematicMinActive / 10));
             byte slotMask = GetOccupiedFactionSlotsMask();
@@ -1086,6 +1091,8 @@ namespace TABCoopMod.Sync
             SyncedOptWaveMetering = (swarmOptFlags & 1) != 0;
             SyncedOptFarKinematic = (swarmOptFlags & 2) != 0;
             SyncedOptRoamerStagger = (swarmOptFlags & 4) != 0;
+            SyncedExperimentalParallelLogic = (swarmOptFlags & SessionStartSwarmFlag_ExpParLogic) != 0;
+            ExperimentalParallelLogic = SyncedExperimentalParallelLogic;
             SyncedWaveActiveCap = Math.Max(4000, Math.Min(100000, (int)waveCapDiv10 * 10));
             SyncedFarKinematicMinActive = Math.Max(0, Math.Min(100000, (int)farKinMinDiv10 * 10));
             ApplySyncedResumeCountdownEnabled(
@@ -1293,6 +1300,10 @@ namespace TABCoopMod.Sync
                     ? TestHarnessConfig.DeterministicPhysics
                     : ExperimentalPhysicsOverride;
                 ExperimentalPhysicsOverride = SyncedDeterministicPhysics;
+                SyncedExperimentalParallelLogic = TestHarnessConfig.HasExperimentalParallelLogicEnv
+                    ? TestHarnessConfig.ExperimentalParallelLogic
+                    : ExperimentalParallelLogic;
+                ExperimentalParallelLogic = SyncedExperimentalParallelLogic;
                 SyncedZombieDormancy = !TestHarnessConfig.DisableZombieDormancy;
                 SyncedBehaviourLod = !TestHarnessConfig.DisableBehaviourLod;
                 SyncedPhys1Bypass = !TestHarnessConfig.DisablePhys1Bypass;

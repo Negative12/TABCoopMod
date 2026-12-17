@@ -1805,6 +1805,8 @@ namespace TABCoopMod.Determinism
                 System.Threading.Interlocked.Increment(ref _gridMutationVersion);
         }
 
+        private static readonly object _parallelSubWorkerPathLock = new object();
+
         [HarmonyPatch(nameof(DXWorldGrid.FindPath), new[] { typeof(int), typeof(Point), typeof(Point), typeof(uint), typeof(bool), typeof(int?) })]
         [HarmonyPrefix]
         public static bool FindPath6_Prefix(
@@ -1824,8 +1826,19 @@ namespace TABCoopMod.Determinism
             if (grids == null || !grids.TryGetValue(cellSize, out uint[,] grid) || grid == null)
                 return true;
 
-            __result = SolveSyncAStar(cellSize, grid, p1, p2, mask, nearPath, maxNodes);
-            DXWorldGrid.NPathsComputed++;
+            if (LockstepClock.IsParallelLogicSubWorker)
+            {
+                lock (_parallelSubWorkerPathLock)
+                {
+                    __result = SolveSyncAStar(cellSize, grid, p1, p2, mask, nearPath, maxNodes);
+                    DXWorldGrid.NPathsComputed++;
+                }
+            }
+            else
+            {
+                __result = SolveSyncAStar(cellSize, grid, p1, p2, mask, nearPath, maxNodes);
+                DXWorldGrid.NPathsComputed++;
+            }
             return false;
         }
 
@@ -1850,8 +1863,19 @@ namespace TABCoopMod.Determinism
             if (grids == null || !grids.TryGetValue(cellSize, out uint[,] grid) || grid == null)
                 return true;
 
-            __result = SolveSyncAStar(cellSize, grid, p1, p2, mask, nearPath, maxNodes);
-            DXWorldGrid.NPathsComputed++;
+            if (LockstepClock.IsParallelLogicSubWorker)
+            {
+                lock (_parallelSubWorkerPathLock)
+                {
+                    __result = SolveSyncAStar(cellSize, grid, p1, p2, mask, nearPath, maxNodes);
+                    DXWorldGrid.NPathsComputed++;
+                }
+            }
+            else
+            {
+                __result = SolveSyncAStar(cellSize, grid, p1, p2, mask, nearPath, maxNodes);
+                DXWorldGrid.NPathsComputed++;
+            }
             return false;
         }
 
@@ -1875,7 +1899,17 @@ namespace TABCoopMod.Determinism
                 return true;
             }
 
-            RunSyncPathfinding(out pfr, cellSize, p1, p2, mask, nearPath, onPathFound, userData, maxNodes);
+            if (LockstepClock.IsParallelLogicSubWorker)
+            {
+                lock (_parallelSubWorkerPathLock)
+                {
+                    RunSyncPathfinding(out pfr, cellSize, p1, p2, mask, nearPath, onPathFound, userData, maxNodes);
+                }
+            }
+            else
+            {
+                RunSyncPathfinding(out pfr, cellSize, p1, p2, mask, nearPath, onPathFound, userData, maxNodes);
+            }
             return false;
         }
 
@@ -1899,7 +1933,17 @@ namespace TABCoopMod.Determinism
                 return true;
             }
 
-            RunSyncPathfinding(out pfr, cellSize, p1, p2, mask, nearPath, onPathFound, userData, maxNodes);
+            if (LockstepClock.IsParallelLogicSubWorker)
+            {
+                lock (_parallelSubWorkerPathLock)
+                {
+                    RunSyncPathfinding(out pfr, cellSize, p1, p2, mask, nearPath, onPathFound, userData, maxNodes);
+                }
+            }
+            else
+            {
+                RunSyncPathfinding(out pfr, cellSize, p1, p2, mask, nearPath, onPathFound, userData, maxNodes);
+            }
             return false;
         }
 

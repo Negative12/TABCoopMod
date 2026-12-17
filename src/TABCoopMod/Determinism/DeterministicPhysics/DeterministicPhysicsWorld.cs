@@ -164,6 +164,30 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
             return _engine.TryGetPosVel(handle, out pos, out vel);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static bool IsBodyAtRestZeroVelAndForce(IntPtr handle)
+        {
+            return _engine.IsBodyAtRestZeroVelAndForce(handle);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static bool TryReadVelFast(IntPtr handle, out PointF vel)
+        {
+            return _engine.TryReadVelFast(handle, out vel);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static bool TryReadStateForPhys1(IntPtr handle, out PointF vel, out float mass, out PointF force)
+        {
+            return _engine.TryReadStateForPhys1(handle, out vel, out mass, out force);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static bool WriteForceDirect(IntPtr handle, PointF force)
+        {
+            return _engine.WriteForceDirect(handle, force);
+        }
+
         public static DXEntity RayCastEntity(PointF a, PointF b, uint mask)
         {
             var body = _engine.RayCastBody(a, b, mask, out _);

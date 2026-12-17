@@ -1528,7 +1528,8 @@ namespace TABCoopMod.Determinism
         {
             if (!OptPhysBridgeParActive) return false;
             EnsureMeta();
-            if (!_metaValid || !LockstepClock.NativePhysicsDirectAccessor.IsEnabled)
+            bool detPhys = DeterministicPhysics.DeterministicPhysicsWorld.IsActive;
+            if (!_metaValid || (!detPhys && !LockstepClock.NativePhysicsDirectAccessor.IsEnabled))
                 return false;
 
             var bodies = DXPhysicWorld.Bodies;
@@ -1589,7 +1590,7 @@ namespace TABCoopMod.Determinism
             {
                 int wStart = start + (int)(((long)total * w) / workerCount);
                 int wEnd = start + (int)(((long)total * (w + 1)) / workerCount);
-                RunParallelPhys1Worker(w, bodies, wStart, wEnd, simTimeInt, hasDorm, dormArr, dormIdArr, dormStamp);
+                RunParallelPhys1Worker(w, bodies, wStart, wEnd, simTimeInt, hasDorm, dormArr, dormIdArr, dormStamp, detPhys);
             });
 
             // Phase 1B: Drain all sleeping-island / non-standard / braking bodies strictly in ascending index order.
@@ -1632,7 +1633,8 @@ namespace TABCoopMod.Determinism
             bool hasDorm,
             int[] dormArr,
             ulong[] dormIdArr,
-            int dormStamp)
+            int dormStamp,
+            bool detPhys)
         {
             var fb = _phys1FallbackQueues[workerIdx];
             fb.Clear();
@@ -1670,10 +1672,13 @@ namespace TABCoopMod.Determinism
                 }
 
                 ulong entId = ent.ID;
+                bool bodyAtRest = detPhys
+                    ? DeterministicPhysics.DeterministicPhysicsWorld.IsBodyAtRestZeroVelAndForce(h)
+                    : LockstepClock.NativePhysicsDirectAccessor.IsBodyAtRestZeroVelAndForce(h);
                 if (hasDorm && entId != 0UL && (uint)rawIdx < (uint)dormLen
                     && dormIdArr[rawIdx] == entId
                     && (dormArr[rawIdx] == dormStamp || dormArr[rawIdx] == int.MaxValue)
-                    && LockstepClock.NativePhysicsDirectAccessor.IsBodyAtRestZeroVelAndForce(h))
+                    && bodyAtRest)
                 {
                     skipCount++;
                     continue;
@@ -1710,19 +1715,44 @@ namespace TABCoopMod.Determinism
 
                 if (isNoOp)
                 {
-                    if (stepSpeed < 0f && LockstepClock.NativePhysicsDirectAccessor.ReadVel(h).LengthSquared() >= 0.01f)
+                    if (stepSpeed < 0f)
                     {
-                        fb.Add(i);
-                        continue;
+                        PointF checkVel;
+                        if (detPhys)
+                            DeterministicPhysics.DeterministicPhysicsWorld.TryReadVelFast(h, out checkVel);
+                        else
+                            checkVel = LockstepClock.NativePhysicsDirectAccessor.ReadVel(h);
+                        if (checkVel.LengthSquared() >= 0.01f)
+                        {
+                            fb.Add(i);
+                            continue;
+                        }
                     }
                     fastCount++;
                     continue;
                 }
 
-                if (!LockstepClock.NativePhysicsDirectAccessor.CanDirectWriteAwakeForce(h))
+                PointF vel;
+                float mass;
+                PointF curForce;
+                if (detPhys)
                 {
-                    fb.Add(i);
-                    continue;
+                    if (!DeterministicPhysics.DeterministicPhysicsWorld.TryReadStateForPhys1(h, out vel, out mass, out curForce))
+                    {
+                        fb.Add(i);
+                        continue;
+                    }
+                }
+                else
+                {
+                    if (!LockstepClock.NativePhysicsDirectAccessor.CanDirectWriteAwakeForce(h))
+                    {
+                        fb.Add(i);
+                        continue;
+                    }
+                    vel = LockstepClock.NativePhysicsDirectAccessor.ReadVel(h);
+                    mass = LockstepClock.NativePhysicsDirectAccessor.ReadMass(h);
+                    curForce = LockstepClock.NativePhysicsDirectAccessor.ReadForce(h);
                 }
 
                 if (spriteToSync != null)
@@ -1730,9 +1760,6 @@ namespace TABCoopMod.Determinism
 
                 PointF entPos = _fastGetRawPos(ent);
                 PointF diff = targetDest.Minus(entPos);
-                PointF vel = LockstepClock.NativePhysicsDirectAccessor.ReadVel(h);
-                float mass = LockstepClock.NativePhysicsDirectAccessor.ReadMass(h);
-                PointF curForce = LockstepClock.NativePhysicsDirectAccessor.ReadForce(h);
 
                 bool popNext = (double)diff.LengthSquared() <= (double)(stepSpeed * stepSpeed) / 144.0;
                 PointF newForce;
@@ -1746,7 +1773,10 @@ namespace TABCoopMod.Determinism
                     newForce = diff.Normalize().Multiply(stepSpeed).Minus(vel).Multiply(mass / (1f / 12f)).Add(curForce);
                 }
 
-                LockstepClock.NativePhysicsDirectAccessor.WriteAwakeForceDirect(h, newForce);
+                if (detPhys)
+                    DeterministicPhysics.DeterministicPhysicsWorld.WriteForceDirect(h, newForce);
+                else
+                    LockstepClock.NativePhysicsDirectAccessor.WriteAwakeForceDirect(h, newForce);
                 fastCount++;
             }
 
@@ -1867,6 +1897,12 @@ namespace TABCoopMod.Determinism
                 return false;
 
             return true;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static bool RunFlatZombieStepDirectNoStats(DXEntity entity)
+        {
+            return _fastFlatZombieStep != null && _fastFlatZombieStep(entity);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]

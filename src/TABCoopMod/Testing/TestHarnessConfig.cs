@@ -154,6 +154,15 @@ namespace TABCoopMod.Testing
         /// <summary>Module M6 (Gameplay-Equivalent): Far-field (>40 cells) cellular soft-density (<=3/cell) kinematic march (TABCOOP_OPT_FAR_KINEMATIC, default on with >=10k watermark).</summary>
         public static bool OptFarKinematic { get; private set; } = true;
 
+        /// <summary>Global lossless engine fix: static zero-alloc cache for DXNode.NodesWithHigherPriority.Where(IsFixed) inside DXBehaviour&lt;BData&gt;.Run (TABCOOP_OPT_BEH_FIXED_CACHE, default true).</summary>
+        public static bool OptBehFixedCache { get; private set; } = true;
+
+        /// <summary>Opt-in experimental two-phase parallel logic executor for non-Zone0 safe zombies (TABCOOP_EXP_PAR_LOGIC=1, default false).</summary>
+        public static bool ExperimentalParallelLogic { get; private set; }
+
+        /// <summary>True when TABCOOP_EXP_PAR_LOGIC was explicitly supplied in the process environment, overriding the lobby UI toggle.</summary>
+        public static bool HasExperimentalParallelLogicEnv { get; private set; }
+
         /// <summary>Active awake zombie soft cap for Module M5-A reservoir metering (TABCOOP_WAVE_ACTIVE_CAP, default 25000).</summary>
         public static int WaveActiveCap { get; private set; } = 25000;
 
@@ -346,6 +355,10 @@ namespace TABCoopMod.Testing
             OptWaveMetering = ParseOptBool(Env("TABCOOP_OPT_WAVE_METERING"), defM5Wave);
             OptRoamerStagger = ParseOptBool(Env("TABCOOP_OPT_ROAMER_STAGGER"), defM5Stagger);
             OptFarKinematic = ParseOptBool(Env("TABCOOP_OPT_FAR_KINEMATIC"), defM6Kin);
+            OptBehFixedCache = ParseOptBool(Env("TABCOOP_OPT_BEH_FIXED_CACHE"), true);
+            string expParLogicEnv = Env("TABCOOP_EXP_PAR_LOGIC");
+            HasExperimentalParallelLogicEnv = !string.IsNullOrWhiteSpace(expParLogicEnv);
+            ExperimentalParallelLogic = ParseOptBool(expParLogicEnv, false);
             string detPhysEnv = Env("TABCOOP_DET_PHYSICS");
             HasDeterministicPhysicsEnv = !string.IsNullOrWhiteSpace(detPhysEnv);
             DeterministicPhysics = ParseOptBool(detPhysEnv, false);

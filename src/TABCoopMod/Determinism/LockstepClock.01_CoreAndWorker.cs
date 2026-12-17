@@ -74,6 +74,10 @@ namespace TABCoopMod.Determinism
         /// <summary>Managed thread ID executing DXGame._TaskLogic (captured in OnStartUpdate).</summary>
         public static volatile int LogicThreadId;
 
+        /// <summary>True on parallel Phase-A logic worker threads inside ExperimentalParallelLogic.</summary>
+        [ThreadStatic]
+        internal static bool IsParallelLogicSubWorker;
+
         internal static void CaptureLogicThread()
         {
             LogicThreadId = Thread.CurrentThread.ManagedThreadId;
@@ -82,6 +86,7 @@ namespace TABCoopMod.Determinism
         internal static bool IsLogicWorkerActive()
         {
             if (!LogicTickActive) return false;
+            if (IsParallelLogicSubWorker) return true;
             int lt = LogicThreadId;
             int cur = Thread.CurrentThread.ManagedThreadId;
             if (lt != 0) return cur == lt;

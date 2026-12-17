@@ -132,12 +132,17 @@ namespace TABCoopMod.Localization
             Add("lobby.opt_defeat_any", "一损俱损 (单灭败)", "Any Base Lost");
 
             Add("lobby.lbl_exp_physics", "实验 · 物理层覆写", "Exp. · Physics Override");
-            Add("lobby.exp_physics_desc", "定点确定性碰撞引擎，大幅减少跨机/尸潮不同步", "Fixed-point deterministic collision to cut swarm desync");
-            Add("lobby.exp_physics_desc_env", "由环境变量 TABCOOP_DET_PHYSICS 锁定", "Locked by TABCOOP_DET_PHYSICS env var");
+            Add("lobby.exp_physics_desc", "定点碰撞引擎，大幅降低尸潮不同步", "Fixed-point collision to cut swarm desync");
+            Add("lobby.exp_physics_desc_env", "由 TABCOOP_DET_PHYSICS 锁定", "Locked by TABCOOP_DET_PHYSICS");
+            Add("lobby.lbl_exp_par_logic", "实验 · 逻辑层并行", "Exp. · Parallel Logic");
+            Add("lobby.exp_par_logic_desc", "非交火僵尸多核并行更新（无损）", "Multi-core non-combat zombie update (lossless)");
+            Add("lobby.exp_par_logic_desc_env", "由 TABCOOP_EXP_PAR_LOGIC 锁定", "Locked by TABCOOP_EXP_PAR_LOGIC");
             Add("lobby.exp_btn_on", "已开启", "ON");
             Add("lobby.exp_btn_off", "已关闭", "OFF");
             Add("lobby.client_hint_physics_on", "\n  实验 · 物理层覆写: 已开启（定点碰撞）", "\n  Exp. Physics Override: ON (Fixed-Point)");
             Add("lobby.client_hint_physics_off", "\n  实验 · 物理层覆写: 关闭（原版物理）", "\n  Exp. Physics Override: OFF (Vanilla)");
+            Add("lobby.client_hint_par_logic_on", "\n  实验 · 逻辑层并行: 已开启（多核分流）", "\n  Exp. Parallel Logic: ON (Multi-Core)");
+            Add("lobby.client_hint_par_logic_off", "\n  实验 · 逻辑层并行: 关闭（单核保序）", "\n  Exp. Parallel Logic: OFF (Sequential)");
 
             Add("lobby.client_btn_connecting", "正在连接房主...", "Connecting...");
             Add("lobby.client_btn_unready", "取消准备", "Cancel Ready");

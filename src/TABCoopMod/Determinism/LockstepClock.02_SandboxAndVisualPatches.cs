@@ -1353,12 +1353,14 @@ namespace TABCoopMod.Determinism
                 long zDormAvg = ZombieSimulationLodManager.DiagWindowDormantTicks / tc;
                 long zTotAvg = ZombieSimulationLodManager.DiagWindowZombieTotalTicks / tc;
                 long behSkipAvg = ZombieSimulationLodManager.DiagWindowBehLodSkipped / tc;
+                long parLogicAvg = ZombieSimulationLodManager.DiagWindowParallelLogicHits / tc;
                 long p1SkipAvg = ZombieSimulationLodManager.DiagWindowPhys1Bypassed / Math.Max(1, DiagPhysStepWindowCount);
+                string parLogicSuffix = parLogicAvg > 0 ? $" parLogic={parLogicAvg}/t" : string.Empty;
                 string optSuffix = SwarmAlgorithmicOptManager.FormatPerfSummary(tc, DiagPhysStepWindowCount);
                 ModLogger.Info($"[Perf] tick={game.IAIterationInt} frame={DiagAvgFrameMs:F1}ms logic={DiagAvgTickLogicMs:F1}ms(wait={_diagAsyncWaitMs:F1}ms) phys={DiagAvgPhysicsMs:F1}ms(x{DiagPhysStepWindowCount}/60t) " +
                     $"| movSync={movMs:F2}ms({DiagTickMovableSyncCalls / tc}/t) pullSync={pullMs:F2}ms({DiagTickPullSyncCalls / Math.Max(1, DiagPhysStepWindowCount)}/p) " +
                     $"physFor1={pFor1Ms:F2}ms(skip={p1SkipAvg}/p) physFor2={pFor2Ms:F2}ms quant={pQuantMs:F2}ms({pQuantMod}/{pQuantDyn}) pIter={AdaptivePhysicsStepPatch.CurrentIterations} path={pathMs:F2}ms({DiagTickPathfindCalls / tc}/t,hit={DiagTickPathfindCacheHits / tc}/t) p1uFast={DiagTickPath1uBypassed / tc}+{DiagTickPath1uRejected / tc}/t " +
-                    $"watch={watchMs:F2}ms({DiagTickWatcherCalls / tc}/t,pre={DiagTickWatcherPrecompHits / tc}/t,skip={DiagTickWatcherBypassed / tc}/t) precomp={preMs:F2}ms({DiagTickPrecompBuilt / tc}/t) zDorm={zDormAvg}/{zTotAvg} behSkip={behSkipAvg}/t actEnt={DiagActiveUpdateEntitiesCount}/{DiagTotalEntitiesCount} coopTick={hashMs:F2}ms drain={drainMs:F2}ms " +
+                    $"watch={watchMs:F2}ms({DiagTickWatcherCalls / tc}/t,pre={DiagTickWatcherPrecompHits / tc}/t,skip={DiagTickWatcherBypassed / tc}/t) precomp={preMs:F2}ms({DiagTickPrecompBuilt / tc}/t) zDorm={zDormAvg}/{zTotAvg} behSkip={behSkipAvg}/t{parLogicSuffix} actEnt={DiagActiveUpdateEntitiesCount}/{DiagTotalEntitiesCount} coopTick={hashMs:F2}ms drain={drainMs:F2}ms " +
                     $"| calls/t: rngG={DiagRngGlobalCalls / tc} scoped={DiagRngScopedCalls / tc} gen={DiagRngGenCalls / tc} ctor={DiagRngCtorCalls / tc} guid={DiagGuidCalls / tc} post={DiagPostWrapCalls / tc} want={DiagLastWantedTicks} ran={ranThisFrame} {optSuffix}");
                 if (!Testing.TestHarnessConfig.Enabled && !Testing.TestHarnessConfig.ForcePerfDiag)
                 {

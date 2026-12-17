@@ -21,6 +21,7 @@ namespace TABCoopMod.Core
         private static float _towerGarrisonRadius = 40f;
         private static volatile int _languagePref; // 0 = Auto (follow game), 1 = Zh, 2 = En
         private static volatile bool _experimentalPhysicsOverride; // Default off; host lobby preference synced to clients via LobbyRoster/SessionStart
+        private static volatile bool _experimentalParallelLogic; // Default off; host lobby preference synced to clients via LobbyRoster/SessionStart
 
         public enum ModLanguagePref
         {
@@ -111,6 +112,19 @@ namespace TABCoopMod.Core
             }
         }
 
+        /// <summary>
+        /// Persistent Host default preference for the experimental two-phase parallel logic executor toggle
+        /// in the co-op lobby (default false). Synchronized to all peers via LobbyRosterSync &amp; SessionStart.
+        /// </summary>
+        public static bool ExperimentalParallelLogic
+        {
+            get
+            {
+                if (!_loaded) EnsureLoaded();
+                return _experimentalParallelLogic;
+            }
+        }
+
         public static void EnsureLoaded()
         {
             if (_loaded) return;
@@ -171,6 +185,13 @@ namespace TABCoopMod.Core
                                 _experimentalPhysicsOverride = true;
                             else if (value == "0" || value.Equals("false", StringComparison.OrdinalIgnoreCase))
                                 _experimentalPhysicsOverride = false;
+                        }
+                        else if (key.Equals("experimental_parallel_logic", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (value == "1" || value.Equals("true", StringComparison.OrdinalIgnoreCase))
+                                _experimentalParallelLogic = true;
+                            else if (value == "0" || value.Equals("false", StringComparison.OrdinalIgnoreCase))
+                                _experimentalParallelLogic = false;
                         }
                     }
                 }
@@ -263,6 +284,22 @@ namespace TABCoopMod.Core
             return next;
         }
 
+        public static void SetExperimentalParallelLogic(bool enabled)
+        {
+            EnsureLoaded();
+            if (_experimentalParallelLogic == enabled) return;
+            _experimentalParallelLogic = enabled;
+            Save();
+            ModLogger.Info($"[LocalPreferencesStore] ExperimentalParallelLogic set to {enabled}.");
+        }
+
+        public static bool ToggleExperimentalParallelLogic()
+        {
+            bool next = !ExperimentalParallelLogic;
+            SetExperimentalParallelLogic(next);
+            return next;
+        }
+
         /// <summary>
         /// Pure read-only check whether local alerts/voices/blinks for <paramref name="entity"/> should be suppressed.
         /// Never mutates FactionOwnershipTracker state so asymmetric toggle settings across peers remain 100% lockstep-safe.
@@ -304,6 +341,8 @@ namespace TABCoopMod.Core
                     sb.AppendLine("language=" + langStr);
                     sb.AppendLine("# Experimental: fixed-point deterministic collision physics override (0 = vanilla Chipmunk2D, 1 = deterministic)");
                     sb.AppendLine("experimental_physics_override=" + (_experimentalPhysicsOverride ? "1" : "0"));
+                    sb.AppendLine("# Experimental: two-phase parallel logic executor for non-Zone0 safe zombies (0 = off, 1 = on)");
+                    sb.AppendLine("experimental_parallel_logic=" + (_experimentalParallelLogic ? "1" : "0"));
                     File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
                 }
                 catch (Exception ex)

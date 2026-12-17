@@ -468,6 +468,30 @@ namespace TABCoopMod.Sync
             SyncedDeterministicPhysics = enabled;
         }
 
+        public static void SetExperimentalParallelLogic(bool enabled)
+        {
+            if (!IsSessionActive || !Transport.IsHost || AreLobbySettingsLocked || IsExperimentalParallelLogicLockedByEnv) return;
+            if (ExperimentalParallelLogic == enabled) return;
+            ExperimentalParallelLogic = enabled;
+            SyncedExperimentalParallelLogic = enabled;
+            LocalPreferencesStore.SetExperimentalParallelLogic(enabled);
+            ModLogger.Info($"[CoopSessionManager] ExperimentalParallelLogic changed to {enabled}.");
+            BroadcastLobbyRoster();
+            LobbyStateChanged?.Invoke();
+        }
+
+        public static void ToggleExperimentalParallelLogic()
+        {
+            if (!IsSessionActive || !Transport.IsHost || AreLobbySettingsLocked || IsExperimentalParallelLogicLockedByEnv) return;
+            SetExperimentalParallelLogic(!ExperimentalParallelLogic);
+        }
+
+        internal static void ApplySyncedExperimentalParallelLogic(bool enabled)
+        {
+            ExperimentalParallelLogic = enabled;
+            SyncedExperimentalParallelLogic = enabled;
+        }
+
         public static bool ToggleResumeCountdown()
         {
             return SetResumeCountdownEnabled(!ResumeCountdownEnabled);
@@ -669,6 +693,7 @@ namespace TABCoopMod.Sync
                     w.Write(p.EffectiveFactionSlot);
                 w.Write(ResumeCountdownEnabled);
                 w.Write(ExperimentalPhysicsOverride);
+                w.Write(ExperimentalParallelLogic);
             });
             SyncLocalFactionSlotFromRoster();
         }
@@ -1038,6 +1063,10 @@ namespace TABCoopMod.Sync
                 ? TestHarnessConfig.DeterministicPhysics
                 : LocalPreferencesStore.ExperimentalPhysicsOverride;
             SyncedDeterministicPhysics = ExperimentalPhysicsOverride;
+            ExperimentalParallelLogic = TestHarnessConfig.HasExperimentalParallelLogicEnv
+                ? TestHarnessConfig.ExperimentalParallelLogic
+                : LocalPreferencesStore.ExperimentalParallelLogic;
+            SyncedExperimentalParallelLogic = ExperimentalParallelLogic;
             FactionOwnershipTracker.Reset();
             HostActionHint = string.Empty;
 
@@ -1115,6 +1144,8 @@ namespace TABCoopMod.Sync
             ResetSyncTrackingState();
             ExperimentalPhysicsOverride = false;
             SyncedDeterministicPhysics = false;
+            ExperimentalParallelLogic = false;
+            SyncedExperimentalParallelLogic = false;
             LockstepClock.DisableDeterministicSandbox();
             AllyStates.Clear();
             _localOutgoingQueue.Clear();

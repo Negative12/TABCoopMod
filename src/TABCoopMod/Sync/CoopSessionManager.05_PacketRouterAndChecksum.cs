@@ -110,6 +110,10 @@ namespace TABCoopMod.Sync
                     {
                         ApplySyncedExperimentalPhysicsOverride(r.ReadBoolean());
                     }
+                    if (r.BaseStream.Position < r.BaseStream.Length)
+                    {
+                        ApplySyncedExperimentalParallelLogic(r.ReadBoolean());
+                    }
                     Transport.SyncPeers(_lobbyRoster);
                     SyncLocalFactionSlotFromRoster();
                     LobbyStateChanged?.Invoke();

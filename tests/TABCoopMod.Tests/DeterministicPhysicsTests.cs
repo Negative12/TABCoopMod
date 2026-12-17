@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Runtime.Serialization;
 using DXVision;
+using TABCoopMod.Determinism;
 using TABCoopMod.Determinism.DeterministicPhysics;
 using TABCoopMod.Sync;
 using Xunit;
@@ -198,7 +199,7 @@ namespace TABCoopMod.Tests
                 var cosRng = new Random(77777);
                 for (int c = 0; c < localCosmeticCount; c++)
                 {
-                    ulong cid = 0x8000000000000000UL | (uint)(c + 1);
+                    ulong cid = 0x8000000000000000UL | (ulong)(uint)(c + 1);
                     var ent = MakeStubEntity(cid);
                     var body = MakeStubBody(ent, DXPhysicalShape.Circle);
                     IntPtr h = eng.CreateBody(DXPhysicalShape.Circle, 1.0f,
@@ -396,6 +397,211 @@ namespace TABCoopMod.Tests
             CoopSessionManager.StopSession();
             Assert.False(CoopSessionManager.ExperimentalPhysicsOverride);
             Assert.False(CoopSessionManager.SyncedDeterministicPhysics);
+        }
+
+        [Fact]
+        public void DeterministicPhysics_Phys1DirectAccessors_ParallelForceWriteMatchesSequentialBitExact()
+        {
+            const int bodyCount = 512;
+
+            ulong RunPass(bool parallelWrite)
+            {
+                using (var eng = new DeterministicPhysicsEngine { ConfiguredWorkers = 4, Iterations = 8 })
+                {
+                    var handles = new IntPtr[bodyCount];
+                    for (int i = 0; i < bodyCount; i++)
+                    {
+                        var ent = MakeStubEntity((ulong)(5000 + i));
+                        var body = MakeStubBody(ent, DXPhysicalShape.Circle);
+                        handles[i] = eng.CreateBody(
+                            DXPhysicalShape.Circle, 1.5f + (i % 3) * 0.5f,
+                            20f + (i % 32) * 1.1f, 20f + (i / 32) * 1.1f,
+                            0.35f, 0f, DXBodyType.Dynamic, body, ent);
+                        eng.SetCategoryMask(handles[i], 2u);
+                        eng.SetCollisionMask(handles[i], 2u);
+                        Assert.True(eng.IsBodyAtRestZeroVelAndForce(handles[i]));
+                    }
+
+                    for (int step = 0; step < 20; step++)
+                    {
+                        Action<int> applyOne = i =>
+                        {
+                            Assert.True(eng.TryReadStateForPhys1(handles[i], out PointF vel, out float mass, out PointF curF));
+                            PointF newF = new PointF(curF.X + (3.0f - vel.X) * mass * 12f, curF.Y + (0.5f - vel.Y) * mass * 12f);
+                            Assert.True(eng.WriteForceDirect(handles[i], newF));
+                        };
+
+                        if (parallelWrite)
+                            System.Threading.Tasks.Parallel.For(0, bodyCount, applyOne);
+                        else
+                            for (int i = 0; i < bodyCount; i++) applyOne(i);
+
+                        Assert.False(eng.IsBodyAtRestZeroVelAndForce(handles[0]));
+                        eng.Step(1f / 12f);
+                        Assert.True(eng.TryReadVelFast(handles[0], out PointF v0));
+                        Assert.True(v0.X > 0.01f);
+                    }
+                    return eng.ComputeExactFixedHash();
+                }
+            }
+
+            ulong seqHash = RunPass(parallelWrite: false);
+            ulong parHash = RunPass(parallelWrite: true);
+            Assert.Equal(seqHash, parHash);
+        }
+
+        private sealed class TestBehData : DXBehaviourData
+        {
+            public bool TriggerInterrupt;
+            public int ExecCount;
+            public int CloseCount;
+            public readonly List<string> Trace = new List<string>();
+        }
+
+        [Fact]
+        public void DXBehaviourFixedPriorityRunner_MatchesVanillaSemantics_AndZeroAllocates()
+        {
+            DXBehaviourFixedPriorityRunner<TestBehData>.ClearCache();
+
+            DXNode<TestBehData> nInterrupt = null;
+            DXNode<TestBehData> nFixedAction = null;
+
+            nInterrupt = new DXNode<TestBehData>(d =>
+            {
+                d.Trace.Add("hi_fixed");
+                return d.TriggerInterrupt ? IARes.Success : IARes.Fail;
+            }) { IsFixed = true };
+
+            var nNonFixedSibling = new DXNode<TestBehData>(d =>
+            {
+                d.Trace.Add("non_fixed_should_not_run");
+                return IARes.Success;
+            }) { IsFixed = false };
+
+            nFixedAction = new DXNode<TestBehData>(
+                d =>
+                {
+                    d.ExecCount++;
+                    d.Trace.Add("fixed_exec");
+                    return IARes.Running;
+                },
+                onOpen: d => d.Trace.Add("fixed_open"),
+                onClose: d => { d.CloseCount++; d.Trace.Add("fixed_close"); })
+            { IsFixed = true };
+
+            var root = new DXNode<TestBehData>(d => IARes.Fail);
+            root.AddChild(nInterrupt);
+            root.AddChild(nNonFixedSibling);
+            root.AddChild(nFixedAction);
+
+            // 1. Compare vanilla vs cached across running + higher-priority fixed interrupt
+            var vanillaData = new TestBehData();
+            var cachedData = new TestBehData();
+            DXBehaviourDataAccessors.SetCurrentFixedNode(vanillaData, nFixedAction);
+            DXBehaviourDataAccessors.SetCurrentFixedNode(cachedData, nFixedAction);
+
+            IARes rVan1 = DXBehaviour<TestBehData>.Run(root, vanillaData);
+            Assert.True(DXBehaviourFixedPriorityRunner<TestBehData>.TryRunCachedFixed(root, cachedData, out IARes rCac1));
+            Assert.Equal(rVan1, rCac1);
+            Assert.Equal(vanillaData.Trace, cachedData.Trace);
+            Assert.Equal(vanillaData.ExecCount, cachedData.ExecCount);
+            Assert.Equal(DXBehaviourDataAccessors.GetOpenNodes(vanillaData).Count, DXBehaviourDataAccessors.GetOpenNodes(cachedData).Count);
+            Assert.Same(DXBehaviourDataAccessors.GetCurrentFixedNode(vanillaData), DXBehaviourDataAccessors.GetCurrentFixedNode(cachedData));
+
+            // Trigger higher-priority fixed interrupt -> must close CurrentFixedNode and return Success
+            vanillaData.TriggerInterrupt = true;
+            cachedData.TriggerInterrupt = true;
+            IARes rVan2 = DXBehaviour<TestBehData>.Run(root, vanillaData);
+            Assert.True(DXBehaviourFixedPriorityRunner<TestBehData>.TryRunCachedFixed(root, cachedData, out IARes rCac2));
+            Assert.Equal(rVan2, rCac2);
+            Assert.Equal(vanillaData.Trace, cachedData.Trace);
+            Assert.Equal(vanillaData.CloseCount, cachedData.CloseCount);
+            Assert.Equal(DXBehaviourDataAccessors.GetOpenNodes(vanillaData).Count, DXBehaviourDataAccessors.GetOpenNodes(cachedData).Count);
+
+            // 2. Verify zero Gen0 allocations across 25,000 steady-state cached evaluations
+            var benchData = new TestBehData();
+            DXBehaviourDataAccessors.SetCurrentFixedNode(benchData, nFixedAction);
+            benchData.Trace.Clear();
+            // Replace delegates with trace-free delegates so List<string> doesn't allocate
+            nInterrupt.OnExecute = d => IARes.Fail;
+            nFixedAction.OnExecute = d => { d.ExecCount++; return IARes.Running; };
+            nFixedAction.OnOpen = null;
+            nFixedAction.OnClose = null;
+            // Warm cache
+            DXBehaviourFixedPriorityRunner<TestBehData>.TryRunCachedFixed(root, benchData, out _);
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            int gen0Before = GC.CollectionCount(0);
+            for (int i = 0; i < 25000; i++)
+                DXBehaviourFixedPriorityRunner<TestBehData>.TryRunCachedFixed(root, benchData, out _);
+            int gen0After = GC.CollectionCount(0);
+            Assert.Equal(gen0Before, gen0After);
+        }
+
+        [Fact]
+        public void DXBehaviourFixedPriorityCachePatch_ResolvesRealGameTargetMethod()
+        {
+            // Force game assembly load via GameBridge metadata path
+            Assert.NotNull(Core.GameBridge.GameAssembly);
+            var target = DXBehaviourFixedPriorityCachePatch.TargetMethod();
+            Assert.NotNull(target);
+            Assert.Equal("Run", target.Name);
+        }
+
+        [Fact]
+        public void CoopSessionManager_ExperimentalParallelLogic_SyncsAndResetsCleanly()
+        {
+            CoopSessionManager.ApplySyncedExperimentalParallelLogic(true);
+            Assert.True(CoopSessionManager.ExperimentalParallelLogic);
+            Assert.True(CoopSessionManager.SyncedExperimentalParallelLogic);
+
+            CoopSessionManager.StopSession();
+            Assert.False(CoopSessionManager.ExperimentalParallelLogic);
+            Assert.False(CoopSessionManager.SyncedExperimentalParallelLogic);
+        }
+
+        [Fact]
+        public void LockstepClock_ParallelLogicSubWorker_IsThreadStaticIsolated()
+        {
+            bool prevActive = LockstepClock.LogicTickActive;
+            int prevThread = LockstepClock.LogicThreadId;
+            try
+            {
+                LockstepClock.LogicTickActive = true;
+                LockstepClock.LogicThreadId = -999999; // neither main nor worker thread matches LogicThreadId
+                Assert.False(LockstepClock.IsLogicWorkerActive());
+
+                bool workerSawTrue = false;
+                bool otherSawFalse = false;
+                var ev = new System.Threading.ManualResetEventSlim(false);
+                var t1 = new System.Threading.Thread(() =>
+                {
+                    LockstepClock.IsParallelLogicSubWorker = true;
+                    try
+                    {
+                        workerSawTrue = LockstepClock.IsLogicWorkerActive();
+                        ev.Set();
+                        System.Threading.Thread.Sleep(20);
+                    }
+                    finally
+                    {
+                        LockstepClock.IsParallelLogicSubWorker = false;
+                    }
+                });
+                t1.Start();
+                ev.Wait(1000);
+                otherSawFalse = !LockstepClock.IsLogicWorkerActive();
+                t1.Join(1000);
+
+                Assert.True(workerSawTrue);
+                Assert.True(otherSawFalse);
+            }
+            finally
+            {
+                LockstepClock.LogicTickActive = prevActive;
+                LockstepClock.LogicThreadId = prevThread;
+            }
         }
     }
 }

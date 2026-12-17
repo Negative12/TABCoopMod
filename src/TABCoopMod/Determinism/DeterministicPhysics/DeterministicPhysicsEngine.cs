@@ -433,6 +433,57 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
             s.Vy = ClampVelocityQ16(s.Vy + dvy);
         }
 
+        // Lock-free per-body accessors used by parallel physFor1 workers and dormancy checks.
+        // Safe to invoke concurrently across disjoint body handles because each handle resolves
+        // to a unique BodySlot index without resizing _slots.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool IsBodyAtRestZeroVelAndForce(IntPtr handle)
+        {
+            if (!TryResolveSlot(handle, out int idx)) return false;
+            ref BodySlot s = ref _slots[idx];
+            return s.Vx == 0 && s.Vy == 0 && s.Fx == 0L && s.Fy == 0L;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool TryReadVelFast(IntPtr handle, out PointF vel)
+        {
+            if (!TryResolveSlot(handle, out int idx))
+            {
+                vel = PointF.Empty;
+                return false;
+            }
+            ref BodySlot s = ref _slots[idx];
+            vel = new PointF(FixedMath.Q16ToFloat(s.Vx), FixedMath.Q16ToFloat(s.Vy));
+            return true;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool TryReadStateForPhys1(IntPtr handle, out PointF vel, out float mass, out PointF force)
+        {
+            if (!TryResolveSlot(handle, out int idx))
+            {
+                vel = PointF.Empty;
+                mass = 1f;
+                force = PointF.Empty;
+                return false;
+            }
+            ref BodySlot s = ref _slots[idx];
+            vel = new PointF(FixedMath.Q16ToFloat(s.Vx), FixedMath.Q16ToFloat(s.Vy));
+            mass = FixedMath.Q8ToMass(s.MassQ8);
+            force = new PointF(FixedMath.Q16ToFloat(s.Fx), FixedMath.Q16ToFloat(s.Fy));
+            return true;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool WriteForceDirect(IntPtr handle, PointF force)
+        {
+            if (!TryResolveSlot(handle, out int idx)) return false;
+            ref BodySlot s = ref _slots[idx];
+            s.Fx = FixedMath.FloatToForceQ16(force.X);
+            s.Fy = FixedMath.FloatToForceQ16(force.Y);
+            return true;
+        }
+
         public float GetAngleDegrees(IntPtr handle)
         {
             if (!TryResolveSlot(handle, out int idx)) return 0f;

@@ -79,6 +79,7 @@ namespace TABCoopMod.Determinism
         private const int StateBit_AttackCC          = 1 << 2; // Unit.AttackCommandCenter == true
         private const int StateBit_HasGoalOrTarget   = 1 << 3; // Watcher target, BData target/noise/dest, or CMovable path/target
         private const int StateBit_MovableMarchFar   = 1 << 4; // CMovable.TargetPosition.HasValue && distSq > 4.0f && no pending path
+        private const int StateBit_SafeParallelMov   = 1 << 5; // Movable has unchanged target + active path/direct flag (no immediate A* request)
 
         private delegate int InspectZombieDel(DXEntity entity, bool checkDormantGoals, out int cellX, out int cellY, out int rawIndex);
 
@@ -139,6 +140,18 @@ namespace TABCoopMod.Determinism
         private const byte PreAct_InvokeFull = 6;
         private const byte PreAct_Fallback = 7;
         private const byte PreAct_KinFastSkip = 8;
+        private const byte PreAct_ParallelDone = 9;
+
+        private const int MaxParallelLogicWorkers = 8;
+        private static readonly int[][] _parSeqQueues = new int[MaxParallelLogicWorkers][];
+        private static readonly int[] _parSeqCounts = new int[MaxParallelLogicWorkers];
+        private static readonly byte[][] _parWorkerSwarmSeen = new byte[MaxParallelLogicWorkers][];
+        private static readonly int[][] _parWorkerSwarmTouched = new int[MaxParallelLogicWorkers][];
+        private static readonly int[] _parWorkerSwarmTouchedCounts = new int[MaxParallelLogicWorkers];
+        private static readonly int[] _parWorkerZombieTotals = new int[MaxParallelLogicWorkers];
+        private static readonly long[] _parWorkerFlatHits = new long[MaxParallelLogicWorkers];
+        private static readonly long[] _parWorkerBehLodSkipped = new long[MaxParallelLogicWorkers];
+        private static readonly long[] _parWorkerParallelLogicHits = new long[MaxParallelLogicWorkers];
 
         private struct LodPreSlot
         {
@@ -171,8 +184,10 @@ namespace TABCoopMod.Determinism
         internal static int DormantBucketedCount => _dormantBucketedCount;
 
         // Current-entity single-pass LOD decision cached across CMovable.OnUpdate + ZXBehaviour.Run
-        // inside the sequential UpdateEntityInDeterministicLoop call (eliminates duplicate inspection)
+        // inside UpdateEntityInDeterministicLoop or ExperimentalParallelLogic worker threads.
+        [ThreadStatic]
         private static DXEntity _activeSequentialZombie;
+        [ThreadStatic]
         private static bool _activeSequentialSkipStep;
 
         private static int _tileDim = MaxTileDim;
@@ -200,6 +215,14 @@ namespace TABCoopMod.Determinism
         internal static long DiagWindowZombieTotalTicks;
         internal static long DiagWindowBehLodSkipped;
         internal static long DiagWindowPhys1Bypassed;
+        internal static long DiagWindowParallelLogicHits;
+
+        internal static bool EffectiveExperimentalParallelLogicEnabled =>
+            Sync.CoopSessionManager.IsInSyncedLevel
+                ? Sync.CoopSessionManager.SyncedExperimentalParallelLogic
+                : (Testing.TestHarnessConfig.HasExperimentalParallelLogicEnv
+                    ? Testing.TestHarnessConfig.ExperimentalParallelLogic
+                    : LocalPreferencesStore.ExperimentalParallelLogic);
 
         internal static bool EffectiveDormancyEnabled =>
             Sync.CoopSessionManager.IsInSyncedLevel
@@ -266,6 +289,7 @@ namespace TABCoopMod.Determinism
             DiagWindowZombieTotalTicks = 0;
             DiagWindowBehLodSkipped = 0;
             DiagWindowPhys1Bypassed = 0;
+            DiagWindowParallelLogicHits = 0;
         }
 
         internal static void Invalidate()
@@ -358,6 +382,9 @@ namespace TABCoopMod.Determinism
                     var fMovTargetPos = tMov?.GetField(ObfuscatedSymbols.Field_CMovable_TargetPosition, F);
                     var fMovPendingPath = tMov?.GetField(ObfuscatedSymbols.Field_CMovable_PendingPathRequest, F);
                     var fMovNewPath = tMov?.GetField(ObfuscatedSymbols.Field_CMovable_PendingPathResult, F);
+                    var fMovLastTarget = tMov?.GetField(ObfuscatedSymbols.Field_CMovable_LastEvaluatedTarget, F);
+                    var fMovDirectPath = tMov?.GetField(ObfuscatedSymbols.Field_CMovable_DirectPathFlag, F);
+                    var fMovPathList = tMov?.GetField(ObfuscatedSymbols.Field_CMovable_PathList, F);
 
                     var mPtOptHasVal = typeof(Point?).GetProperty("HasValue")?.GetGetMethod();
                     var mPfOptHasVal = typeof(PointF?).GetProperty("HasValue")?.GetGetMethod();
@@ -720,6 +747,45 @@ namespace TABCoopMod.Determinism
                         il.Emit(OpCodes.Ldc_I4, StateBit_MovableMarchFar);
                         il.Emit(OpCodes.Or);
                         il.Emit(OpCodes.Stloc, locMask);
+
+                        // Also check if CMovable is in a steady-state march that cannot trigger A* on non-%180 ticks:
+                        // _LastDestinyProcessed == TargetPosition.Value && (_IsTargetReachable || (_Path != null && _Path.Count > 1))
+                        if (fMovLastTarget != null && fMovDirectPath != null && fMovPathList != null)
+                        {
+                            var mListCount = typeof(List<Point>).GetProperty("Count")?.GetGetMethod();
+                            var mPfOpEq = typeof(PointF).GetMethod("op_Equality", BindingFlags.Public | BindingFlags.Static, null, new[] { typeof(PointF), typeof(PointF) }, null);
+                            if (mListCount != null && mPfOpEq != null)
+                            {
+                                var lblSetSafeParMov = il.DefineLabel();
+                                var locPathList = il.DeclareLocal(typeof(List<Point>));
+
+                                il.Emit(OpCodes.Ldloc, locMov);
+                                il.Emit(OpCodes.Ldfld, fMovLastTarget);
+                                il.Emit(OpCodes.Ldloc, locTgtPos);
+                                il.Emit(OpCodes.Call, mPfOpEq);
+                                il.Emit(OpCodes.Brfalse_S, lblAfterMov);
+
+                                il.Emit(OpCodes.Ldloc, locMov);
+                                il.Emit(OpCodes.Ldfld, fMovDirectPath);
+                                il.Emit(OpCodes.Brtrue_S, lblSetSafeParMov);
+
+                                il.Emit(OpCodes.Ldloc, locMov);
+                                il.Emit(OpCodes.Ldfld, fMovPathList);
+                                il.Emit(OpCodes.Stloc, locPathList);
+                                il.Emit(OpCodes.Ldloc, locPathList);
+                                il.Emit(OpCodes.Brfalse_S, lblAfterMov);
+                                il.Emit(OpCodes.Ldloc, locPathList);
+                                il.Emit(OpCodes.Callvirt, mListCount);
+                                il.Emit(OpCodes.Ldc_I4_1);
+                                il.Emit(OpCodes.Ble_S, lblAfterMov);
+
+                                il.MarkLabel(lblSetSafeParMov);
+                                il.Emit(OpCodes.Ldloc, locMask);
+                                il.Emit(OpCodes.Ldc_I4, StateBit_SafeParallelMov);
+                                il.Emit(OpCodes.Or);
+                                il.Emit(OpCodes.Stloc, locMask);
+                            }
+                        }
                         il.Emit(OpCodes.Br_S, lblAfterMov);
 
                         il.MarkLabel(lblCheckPendingPath);
@@ -946,7 +1012,12 @@ namespace TABCoopMod.Determinism
             int cx = cellX >> TileShift;
             int cy = cellY >> TileShift;
             if ((uint)cx >= (uint)dim || (uint)cy >= (uint)dim) return;
+            StampNextTickSwarmPresenceTile(cx, cy, dim);
+        }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void StampNextTickSwarmPresenceTile(int cx, int cy, int dim)
+        {
             int y0 = cy > 0 ? cy - 1 : 0;
             int y1 = cy + 1 < dim ? cy + 1 : dim - 1;
             int x0 = cx > 0 ? cx - 1 : 0;
@@ -956,6 +1027,21 @@ namespace TABCoopMod.Determinism
                 int row = y * dim;
                 for (int x = x0; x <= x1; x++)
                     _nextSwarmTiles[row + x] = 1;
+            }
+        }
+
+        private static void EnsureParallelLogicBuffers(int wCount, int initialCount, int tileLen)
+        {
+            int perWorkerCap = Math.Max(256, (initialCount / Math.Max(1, wCount)) + 512);
+            int swarmCap = Math.Max(MaxTileDim * MaxTileDim, tileLen);
+            for (int w = 0; w < wCount; w++)
+            {
+                if (_parSeqQueues[w] == null || _parSeqQueues[w].Length < perWorkerCap)
+                    _parSeqQueues[w] = new int[perWorkerCap];
+                if (_parWorkerSwarmSeen[w] == null || _parWorkerSwarmSeen[w].Length < swarmCap)
+                    _parWorkerSwarmSeen[w] = new byte[swarmCap];
+                if (_parWorkerSwarmTouched[w] == null || _parWorkerSwarmTouched[w].Length < swarmCap)
+                    _parWorkerSwarmTouched[w] = new int[swarmCap];
             }
         }
 
@@ -1744,8 +1830,94 @@ namespace TABCoopMod.Determinism
                 bool showFullMap = _curTickShowFullMap;
                 bool hideEnemies = _curTickHideEnemies;
                 bool bypassEndgame = _bypassDormancyEndgame;
-                bool directPhys = LockstepClock.NativePhysicsDirectAccessor.IsEnabled;
+                bool detPhys = DeterministicPhysics.DeterministicPhysicsWorld.IsActive;
+                bool directPhys = detPhys || LockstepClock.NativePhysicsDirectAccessor.IsEnabled;
+                bool expParLogic = EffectiveExperimentalParallelLogicEnabled && !bypassEndgame;
+                bool perfActive = DeterministicSandboxPatches.DiagPerfSamplingActive;
                 int dim = _tileDim;
+
+                if (expParLogic)
+                {
+                    EnsureParallelLogicBuffers(wCount, initialCount, tileLen);
+                    bool coarseReady = ZombieWatcherCoarseGrid.IsReadyForCurrentTick();
+                    bool hasFallenBases = Sync.CoopSessionManager.IsMultiFactionActive
+                        && Sync.FactionOwnershipTracker.HasFallenBasesOrExiledPlayers;
+
+                    System.Threading.Tasks.Parallel.For(0, wCount, w =>
+                    {
+                        int wStart = (int)(((long)initialCount * w) / wCount);
+                        int wEnd = (int)(((long)initialCount * (w + 1)) / wCount);
+                        LockstepClock.IsParallelLogicSubWorker = true;
+                        try
+                        {
+                            PreClassifyAndExecuteSafeParallelSlots(
+                                w, activeList, wStart, wEnd, simTick, allowParking, dormEnabled, behLodEnabled,
+                                showFullMap, hideEnemies, bypassEndgame, directPhys, detPhys,
+                                coarseReady, hasFallenBases, perfActive, tileFlags, tileLen, dim);
+                        }
+                        finally
+                        {
+                            _activeSequentialSkipStep = false;
+                            _activeSequentialZombie = null;
+                            LockstepClock.IsParallelLogicSubWorker = false;
+                        }
+                    });
+
+                    // Merge per-worker touched swarm presence tiles & diagnostic counters deterministically.
+                    for (int w = 0; w < wCount; w++)
+                    {
+                        _curTickZombieTotal += _parWorkerZombieTotals[w];
+                        if (perfActive)
+                        {
+                            SwarmAlgorithmicOptManager.DiagFlatMarchHits += _parWorkerFlatHits[w];
+                            DiagWindowBehLodSkipped += _parWorkerBehLodSkipped[w];
+                            DiagWindowParallelLogicHits += _parWorkerParallelLogicHits[w];
+                        }
+                        int touchedCnt = _parWorkerSwarmTouchedCounts[w];
+                        if (touchedCnt > 0)
+                        {
+                            int[] touched = _parWorkerSwarmTouched[w];
+                            byte[] seen = _parWorkerSwarmSeen[w];
+                            for (int k = 0; k < touchedCnt; k++)
+                            {
+                                int tIdx = touched[k];
+                                seen[tIdx] = 0;
+                                StampNextTickSwarmPresenceTile(tIdx % dim, tIdx / dim, dim);
+                            }
+                            _parWorkerSwarmTouchedCounts[w] = 0;
+                        }
+                    }
+
+                    int parkedLen = ActiveUpdateEntityManager.ParkedTilePlusOne.Length;
+                    int bucketLen = _dormantBuckets.Length;
+                    _preSlotLoopActiveSimTick = simTick;
+                    try
+                    {
+                        for (int w = 0; w < wCount; w++)
+                        {
+                            int[] seqQ = _parSeqQueues[w];
+                            int seqCnt = _parSeqCounts[w];
+                            for (int k = 0; k < seqCnt; k++)
+                            {
+                                ExecuteSequentialPreSlot(
+                                    activeList, seqQ[k], simTick, showFullMap, hideEnemies,
+                                    perfActive, parkedLen, bucketLen);
+                            }
+                        }
+
+                        for (int j = initialCount; j < activeList.Count; j++)
+                        {
+                            DXEntity ent = activeList[j];
+                            if (ent != null && (ent.Flags & (DXEntity.DXEntityFlags.Disposed | DXEntity.DXEntityFlags.FreeingToPool)) == 0)
+                                UpdateEntitySlotInDeterministicLoop(ent, j);
+                        }
+                    }
+                    finally
+                    {
+                        _preSlotLoopActiveSimTick = -1;
+                    }
+                    return;
+                }
 
                 System.Threading.Tasks.Parallel.For(0, wCount, w =>
                 {
@@ -1753,151 +1925,20 @@ namespace TABCoopMod.Determinism
                     int wEnd = (int)(((long)initialCount * (w + 1)) / wCount);
                     PreClassifySlots(
                         activeList, wStart, wEnd, simTick, allowParking, dormEnabled, behLodEnabled,
-                        showFullMap, hideEnemies, bypassEndgame, directPhys, tileFlags, tileLen, dim);
+                        showFullMap, hideEnemies, bypassEndgame, directPhys, detPhys, tileFlags, tileLen, dim);
                 });
 
-                bool perfActive = DeterministicSandboxPatches.DiagPerfSamplingActive;
-                int parkedLen = ActiveUpdateEntityManager.ParkedTilePlusOne.Length;
-                int bucketLen = _dormantBuckets.Length;
+                int stdParkedLen = ActiveUpdateEntityManager.ParkedTilePlusOne.Length;
+                int stdBucketLen = _dormantBuckets.Length;
 
                 _preSlotLoopActiveSimTick = simTick;
                 try
                 {
                     for (int j = 0; j < initialCount; j++)
                     {
-                        ref readonly LodPreSlot s = ref _preSlots[j];
-                        byte act = s.Action;
-                        if (act == PreAct_Skip)
-                            continue;
-
-                        if (act == PreAct_ParkedDormant)
-                        {
-                            DXEntity parkedEnt = activeList[j];
-                            _curTickZombieTotal++;
-                            _curTickDormantCount++;
-                            StampDormancyRawIdx(parkedEnt, s.RawIdx, simTick + 1);
-                            continue;
-                        }
-
-                        if (act == PreAct_KinFastSkip)
-                        {
-                            _curTickZombieTotal++;
-                            StampNextTickSwarmPresence(s.CellX, s.CellY);
-                            if (perfActive)
-                            {
-                                SwarmAlgorithmicOptManager.DiagFlatMarchHits++;
-                                if (((simTick + activeList[j].HashCode) & 1) == 0)
-                                    DiagWindowBehLodSkipped++;
-                            }
-                            continue;
-                        }
-
-                        DXEntity ent = activeList[j];
-                        if (act == PreAct_InvokeRaw)
-                        {
-                            InvokeEntityUpdate(ent);
-                            continue;
-                        }
-
-                        if (act == PreAct_Fallback)
-                        {
-                            if ((uint)j < (uint)parkedLen && ActiveUpdateEntityManager.ParkedTilePlusOne[j] != 0)
-                            {
-                                ActiveUpdateEntityManager.ParkedTilePlusOne[j] = 0;
-                                ActiveUpdateEntityManager.DormantStreakBySlot[j] = 0;
-                            }
-                            UpdateEntitySlotInDeterministicLoop(ent, j);
-                            continue;
-                        }
-
-                        _curTickZombieTotal++;
-                        if ((s.StateMask & StateBit_AttackCC) != 0)
-                            StampNextTickSwarmPresence(s.CellX, s.CellY);
-
-                        if (act == PreAct_Dormant)
-                        {
-                            SwarmAlgorithmicOptManager.UnparkKinematicBody(ent);
-                            _curTickDormantCount++;
-                            StampDormancyRawIdx(ent, s.RawIdx, simTick + 1);
-
-                            if ((uint)j < (uint)parkedLen && (uint)s.TileIdx < (uint)bucketLen)
-                            {
-                                byte streak = ActiveUpdateEntityManager.DormantStreakBySlot[j];
-                                if (streak < 8) streak++;
-                                ActiveUpdateEntityManager.DormantStreakBySlot[j] = streak;
-                                if (streak >= 2 && s.RawIdx >= 0)
-                                {
-                                    ParkIntoDormantBucket(ent, j, s.RawIdx, s.TileIdx);
-                                    continue;
-                                }
-                            }
-
-                            if (!showFullMap && hideEnemies && (unchecked((uint)(simTick + ent.HashCode)) & 7u) == 0u)
-                            {
-                                var so = ent.SceneObject;
-                                if (so != null)
-                                {
-                                    bool watched = DeterministicFogWatchHelpers.IsCellWatchedForVisibility(_curTickMapLayers, new Point(s.CellX, s.CellY));
-                                    if (watched)
-                                    {
-                                        if (!so.Visible) so.Visible = true;
-                                        if (so.Opacity < 1f) so.Opacity = 1f;
-                                    }
-                                    else if (so.Opacity > 0f)
-                                    {
-                                        so.Opacity = 0f;
-                                    }
-                                }
-                            }
-                            continue;
-                        }
-
-                        if ((uint)j < (uint)parkedLen)
-                        {
-                            ActiveUpdateEntityManager.ParkedTilePlusOne[j] = 0;
-                            ActiveUpdateEntityManager.DormantStreakBySlot[j] = 0;
-                        }
-
-                        if (s.NeedKinUpdate != 0)
-                        {
-                            SwarmAlgorithmicOptManager.UpdateZombieKinematicEligibility(
-                                ent, s.RawIdx, s.TileIdx, s.TileFlags,
-                                (s.StateMask & (StateBit_UrgentActive | StateBit_Disabled)) != 0,
-                                (s.StateMask & StateBit_MovableMarchFar) != 0,
-                                isSpecialRanged: (s.NeedKinUpdate & 2) != 0);
-                        }
-
-                        if (act == PreAct_Flat)
-                        {
-                            if (SwarmAlgorithmicOptManager.RunFlatZombieStepDirect(ent))
-                            {
-                                if (s.SkipLodStep != 0 && ((simTick + ent.HashCode) & 1) == 0)
-                                {
-                                    if (!showFullMap && hideEnemies && _curTickMapLayers != null)
-                                    {
-                                        float fadeStep = SwarmAlgorithmicOptManager.IsKinematicBodyParked(ent) ? 0.18f : 0.09f;
-                                        ApplyInlineFogVisibilityFade(ent, s.CellX, s.CellY, fadeStep);
-                                    }
-                                    if (perfActive)
-                                        DiagWindowBehLodSkipped++;
-                                }
-                                continue;
-                            }
-                            act = s.SkipLodStep != 0 ? PreAct_InvokeSkipStep : PreAct_InvokeFull;
-                        }
-
-                        if (act == PreAct_InvokeSkipStep)
-                        {
-                            _activeSequentialZombie = ent;
-                            _activeSequentialSkipStep = true;
-                            InvokeEntityUpdate(ent);
-                            _activeSequentialSkipStep = false;
-                            _activeSequentialZombie = null;
-                        }
-                        else
-                        {
-                            InvokeEntityUpdate(ent);
-                        }
+                        ExecuteSequentialPreSlot(
+                            activeList, j, simTick, showFullMap, hideEnemies,
+                            perfActive, stdParkedLen, stdBucketLen);
                     }
 
                     for (int j = initialCount; j < activeList.Count; j++)
@@ -1950,6 +1991,477 @@ namespace TABCoopMod.Determinism
             }
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void ExecuteSequentialPreSlot(
+            List<DXEntity> activeList,
+            int j,
+            int simTick,
+            bool showFullMap,
+            bool hideEnemies,
+            bool perfActive,
+            int parkedLen,
+            int bucketLen)
+        {
+            ref readonly LodPreSlot s = ref _preSlots[j];
+            byte act = s.Action;
+            if (act == PreAct_Skip || act == PreAct_ParallelDone)
+                return;
+
+            if (act == PreAct_ParkedDormant)
+            {
+                DXEntity parkedEnt = activeList[j];
+                _curTickZombieTotal++;
+                _curTickDormantCount++;
+                StampDormancyRawIdx(parkedEnt, s.RawIdx, simTick + 1);
+                return;
+            }
+
+            if (act == PreAct_KinFastSkip)
+            {
+                _curTickZombieTotal++;
+                StampNextTickSwarmPresence(s.CellX, s.CellY);
+                if (perfActive)
+                {
+                    SwarmAlgorithmicOptManager.DiagFlatMarchHits++;
+                    if (((simTick + activeList[j].HashCode) & 1) == 0)
+                        DiagWindowBehLodSkipped++;
+                }
+                return;
+            }
+
+            DXEntity ent = activeList[j];
+            if (act == PreAct_InvokeRaw)
+            {
+                InvokeEntityUpdate(ent);
+                return;
+            }
+
+            if (act == PreAct_Fallback)
+            {
+                if ((uint)j < (uint)parkedLen && ActiveUpdateEntityManager.ParkedTilePlusOne[j] != 0)
+                {
+                    ActiveUpdateEntityManager.ParkedTilePlusOne[j] = 0;
+                    ActiveUpdateEntityManager.DormantStreakBySlot[j] = 0;
+                }
+                UpdateEntitySlotInDeterministicLoop(ent, j);
+                return;
+            }
+
+            _curTickZombieTotal++;
+            if ((s.StateMask & StateBit_AttackCC) != 0)
+                StampNextTickSwarmPresence(s.CellX, s.CellY);
+
+            if (act == PreAct_Dormant)
+            {
+                SwarmAlgorithmicOptManager.UnparkKinematicBody(ent);
+                _curTickDormantCount++;
+                StampDormancyRawIdx(ent, s.RawIdx, simTick + 1);
+
+                if ((uint)j < (uint)parkedLen && (uint)s.TileIdx < (uint)bucketLen)
+                {
+                    byte streak = ActiveUpdateEntityManager.DormantStreakBySlot[j];
+                    if (streak < 8) streak++;
+                    ActiveUpdateEntityManager.DormantStreakBySlot[j] = streak;
+                    if (streak >= 2 && s.RawIdx >= 0)
+                    {
+                        ParkIntoDormantBucket(ent, j, s.RawIdx, s.TileIdx);
+                        return;
+                    }
+                }
+
+                if (!showFullMap && hideEnemies && (unchecked((uint)(simTick + ent.HashCode)) & 7u) == 0u)
+                {
+                    var so = ent.SceneObject;
+                    if (so != null)
+                    {
+                        bool watched = DeterministicFogWatchHelpers.IsCellWatchedForVisibility(_curTickMapLayers, new Point(s.CellX, s.CellY));
+                        if (watched)
+                        {
+                            if (!so.Visible) so.Visible = true;
+                            if (so.Opacity < 1f) so.Opacity = 1f;
+                        }
+                        else if (so.Opacity > 0f)
+                        {
+                            so.Opacity = 0f;
+                        }
+                    }
+                }
+                return;
+            }
+
+            if ((uint)j < (uint)parkedLen)
+            {
+                ActiveUpdateEntityManager.ParkedTilePlusOne[j] = 0;
+                ActiveUpdateEntityManager.DormantStreakBySlot[j] = 0;
+            }
+
+            if (s.NeedKinUpdate != 0)
+            {
+                SwarmAlgorithmicOptManager.UpdateZombieKinematicEligibility(
+                    ent, s.RawIdx, s.TileIdx, s.TileFlags,
+                    (s.StateMask & (StateBit_UrgentActive | StateBit_Disabled)) != 0,
+                    (s.StateMask & StateBit_MovableMarchFar) != 0,
+                    isSpecialRanged: (s.NeedKinUpdate & 2) != 0);
+            }
+
+            if (act == PreAct_Flat)
+            {
+                if (SwarmAlgorithmicOptManager.RunFlatZombieStepDirect(ent))
+                {
+                    if (s.SkipLodStep != 0 && ((simTick + ent.HashCode) & 1) == 0)
+                    {
+                        if (!showFullMap && hideEnemies && _curTickMapLayers != null)
+                        {
+                            float fadeStep = SwarmAlgorithmicOptManager.IsKinematicBodyParked(ent) ? 0.18f : 0.09f;
+                            ApplyInlineFogVisibilityFade(ent, s.CellX, s.CellY, fadeStep);
+                        }
+                        if (perfActive)
+                            DiagWindowBehLodSkipped++;
+                    }
+                    return;
+                }
+                act = s.SkipLodStep != 0 ? PreAct_InvokeSkipStep : PreAct_InvokeFull;
+            }
+
+            if (act == PreAct_InvokeSkipStep)
+            {
+                _activeSequentialZombie = ent;
+                _activeSequentialSkipStep = true;
+                InvokeEntityUpdate(ent);
+                _activeSequentialSkipStep = false;
+                _activeSequentialZombie = null;
+            }
+            else
+            {
+                InvokeEntityUpdate(ent);
+            }
+        }
+
+        private static void PreClassifyAndExecuteSafeParallelSlots(
+            int workerIdx,
+            List<DXEntity> activeList,
+            int start,
+            int end,
+            int simTick,
+            bool allowParking,
+            bool dormEnabled,
+            bool behLodEnabled,
+            bool showFullMap,
+            bool hideEnemies,
+            bool bypassEndgame,
+            bool directPhys,
+            bool detPhys,
+            bool coarseReady,
+            bool hasFallenBases,
+            bool perfActive,
+            byte[] tileFlags,
+            int tileLen,
+            int dim)
+        {
+            var pre = _preSlots;
+            var parkedArr = ActiveUpdateEntityManager.ParkedTilePlusOne;
+            var streakArr = ActiveUpdateEntityManager.DormantStreakBySlot;
+            int parkedLen = parkedArr.Length;
+            var hashArr = ActiveUpdateEntityManager.SlotHashCode;
+            var rawIdxArr = ActiveUpdateEntityManager.SlotRawIndex;
+            var typeCache = ActiveUpdateEntityManager.SlotPackedType;
+            int typeCacheLen = typeCache.Length;
+
+            int[] seqQ = _parSeqQueues[workerIdx];
+            int seqCap = seqQ.Length;
+            int seqCnt = 0;
+
+            byte[] localSwarmSeen = _parWorkerSwarmSeen[workerIdx];
+            int[] localSwarmTouched = _parWorkerSwarmTouched[workerIdx];
+            int swarmTouchedCnt = 0;
+
+            int localZombieTotal = 0;
+            long localFlatHits = 0;
+            long localBehSkipHits = 0;
+            long localParLogicHits = 0;
+
+            for (int j = start; j < end; j++)
+            {
+                if (allowParking && (uint)j < (uint)parkedLen)
+                {
+                    ushort parkedPlusOne = parkedArr[j];
+                    if (parkedPlusOne != 0)
+                    {
+                        int tIdx = parkedPlusOne - 1;
+                        if ((uint)tIdx < (uint)tileLen && tileFlags[tIdx] == 0)
+                        {
+                            int hash = hashArr[j];
+                            if ((unchecked((uint)(simTick + hash)) & 7u) != 0u)
+                            {
+                                pre[j].Action = PreAct_ParkedDormant;
+                                pre[j].RawIdx = rawIdxArr[j];
+                                if (seqCnt == seqCap) { Array.Resize(ref seqQ, seqCap * 2); _parSeqQueues[workerIdx] = seqQ; seqCap = seqQ.Length; }
+                                seqQ[seqCnt++] = j;
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                DXEntity ent = activeList[j];
+                if (ent == null || (ent.Flags & (DXEntity.DXEntityFlags.Disposed | DXEntity.DXEntityFlags.FreeingToPool)) != 0)
+                {
+                    pre[j].Action = PreAct_Skip;
+                    continue;
+                }
+
+                byte packedType = (uint)j < (uint)typeCacheLen ? typeCache[j] : (byte)0;
+                byte kind;
+                bool isStdZombieUpdate;
+                if (packedType != 0)
+                {
+                    kind = (byte)((packedType & 0x07) - 1);
+                    isStdZombieUpdate = (packedType & 0x08) != 0;
+                }
+                else
+                {
+                    Type entType = ent.GetType();
+                    kind = ClassifyZombieType(entType);
+                    isStdZombieUpdate = (kind == ZombieKind_StandardMelee || kind == ZombieKind_SpecialRanged)
+                        && SwarmAlgorithmicOptManager.IsStandardZombieUpdateType(entType);
+                    if ((uint)j < (uint)typeCacheLen)
+                        typeCache[j] = (byte)(((kind + 1) & 0x07) | (isStdZombieUpdate ? 0x08 : 0));
+                }
+
+                if (kind == ZombieKind_NotZombie)
+                {
+                    pre[j].Action = PreAct_InvokeRaw;
+                    if (seqCnt == seqCap) { Array.Resize(ref seqQ, seqCap * 2); _parSeqQueues[workerIdx] = seqQ; seqCap = seqQ.Length; }
+                    seqQ[seqCnt++] = j;
+                    continue;
+                }
+                if (kind == ZombieKind_CosmeticLocal || kind == ZombieKind_BossExempt || bypassEndgame)
+                {
+                    pre[j].Action = PreAct_Fallback;
+                    if (seqCnt == seqCap) { Array.Resize(ref seqQ, seqCap * 2); _parSeqQueues[workerIdx] = seqQ; seqCap = seqQ.Length; }
+                    seqQ[seqCnt++] = j;
+                    continue;
+                }
+
+                Point rawCell = _fastGetRawCell(ent);
+                int tx = rawCell.X >> TileShift;
+                int ty = rawCell.Y >> TileShift;
+                bool inBounds = (uint)tx < (uint)dim && (uint)ty < (uint)dim;
+                int tileIdx = inBounds ? (ty * dim + tx) : -1;
+                byte flags = tileIdx >= 0 ? tileFlags[tileIdx] : TileFlag_Zone0Inner;
+
+                if (behLodEnabled
+                    && isStdZombieUpdate
+                    && SwarmAlgorithmicOptManager.OptFlatMarchActive
+                    && tileIdx >= 0
+                    && (flags & (TileFlag_Zone0Inner | TileFlag_Zone0Special)) == 0)
+                {
+                    int kHash = (uint)j < (uint)hashArr.Length ? hashArr[j] : ent.HashCode;
+                    uint kPhase = unchecked((uint)(simTick + kHash));
+                    if ((kPhase & 3u) != 0u && (kPhase % 15u) != 0u)
+                    {
+                        int kRawIdx = (uint)j < (uint)rawIdxArr.Length ? rawIdxArr[j] : _fastGetRawIndex(ent);
+                        if (SwarmAlgorithmicOptManager.IsFastEligibleForKinLogicSkip(ent, kRawIdx, tileIdx))
+                        {
+                            pre[j].Action = PreAct_ParallelDone;
+                            localZombieTotal++;
+                            if (localSwarmSeen[tileIdx] == 0)
+                            {
+                                localSwarmSeen[tileIdx] = 1;
+                                localSwarmTouched[swarmTouchedCnt++] = tileIdx;
+                            }
+                            if (perfActive)
+                            {
+                                localFlatHits++;
+                                if ((kPhase & 1u) == 0u)
+                                    localBehSkipHits++;
+                                localParLogicHits++;
+                            }
+                            continue;
+                        }
+                    }
+                }
+
+                bool wantDormantCheck = dormEnabled && tileIdx >= 0 && flags == 0;
+                int stateMask = _fastInspectZombie(ent, wantDormantCheck, out int cellX, out int cellY, out int rawIndex);
+
+                pre[j].TileFlags = flags;
+                pre[j].RawIdx = rawIndex;
+                pre[j].TileIdx = tileIdx;
+                pre[j].CellX = cellX;
+                pre[j].CellY = cellY;
+                pre[j].StateMask = stateMask;
+
+                if ((stateMask & StateBit_Disabled) != 0)
+                {
+                    pre[j].Action = PreAct_Fallback;
+                    if (seqCnt == seqCap) { Array.Resize(ref seqQ, seqCap * 2); _parSeqQueues[workerIdx] = seqQ; seqCap = seqQ.Length; }
+                    seqQ[seqCnt++] = j;
+                    continue;
+                }
+
+                if (wantDormantCheck && (stateMask & (StateBit_UrgentActive | StateBit_AttackCC | StateBit_HasGoalOrTarget)) == 0)
+                {
+                    var body = ent.Body;
+                    bool bodyAtRest = true;
+                    if (body != null && body.Handle != IntPtr.Zero && directPhys)
+                    {
+                        PointF vel;
+                        if (detPhys)
+                            DeterministicPhysics.DeterministicPhysicsWorld.TryReadVelFast(body.Handle, out vel);
+                        else
+                            vel = LockstepClock.NativePhysicsDirectAccessor.ReadVel(body.Handle);
+                        if (vel.X * vel.X + vel.Y * vel.Y >= 0.0025f)
+                            bodyAtRest = false;
+                    }
+                    if (bodyAtRest)
+                    {
+                        pre[j].Action = PreAct_Dormant;
+                        if (seqCnt == seqCap) { Array.Resize(ref seqQ, seqCap * 2); _parSeqQueues[workerIdx] = seqQ; seqCap = seqQ.Length; }
+                        seqQ[seqCnt++] = j;
+                        continue;
+                    }
+                }
+
+                uint phase = unchecked((uint)(simTick + ent.HashCode));
+                bool skipLodStep = false;
+                if (behLodEnabled
+                    && (stateMask & StateBit_UrgentActive) == 0
+                    && (stateMask & StateBit_MovableMarchFar) != 0)
+                {
+                    byte zone0Bit = kind == ZombieKind_SpecialRanged ? TileFlag_Zone0Special : TileFlag_Zone0Inner;
+                    if ((flags & zone0Bit) == 0)
+                    {
+                        skipLodStep = (flags & TileFlag_Zone1Crowd) != 0
+                            ? (phase % 6u) != 0u
+                            : (phase & 7u) != 0u;
+                    }
+                }
+
+                bool isSpecRanged = kind == ZombieKind_SpecialRanged;
+                pre[j].SkipLodStep = skipLodStep ? (byte)1 : (byte)0;
+                bool needKin = SwarmAlgorithmicOptManager.NeedsKinematicEligibilityUpdate(
+                    ent, rawIndex, tileIdx, flags,
+                    (stateMask & (StateBit_UrgentActive | StateBit_Disabled)) != 0,
+                    (stateMask & StateBit_MovableMarchFar) != 0,
+                    isSpecialRanged: isSpecRanged);
+                pre[j].NeedKinUpdate = needKin ? (byte)(isSpecRanged ? 3 : 1) : (byte)0;
+
+                bool canFlat = (stateMask & (StateBit_UrgentActive | StateBit_Disabled)) == 0
+                    && SwarmAlgorithmicOptManager.CanRunFlatZombieUpdate(ent, simTick, skipLodStep, showFullMap, hideEnemies, isStdZombieUpdate);
+
+                // Strictly non-Zone0 safe zombies (>=20 cells from all player units/structures/towers & zero coarse targets)
+                // cannot be damaged, killed, or interacted with by Phase B combat; execute their self-contained update here!
+                bool safeNonZone0 = isStdZombieUpdate
+                    && !needKin
+                    && tileIdx >= 0
+                    && (flags & (TileFlag_Zone0Inner | TileFlag_Zone0Special)) == 0
+                    && (stateMask & (StateBit_UrgentActive | StateBit_Disabled)) == 0
+                    && coarseReady
+                    && ZombieWatcherCoarseGrid.IsAreaEmptyAroundZombie(cellX, cellY, 15.0f);
+
+                if (safeNonZone0 && canFlat)
+                {
+                    if (SwarmAlgorithmicOptManager.RunFlatZombieStepDirectNoStats(ent))
+                    {
+                        if ((uint)j < (uint)parkedLen)
+                        {
+                            parkedArr[j] = 0;
+                            streakArr[j] = 0;
+                        }
+                        if (skipLodStep && (phase & 1u) == 0u)
+                        {
+                            if (!showFullMap && hideEnemies && _curTickMapLayers != null)
+                            {
+                                float fadeStep = SwarmAlgorithmicOptManager.IsKinematicBodyParked(ent) ? 0.18f : 0.09f;
+                                ApplyInlineFogVisibilityFade(ent, cellX, cellY, fadeStep);
+                            }
+                            if (perfActive)
+                                localBehSkipHits++;
+                        }
+                        localZombieTotal++;
+                        if ((stateMask & StateBit_AttackCC) != 0 && localSwarmSeen[tileIdx] == 0)
+                        {
+                            localSwarmSeen[tileIdx] = 1;
+                            localSwarmTouched[swarmTouchedCnt++] = tileIdx;
+                        }
+                        if (perfActive)
+                        {
+                            localFlatHits++;
+                            localParLogicHits++;
+                        }
+                        pre[j].Action = PreAct_ParallelDone;
+                        continue;
+                    }
+                    canFlat = false;
+                }
+
+                // S4 core: execute safe non-Zone0 full/skip-step standard marching zombie updates in parallel.
+                // Guard rails exclude noise fields, fallen-base multi-faction redirects, sound ticks (%30),
+                // call-nearby ticks (%119), path-recheck ticks (%180), and any CMovable lacking StateBit_SafeParallelMov.
+                if (safeNonZone0
+                    && !canFlat
+                    && !hasFallenBases
+                    && kind == ZombieKind_StandardMelee
+                    && (phase % 30u) != 0u)
+                {
+                    bool canRunSkipInPar = skipLodStep;
+                    bool canRunFullInPar = !skipLodStep
+                        && (stateMask & StateBit_AttackCC) != 0
+                        && (stateMask & StateBit_MovableMarchFar) != 0
+                        && (stateMask & StateBit_SafeParallelMov) != 0
+                        && (flags & TileFlag_InNoiseField) == 0
+                        && (phase % 119u) != 0u
+                        && (phase % 180u) != 0u;
+
+                    if (canRunSkipInPar || canRunFullInPar)
+                    {
+                        if ((uint)j < (uint)parkedLen)
+                        {
+                            parkedArr[j] = 0;
+                            streakArr[j] = 0;
+                        }
+                        if (canRunSkipInPar)
+                        {
+                            _activeSequentialZombie = ent;
+                            _activeSequentialSkipStep = true;
+                            InvokeEntityUpdate(ent);
+                            _activeSequentialSkipStep = false;
+                            _activeSequentialZombie = null;
+                        }
+                        else
+                        {
+                            InvokeEntityUpdate(ent);
+                        }
+
+                        localZombieTotal++;
+                        if ((stateMask & StateBit_AttackCC) != 0 && localSwarmSeen[tileIdx] == 0)
+                        {
+                            localSwarmSeen[tileIdx] = 1;
+                            localSwarmTouched[swarmTouchedCnt++] = tileIdx;
+                        }
+                        if (perfActive)
+                            localParLogicHits++;
+                        pre[j].Action = PreAct_ParallelDone;
+                        continue;
+                    }
+                }
+
+                pre[j].Action = canFlat
+                    ? PreAct_Flat
+                    : (skipLodStep ? PreAct_InvokeSkipStep : PreAct_InvokeFull);
+                if (seqCnt == seqCap) { Array.Resize(ref seqQ, seqCap * 2); _parSeqQueues[workerIdx] = seqQ; seqCap = seqQ.Length; }
+                seqQ[seqCnt++] = j;
+            }
+
+            _parSeqCounts[workerIdx] = seqCnt;
+            _parWorkerSwarmTouchedCounts[workerIdx] = swarmTouchedCnt;
+            _parWorkerZombieTotals[workerIdx] = localZombieTotal;
+            _parWorkerFlatHits[workerIdx] = localFlatHits;
+            _parWorkerBehLodSkipped[workerIdx] = localBehSkipHits;
+            _parWorkerParallelLogicHits[workerIdx] = localParLogicHits;
+        }
+
         private static void PreClassifySlots(
             List<DXEntity> activeList,
             int start,
@@ -1962,6 +2474,7 @@ namespace TABCoopMod.Determinism
             bool hideEnemies,
             bool bypassEndgame,
             bool directPhys,
+            bool detPhys,
             byte[] tileFlags,
             int tileLen,
             int dim)
@@ -2085,7 +2598,11 @@ namespace TABCoopMod.Determinism
                     bool bodyAtRest = true;
                     if (body != null && body.Handle != IntPtr.Zero && directPhys)
                     {
-                        PointF vel = LockstepClock.NativePhysicsDirectAccessor.ReadVel(body.Handle);
+                        PointF vel;
+                        if (detPhys)
+                            DeterministicPhysics.DeterministicPhysicsWorld.TryReadVelFast(body.Handle, out vel);
+                        else
+                            vel = LockstepClock.NativePhysicsDirectAccessor.ReadVel(body.Handle);
                         if (vel.X * vel.X + vel.Y * vel.Y >= 0.0025f)
                             bodyAtRest = false;
                     }
@@ -2256,9 +2773,14 @@ namespace TABCoopMod.Determinism
             {
                 var body = entity.Body;
                 bool bodyAtRest = true;
-                if (body != null && body.Handle != IntPtr.Zero && LockstepClock.NativePhysicsDirectAccessor.IsEnabled)
+                bool detPhysSeq = DeterministicPhysics.DeterministicPhysicsWorld.IsActive;
+                if (body != null && body.Handle != IntPtr.Zero && (detPhysSeq || LockstepClock.NativePhysicsDirectAccessor.IsEnabled))
                 {
-                    PointF vel = LockstepClock.NativePhysicsDirectAccessor.ReadVel(body.Handle);
+                    PointF vel;
+                    if (detPhysSeq)
+                        DeterministicPhysics.DeterministicPhysicsWorld.TryReadVelFast(body.Handle, out vel);
+                    else
+                        vel = LockstepClock.NativePhysicsDirectAccessor.ReadVel(body.Handle);
                     if (vel.X * vel.X + vel.Y * vel.Y >= 0.0025f)
                         bodyAtRest = false;
                 }
@@ -2391,7 +2913,12 @@ namespace TABCoopMod.Determinism
             if (_activeSequentialSkipStep && ReferenceEquals(entity, _activeSequentialZombie))
             {
                 if (DeterministicSandboxPatches.DiagPerfSamplingActive)
-                    DiagWindowBehLodSkipped++;
+                {
+                    if (LockstepClock.IsParallelLogicSubWorker)
+                        Interlocked.Increment(ref DiagWindowBehLodSkipped);
+                    else
+                        DiagWindowBehLodSkipped++;
+                }
                 return true;
             }
             return false;
