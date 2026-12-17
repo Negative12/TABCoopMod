@@ -444,6 +444,30 @@ namespace TABCoopMod.Sync
             SpawnMode = mode;
         }
 
+        public static void SetExperimentalPhysicsOverride(bool enabled)
+        {
+            if (!IsSessionActive || !Transport.IsHost || AreLobbySettingsLocked || IsExperimentalPhysicsLockedByEnv) return;
+            if (ExperimentalPhysicsOverride == enabled) return;
+            ExperimentalPhysicsOverride = enabled;
+            SyncedDeterministicPhysics = enabled;
+            LocalPreferencesStore.SetExperimentalPhysicsOverride(enabled);
+            ModLogger.Info($"[CoopSessionManager] ExperimentalPhysicsOverride changed to {enabled}.");
+            BroadcastLobbyRoster();
+            LobbyStateChanged?.Invoke();
+        }
+
+        public static void ToggleExperimentalPhysicsOverride()
+        {
+            if (!IsSessionActive || !Transport.IsHost || AreLobbySettingsLocked || IsExperimentalPhysicsLockedByEnv) return;
+            SetExperimentalPhysicsOverride(!ExperimentalPhysicsOverride);
+        }
+
+        internal static void ApplySyncedExperimentalPhysicsOverride(bool enabled)
+        {
+            ExperimentalPhysicsOverride = enabled;
+            SyncedDeterministicPhysics = enabled;
+        }
+
         public static bool ToggleResumeCountdown()
         {
             return SetResumeCountdownEnabled(!ResumeCountdownEnabled);
@@ -644,6 +668,7 @@ namespace TABCoopMod.Sync
                 foreach (var p in _lobbyRoster)
                     w.Write(p.EffectiveFactionSlot);
                 w.Write(ResumeCountdownEnabled);
+                w.Write(ExperimentalPhysicsOverride);
             });
             SyncLocalFactionSlotFromRoster();
         }
@@ -1009,6 +1034,10 @@ namespace TABCoopMod.Sync
             DefeatRule = MultiFactionDefeatRule.AllBasesLost;
             SpawnMode = MultiFactionSpawnMode.Separated;
             ResumeCountdownEnabled = true;
+            ExperimentalPhysicsOverride = TestHarnessConfig.HasDeterministicPhysicsEnv
+                ? TestHarnessConfig.DeterministicPhysics
+                : LocalPreferencesStore.ExperimentalPhysicsOverride;
+            SyncedDeterministicPhysics = ExperimentalPhysicsOverride;
             FactionOwnershipTracker.Reset();
             HostActionHint = string.Empty;
 
@@ -1084,6 +1113,8 @@ namespace TABCoopMod.Sync
             LocalTcpLoopbackTransport.HostRoomPhaseProvider = null;
             LocalTcpLoopbackTransport.HostGameModeProvider = null;
             ResetSyncTrackingState();
+            ExperimentalPhysicsOverride = false;
+            SyncedDeterministicPhysics = false;
             LockstepClock.DisableDeterministicSandbox();
             AllyStates.Clear();
             _localOutgoingQueue.Clear();

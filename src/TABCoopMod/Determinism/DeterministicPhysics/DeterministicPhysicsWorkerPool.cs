@@ -1,0 +1,178 @@
+using System;
+using System.Runtime.CompilerServices;
+using System.Threading;
+
+namespace TABCoopMod.Determinism.DeterministicPhysics
+{
+    /// <summary>
+    /// Persistent low-latency worker pool for deterministic parallel physics sweeps.
+    /// Uses a short spin-wait followed by Yield/Event parking so background or render
+    /// threads preempting a worker never cause multi-millisecond spin stalls.
+    /// </summary>
+    internal sealed class DeterministicPhysicsWorkerPool : IDisposable
+    {
+        public const int MaxWorkers = 4;
+
+        private readonly object _lifecycleLock = new object();
+        private Thread[] _threads;
+        private ManualResetEventSlim _wake;
+        private volatile bool _disposed;
+        private volatile int _workerCount = 1;
+        private Action<int> _currentAction;
+        private volatile int _epoch;
+        private int _doneCount;
+
+        public int Workers => _workerCount;
+
+        public void EnsureWorkers(int desiredWorkers)
+        {
+            int clamped = desiredWorkers < 1 ? 1 : (desiredWorkers > MaxWorkers ? MaxWorkers : desiredWorkers);
+            if (_workerCount == clamped && (_threads != null || clamped == 1))
+                return;
+
+            lock (_lifecycleLock)
+            {
+                if (_workerCount == clamped && (_threads != null || clamped == 1))
+                    return;
+
+                ShutdownThreadsLocked();
+                _disposed = false;
+                _workerCount = clamped;
+
+                if (clamped > 1)
+                {
+                    _wake = new ManualResetEventSlim(false);
+                    _epoch = 0;
+                    _doneCount = 0;
+                    _threads = new Thread[clamped - 1];
+                    for (int i = 0; i < clamped - 1; i++)
+                    {
+                        int workerId = i + 1;
+                        var t = new Thread(() => WorkerLoop(workerId))
+                        {
+                            IsBackground = true,
+                            Name = "TABCoop-DetPhysW-" + workerId
+                        };
+                        _threads[i] = t;
+                        t.Start();
+                    }
+                }
+            }
+        }
+
+        private void WorkerLoop(int workerId)
+        {
+            int seenEpoch = 0;
+            while (true)
+            {
+                int spin = 0;
+                while (_epoch == seenEpoch && !_disposed)
+                {
+                    if (spin < 120)
+                    {
+                        Thread.SpinWait(12);
+                        spin++;
+                    }
+                    else if (spin < 160)
+                    {
+                        Thread.Yield();
+                        spin++;
+                    }
+                    else
+                    {
+                        var wake = _wake;
+                        if (wake != null)
+                        {
+                            try { wake.Wait(5); } catch (ObjectDisposedException) { return; }
+                        }
+                        else
+                        {
+                            Thread.Yield();
+                        }
+                        spin = 0;
+                    }
+                }
+
+                if (_disposed)
+                    return;
+
+                seenEpoch = _epoch;
+                var action = _currentAction;
+                try
+                {
+                    action?.Invoke(workerId);
+                }
+                finally
+                {
+                    Interlocked.Increment(ref _doneCount);
+                }
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void Run(Action<int> action)
+        {
+            int w = _workerCount;
+            if (w <= 1 || _threads == null)
+            {
+                action(0);
+                return;
+            }
+
+            _currentAction = action;
+            Volatile.Write(ref _doneCount, 0);
+            _wake?.Set();
+            Interlocked.Increment(ref _epoch);
+
+            action(0);
+
+            int needed = w - 1;
+            int spin = 0;
+            while (Volatile.Read(ref _doneCount) < needed)
+            {
+                if (spin < 160)
+                {
+                    Thread.SpinWait(8);
+                    spin++;
+                }
+                else
+                {
+                    Thread.Yield();
+                }
+            }
+        }
+
+        public void Park()
+        {
+            _wake?.Reset();
+        }
+
+        private void ShutdownThreadsLocked()
+        {
+            _disposed = true;
+            _wake?.Set();
+            if (_threads != null)
+            {
+                for (int i = 0; i < _threads.Length; i++)
+                {
+                    try { _threads[i]?.Join(500); } catch { }
+                }
+                _threads = null;
+            }
+            if (_wake != null)
+            {
+                try { _wake.Dispose(); } catch { }
+                _wake = null;
+            }
+            _workerCount = 1;
+        }
+
+        public void Dispose()
+        {
+            lock (_lifecycleLock)
+            {
+                ShutdownThreadsLocked();
+            }
+        }
+    }
+}

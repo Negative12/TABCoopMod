@@ -1,0 +1,401 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Runtime.Serialization;
+using DXVision;
+using TABCoopMod.Determinism.DeterministicPhysics;
+using TABCoopMod.Sync;
+using Xunit;
+
+namespace TABCoopMod.Tests
+{
+    public sealed class DeterministicPhysicsTests
+    {
+        private static DXEntity MakeStubEntity(ulong id)
+        {
+            var ent = (DXEntity)FormatterServices.GetUninitializedObject(typeof(DXEntity));
+            ent.ID = id;
+            return ent;
+        }
+
+        private static DXPhysicBody MakeStubBody(DXEntity ent, DXPhysicalShape shape)
+        {
+            var body = (DXPhysicBody)FormatterServices.GetUninitializedObject(typeof(DXPhysicBody));
+            body.GameEntity = ent;
+            body.UserData = ent;
+            DeterministicPhysicsBodyReflection.SetShape(body, shape);
+            return body;
+        }
+
+        private static void ApplyMovableForce(DeterministicPhysicsEngine eng, IntPtr h, float targetX, float targetY, float speed, float mass)
+        {
+            PointF pos = eng.GetPosition(h);
+            PointF vel = eng.GetVelocity(h);
+            if (speed <= 0f)
+            {
+                eng.SetVelocity(h, 0f, 0f);
+                eng.SetForce(h, 0f, 0f);
+                return;
+            }
+            float dx = targetX - pos.X, dy = targetY - pos.Y;
+            float d2 = dx * dx + dy * dy;
+            float desired = speed * 1.3f;
+            float fx, fy;
+            if (d2 <= 0.01f)
+            {
+                fx = -vel.X * mass * 12f;
+                fy = -vel.Y * mass * 12f;
+            }
+            else if (d2 <= (desired * desired) / 144f)
+            {
+                fx = (dx - vel.X) * mass * 12f;
+                fy = (dy - vel.Y) * mass * 12f;
+            }
+            else
+            {
+                float invD = 1f / (float)Math.Sqrt(d2);
+                fx = (dx * invD * desired - vel.X) * mass * 12f;
+                fy = (dy * invD * desired - vel.Y) * mass * 12f;
+            }
+            eng.SetForce(h, fx, fy);
+        }
+
+        [Fact]
+        public void FixedMath_ISqrt64_And_SinCos_AreExactAndDeterministic()
+        {
+            ulong[] cases =
+            {
+                0UL, 1UL, 2UL, 3UL, 4UL, 15UL, 16UL, 17UL, 65535UL, 65536UL,
+                1234567890123UL, (1UL << 50) + 99999UL, ulong.MaxValue - 1UL, ulong.MaxValue
+            };
+            foreach (ulong n in cases)
+            {
+                long r = FixedMath.ISqrt64(n);
+                Assert.True(r >= 0);
+                ulong ur = (ulong)r;
+                if (ur > 0UL)
+                    Assert.True(ur <= n / ur, $"ISqrt64({n})={ur} squared exceeds n");
+                if (ur < uint.MaxValue)
+                    Assert.True((ur + 1UL) > n / (ur + 1UL), $"ISqrt64({n})={ur} is too small");
+            }
+
+            // Exact cardinal angles
+            FixedMath.SinCosDegQ16(0, out long s0, out long c0);
+            Assert.Equal(0L, s0); Assert.Equal(FixedMath.One, c0);
+
+            FixedMath.SinCosDegQ16(90 * (int)FixedMath.One, out long s90, out long c90);
+            Assert.Equal(FixedMath.One, s90); Assert.Equal(0L, c90);
+
+            FixedMath.SinCosDegQ16(180 * (int)FixedMath.One, out long s180, out long c180);
+            Assert.Equal(0L, s180); Assert.Equal(-FixedMath.One, c180);
+
+            FixedMath.SinCosDegQ16(-90 * (int)FixedMath.One, out long sm90, out long cm90);
+            Assert.Equal(-FixedMath.One, sm90); Assert.Equal(0L, cm90);
+
+            // General angle accuracy (< 0.0005 vs double) and unit-length invariance
+            for (int deg = -360; deg <= 720; deg += 7)
+            {
+                FixedMath.SinCosDegQ16(deg * (int)FixedMath.One, out long sq, out long cq);
+                double rad = deg * Math.PI / 180.0;
+                double sErr = Math.Abs(FixedMath.Q16ToFloat(sq) - Math.Sin(rad));
+                double cErr = Math.Abs(FixedMath.Q16ToFloat(cq) - Math.Cos(rad));
+                Assert.True(sErr < 0.0005, $"sin({deg}) err={sErr}");
+                Assert.True(cErr < 0.0005, $"cos({deg}) err={cErr}");
+            }
+        }
+
+        [Fact]
+        public void CMovable_SteadyStateSpeed_MatchesChipmunkDampingFormula()
+        {
+            using (var eng = new DeterministicPhysicsEngine { ConfiguredWorkers = 1 })
+            {
+                var ent = MakeStubEntity(1001UL);
+                var body = MakeStubBody(ent, DXPhysicalShape.Circle);
+                IntPtr h = eng.CreateBody(DXPhysicalShape.Circle, 1.0f, 50f, 50f, 0.30f, 0f, DXBodyType.Dynamic, body, ent);
+                eng.SetCategoryMask(h, 2u);
+                eng.SetCollisionMask(h, 1u | 2u);
+
+                const float unitSpeed = 2.4f;
+                for (int s = 0; s < 40; s++)
+                {
+                    ApplyMovableForce(eng, h, 200f, 50f, unitSpeed, 1.0f);
+                    eng.Step(1f / 12f);
+                }
+
+                // Exact Chipmunk steady-state speed: 1.3 / (2 - 0.001^(1/12)) * speed = 0.904248 * speed
+                PointF vel = eng.GetVelocity(h);
+                double expected = 0.904248 * unitSpeed;
+                Assert.InRange(vel.X, expected * 0.995, expected * 1.005);
+                Assert.InRange(Math.Abs(vel.Y), 0.0, 0.001);
+            }
+        }
+
+        private static (ulong Hash, int Tunneled, double SniperMaxDisp, double BossAvgX) RunMixedCrowdScenario(
+            int workers,
+            int insertionOrderMode, // 0=normal, 1=reversed, 2=shuffled
+            int localCosmeticCount)
+        {
+            using (var eng = new DeterministicPhysicsEngine { ConfiguredWorkers = workers, Iterations = 8 })
+            {
+                // 1-cell stone wall + canyon sides
+                var statics = new[]
+                {
+                    (x: 130.5f, y: 120f, w: 1f, h: 24f),
+                    (x: 113f, y: 107f, w: 46f, h: 2f),
+                    (x: 113f, y: 133f, w: 46f, h: 2f)
+                };
+                for (int i = 0; i < statics.Length; i++)
+                {
+                    var st = statics[i];
+                    IntPtr sh = eng.CreateBody(DXPhysicalShape.Rectangle, 1f, st.x, st.y, st.w, st.h, DXBodyType.Static, null, null);
+                    eng.SetCategoryMask(sh, 1u | 8192u);
+                    eng.SetCollisionMask(sh, uint.MaxValue);
+                }
+
+                var rng = new Random(20261217);
+                var specs = new List<(ulong id, float x, float y, float r, float m, float spd, float tx, float ty, int grp)>();
+                // 600 zombies slamming wall
+                for (int i = 0; i < 600; i++)
+                    specs.Add(((ulong)(2000 + i), 102f + (float)(rng.NextDouble() * 26.0), 109f + (float)(rng.NextDouble() * 22.0), 0.32f, 1.0f, 2.6f, 145f, 120f, 0));
+                // 6 Giants pushing through
+                for (int i = 0; i < 6; i++)
+                    specs.Add(((ulong)(8000 + i), 106f + i * 1.5f, 112f + i * 3.0f, 0.72f, 25.0f, 2.2f, 145f, 120f, 1));
+                // 6 anchored 500x snipers in front
+                for (int i = 0; i < 6; i++)
+                    specs.Add(((ulong)(9000 + i), 124f, 111f + i * 3.5f, 0.32f, 500.0f, 0f, 124f, 111f + i * 3.5f, 2));
+
+                var order = new int[specs.Count];
+                for (int i = 0; i < order.Length; i++) order[i] = i;
+                if (insertionOrderMode == 1)
+                {
+                    Array.Reverse(order);
+                }
+                else if (insertionOrderMode == 2)
+                {
+                    var shuf = new Random(99991);
+                    for (int i = order.Length - 1; i > 0; i--)
+                    {
+                        int j = shuf.Next(i + 1);
+                        int tmp = order[i]; order[i] = order[j]; order[j] = tmp;
+                    }
+                }
+
+                var handles = new IntPtr[specs.Count];
+                for (int k = 0; k < order.Length; k++)
+                {
+                    int idx = order[k];
+                    var sp = specs[idx];
+                    var ent = MakeStubEntity(sp.id);
+                    var body = MakeStubBody(ent, DXPhysicalShape.Circle);
+                    IntPtr h = eng.CreateBody(DXPhysicalShape.Circle, sp.m, sp.x, sp.y, sp.r, 0f, DXBodyType.Dynamic, body, ent);
+                    eng.SetCategoryMask(h, 2u);
+                    eng.SetCollisionMask(h, 1u | 2u | 8192u);
+                    handles[idx] = h;
+                }
+
+                // Optional local 0x8000... cosmetic entities dropped straight into the synced crowd
+                var cosHandles = new List<IntPtr>(localCosmeticCount);
+                var cosRng = new Random(77777);
+                for (int c = 0; c < localCosmeticCount; c++)
+                {
+                    ulong cid = 0x8000000000000000UL | (uint)(c + 1);
+                    var ent = MakeStubEntity(cid);
+                    var body = MakeStubBody(ent, DXPhysicalShape.Circle);
+                    IntPtr h = eng.CreateBody(DXPhysicalShape.Circle, 1.0f,
+                        115f + (float)(cosRng.NextDouble() * 14.0),
+                        110f + (float)(cosRng.NextDouble() * 20.0),
+                        0.32f, 0f, DXBodyType.Dynamic, body, ent);
+                    eng.SetCategoryMask(h, 2u);
+                    eng.SetCollisionMask(h, 1u | 2u | 8192u);
+                    cosHandles.Add(h);
+                }
+
+                for (int step = 0; step < 60; step++)
+                {
+                    for (int i = 0; i < specs.Count; i++)
+                    {
+                        var sp = specs[i];
+                        ApplyMovableForce(eng, handles[i], sp.tx, sp.ty, sp.spd, sp.m);
+                    }
+                    for (int c = 0; c < cosHandles.Count; c++)
+                        ApplyMovableForce(eng, cosHandles[c], 145f, 120f, 3.0f, 1.0f);
+                    eng.Step(1f / 12f);
+                }
+
+                int tun = 0;
+                double sniperMax = 0, bossSumX = 0;
+                int bossCnt = 0;
+                for (int i = 0; i < specs.Count; i++)
+                {
+                    PointF p = eng.GetPosition(handles[i]);
+                    if (p.X > 130.5f) tun++;
+                    if (specs[i].grp == 2)
+                    {
+                        double d = Math.Sqrt((p.X - specs[i].x) * (p.X - specs[i].x) + (p.Y - specs[i].y) * (p.Y - specs[i].y));
+                        if (d > sniperMax) sniperMax = d;
+                    }
+                    else if (specs[i].grp == 1)
+                    {
+                        bossSumX += p.X;
+                        bossCnt++;
+                    }
+                }
+                return (eng.ComputeExactFixedHash(), tun, sniperMax, bossCnt > 0 ? bossSumX / bossCnt : 0);
+            }
+        }
+
+        [Fact]
+        public void ParallelSolver_W1_W2_W4_BitIdentical_And_ZeroWallTunneling()
+        {
+            var r1 = RunMixedCrowdScenario(workers: 1, insertionOrderMode: 0, localCosmeticCount: 0);
+            var r2 = RunMixedCrowdScenario(workers: 2, insertionOrderMode: 0, localCosmeticCount: 0);
+            var r4 = RunMixedCrowdScenario(workers: 4, insertionOrderMode: 0, localCosmeticCount: 0);
+
+            Assert.Equal(r1.Hash, r2.Hash);
+            Assert.Equal(r1.Hash, r4.Hash);
+            Assert.Equal(0, r1.Tunneled);
+            Assert.True(r1.SniperMaxDisp < 0.15, $"500x anchored sniper displaced too far: {r1.SniperMaxDisp:F4}");
+            Assert.True(r1.BossAvgX > 116.0, $"Giants failed to push forward: {r1.BossAvgX:F2}");
+        }
+
+        [Fact]
+        public void CreationOrderIndependence_Forward_Reversed_Shuffled_BitIdentical()
+        {
+            var rFwd = RunMixedCrowdScenario(workers: 4, insertionOrderMode: 0, localCosmeticCount: 0);
+            var rRev = RunMixedCrowdScenario(workers: 4, insertionOrderMode: 1, localCosmeticCount: 0);
+            var rShf = RunMixedCrowdScenario(workers: 4, insertionOrderMode: 2, localCosmeticCount: 0);
+
+            Assert.Equal(rFwd.Hash, rRev.Hash);
+            Assert.Equal(rFwd.Hash, rShf.Hash);
+        }
+
+        [Fact]
+        public void LocalCosmeticEntities_0x8000_HaveZeroEffectOnSyncedSimulationHash()
+        {
+            var rClean = RunMixedCrowdScenario(workers: 4, insertionOrderMode: 0, localCosmeticCount: 0);
+            var rWithColonists = RunMixedCrowdScenario(workers: 4, insertionOrderMode: 0, localCosmeticCount: 150);
+
+            Assert.Equal(rClean.Hash, rWithColonists.Hash);
+        }
+
+        [Fact]
+        public void CollisionMaskZero_GateToggle_And_RotatedTrainObb_WorkCorrectly()
+        {
+            using (var eng = new DeterministicPhysicsEngine { ConfiguredWorkers = 1 })
+            {
+                // 1. Gate: two pillars + removable center door at X=100..101, Y=98..101
+                IntPtr pTop = eng.CreateBody(DXPhysicalShape.Rectangle, 1f, 100.5f, 98.33f, 1f, 0.66f, DXBodyType.Static, null, null);
+                IntPtr pBot = eng.CreateBody(DXPhysicalShape.Rectangle, 1f, 100.5f, 100.67f, 1f, 0.66f, DXBodyType.Static, null, null);
+                IntPtr door = eng.CreateBody(DXPhysicalShape.Rectangle, 1f, 100.5f, 99.5f, 1f, 3f, DXBodyType.Static, null, null);
+                eng.SetCategoryMask(pTop, 8192u); eng.SetCategoryMask(pBot, 8192u); eng.SetCategoryMask(door, 8192u);
+
+                var entUnit = MakeStubEntity(501UL);
+                var bodyUnit = MakeStubBody(entUnit, DXPhysicalShape.Circle);
+                IntPtr u = eng.CreateBody(DXPhysicalShape.Circle, 1f, 98.5f, 99.5f, 0.30f, 0f, DXBodyType.Dynamic, bodyUnit, entUnit);
+                eng.SetCategoryMask(u, 2u);
+                eng.SetCollisionMask(u, 1u | 2u | 8192u);
+
+                // Closed gate blocks unit at X <= 100
+                for (int s = 0; s < 20; s++) { ApplyMovableForce(eng, u, 105f, 99.5f, 2.5f, 1f); eng.Step(1f / 12f); }
+                Assert.True(eng.GetPosition(u).X <= 100.0f, $"Closed gate leaked unit to X={eng.GetPosition(u).X}");
+
+                // StuckOnBuildings (CollisionMask = 0u) passes straight through closed gate!
+                eng.SetCollisionMask(u, 0u);
+                for (int s = 0; s < 20; s++) { ApplyMovableForce(eng, u, 105f, 99.5f, 2.5f, 1f); eng.Step(1f / 12f); }
+                Assert.True(eng.GetPosition(u).X > 101.5f, $"CollisionMask=0 unit stayed blocked at X={eng.GetPosition(u).X}");
+
+                // Reset unit before gate, restore mask, open gate by disposing door -> passes through cleanly
+                eng.SetPosition(u, 98.5f, 99.5f);
+                eng.SetVelocity(u, 0f, 0f);
+                eng.SetCollisionMask(u, 1u | 2u | 8192u);
+                eng.DisposeBody(door);
+                for (int s = 0; s < 25; s++) { ApplyMovableForce(eng, u, 105f, 99.5f, 2.5f, 1f); eng.Step(1f / 12f); }
+                Assert.True(eng.GetPosition(u).X > 102.0f, $"Open gate blocked unit at X={eng.GetPosition(u).X}");
+
+                // 2. Rotated 45-degree dynamic TrainCarriage OBB pushes a zombie out of its footprint
+                var entTrain = MakeStubEntity(601UL);
+                var bodyTrain = MakeStubBody(entTrain, DXPhysicalShape.Rectangle);
+                IntPtr train = eng.CreateBody(DXPhysicalShape.Rectangle, 1000f, 200f, 200f, 4f, 1.5f, DXBodyType.Dynamic, bodyTrain, entTrain);
+                eng.SetAngleDegrees(train, 45f);
+                eng.SetCategoryMask(train, 2u);
+                eng.SetCollisionMask(train, 2u);
+
+                var entZ = MakeStubEntity(602UL);
+                var bodyZ = MakeStubBody(entZ, DXPhysicalShape.Circle);
+                IntPtr z = eng.CreateBody(DXPhysicalShape.Circle, 1f, 200.4f, 200.1f, 0.30f, 0f, DXBodyType.Dynamic, bodyZ, entZ);
+                eng.SetCategoryMask(z, 2u);
+                eng.SetCollisionMask(z, 2u);
+
+                PointF zBefore = eng.GetPosition(z);
+                for (int s = 0; s < 10; s++) eng.Step(1f / 12f);
+                PointF zAfter = eng.GetPosition(z);
+                double moved = Math.Sqrt((zAfter.X - zBefore.X) * (zAfter.X - zBefore.X) + (zAfter.Y - zBefore.Y) * (zAfter.Y - zBefore.Y));
+                Assert.True(moved > 0.35, $"Rotated OBB TrainCarriage failed to expel overlapping unit (moved={moved:F3})");
+            }
+        }
+
+        [Fact]
+        public void SpatialQueries_RayCast_QueryRadius_QueryArea_And_HandleSafety()
+        {
+            using (var eng = new DeterministicPhysicsEngine { ConfiguredWorkers = 1 })
+            {
+                var eWall = MakeStubEntity(100UL);
+                var bWall = MakeStubBody(eWall, DXPhysicalShape.Rectangle);
+                IntPtr hWall = eng.CreateBody(DXPhysicalShape.Rectangle, 1f, 50f, 50f, 2f, 4f, DXBodyType.Static, bWall, eWall);
+                bWall.Handle = hWall;
+                eng.SetCategoryMask(hWall, 1u | 8192u);
+
+                var eNone = MakeStubEntity(101UL);
+                var bNone = MakeStubBody(eNone, DXPhysicalShape.None);
+                IntPtr hNone = eng.CreateBody(DXPhysicalShape.None, 1f, 55f, 50f, 0.5f, 0f, DXBodyType.Dynamic, bNone, eNone);
+                bNone.Handle = hNone;
+
+                // Synthetic handle tagging & shape safety (must never AV!)
+                Assert.True(DeterministicPhysicsEngine.IsSyntheticHandle(hWall));
+                Assert.True(eng.HasShape(hWall));
+                Assert.False(eng.HasShape(hNone));
+
+                // Body_GetSize convention: negative height for Rectangle (matches DXPhysicsNative for Physics1uGrid)
+                SizeF wallSize = eng.GetSize(hWall);
+                Assert.InRange(wallSize.Width, 1.99f, 2.01f);
+                Assert.InRange(wallSize.Height, -4.01f, -3.99f);
+
+                // RayCast hits wall on mask 1u, misses on mask 2u, misses outside wall Y span
+                DXPhysicBody hit1 = eng.RayCastBody(new PointF(40f, 50f), new PointF(60f, 50f), 1u, out float frac);
+                Assert.Same(bWall, hit1);
+                Assert.InRange(frac, 0.44f, 0.46f); // wall left edge at 49 -> (49-40)/20 = 0.45
+
+                Assert.Null(eng.RayCastBody(new PointF(40f, 50f), new PointF(60f, 50f), 2u, out _));
+                Assert.Null(eng.RayCastBody(new PointF(40f, 55f), new PointF(60f, 55f), 1u, out _));
+
+                // QueryRadius & QueryArea find wall cleanly
+                var radHits = new List<DXEntity>();
+                eng.QueryRadius(new PointF(51.2f, 50f), 0.5f, 8192u, radHits);
+                Assert.Single(radHits);
+                Assert.Same(eWall, radHits[0]);
+
+                var areaHits = new List<DXEntity>();
+                eng.QueryArea(new RectangleF(48f, 47f, 5f, 5f), 1u, areaHits);
+                Assert.Single(areaHits);
+                Assert.Same(eWall, areaHits[0]);
+
+                // Disposing invalidates handle generation cleanly
+                eng.DisposeBody(hWall);
+                Assert.False(eng.HasShape(hWall));
+                Assert.Null(eng.RayCastBody(new PointF(40f, 50f), new PointF(60f, 50f), 1u, out _));
+            }
+        }
+
+        [Fact]
+        public void CoopSessionManager_ExperimentalPhysicsOverride_SyncsAndResetsCleanly()
+        {
+            CoopSessionManager.ApplySyncedExperimentalPhysicsOverride(true);
+            Assert.True(CoopSessionManager.ExperimentalPhysicsOverride);
+            Assert.True(CoopSessionManager.SyncedDeterministicPhysics);
+
+            CoopSessionManager.StopSession();
+            Assert.False(CoopSessionManager.ExperimentalPhysicsOverride);
+            Assert.False(CoopSessionManager.SyncedDeterministicPhysics);
+        }
+    }
+}

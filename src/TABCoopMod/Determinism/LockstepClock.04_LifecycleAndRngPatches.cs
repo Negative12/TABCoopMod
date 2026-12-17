@@ -1387,9 +1387,12 @@ namespace TABCoopMod.Determinism
 
             lock (DXPhysicWorld.Sync)
             {
-                long prevIdCnt = DXPhysicWorld.Handle != IntPtr.Zero
+                bool wasSynthetic = DeterministicPhysics.DeterministicPhysicsWorld.IsSyntheticSpaceHandle(DXPhysicWorld.Handle);
+                long prevIdCnt = (!wasSynthetic && DXPhysicWorld.Handle != IntPtr.Zero)
                     ? System.Runtime.InteropServices.Marshal.ReadInt64(DXPhysicWorld.Handle, 0x58)
                     : -1;
+                if (wasSynthetic)
+                    DeterministicPhysics.DeterministicPhysicsWorld.ResetOnClear();
                 DXPhysicWorld.Init(10);
                 DXPhysicWorld.Iteration = 0u;
                 DXPhysicWorld.NUpdates = 0u;
@@ -1506,7 +1509,7 @@ namespace TABCoopMod.Determinism
         public static void Prefix()
         {
             IntPtr h = DXPhysicWorld.Handle;
-            if (h == IntPtr.Zero) return;
+            if (h == IntPtr.Zero || DeterministicPhysics.DeterministicPhysicsWorld.IsSyntheticSpaceHandle(h)) return;
 
             if (_lastSpaceHandle != h)
             {

@@ -131,6 +131,14 @@ namespace TABCoopMod.Localization
             Add("lobby.opt_defeat_all", "流亡交接 (全灭败)", "Exile Handover (All Lost)");
             Add("lobby.opt_defeat_any", "一损俱损 (单灭败)", "Any Base Lost");
 
+            Add("lobby.lbl_exp_physics", "实验 · 物理层覆写", "Exp. · Physics Override");
+            Add("lobby.exp_physics_desc", "定点确定性碰撞引擎，大幅减少跨机/尸潮不同步", "Fixed-point deterministic collision to cut swarm desync");
+            Add("lobby.exp_physics_desc_env", "由环境变量 TABCOOP_DET_PHYSICS 锁定", "Locked by TABCOOP_DET_PHYSICS env var");
+            Add("lobby.exp_btn_on", "已开启", "ON");
+            Add("lobby.exp_btn_off", "已关闭", "OFF");
+            Add("lobby.client_hint_physics_on", "\n  实验 · 物理层覆写: 已开启（定点碰撞）", "\n  Exp. Physics Override: ON (Fixed-Point)");
+            Add("lobby.client_hint_physics_off", "\n  实验 · 物理层覆写: 关闭（原版物理）", "\n  Exp. Physics Override: OFF (Vanilla)");
+
             Add("lobby.client_btn_connecting", "正在连接房主...", "Connecting...");
             Add("lobby.client_btn_unready", "取消准备", "Cancel Ready");
             Add("lobby.client_btn_disable_mods", "请先禁用外部模组", "Disable Sub-Mods");

@@ -798,6 +798,10 @@ namespace TABCoopMod.Sync
         {
             _useCompactWireProtocol = true;
             SyncedAdaptivePhysicsIterations = TestHarnessConfig.AdaptivePhysicsIterations;
+            SyncedDeterministicPhysics = TestHarnessConfig.HasDeterministicPhysicsEnv
+                ? TestHarnessConfig.DeterministicPhysics
+                : ExperimentalPhysicsOverride;
+            ExperimentalPhysicsOverride = SyncedDeterministicPhysics;
             SyncedZombieDormancy = !TestHarnessConfig.DisableZombieDormancy;
             SyncedBehaviourLod = !TestHarnessConfig.DisableBehaviourLod;
             SyncedPhys1Bypass = !TestHarnessConfig.DisablePhys1Bypass;
@@ -875,7 +879,8 @@ namespace TABCoopMod.Sync
                 | (SyncedZombieDormancy ? SessionStartProtoFlag_ZombieDormancy : 0)
                 | (SyncedBehaviourLod ? SessionStartProtoFlag_BehaviourLod : 0)
                 | (SyncedPhys1Bypass ? SessionStartProtoFlag_Phys1Bypass : 0)
-                | (!ResumeCountdownEnabled ? SessionStartProtoFlag_DisableResumeCountdown : 0));
+                | (!ResumeCountdownEnabled ? SessionStartProtoFlag_DisableResumeCountdown : 0)
+                | (SyncedDeterministicPhysics ? SessionStartProtoFlag_DetPhysics : 0));
             byte swarmOptFlags = (byte)(
                 (SyncedOptWaveMetering ? 1 : 0)
                 | (SyncedOptFarKinematic ? 2 : 0)
@@ -1073,6 +1078,8 @@ namespace TABCoopMod.Sync
             if (hostDefeatRule.HasValue) DefeatRule = hostDefeatRule.Value;
             _useCompactWireProtocol = (protoFlags & SessionStartProtoFlag_CompactBinary) != 0;
             SyncedAdaptivePhysicsIterations = (protoFlags & SessionStartProtoFlag_AdaptivePhysIter) != 0;
+            SyncedDeterministicPhysics = (protoFlags & SessionStartProtoFlag_DetPhysics) != 0;
+            ExperimentalPhysicsOverride = SyncedDeterministicPhysics;
             SyncedZombieDormancy = (protoFlags & SessionStartProtoFlag_ZombieDormancy) != 0;
             SyncedBehaviourLod = (protoFlags & SessionStartProtoFlag_BehaviourLod) != 0;
             SyncedPhys1Bypass = (protoFlags & SessionStartProtoFlag_Phys1Bypass) != 0;
@@ -1282,6 +1289,10 @@ namespace TABCoopMod.Sync
             if (Transport.IsHost)
             {
                 SyncedAdaptivePhysicsIterations = TestHarnessConfig.AdaptivePhysicsIterations;
+                SyncedDeterministicPhysics = TestHarnessConfig.HasDeterministicPhysicsEnv
+                    ? TestHarnessConfig.DeterministicPhysics
+                    : ExperimentalPhysicsOverride;
+                ExperimentalPhysicsOverride = SyncedDeterministicPhysics;
                 SyncedZombieDormancy = !TestHarnessConfig.DisableZombieDormancy;
                 SyncedBehaviourLod = !TestHarnessConfig.DisableBehaviourLod;
                 SyncedPhys1Bypass = !TestHarnessConfig.DisablePhys1Bypass;
@@ -1289,6 +1300,7 @@ namespace TABCoopMod.Sync
                 SyncedPhysicsVelQuantScale = Math.Max(0, Math.Min(32768, TestHarnessConfig.PhysicsVelQuantScale));
                 BroadcastLobbyRoster();
             }
+            Determinism.DeterministicPhysics.DeterministicPhysicsWorld.EnsureBackendMatchesPolicy();
             LobbyStateChanged?.Invoke();
 
             // The save loader leaves DXGame.Paused/GameSpeed at 0; clear it so engine animations and

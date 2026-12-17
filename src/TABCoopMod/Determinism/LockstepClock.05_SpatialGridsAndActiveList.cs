@@ -589,7 +589,7 @@ namespace TABCoopMod.Determinism
             rect = default;
             hasEntity = false;
             if (body == null || body.Handle == IntPtr.Zero || nCells <= 0) return false;
-            if (System.Runtime.InteropServices.Marshal.ReadIntPtr(body.Handle, 0x88) == IntPtr.Zero) return false;
+            if (!DeterministicPhysics.DeterministicPhysicsWorld.HasCollisionShape(body)) return false;
 
             float left = float.MaxValue, top = float.MaxValue, right = float.MinValue, bottom = float.MinValue;
             // Read native body center (cpBody->p) and extents; DXPhysicsNative.Body_GetSize returns
@@ -796,7 +796,7 @@ namespace TABCoopMod.Determinism
                     {
                         DXPhysicBody b = bodies[i];
                         if (b == null || b.Handle == IntPtr.Zero) continue;
-                        if (System.Runtime.InteropServices.Marshal.ReadIntPtr(b.Handle, 0x88) == IntPtr.Zero) continue;
+                        if (!DeterministicPhysics.DeterministicPhysicsWorld.HasCollisionShape(b)) continue;
                         if ((b.CategoryMask & 1u) == 0u) continue;
                         if (TryComputePaddedBounds(b, nCells, out CellRect r, out bool hasEntity))
                         {
@@ -847,7 +847,7 @@ namespace TABCoopMod.Determinism
                 CellRect newRect = default;
                 bool hasNew = has1u
                     && body.Handle != IntPtr.Zero
-                    && System.Runtime.InteropServices.Marshal.ReadIntPtr(body.Handle, 0x88) != IntPtr.Zero
+                    && DeterministicPhysics.DeterministicPhysicsWorld.HasCollisionShape(body)
                     && TryComputePaddedBounds(body, _nCells, out newRect, out _);
 
                 if (wasTracked && hasNew
@@ -883,7 +883,7 @@ namespace TABCoopMod.Determinism
             // check, unlike Body_SetCategoryMask / Body_GetSize. Shape-less bodies (DXPhysicalShape.None
             // via DXPhysicBody.Create) leave [Handle+0x88] == IntPtr.Zero and would AV if queried.
             IntPtr handle = body.Handle;
-            uint mask = (handle != IntPtr.Zero && System.Runtime.InteropServices.Marshal.ReadIntPtr(handle, 0x88) != IntPtr.Zero)
+            uint mask = (handle != IntPtr.Zero && DeterministicPhysics.DeterministicPhysicsWorld.HasCollisionShape(body))
                 ? body.CategoryMask
                 : 0u;
             if ((mask & 1u) == 0u && _tracked.Count == 0) return;

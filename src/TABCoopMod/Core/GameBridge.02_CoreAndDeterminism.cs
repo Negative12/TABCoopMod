@@ -2057,38 +2057,46 @@ namespace TABCoopMod.Core
                 // Entity.ID order while leaving static terrain and Gate sub-bodies untouched.
                 if (rebuildDynamicBodies && list != null && list.Count > 0 && DXPhysicWorld.Handle != IntPtr.Zero)
                 {
-                    int rebuiltDyn = 0;
-                    lock (DXPhysicWorld.Sync)
+                    if (Determinism.DeterministicPhysics.DeterministicPhysicsWorld.IsActive)
                     {
-                        for (int i = 0; i < list.Count; i++)
+                        Determinism.DeterministicPhysics.DeterministicPhysicsWorld.SortCanonicalOrder();
+                        ModLogger.Info("[GameBridge] DeterministicPhysicsWorld active -> skipped native cpSpace dynamic body rebuild & shapeIDCounter alignment.");
+                    }
+                    else
+                    {
+                        int rebuiltDyn = 0;
+                        lock (DXPhysicWorld.Sync)
                         {
-                            var e = list[i];
-                            if (e == null || e.Disposed || e.PhysicalType == DXBodyType.Static || e.PhysicalType == DXBodyType.None)
-                                continue;
-                            if (e.Body != null)
+                            for (int i = 0; i < list.Count; i++)
                             {
-                                e.Body.Dispose();
-                                e.Body = null;
+                                var e = list[i];
+                                if (e == null || e.Disposed || e.PhysicalType == DXBodyType.Static || e.PhysicalType == DXBodyType.None)
+                                    continue;
+                                if (e.Body != null)
+                                {
+                                    e.Body.Dispose();
+                                    e.Body = null;
+                                }
+                            }
+
+                            long curIdCnt = System.Runtime.InteropServices.Marshal.ReadInt64(DXPhysicWorld.Handle, 0x58);
+                            long alignedIdCnt = Math.Max(65536L, (curIdCnt + 65535L) & ~65535L);
+                            System.Runtime.InteropServices.Marshal.WriteInt64(DXPhysicWorld.Handle, 0x58, alignedIdCnt);
+
+                            for (int i = 0; i < list.Count; i++)
+                            {
+                                var e = list[i];
+                                if (e == null || e.Disposed || !e.InScene || e.PhysicsDisabled)
+                                    continue;
+                                if (e.PhysicalType == DXBodyType.Static || e.PhysicalType == DXBodyType.None)
+                                    continue;
+                                e.CreateBody();
+                                rebuiltDyn++;
                             }
                         }
-
-                        long curIdCnt = System.Runtime.InteropServices.Marshal.ReadInt64(DXPhysicWorld.Handle, 0x58);
-                        long alignedIdCnt = Math.Max(65536L, (curIdCnt + 65535L) & ~65535L);
-                        System.Runtime.InteropServices.Marshal.WriteInt64(DXPhysicWorld.Handle, 0x58, alignedIdCnt);
-
-                        for (int i = 0; i < list.Count; i++)
-                        {
-                            var e = list[i];
-                            if (e == null || e.Disposed || !e.InScene || e.PhysicsDisabled)
-                                continue;
-                            if (e.PhysicalType == DXBodyType.Static || e.PhysicalType == DXBodyType.None)
-                                continue;
-                            e.CreateBody();
-                            rebuiltDyn++;
-                        }
+                        finishPhysics?.Invoke(null, null);
+                        ModLogger.Info($"[GameBridge] Rebuilt {rebuiltDyn} dynamic cpSpace bodies in sorted entity-ID order.");
                     }
-                    finishPhysics?.Invoke(null, null);
-                    ModLogger.Info($"[GameBridge] Rebuilt {rebuiltDyn} dynamic cpSpace bodies in sorted entity-ID order.");
                 }
 
                 var bodies = DXPhysicWorld.Bodies;

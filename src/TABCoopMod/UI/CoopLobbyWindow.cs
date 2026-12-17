@@ -140,6 +140,10 @@ namespace TABCoopMod.UI
         private static DXTextComboBox _cmbBalancePreset;
         private static DXTextComboBox _cmbSpawnMode;
         private static DXTextComboBox _cmbDefeatRule;
+        private static DXObject _roomSettingsExpDivider;
+        private static DXTextObject _lblExpPhysics;
+        private static DXTextObject _lblExpPhysicsDesc;
+        private static NativeUiToolkit.NativeActionButton _btnExpPhysicsToggle;
         private static bool _suppressComboEvents;
         private static bool _comboThemeApplied;
         private static System.Reflection.FieldInfo _comboTextField;
@@ -240,6 +244,10 @@ namespace TABCoopMod.UI
                     return true;
                 case "toggle_spawn_mode":
                     CoopSessionManager.ToggleSpawnMode();
+                    RefreshUI();
+                    return true;
+                case "toggle_physics_override":
+                    CoopSessionManager.ToggleExperimentalPhysicsOverride();
                     RefreshUI();
                     return true;
                 case "toggle_chaos":
@@ -923,11 +931,28 @@ namespace TABCoopMod.UI
             float lblH = 14f * u;
             float cmbH = 22f * u;
             float settingsTop = ry + _btnHostCustomMap.Height + 2f * u;
+            float maxSettingsH = Math.Max(120f * u, leaveY - settingsTop - 6f * u);
             float row1LblY = settingsTop + 5f * u;
             float row1CmbY = row1LblY + lblH + 2f * u;
-            float row2LblY = row1CmbY + cmbH + 5f * u;
+            float row2LblY = row1CmbY + cmbH + 4f * u;
             float row2CmbY = row2LblY + lblH + 2f * u;
-            float settingsH = (row2CmbY + cmbH + 6f * u) - settingsTop;
+            float expDivY = row2CmbY + cmbH + 6f * u;
+            float expBtnH = 22f * u;
+            float expRowY = expDivY + 5f * u;
+            float expDescH = 13f * u;
+            float expDescY = expRowY + expBtnH + 2f * u;
+            float desiredSettingsH = (expDescY + expDescH + 5f * u) - settingsTop;
+            if (desiredSettingsH > maxSettingsH)
+            {
+                // Tighten spacing gently on ultra-compact aspect ratios so it never touches Disband button.
+                float excess = desiredSettingsH - maxSettingsH;
+                float shift = Math.Min(excess, 10f * u);
+                expDivY -= shift * 0.4f;
+                expRowY -= shift * 0.7f;
+                expDescY -= shift;
+                desiredSettingsH = maxSettingsH;
+            }
+            float settingsH = desiredSettingsH;
 
             _roomSettingsPanelBg = NativeUiToolkit.CreateCrystalBackdrop(
                 rightX, settingsTop, rightW, settingsH, -10, areaInPixels: false,
@@ -1003,6 +1028,40 @@ namespace TABCoopMod.UI
             _cmbDefeatRule.Z = 10;
             _roomView.AddObject(_cmbDefeatRule);
 
+            // Row 3: Experimental Features (Physics Override toggle)
+            _roomSettingsExpDivider = CreateSolidBox(
+                col1X, expDivY, rightW - settingsPadX * 2f, Math.Max(1f, 1f * u),
+                NativeUiToolkit.DimBrassBorder, Color.Transparent, 0f);
+            _roomSettingsExpDivider.Z = 4;
+            _roomView.AddObject(_roomSettingsExpDivider);
+
+            float expBtnW = 86f * u;
+            float expBtnX = rightX + rightW - settingsPadX - expBtnW;
+            _lblExpPhysics = CreateTextBox(
+                col1X, expRowY, Math.Max(80f * u, expBtnX - col1X - 6f * u), expBtnH,
+                9f * u, FontStyle.Bold, Color.FromArgb(255, 240, 198, 116),
+                ContentAlignment.MiddleLeft, Color.Transparent, Color.Transparent, 0f);
+            _lblExpPhysics.Text = Loc.T("lobby.lbl_exp_physics");
+            _lblExpPhysics.Z = 5;
+            _roomView.AddObject(_lblExpPhysics);
+
+            _btnExpPhysicsToggle = NativeUiToolkit.CreateButton(
+                NativeButtonStyle.BarSmall, expBtnX, expRowY, expBtnW, expBtnH,
+                Math.Max(8f, 8.8f * u), Loc.T("lobby.exp_btn_off"), Color.Silver, () =>
+                {
+                    CoopSessionManager.ToggleExperimentalPhysicsOverride();
+                    RefreshUI();
+                }, z: 6, areaInPixels: false);
+            _roomView.AddObject(_btnExpPhysicsToggle);
+
+            _lblExpPhysicsDesc = CreateTextBox(
+                col1X, expDescY, rightW - settingsPadX * 2f, expDescH,
+                Math.Max(7.4f, 7.8f * u), FontStyle.Regular, Color.LightSteelBlue,
+                ContentAlignment.MiddleLeft, Color.Transparent, Color.Transparent, 0f);
+            _lblExpPhysicsDesc.Text = Loc.T("lobby.exp_physics_desc");
+            _lblExpPhysicsDesc.Z = 5;
+            _roomView.AddObject(_lblExpPhysicsDesc);
+
             _btnDisbandRoom = CreateNativeButton(Loc.T("lobby.btn_disband_room"), rightX, leaveY, -120, LeaveOrDisbandClicked);
             _roomView.AddObject(_btnDisbandRoom);
 
@@ -1011,12 +1070,13 @@ namespace TABCoopMod.UI
             _roomView.AddObject(_btnClientReady);
 
             float hintY = 40f * u + _btnClientReady.Height + 16f * u;
+            float hintH = 192f * u;
             _clientHintBg = NativeUiToolkit.CreateCrystalBackdrop(
-                rightX, hintY, rightW, 170f * u, -5, areaInPixels: false,
+                rightX, hintY, rightW, hintH, -5, areaInPixels: false,
                 tint: NativeUiToolkit.CrystalPanelTint, borderColor: NativeUiToolkit.BrassBorder, borderPx: 1);
             _roomView.AddObject(_clientHintBg);
 
-            _clientHintText = NativeUiToolkit.CreateTransparentLabel(rightX + 8f * u, hintY, rightW - 16f * u, 170f * u, 10.5f * u, FontStyle.Regular, NativeUiToolkit.IvoryText,
+            _clientHintText = NativeUiToolkit.CreateTransparentLabel(rightX + 8f * u, hintY, rightW - 16f * u, hintH, 10.5f * u, FontStyle.Regular, NativeUiToolkit.IvoryText,
                 ContentAlignment.MiddleLeft, 2, areaInPixels: false);
             _roomView.AddObject(_clientHintText);
 
@@ -1426,6 +1486,11 @@ namespace TABCoopMod.UI
             SetDynamicText(_lblBalancePreset, Loc.T("lobby.lbl_balance_preset"));
             SetDynamicText(_lblSpawnMode, Loc.T("lobby.lbl_spawn_mode"));
             SetDynamicText(_lblDefeatRule, Loc.T("lobby.lbl_defeat_rule"));
+            SetDynamicText(_lblExpPhysics, Loc.T("lobby.lbl_exp_physics"));
+            SetDynamicText(_lblExpPhysicsDesc,
+                CoopSessionManager.IsExperimentalPhysicsLockedByEnv
+                    ? Loc.T("lobby.exp_physics_desc_env")
+                    : Loc.T("lobby.exp_physics_desc"));
             GameBridge.SetZXButtonSteamText(_btnHostLoadSave, Loc.T("lobby.btn_load_save"));
             GameBridge.SetZXButtonSteamText(_btnHostNewSurvival, Loc.T("lobby.btn_new_survival"));
             if (_btnHostNewCampaign != null) GameBridge.SetZXButtonSteamText(_btnHostNewCampaign, Loc.T("lobby.btn_new_campaign"));
@@ -1553,6 +1618,10 @@ namespace TABCoopMod.UI
             if (_cmbSpawnMode != null) _cmbSpawnMode.Visible = isHost && isMultiFaction;
             if (_lblDefeatRule != null) _lblDefeatRule.Visible = isHost && isMultiFaction;
             if (_cmbDefeatRule != null) _cmbDefeatRule.Visible = isHost && isMultiFaction;
+            if (_roomSettingsExpDivider != null) _roomSettingsExpDivider.Visible = isHost;
+            if (_lblExpPhysics != null) _lblExpPhysics.Visible = isHost;
+            if (_lblExpPhysicsDesc != null) _lblExpPhysicsDesc.Visible = isHost;
+            if (_btnExpPhysicsToggle != null) _btnExpPhysicsToggle.Visible = isHost;
             if (!isHost || !isMultiFaction || settingsLocked)
             {
                 try { _cmbSpawnMode?.ListView?.RemoveFromScene(); } catch { }
@@ -1597,6 +1666,28 @@ namespace TABCoopMod.UI
                 if (_cmbBalancePreset != null) _cmbBalancePreset.Enabled = !settingsLocked;
                 if (_cmbSpawnMode != null) _cmbSpawnMode.Enabled = !settingsLocked;
                 if (_cmbDefeatRule != null) _cmbDefeatRule.Enabled = !settingsLocked;
+                if (_btnExpPhysicsToggle != null)
+                {
+                    bool expOn = CoopSessionManager.ExperimentalPhysicsOverride;
+                    bool expLocked = settingsLocked || CoopSessionManager.IsExperimentalPhysicsLockedByEnv;
+                    _btnExpPhysicsToggle.Enabled = !expLocked;
+                    if (expOn)
+                    {
+                        _btnExpPhysicsToggle.UpdateState(
+                            Loc.T("lobby.exp_btn_on"),
+                            expLocked ? Color.FromArgb(255, 165, 200, 175) : NativeUiToolkit.MintText,
+                            hueRotation: -30f,
+                            colorHue: expLocked ? Color.FromArgb(255, 175, 185, 175) : Color.White);
+                    }
+                    else
+                    {
+                        _btnExpPhysicsToggle.UpdateState(
+                            Loc.T("lobby.exp_btn_off"),
+                            Color.Silver,
+                            hueRotation: 0f,
+                            colorHue: Color.FromArgb(255, 148, 152, 145));
+                    }
+                }
 
                 GameBridge.SetZXButtonSteamHue(_btnHostLoadSave, (canStart && hasSaves) ? -30 : 0);
                 GameBridge.SetZXButtonSteamHue(_btnHostNewSurvival, canStart ? -30 : 0);
@@ -1688,7 +1779,10 @@ namespace TABCoopMod.UI
                     : (CoopSessionManager.RoomPhase == LobbyRoomPhase.InGame
                         ? Loc.T("lobby.client_hint_ingame")
                         : Loc.T("lobby.client_hint_lobby"));
-                SetDynamicText(_clientHintText, topHint + Loc.F("lobby.client_hint_preset", modeDesc, presetDesc));
+                string physHint = CoopSessionManager.ExperimentalPhysicsOverride
+                    ? Loc.T("lobby.client_hint_physics_on")
+                    : Loc.T("lobby.client_hint_physics_off");
+                SetDynamicText(_clientHintText, topHint + Loc.F("lobby.client_hint_preset", modeDesc, presetDesc) + physHint);
             }
 
             RefreshLocalChaosPanel(isHost);

@@ -2013,9 +2013,10 @@ namespace TABCoopMod.Determinism
                 PointF vel = hasBody ? b.Velocity : PointF.Empty;
                 PointF pForce = hasBody ? b.PhysicForce : PointF.Empty;
                 float pMass = hasBody ? b.PhysicMass : 0f;
-                bool hasShape = hasBody && b.Shape != DXPhysicalShape.None && Marshal.ReadIntPtr(b.Handle, 0x88) != IntPtr.Zero;
+                bool hasShape = hasBody && b.Shape != DXPhysicalShape.None && DeterministicPhysics.DeterministicPhysicsWorld.HasCollisionShape(b);
                 uint colMask = hasShape ? b.CollisionMask : uint.MaxValue;
-                float idleTime = hasBody ? NativePhysicsDirectAccessor.ReadIdleTimeIfAwake(b.Handle) : 0f;
+                float idleTime = hasBody && !DeterministicPhysics.DeterministicPhysicsWorld.IsSyntheticBodyHandle(b.Handle)
+                    ? NativePhysicsDirectAccessor.ReadIdleTimeIfAwake(b.Handle) : 0f;
 
                 var rec = new DeterministicSavePayload.DynamicPhysicsEntityState
                 {
@@ -2365,14 +2366,15 @@ namespace TABCoopMod.Determinism
                             body.PhysicMass = rec.PhysMass;
                         if (rec.CollisionMask != uint.MaxValue
                             && body.Shape != DXPhysicalShape.None
-                            && Marshal.ReadIntPtr(body.Handle, 0x88) != IntPtr.Zero
+                            && DeterministicPhysics.DeterministicPhysicsWorld.HasCollisionShape(body)
                             && body.CollisionMask != rec.CollisionMask)
                         {
                             body.CollisionMask = rec.CollisionMask;
                         }
                         body.PositionComputed = new PointF(rec.PosCompX, rec.PosCompY);
                         body.LastPositionComputed = new PointF(rec.LastPosCompX, rec.LastPosCompY);
-                        NativePhysicsDirectAccessor.WriteIdleTimeIfAwake(body.Handle, rec.IdleTime);
+                        if (!DeterministicPhysics.DeterministicPhysicsWorld.IsSyntheticBodyHandle(body.Handle))
+                            NativePhysicsDirectAccessor.WriteIdleTimeIfAwake(body.Handle, rec.IdleTime);
                         restoredDyn++;
                     }
 
@@ -2800,14 +2802,18 @@ namespace TABCoopMod.Determinism
         }
 
         internal static int EffectivePhysicsPosQuantScale =>
-            Sync.CoopSessionManager.IsInSyncedLevel
-                ? Sync.CoopSessionManager.SyncedPhysicsPosQuantScale
-                : Testing.TestHarnessConfig.PhysicsQuantScale;
+            DeterministicPhysics.DeterministicPhysicsWorld.IsActive
+                ? 0
+                : (Sync.CoopSessionManager.IsInSyncedLevel
+                    ? Sync.CoopSessionManager.SyncedPhysicsPosQuantScale
+                    : Testing.TestHarnessConfig.PhysicsQuantScale);
 
         internal static int EffectivePhysicsVelQuantScale =>
-            Sync.CoopSessionManager.IsInSyncedLevel
-                ? Sync.CoopSessionManager.SyncedPhysicsVelQuantScale
-                : Testing.TestHarnessConfig.PhysicsVelQuantScale;
+            DeterministicPhysics.DeterministicPhysicsWorld.IsActive
+                ? 0
+                : (Sync.CoopSessionManager.IsInSyncedLevel
+                    ? Sync.CoopSessionManager.SyncedPhysicsVelQuantScale
+                    : Testing.TestHarnessConfig.PhysicsVelQuantScale);
 
         internal static float QuantizeCoord(float value)
         {
@@ -3196,7 +3202,7 @@ namespace TABCoopMod.Determinism
             private static volatile bool _verifiedAttempted;
             private static volatile bool _enabled;
 
-            internal static bool IsEnabled => _enabled;
+            internal static bool IsEnabled => _enabled && !DeterministicPhysics.DeterministicPhysicsWorld.IsActive;
 
             internal static bool TryVerifyAndEnable()
             {
@@ -3825,8 +3831,9 @@ namespace TABCoopMod.Determinism
             var setLastPos = _physSetRawLastPos;
             var getCell = _physGetRawCell;
             var getIdx = _physGetRawIndex;
-            bool directPhys = NativePhysicsDirectAccessor.IsEnabled;
-            bool allowAwakeArb = SwarmAlgorithmicOptManager.OptPhysBridgeParActive;
+            bool detPhys = DeterministicPhysics.DeterministicPhysicsWorld.IsActive;
+            bool directPhys = !detPhys && NativePhysicsDirectAccessor.IsEnabled;
+            bool allowAwakeArb = !detPhys && SwarmAlgorithmicOptManager.OptPhysBridgeParActive;
             bool samplePerf = DeterministicSandboxPatches.DiagPerfSamplingActive;
             long arbDirectCount = 0;
 
@@ -3854,7 +3861,17 @@ namespace TABCoopMod.Determinism
 
                 PointF entPos = getPos(ent);
                 PointF entLastPos = getLastPos(ent);
-                PointF rawPhysPos = directPhys ? NativePhysicsDirectAccessor.ReadPos(h) : body.PhysicPosition;
+                PointF rawPhysPos;
+                PointF rawPhysVel = PointF.Empty;
+                bool hasDetVel = false;
+                if (detPhys && DeterministicPhysics.DeterministicPhysicsWorld.TryGetPosVelFast(h, out rawPhysPos, out rawPhysVel))
+                {
+                    hasDetVel = true;
+                }
+                else
+                {
+                    rawPhysPos = directPhys ? NativePhysicsDirectAccessor.ReadPos(h) : body.PhysicPosition;
+                }
                 bool didMoveStep = !(entPos == rawPhysPos) || !(entLastPos == rawPhysPos);
 
                 PointF managedVel = body.Velocity;
@@ -3900,7 +3917,8 @@ namespace TABCoopMod.Determinism
                     qPos = new PointF(qx, qy);
                 }
 
-                PointF rawPhysVel = directPhys ? NativePhysicsDirectAccessor.ReadVel(h) : body.PhysicVelocity;
+                if (!hasDetVel)
+                    rawPhysVel = directPhys ? NativePhysicsDirectAccessor.ReadVel(h) : body.PhysicVelocity;
                 bool velValid = IsFinite(rawPhysVel.X) && IsFinite(rawPhysVel.Y);
                 PointF origPhysVel = rawPhysVel;
                 if (heteroUlp > 0 && didMoveStep && velValid)
@@ -3916,7 +3934,7 @@ namespace TABCoopMod.Determinism
                         QuantizeScalar(rawPhysVel.X, velScale, invVelScale),
                         QuantizeScalar(rawPhysVel.Y, velScale, invVelScale));
                 }
-                else if (velValid)
+                else if (velValid && !detPhys)
                 {
                     qVel = new PointF(
                         MaskVelocityMantissa(rawPhysVel.X),
@@ -4133,9 +4151,10 @@ namespace TABCoopMod.Determinism
             if (workerCount > MaxPhysicsWorkers) workerCount = MaxPhysicsWorkers;
             if (workerCount < 1) workerCount = 1;
 
-            int heteroUlp = Testing.TestHarnessConfig.HeteroPhysUlp;
+            bool detPhysActive = DeterministicPhysics.DeterministicPhysicsWorld.IsActive;
+            int heteroUlp = detPhysActive ? 0 : Testing.TestHarnessConfig.HeteroPhysUlp;
             int heteroTick = DXGame.Current?.IAIterationInt ?? 0;
-            int midpointMode = ZombieMidpointCanceller.BeginPhysicsStep(posScaleInt, velScaleInt, workerCount);
+            int midpointMode = detPhysActive ? ZombieMidpointCanceller.ModeOff : ZombieMidpointCanceller.BeginPhysicsStep(posScaleInt, velScaleInt, workerCount);
 
             if (workerCount == 1)
             {
@@ -4193,7 +4212,7 @@ namespace TABCoopMod.Determinism
                     var c = cq[i];
                     var b = c.Body;
                     if (b == null || b.Handle == IntPtr.Zero || c.Ent == null || c.Ent.Disposed) continue;
-                    if (c.HighBitVfx || (posScaleInt <= 0 && velScaleInt <= 0))
+                    if (c.HighBitVfx || (!detPhysActive && posScaleInt <= 0 && velScaleInt <= 0))
                     {
                         b.OnNewPositionComputed();
                         continue;

@@ -1296,7 +1296,7 @@ namespace TABCoopMod.Determinism
                         b.PositionComputed = curPos;
                         b.LastPositionComputed = lastPos;
                     }
-                    if (restoreCollisionMask && System.Runtime.InteropServices.Marshal.ReadIntPtr(b.Handle, 0x88) != IntPtr.Zero)
+                    if (restoreCollisionMask && DeterministicPhysics.DeterministicPhysicsWorld.HasCollisionShape(b))
                     {
                         b.CollisionMask = st.OrigMask;
                     }
@@ -1392,7 +1392,7 @@ namespace TABCoopMod.Determinism
                         {
                             var b = ent.Body;
                             if (b != null && b.Handle != IntPtr.Zero && ent.PhysicalType == DXBodyType.Dynamic
-                                && System.Runtime.InteropServices.Marshal.ReadIntPtr(b.Handle, 0x88) != IntPtr.Zero)
+                                && DeterministicPhysics.DeterministicPhysicsWorld.HasCollisionShape(b))
                             {
                                 uint col = b.CollisionMask;
                                 uint origMask = col != 0u ? col : ent.BodyCollisionMask;

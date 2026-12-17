@@ -3535,7 +3535,7 @@ namespace TABCoopMod.Determinism
             var body = entity.Body;
             if (body == null || body.Handle == IntPtr.Zero || entity.PhysicalType != DXBodyType.Dynamic)
                 return false;
-            if (System.Runtime.InteropServices.Marshal.ReadIntPtr(body.Handle, 0x88) == IntPtr.Zero)
+            if (!DeterministicPhysics.DeterministicPhysicsWorld.HasCollisionShape(body))
                 return false;
 
             uint col = body.CollisionMask;
@@ -3594,7 +3594,7 @@ namespace TABCoopMod.Determinism
                 b.PhysicForce = PointF.Empty;
                 b.PositionComputed = curPos;
                 b.LastPositionComputed = lastPos;
-                if (System.Runtime.InteropServices.Marshal.ReadIntPtr(b.Handle, 0x88) != IntPtr.Zero
+                if (DeterministicPhysics.DeterministicPhysicsWorld.HasCollisionShape(b)
                     && !IsEntityJumpingFast(entity))
                 {
                     b.CollisionMask = parked.OrigCollisionMask;

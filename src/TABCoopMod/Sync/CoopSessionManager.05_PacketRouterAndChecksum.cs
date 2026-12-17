@@ -106,6 +106,10 @@ namespace TABCoopMod.Sync
                     {
                         ApplySyncedResumeCountdownEnabled(r.ReadBoolean(), showBanner: false, initiatorSlot: 1);
                     }
+                    if (r.BaseStream.Position < r.BaseStream.Length)
+                    {
+                        ApplySyncedExperimentalPhysicsOverride(r.ReadBoolean());
+                    }
                     Transport.SyncPeers(_lobbyRoster);
                     SyncLocalFactionSlotFromRoster();
                     LobbyStateChanged?.Invoke();

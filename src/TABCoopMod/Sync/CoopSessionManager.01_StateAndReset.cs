@@ -1369,8 +1369,13 @@ namespace TABCoopMod.Sync
         private const byte SessionStartProtoFlag_BehaviourLod = 1 << 4;
         private const byte SessionStartProtoFlag_Phys1Bypass = 1 << 5;
         private const byte SessionStartProtoFlag_DisableResumeCountdown = 1 << 6;
+        private const byte SessionStartProtoFlag_DetPhysics = 1 << 7;
         private static bool _useCompactWireProtocol;
         public static bool SyncedAdaptivePhysicsIterations { get; private set; }
+        public static bool SyncedDeterministicPhysics { get; private set; }
+        /// <summary>Host-controlled lobby toggle for experimental fixed-point physics override (synced via LobbyRosterSync &amp; SessionStart).</summary>
+        public static bool ExperimentalPhysicsOverride { get; private set; }
+        public static bool IsExperimentalPhysicsLockedByEnv => TestHarnessConfig.HasDeterministicPhysicsEnv;
         public static bool SyncedZombieDormancy { get; private set; } = true;
         public static bool SyncedBehaviourLod { get; private set; } = true;
         public static bool SyncedPhys1Bypass { get; private set; } = true;

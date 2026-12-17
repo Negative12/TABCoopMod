@@ -100,6 +100,21 @@ namespace TABCoopMod.Testing
         /// <summary>Enables deterministic adaptive Chipmunk2D solver iterations (default on; TABCOOP_ADAPTIVE_PHYS_ITER=0 disables).</summary>
         public static bool AdaptivePhysicsIterations { get; private set; } = true;
 
+        /// <summary>
+        /// Experimental opt-in deterministic fixed-point 2D collision backend replacing Chipmunk2D
+        /// (TABCOOP_DET_PHYSICS=1, default off). Host setting propagates to Clients via SessionStart.
+        /// </summary>
+        public static bool DeterministicPhysics { get; private set; }
+
+        /// <summary>True when TABCOOP_DET_PHYSICS env var was explicitly set (takes precedence over lobby UI preference).</summary>
+        public static bool HasDeterministicPhysicsEnv { get; private set; }
+
+        /// <summary>Iteration count for the deterministic fixed-point solver (TABCOOP_DET_PHYSICS_ITERS, default 8).</summary>
+        public static int DeterministicPhysicsIterations { get; private set; } = 8;
+
+        /// <summary>Parallel worker cap for the deterministic fixed-point solver (TABCOOP_DET_PHYSICS_WORKERS, 0 = auto from ParallelWorkers).</summary>
+        public static int DeterministicPhysicsWorkers { get; private set; }
+
         /// <summary>Disables Stage 4D two-phase CEntityWatcher perception precomputation (TABCOOP_DISABLE_PERCEPTION=1).</summary>
         public static bool DisablePerceptionPrecompute { get; private set; }
 
@@ -331,6 +346,11 @@ namespace TABCoopMod.Testing
             OptWaveMetering = ParseOptBool(Env("TABCOOP_OPT_WAVE_METERING"), defM5Wave);
             OptRoamerStagger = ParseOptBool(Env("TABCOOP_OPT_ROAMER_STAGGER"), defM5Stagger);
             OptFarKinematic = ParseOptBool(Env("TABCOOP_OPT_FAR_KINEMATIC"), defM6Kin);
+            string detPhysEnv = Env("TABCOOP_DET_PHYSICS");
+            HasDeterministicPhysicsEnv = !string.IsNullOrWhiteSpace(detPhysEnv);
+            DeterministicPhysics = ParseOptBool(detPhysEnv, false);
+            DeterministicPhysicsIterations = Math.Max(1, Math.Min(32, ParseInt(Env("TABCOOP_DET_PHYSICS_ITERS"), 8)));
+            DeterministicPhysicsWorkers = Math.Max(0, Math.Min(4, ParseInt(Env("TABCOOP_DET_PHYSICS_WORKERS"), 0)));
             WaveActiveCap = Math.Max(4000, Math.Min(100000, ParseInt(Env("TABCOOP_WAVE_ACTIVE_CAP"), defWaveCap)));
             FarKinematicMinActive = Math.Max(0, Math.Min(100000, ParseInt(Env("TABCOOP_FAR_KIN_MIN_BODIES"), defFarKinMin)));
             HeteroPhysUlp = Math.Max(0, Math.Min(4096, ParseInt(Env("TABCOOP_HETERO_PHYS_ULP"), 0)));
