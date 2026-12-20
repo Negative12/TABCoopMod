@@ -90,6 +90,7 @@ namespace TABCoopMod.UI
 
         // Top identity & shared view containers
         private static DXButton _closeBtn;
+        private static DXButton _bottomLeaveBtn;
         private static DXTextObject _identityLabel;
         private static NativeUiToolkit.NativeActionButton _btnLanguageToggle;
         private static DXTextObject _connLine1;
@@ -150,11 +151,12 @@ namespace TABCoopMod.UI
         private static bool _suppressComboEvents;
         private static bool _comboThemeApplied;
         private static System.Reflection.FieldInfo _comboTextField;
-        private static DXButton _btnDisbandRoom;
+        private static float _roomSettingsTopY;
+        private static float _roomBodyH;
+        private static float _roomLayoutUnit = 1f;
         private static DXButton _btnClientReady;
         private static DXObject _clientHintBg;
         private static DXTextObject _clientHintText;
-        private static DXButton _btnLeaveRoom;
 
         // Local loopback network chaos simulator panel (inside Room View)
         private static DXObject _chaosPanel;
@@ -308,6 +310,12 @@ namespace TABCoopMod.UI
                 _lastComboLangChinese = null;
                 BuildWindowContents(win);
                 _window = win;
+
+                _bottomLeaveBtn = GameBridge.AddZXWindowBottomButton(win, 0, Loc.T("lobby.btn_disband_room"), DXKeys.None, -120);
+                if (_bottomLeaveBtn != null)
+                {
+                    _bottomLeaveBtn.Activated += _ => LeaveOrDisbandClicked();
+                }
 
                 _closeBtn = GameBridge.AddZXWindowBottomButton(win, 2, Loc.T("lobby.close_btn"), DXKeys.Escape, -120);
                 if (_closeBtn != null)
@@ -597,8 +605,13 @@ namespace TABCoopMod.UI
             };
             content.AddObject(_roomView);
 
+            float roomLeftW = cw * 0.52f;
+            float roomGap = 20f * u;
+            float roomRightX = roomLeftW + roomGap;
+            float roomRightW = cw - roomRightX;
+
             BuildEntryView(leftW, rightX, rightW, bodyH, u);
-            BuildRoomView(leftW, rightX, rightW, bodyH, u);
+            BuildRoomView(roomLeftW, roomRightX, roomRightW, bodyH, u);
         }
 
         private static void BuildEntryView(float leftW, float rightX, float rightW, float bodyH, float u)
@@ -813,13 +826,13 @@ namespace TABCoopMod.UI
 
         private static void BuildRoomView(float leftW, float rightX, float rightW, float bodyH, float u)
         {
-            _rosterHeaderText = CreateTextBox(0f, 0f, leftW, 28f * u, 13.5f * u, FontStyle.Bold, Color.Gold,
+            _rosterHeaderText = CreateTextBox(0f, 0f, leftW, 26f * u, 13.5f * u, FontStyle.Bold, Color.Gold,
                 ContentAlignment.MiddleLeft, Color.Transparent, Color.Transparent, 0f);
             _roomView.AddObject(_rosterHeaderText);
 
-            float slotY = 34f * u;
-            float slotH = 50f * u;
-            float slotGap = 8f * u;
+            float slotY = 30f * u;
+            float slotH = 48f * u;
+            float slotGap = 6f * u;
 
             for (int i = 0; i < 3; i++)
             {
@@ -838,23 +851,23 @@ namespace TABCoopMod.UI
                 bg.AddObject(swatch);
 
                 var statusIcon = NativeUiToolkit.CreateSprite(
-                    leftW - 200f * u, (slotH - 18f * u) * 0.5f, 18f * u, 18f * u,
+                    leftW - 196f * u, (slotH - 18f * u) * 0.5f, 18f * u, 18f * u,
                     "Interface", "StarGold", 3, areaInPixels: false);
                 statusIcon.Visible = false;
                 bg.AddObject(statusIcon);
 
-                var nameLbl = NativeUiToolkit.CreateTransparentLabel(18f * u, 0f, leftW - 220f * u, slotH, 11.5f * u, FontStyle.Bold, NativeUiToolkit.IvoryText,
+                var nameLbl = NativeUiToolkit.CreateTransparentLabel(18f * u, 0f, leftW - 216f * u, slotH, 11.5f * u, FontStyle.Bold, NativeUiToolkit.IvoryText,
                     ContentAlignment.MiddleLeft, 3, areaInPixels: false);
                 bg.AddObject(nameLbl);
 
-                var badgeLbl = NativeUiToolkit.CreateTransparentLabel(leftW - 178f * u, 0f, 96f * u, slotH, 10.5f * u, FontStyle.Bold, Color.Gray,
+                var badgeLbl = NativeUiToolkit.CreateTransparentLabel(leftW - 174f * u, 0f, 92f * u, slotH, 10.5f * u, FontStyle.Bold, Color.Gray,
                     ContentAlignment.MiddleRight, 3, areaInPixels: false);
                 bg.AddObject(badgeLbl);
 
                 byte targetSlot = (byte)(i + 1);
                 var swapBtn = NativeUiToolkit.CreateButton(
                     NativeButtonStyle.BarSmall,
-                    leftW - 76f * u, 8f * u, 68f * u, slotH - 16f * u,
+                    leftW - 76f * u, 7f * u, 68f * u, slotH - 14f * u,
                     Math.Max(8f, 9.2f * u), Loc.T("lobby.btn_move_here"), NativeUiToolkit.IvoryText,
                     () => CoopSessionManager.RequestSeatSwap(targetSlot),
                     z: 4, areaInPixels: false);
@@ -871,8 +884,8 @@ namespace TABCoopMod.UI
                 };
             }
 
-            float bannerY = slotY + 3f * slotH + 2f * slotGap + 8f * u;
-            float bannerH = 52f * u;
+            float bannerY = slotY + 3f * slotH + 2f * slotGap + 6f * u;
+            float bannerH = 50f * u;
             _roomStatusBannerBg = NativeUiToolkit.CreateCrystalBackdrop(
                 0f, bannerY, leftW, bannerH, 0, areaInPixels: false,
                 tint: NativeUiToolkit.CrystalPanelTint, borderColor: NativeUiToolkit.GoldBorder, borderPx: 1);
@@ -883,52 +896,59 @@ namespace TABCoopMod.UI
                 3, areaInPixels: false);
             _roomView.AddObject(_roomStatusBanner);
 
-            float bottomPanelY = bannerY + bannerH + 8f * u;
+            float bottomPanelY = bannerY + bannerH + 6f * u;
             BuildLocalChaosPanel(leftW, bottomPanelY, bodyH, u);
             BuildLanTipPanel(leftW, bottomPanelY, bodyH, u);
 
-            // Right column: Host & Client actions using native ZXButtonSteam + native ZXComboBox selectors
+            // Right column: Host & Client actions using native ZXButtonSteam (3 compact rows) + dynamic settings panel
             _comboThemeApplied = false;
-            _roomRightHeader = CreateTextBox(rightX, 0f, rightW, 22f * u, 13.5f * u, FontStyle.Bold, Color.Gold,
+            _roomRightHeader = CreateTextBox(rightX, 0f, rightW, 20f * u, 13.5f * u, FontStyle.Bold, Color.Gold,
                 ContentAlignment.MiddleLeft, Color.Transparent, Color.Transparent, 0f);
             _roomRightHeader.Text = Loc.T("lobby.right_header");
             _roomView.AddObject(_roomRightHeader);
 
-            float ry = 22f * u;
-            float gapY = -2f * u;
+            float ry = 20f * u;
+            float gapY = -4f * u;
 
             _btnInviteSteam = CreateNativeButton(Loc.T("lobby.btn_invite_steam"), rightX, ry, 0, InviteSteamClicked);
+            _btnInviteSteam.X = rightX + (rightW - _btnInviteSteam.Width) * 0.5f;
             _roomView.AddObject(_btnInviteSteam);
 
+            float btnPairPadX = 6f * u;
             ry += _btnInviteSteam.Height + gapY;
             _btnHostLoadSave = CreateNativeButton(Loc.T("lobby.btn_load_save"), rightX, ry, -30, () =>
             {
                 OpenHostSingleplayerMenu(Loc.Wire("hint.host_load_save"), GameBridge.OpenMainMenuLoadSave, rollSeed: false, HostLaunchKind.LoadSave);
-            });
+            }, smallFont: true);
+            GameBridge.TrimZXButtonSteamSupports(_btnHostLoadSave);
+            _btnHostLoadSave.X = rightX + btnPairPadX;
             _roomView.AddObject(_btnHostLoadSave);
 
-            ry += _btnHostLoadSave.Height + gapY;
             _btnHostNewSurvival = CreateNativeButton(Loc.T("lobby.btn_new_survival"), rightX, ry, -30, () =>
             {
                 OpenHostSingleplayerMenu(Loc.Wire("hint.host_new_survival"), GameBridge.OpenMainMenuNewSurvival, rollSeed: true, HostLaunchKind.NewSurvival);
-            });
+            }, smallFont: true);
+            GameBridge.TrimZXButtonSteamSupports(_btnHostNewSurvival);
+            _btnHostNewSurvival.X = Math.Max(_btnHostLoadSave.X + _btnHostLoadSave.Width + 4f * u, rightX + rightW - _btnHostNewSurvival.Width - btnPairPadX);
             _roomView.AddObject(_btnHostNewSurvival);
 
-            ry += _btnHostNewSurvival.Height + gapY;
+            ry += _btnHostLoadSave.Height + gapY;
             _btnHostNewCampaign = CreateNativeButton(Loc.T("lobby.btn_new_campaign"), rightX, ry, -30, () =>
             {
                 OpenHostSingleplayerMenu(Loc.Wire("hint.host_new_campaign"), GameBridge.OpenMainMenuNewCampaign, rollSeed: true, HostLaunchKind.NewCampaign);
             }, smallFont: true);
+            GameBridge.TrimZXButtonSteamSupports(_btnHostNewCampaign);
+            _btnHostNewCampaign.X = rightX + btnPairPadX;
             _roomView.AddObject(_btnHostNewCampaign);
 
-            float customBtnX = rightX + Math.Max(_btnHostNewCampaign.Width + 6f * u, rightW * 0.50f);
-            _btnHostCustomMap = CreateNativeButton(Loc.T("lobby.btn_custom_map"), customBtnX, ry, -30, () =>
+            _btnHostCustomMap = CreateNativeButton(Loc.T("lobby.btn_custom_map"), rightX, ry, -30, () =>
             {
                 OpenHostSingleplayerMenu(Loc.Wire("hint.host_custom_map"), GameBridge.OpenMainMenuCustomMap, rollSeed: true, HostLaunchKind.CustomMap);
             }, smallFont: true);
+            GameBridge.TrimZXButtonSteamSupports(_btnHostCustomMap);
+            _btnHostCustomMap.X = Math.Max(_btnHostNewCampaign.X + _btnHostNewCampaign.Width + 4f * u, rightX + rightW - _btnHostCustomMap.Width - btnPairPadX);
             _roomView.AddObject(_btnHostCustomMap);
 
-            float leaveY = bodyH - _btnInviteSteam.Height + 2f * u;
             float settingsPadX = 8f * u;
             float colGap = 10f * u;
             float colW = (rightW - settingsPadX * 2f - colGap) * 0.5f;
@@ -937,35 +957,21 @@ namespace TABCoopMod.UI
 
             float lblH = 14f * u;
             float cmbH = 22f * u;
-            float settingsTop = ry + _btnHostCustomMap.Height + 2f * u;
-            float maxSettingsH = Math.Max(120f * u, leaveY - settingsTop - 6f * u);
+            float settingsTop = ry + _btnHostCustomMap.Height + 3f * u;
+            _roomSettingsTopY = settingsTop;
+            _roomBodyH = bodyH;
+            _roomLayoutUnit = u;
+
             float row1LblY = settingsTop + 5f * u;
             float row1CmbY = row1LblY + lblH + 2f * u;
             float row2LblY = row1CmbY + cmbH + 4f * u;
             float row2CmbY = row2LblY + lblH + 2f * u;
-            float expDivY = row2CmbY + cmbH + 5f * u;
-            float expLblH = 13f * u;
-            float expLblY = expDivY + 4f * u;
-            float expBtnH = 22f * u;
-            float expBtnY = expLblY + expLblH + 2f * u;
-            float expDescH = 12f * u;
-            float expDescY = expBtnY + expBtnH + 2f * u;
-            float desiredSettingsH = (expDescY + expDescH + 4f * u) - settingsTop;
-            if (desiredSettingsH > maxSettingsH)
-            {
-                // Tighten spacing gently on ultra-compact aspect ratios so it never touches Disband button.
-                float excess = desiredSettingsH - maxSettingsH;
-                float shift = Math.Min(excess, 12f * u);
-                expDivY -= shift * 0.35f;
-                expLblY -= shift * 0.55f;
-                expBtnY -= shift * 0.8f;
-                expDescY -= shift;
-                desiredSettingsH = maxSettingsH;
-            }
-            float settingsH = desiredSettingsH;
+            float expLblH = 14f * u;
+            float expBtnH = 23f * u;
+            float expDescH = 24f * u;
 
             _roomSettingsPanelBg = NativeUiToolkit.CreateCrystalBackdrop(
-                rightX, settingsTop, rightW, settingsH, -10, areaInPixels: false,
+                rightX, settingsTop, rightW, 130f * u, -10, areaInPixels: false,
                 tint: NativeUiToolkit.CrystalPanelTint, borderColor: NativeUiToolkit.GoldBorder, borderPx: 1);
             _roomView.AddObject(_roomSettingsPanelBg);
 
@@ -1040,21 +1046,21 @@ namespace TABCoopMod.UI
 
             // Row 3: Experimental Features (2-column grid matching Rows 1-2: Physics Override | Parallel Logic)
             _roomSettingsExpDivider = CreateSolidBox(
-                col1X, expDivY, rightW - settingsPadX * 2f, Math.Max(1f, 1f * u),
+                col1X, settingsTop, rightW - settingsPadX * 2f, Math.Max(1f, 1f * u),
                 NativeUiToolkit.DimBrassBorder, Color.Transparent, 0f);
             _roomSettingsExpDivider.Z = 4;
             _roomView.AddObject(_roomSettingsExpDivider);
 
             _lblExpPhysics = CreateTextBox(
-                col1X, expLblY, colW, expLblH,
-                Math.Max(7.8f, 8.4f * u), FontStyle.Bold, Color.FromArgb(255, 240, 198, 116),
+                col1X, settingsTop, colW, expLblH,
+                Math.Max(7.8f, 8.5f * u), FontStyle.Bold, Color.FromArgb(255, 240, 198, 116),
                 ContentAlignment.MiddleLeft, Color.Transparent, Color.Transparent, 0f);
             _lblExpPhysics.Text = Loc.T("lobby.lbl_exp_physics");
             _lblExpPhysics.Z = 5;
             _roomView.AddObject(_lblExpPhysics);
 
             _btnExpPhysicsToggle = NativeUiToolkit.CreateButton(
-                NativeButtonStyle.BarSmall, col1X, expBtnY, colW, expBtnH,
+                NativeButtonStyle.BarSmall, col1X, settingsTop, colW, expBtnH,
                 Math.Max(8f, 8.6f * u), Loc.T("lobby.exp_btn_off"), Color.Silver, () =>
                 {
                     CoopSessionManager.ToggleExperimentalPhysicsOverride();
@@ -1063,23 +1069,23 @@ namespace TABCoopMod.UI
             _roomView.AddObject(_btnExpPhysicsToggle);
 
             _lblExpPhysicsDesc = CreateTextBox(
-                col1X, expDescY, colW, expDescH,
-                Math.Max(6.8f, 7.2f * u), FontStyle.Regular, Color.LightSteelBlue,
-                ContentAlignment.MiddleLeft, Color.Transparent, Color.Transparent, 0f);
+                col1X, settingsTop, colW, expDescH,
+                Math.Max(7.2f, 7.5f * u), FontStyle.Regular, Color.LightSteelBlue,
+                ContentAlignment.TopLeft, Color.Transparent, Color.Transparent, 0f);
             _lblExpPhysicsDesc.Text = Loc.T("lobby.exp_physics_desc");
             _lblExpPhysicsDesc.Z = 5;
             _roomView.AddObject(_lblExpPhysicsDesc);
 
             _lblExpParLogic = CreateTextBox(
-                col2X, expLblY, colW, expLblH,
-                Math.Max(7.8f, 8.4f * u), FontStyle.Bold, Color.FromArgb(255, 240, 198, 116),
+                col2X, settingsTop, colW, expLblH,
+                Math.Max(7.8f, 8.5f * u), FontStyle.Bold, Color.FromArgb(255, 240, 198, 116),
                 ContentAlignment.MiddleLeft, Color.Transparent, Color.Transparent, 0f);
             _lblExpParLogic.Text = Loc.T("lobby.lbl_exp_par_logic");
             _lblExpParLogic.Z = 5;
             _roomView.AddObject(_lblExpParLogic);
 
             _btnExpParLogicToggle = NativeUiToolkit.CreateButton(
-                NativeButtonStyle.BarSmall, col2X, expBtnY, colW, expBtnH,
+                NativeButtonStyle.BarSmall, col2X, settingsTop, colW, expBtnH,
                 Math.Max(8f, 8.6f * u), Loc.T("lobby.exp_btn_off"), Color.Silver, () =>
                 {
                     CoopSessionManager.ToggleExperimentalParallelLogic();
@@ -1088,22 +1094,23 @@ namespace TABCoopMod.UI
             _roomView.AddObject(_btnExpParLogicToggle);
 
             _lblExpParLogicDesc = CreateTextBox(
-                col2X, expDescY, colW, expDescH,
-                Math.Max(6.8f, 7.2f * u), FontStyle.Regular, Color.LightSteelBlue,
-                ContentAlignment.MiddleLeft, Color.Transparent, Color.Transparent, 0f);
+                col2X, settingsTop, colW, expDescH,
+                Math.Max(7.2f, 7.5f * u), FontStyle.Regular, Color.LightSteelBlue,
+                ContentAlignment.TopLeft, Color.Transparent, Color.Transparent, 0f);
             _lblExpParLogicDesc.Text = Loc.T("lobby.exp_par_logic_desc");
             _lblExpParLogicDesc.Z = 5;
             _roomView.AddObject(_lblExpParLogicDesc);
 
-            _btnDisbandRoom = CreateNativeButton(Loc.T("lobby.btn_disband_room"), rightX, leaveY, -120, LeaveOrDisbandClicked);
-            _roomView.AddObject(_btnDisbandRoom);
+            LayoutRoomSettingsPanel(CoopSessionManager.GameMode == CoopGameMode.MultiFaction);
 
             // Client controls share the right column when !IsHost
-            _btnClientReady = CreateNativeButton(Loc.T("lobby.client_btn_ready"), rightX, 40f * u, -30, ClientReadyClicked);
+            float clientReadyY = 26f * u;
+            _btnClientReady = CreateNativeButton(Loc.T("lobby.client_btn_ready"), rightX, clientReadyY, -30, ClientReadyClicked);
+            _btnClientReady.X = rightX + (rightW - _btnClientReady.Width) * 0.5f;
             _roomView.AddObject(_btnClientReady);
 
-            float hintY = 40f * u + _btnClientReady.Height + 16f * u;
-            float hintH = 212f * u;
+            float hintY = clientReadyY + _btnClientReady.Height + 12f * u;
+            float hintH = Math.Max(180f * u, bodyH - hintY - 14f * u);
             _clientHintBg = NativeUiToolkit.CreateCrystalBackdrop(
                 rightX, hintY, rightW, hintH, -5, areaInPixels: false,
                 tint: NativeUiToolkit.CrystalPanelTint, borderColor: NativeUiToolkit.BrassBorder, borderPx: 1);
@@ -1112,15 +1119,57 @@ namespace TABCoopMod.UI
             _clientHintText = NativeUiToolkit.CreateTransparentLabel(rightX + 8f * u, hintY, rightW - 16f * u, hintH, 10.5f * u, FontStyle.Regular, NativeUiToolkit.IvoryText,
                 ContentAlignment.MiddleLeft, 2, areaInPixels: false);
             _roomView.AddObject(_clientHintText);
+        }
 
-            _btnLeaveRoom = CreateNativeButton(Loc.T("lobby.btn_leave_room"), rightX, leaveY, -120, LeaveOrDisbandClicked);
-            _roomView.AddObject(_btnLeaveRoom);
+        private static void LayoutRoomSettingsPanel(bool isMultiFaction)
+        {
+            if (_roomSettingsPanelBg == null) return;
+
+            float u = _roomLayoutUnit > 0f ? _roomLayoutUnit : 1f;
+            float top = _roomSettingsTopY;
+            float lblH = 14f * u;
+            float cmbH = 22f * u;
+
+            float row1LblY = top + 5f * u;
+            float row1CmbY = row1LblY + lblH + 2f * u;
+            float row2LblY = row1CmbY + cmbH + 4f * u;
+            float row2CmbY = row2LblY + lblH + 2f * u;
+
+            float upperBottom = isMultiFaction ? (row2CmbY + cmbH) : (row1CmbY + cmbH);
+            float expDivY = upperBottom + (isMultiFaction ? 6f * u : 7f * u);
+            float expLblH = 14f * u;
+            float expLblY = expDivY + (isMultiFaction ? 4f * u : 5f * u);
+            float expBtnH = 23f * u;
+            float expBtnY = expLblY + expLblH + 2f * u;
+            float expDescH = 24f * u;
+            float expDescY = expBtnY + expBtnH + 3f * u;
+            float desiredBottom = expDescY + expDescH + 5f * u;
+            float maxBottom = _roomBodyH - 8f * u;
+            if (maxBottom > top + 96f * u && desiredBottom > maxBottom)
+            {
+                float excess = desiredBottom - maxBottom;
+                float shift = Math.Min(excess, 14f * u);
+                expDivY -= shift * 0.3f;
+                expLblY -= shift * 0.5f;
+                expBtnY -= shift * 0.75f;
+                expDescY -= shift;
+                desiredBottom = maxBottom;
+            }
+
+            _roomSettingsPanelBg.Height = Math.Max(96f * u, desiredBottom - top);
+            if (_roomSettingsExpDivider != null) _roomSettingsExpDivider.Y = expDivY;
+            if (_lblExpPhysics != null) _lblExpPhysics.Y = expLblY;
+            if (_btnExpPhysicsToggle != null) _btnExpPhysicsToggle.Y = expBtnY;
+            if (_lblExpPhysicsDesc != null) _lblExpPhysicsDesc.Y = expDescY;
+            if (_lblExpParLogic != null) _lblExpParLogic.Y = expLblY;
+            if (_btnExpParLogicToggle != null) _btnExpParLogicToggle.Y = expBtnY;
+            if (_lblExpParLogicDesc != null) _lblExpParLogicDesc.Y = expDescY;
         }
 
         private static void BuildLocalChaosPanel(float leftW, float panelY, float bodyH, float u)
         {
             _chaosAdjustButtons.Clear();
-            float chaosH = Math.Max(112f * u, bodyH - panelY - 4f * u);
+            float chaosH = Math.Min(110f * u, Math.Max(98f * u, bodyH - panelY - 10f * u));
             _chaosPanel = new DXObject
             {
                 X = 0f,
@@ -1135,12 +1184,12 @@ namespace TABCoopMod.UI
                 tint: NativeUiToolkit.CrystalPanelTint, borderColor: NativeUiToolkit.DimBrassBorder, borderPx: 1);
             _chaosPanel.AddObject(_chaosPanelBg);
 
-            _chaosTitleText = NativeUiToolkit.CreateTransparentLabel(10f * u, 7f * u, 192f * u, 24f * u, 10f * u, FontStyle.Bold, NativeUiToolkit.GoldText,
+            _chaosTitleText = NativeUiToolkit.CreateTransparentLabel(10f * u, 5f * u, 184f * u, 24f * u, 10f * u, FontStyle.Bold, NativeUiToolkit.GoldText,
                 ContentAlignment.MiddleLeft, 2, areaInPixels: false, initialText: Loc.T("chaos.title_idle"));
             _chaosPanel.AddObject(_chaosTitleText);
 
             _btnChaosToggle = NativeUiToolkit.CreateButton(
-                NativeButtonStyle.BarSmall, 206f * u, 6f * u, 92f * u, 26f * u, 9f * u,
+                NativeButtonStyle.BarSmall, 196f * u, 5f * u, 90f * u, 24f * u, 9f * u,
                 Loc.T("chaos.btn_off"), Color.Silver, () =>
                 {
                     CoopSessionManager.ToggleLocalChaosEnabled();
@@ -1148,17 +1197,17 @@ namespace TABCoopMod.UI
                 }, z: 4, areaInPixels: false);
             _chaosPanel.AddObject(_btnChaosToggle);
 
-            float presetX = 302f * u;
+            float presetX = 290f * u;
             _btnChaosPreset = NativeUiToolkit.CreateButton(
-                NativeButtonStyle.RectangularSmall, presetX, 7f * u, leftW - presetX - 9f * u, 24f * u, 9f * u,
+                NativeButtonStyle.RectangularSmall, presetX, 5f * u, leftW - presetX - 8f * u, 24f * u, 9f * u,
                 Loc.F("chaos.btn_preset", Loc.T("chaos.preset_normal")), NativeUiToolkit.GoldText, CycleChaosPresetClicked, z: 4, areaInPixels: false);
             _chaosPanel.AddObject(_btnChaosPreset);
 
-            float row1Y = 36f * u;
-            float row2Y = 63f * u;
-            float row3Y = 90f * u;
-            float labelW = 190f * u;
-            float rowH = 23f * u;
+            float row1Y = 33f * u;
+            float row2Y = 58f * u;
+            float row3Y = 83f * u;
+            float labelW = 180f * u;
+            float rowH = 22f * u;
 
             _chaosLatencyText = NativeUiToolkit.CreateTransparentLabel(12f * u, row1Y, labelW, rowH, 9.5f * u, FontStyle.Regular, NativeUiToolkit.IvoryText,
                 ContentAlignment.MiddleLeft, 2, areaInPixels: false);
@@ -1172,10 +1221,10 @@ namespace TABCoopMod.UI
                 ContentAlignment.MiddleLeft, 2, areaInPixels: false);
             _chaosPanel.AddObject(_chaosLossText);
 
-            float btnStartX = 206f * u;
-            float btnW = 44f * u;
+            float btnStartX = 196f * u;
+            float btnW = 43f * u;
             float btnGap = 4f * u;
-            float btnH = 22f * u;
+            float btnH = 21f * u;
 
             AddChaosStepRow(row1Y, btnStartX, btnW, btnGap, btnH, u,
                 new[] { ("-50", -50), ("-10", -10), ("+10", 10), ("+50", 50) },
@@ -1190,20 +1239,20 @@ namespace TABCoopMod.UI
                 delta => AdjustChaosLossPercent(delta));
 
             _chaosClientNoteBg = NativeUiToolkit.CreateCrystalBackdrop(
-                btnStartX, row1Y, leftW - btnStartX - 10f * u, row3Y + rowH - row1Y, 1, areaInPixels: false,
+                btnStartX, row1Y, leftW - btnStartX - 8f * u, row3Y + rowH - row1Y, 1, areaInPixels: false,
                 tint: NativeUiToolkit.CrystalRowTint, borderColor: NativeUiToolkit.DimBrassBorder, borderPx: 1);
             _chaosPanel.AddObject(_chaosClientNoteBg);
 
             _chaosClientNoteText = NativeUiToolkit.CreateTransparentLabel(
-                btnStartX + 6f * u, row1Y, leftW - btnStartX - 22f * u, row3Y + rowH - row1Y,
-                9.5f * u, FontStyle.Regular, Color.LightSteelBlue, ContentAlignment.MiddleLeft,
+                btnStartX + 6f * u, row1Y, leftW - btnStartX - 20f * u, row3Y + rowH - row1Y,
+                9.2f * u, FontStyle.Regular, Color.LightSteelBlue, ContentAlignment.MiddleLeft,
                 3, areaInPixels: false);
             _chaosPanel.AddObject(_chaosClientNoteText);
         }
 
         private static void BuildLanTipPanel(float leftW, float panelY, float bodyH, float u)
         {
-            float tipH = Math.Max(104f * u, bodyH - panelY - 2f * u);
+            float tipH = Math.Min(108f * u, Math.Max(96f * u, bodyH - panelY - 12f * u));
             _lanTipPanel = new DXObject
             {
                 X = 0f,
@@ -1222,17 +1271,17 @@ namespace TABCoopMod.UI
             float padX = 11f * u;
             float textW = leftW - padX * 2f;
 
-            _lanTipTitleLabel = NativeUiToolkit.CreateTransparentLabel(padX, 5f * u, textW, 19f * u, 9.5f * u, FontStyle.Bold, NativeUiToolkit.GoldText,
+            _lanTipTitleLabel = NativeUiToolkit.CreateTransparentLabel(padX, 5f * u, textW, 19f * u, 9.4f * u, FontStyle.Bold, NativeUiToolkit.GoldText,
                 ContentAlignment.MiddleLeft, 2, areaInPixels: false, initialText: Loc.T("lobby.lan_tip_title"));
             _lanTipPanel.AddObject(_lanTipTitleLabel);
 
-            float bodyH_tip = Math.Max(42f * u, tipH - 60f * u);
-            _lanTipBodyLabel = NativeUiToolkit.CreateTransparentLabel(padX, 24f * u, textW, bodyH_tip, 8.6f * u, FontStyle.Regular, Color.LightSteelBlue,
+            float bodyH_tip = Math.Max(42f * u, tipH - 58f * u);
+            _lanTipBodyLabel = NativeUiToolkit.CreateTransparentLabel(padX, 24f * u, textW, bodyH_tip, 8.4f * u, FontStyle.Regular, Color.LightSteelBlue,
                 ContentAlignment.MiddleLeft, 2, areaInPixels: false,
                 initialText: Loc.T("lobby.lan_tip_body"));
             _lanTipPanel.AddObject(_lanTipBodyLabel);
 
-            float addrY = Math.Max(68f * u, tipH - 32f * u);
+            float addrY = Math.Max(68f * u, tipH - 30f * u);
             _lanHostAddrText = NativeUiToolkit.CreateTransparentLabel(
                 padX, addrY, textW - 102f * u, 24f * u, 8.8f * u, FontStyle.Bold, NativeUiToolkit.MintText,
                 ContentAlignment.MiddleLeft, 2, areaInPixels: false);
@@ -1324,6 +1373,18 @@ namespace TABCoopMod.UI
             CoopSessionManager.RefreshLocalExternalModsConflictIfDue();
             bool inSession = CoopSessionManager.IsSessionActive;
             RefreshHeaderAndConnections(inSession);
+
+            if (_bottomLeaveBtn != null)
+            {
+                _bottomLeaveBtn.Visible = inSession;
+                _bottomLeaveBtn.Enabled = inSession;
+                if (inSession)
+                {
+                    bool isHostNow = CoopSessionManager.Transport.IsHost;
+                    GameBridge.SetZXButtonSteamText(_bottomLeaveBtn,
+                        isHostNow ? Loc.T("lobby.btn_disband_room") : Loc.T("lobby.btn_leave_room"));
+                }
+            }
 
             _entryView.Visible = !inSession;
             _roomView.Visible = inSession;
@@ -1533,8 +1594,6 @@ namespace TABCoopMod.UI
             GameBridge.SetZXButtonSteamText(_btnHostNewSurvival, Loc.T("lobby.btn_new_survival"));
             if (_btnHostNewCampaign != null) GameBridge.SetZXButtonSteamText(_btnHostNewCampaign, Loc.T("lobby.btn_new_campaign"));
             GameBridge.SetZXButtonSteamText(_btnHostCustomMap, Loc.T("lobby.btn_custom_map"));
-            GameBridge.SetZXButtonSteamText(_btnDisbandRoom, Loc.T("lobby.btn_disband_room"));
-            GameBridge.SetZXButtonSteamText(_btnLeaveRoom, Loc.T("lobby.btn_leave_room"));
 
             bool curLangZh = Loc.IsChinese;
             if (_lastComboLangChinese != curLangZh)
@@ -1663,18 +1722,17 @@ namespace TABCoopMod.UI
             if (_lblExpParLogic != null) _lblExpParLogic.Visible = isHost;
             if (_lblExpParLogicDesc != null) _lblExpParLogicDesc.Visible = isHost;
             if (_btnExpParLogicToggle != null) _btnExpParLogicToggle.Visible = isHost;
+            if (isHost) LayoutRoomSettingsPanel(isMultiFaction);
             if (!isHost || !isMultiFaction || settingsLocked)
             {
                 try { _cmbSpawnMode?.ListView?.RemoveFromScene(); } catch { }
                 try { _cmbDefeatRule?.ListView?.RemoveFromScene(); } catch { }
             }
             if (!isHost || settingsLocked) DismissOpenComboDropdowns();
-            _btnDisbandRoom.Visible = isHost;
 
             _btnClientReady.Visible = !isHost;
             if (_clientHintBg != null) _clientHintBg.Visible = !isHost;
             _clientHintText.Visible = !isHost;
-            _btnLeaveRoom.Visible = !isHost;
 
             string presetDesc = CoopBalanceManager.DescribePreset(CoopSessionManager.BalancePreset);
 
@@ -2966,7 +3024,7 @@ namespace TABCoopMod.UI
                 Width = w,
                 Height = h
             };
-            obj.TextRenderer.Font = new Font(NativeUiToolkit.ResolveUiFontFamily(), Math.Max(8f, fontSize), style);
+            obj.TextRenderer.Font = new Font(NativeUiToolkit.ResolveUiFontFamily(), Math.Max(7f, fontSize), style);
             obj.TextRenderer.ColorText = textColor;
             obj.TextRenderer.TextAlign = align;
             obj.TextRenderer.ColorBackground = bgColor;

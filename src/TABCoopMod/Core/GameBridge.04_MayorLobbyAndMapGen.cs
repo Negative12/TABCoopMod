@@ -205,6 +205,7 @@ namespace TABCoopMod.Core
         private static PropertyInfo _btnSteamOBarProp;
         private static PropertyInfo _btnSteamKeysProp;
         private static PropertyInfo _btnSteamSmallFontProp;
+        private static PropertyInfo _btnSteamSupportsVisibleProp;
         private static FieldInfo _btnSteamLabelField;
         private static ConstructorInfo _btnSteamTextCtor;
         private static MethodInfo _methodReturnToMainMenu;
@@ -227,6 +228,7 @@ namespace TABCoopMod.Core
                 _btnSteamOBarProp = AccessTools.Property(_typeZXButtonSteam, "OBar");
                 _btnSteamKeysProp = AccessTools.Property(_typeZXButtonSteam, "Keys");
                 _btnSteamSmallFontProp = AccessTools.Property(_typeZXButtonSteam, "UseSmallFontStyle");
+                _btnSteamSupportsVisibleProp = AccessTools.Property(_typeZXButtonSteam, "SupportsVisible");
                 _btnSteamLabelField = AccessTools.Field(_typeZXButtonSteam, ObfuscatedSymbols.Field_ZXButtonSteam_Label);
                 foreach (var c in _typeZXButtonSteam.GetConstructors(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance))
                 {
@@ -764,6 +766,39 @@ namespace TABCoopMod.Core
             if (btn == null || _btnSteamOBarProp == null) return;
             if (_btnSteamOBarProp.GetValue(btn) is DXObject obar)
                 obar.HueRotation = hueRotation;
+        }
+
+        /// <summary>
+        /// Hides the horizontal wall-pipe bracket stubs on a ZXButtonSteam and trims its outer
+        /// hit-box width to the visible octagonal button bar (OBar) so two buttons fit cleanly
+        /// side-by-side inside a window column without overflowing the window border.
+        /// </summary>
+        public static void TrimZXButtonSteamSupports(DXButton btn)
+        {
+            EnsureLobbyUiMeta();
+            if (btn == null) return;
+            try
+            {
+                _btnSteamSupportsVisibleProp?.SetValue(btn, false);
+                if (_btnSteamOBarProp?.GetValue(btn) is DXObject obar && obar.Width > 10f)
+                {
+                    float barX = obar.X;
+                    float barW = obar.Width;
+                    if (barX > 0.5f && btn.Children != null)
+                    {
+                        foreach (var child in btn.Children)
+                        {
+                            if (child != null)
+                                child.X -= barX;
+                        }
+                    }
+                    btn.Width = barW;
+                }
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[GameBridge] TrimZXButtonSteamSupports failed: {ex.Message}");
+            }
         }
 
         public static DXTextRenderer GetFontRenderer(string fontMethodName)
