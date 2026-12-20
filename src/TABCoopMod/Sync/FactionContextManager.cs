@@ -654,9 +654,8 @@ namespace TABCoopMod.Sync
                         e.EnergySupply += totalEngSup;
                         if (GameBridge.TypeTheSpire != null && GameBridge.TypeTheSpire.IsInstanceOfType(item) && WonderCrowdfundManager.IsInitialized)
                         {
-                            int scaledSpire = WonderCrowdfundManager.GetScaledSpireEnergy(totalEngSup > 0 ? totalEngSup : 800);
-                            if (scaledSpire > totalEngSup)
-                                e.EnergySupply += (scaledSpire - totalEngSup);
+                            int baseSpire = GameBridge.GetEntityDefaultEnergySupply(item, 800);
+                            e.EnergySupply += WonderCrowdfundManager.ComputeSpireEnergyScaleDelta(totalEngSup, baseSpire);
                         }
 
                         float genFactor = resGenTime > 0f ? resGenTime : 1f;

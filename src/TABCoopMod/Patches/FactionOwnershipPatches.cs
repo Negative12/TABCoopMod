@@ -820,8 +820,9 @@ namespace TABCoopMod.Patches
         }
 
         [HarmonyPrefix]
-        public static void Prefix(DXEntity __instance)
+        public static void Prefix(DXEntity __instance, out bool __state)
         {
+            __state = false;
             if (__instance == null || __instance.Disposed || LockstepClock.LoadingLevel)
                 return;
 
@@ -858,11 +859,30 @@ namespace TABCoopMod.Patches
             {
                 byte prevCcOwner = FactionOwnershipTracker.GetOwner(__instance.ID);
                 ModLogger.Warn($"[FactionOwnership] Patch_DXEntity_Dispose_CleanupOwner disposing CommandCenter ID={__instance.ID} at ({__instance.CellX},{__instance.CellY}) (prevOwner=P{prevCcOwner}, alive={GameBridge.IsEntityAlive(__instance)}, infected={GameBridge.IsBuildingInfected(__instance)}, inScene={__instance.InScene}, tick={DXGame.Current?.IAIterationInt ?? -1}, thread={System.Threading.Thread.CurrentThread.ManagedThreadId}).");
+                if (WonderCrowdfundManager.IsInitialized)
+                    WonderCrowdfundManager.HandleCommandCenterDestroyed(__instance.ID);
+            }
+            else if (WonderCrowdfundManager.IsInitialized
+                && (__instance.ID & 0x8000000000000000UL) == 0UL
+                && WonderCrowdfundManager.TryClassifyEntityType(__instance.GetType(), out var disposedWonderKind))
+            {
+                // Catch direct Entity.Dispose() paths (notably CInfected when a building under construction
+                // is infected by zombies, which bypasses CLife.Death / ZXLevelState.RecordEntityDead).
+                WonderCrowdfundManager.HandleWonderDestroyed(disposedWonderKind, __instance.ID, recalculateFactions: false);
+                if (disposedWonderKind == FunctionalWonderType.Spire)
+                    __state = true;
             }
             FactionOwnershipTracker.RememberInstanceOwnerBeforeDispose(__instance);
             FactionOwnershipTracker.RemoveEntity(__instance.ID);
             if (GameBridge.IsCommandCenter(__instance))
                 GameBridge.InvalidateCommandCenterCache();
+        }
+
+        [HarmonyPostfix]
+        public static void Postfix(bool __state)
+        {
+            if (__state && CoopSessionManager.IsMultiFactionActive && FactionContextManager.IsInitialized && !LockstepClock.LoadingLevel)
+                FactionContextManager.RecalculateAllFactions();
         }
     }
 
@@ -945,6 +965,8 @@ namespace TABCoopMod.Patches
                 return;
 
             GameBridge.InvalidateCommandCenterCache();
+            if (WonderCrowdfundManager.IsInitialized)
+                WonderCrowdfundManager.HandleCommandCenterDestroyed(__0.ID);
             FactionOwnershipTracker.HandleCommandCenterDestroyed(__0);
         }
 

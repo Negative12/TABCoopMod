@@ -378,7 +378,7 @@ namespace TABCoopMod.Core
         private static FieldInfo _fSysColonistsList;
         private static MethodInfo _mSysColonistsRebuild;
         private static PropertyInfo _pDefMaxInstances, _pDefReturnFactor, _pDefCanEnhance, _pDefResGenTime, _pDefConvertResToGold;
-        private static PropertyInfo _pDefColonists, _pDefResStorage, _pDefGoldGen, _pDefGoldPerCol, _pDefFoodNeed, _pDefWorkNeed, _pDefWorkSupply, _pDefEngNeed;
+        private static PropertyInfo _pDefColonists, _pDefResStorage, _pDefGoldGen, _pDefGoldPerCol, _pDefFoodNeed, _pDefWorkNeed, _pDefWorkSupply, _pDefEngNeed, _pDefEngSupply;
         private static PropertyInfo _pDefWoodGen, _pDefStoneGen, _pDefIronGen, _pDefOilGen, _pDefResCollectRadius, _pDefGoldCost, _pDefLevel;
         private static PropertyInfo _pDefMinColonists, _pDefBuildingRequisite, _pDefEntityName, _pDefPower;
         private static MethodInfo _methodCLifeApplyDamage;
@@ -1436,6 +1436,7 @@ namespace TABCoopMod.Core
                     _pDefWorkNeed = dpType.GetProperty("WorkersNeeded", BindingFlags.Public | BindingFlags.Instance);
                     _pDefWorkSupply = dpType.GetProperty("WorkersSupply", BindingFlags.Public | BindingFlags.Instance);
                     _pDefEngNeed = dpType.GetProperty("EnergyNeeded", BindingFlags.Public | BindingFlags.Instance);
+                    _pDefEngSupply = dpType.GetProperty("EnergySupply", BindingFlags.Public | BindingFlags.Instance);
                     _pDefWoodGen = dpType.GetProperty("WoodGen", BindingFlags.Public | BindingFlags.Instance);
                     _pDefStoneGen = dpType.GetProperty("StoneGen", BindingFlags.Public | BindingFlags.Instance);
                     _pDefIronGen = dpType.GetProperty("IronGen", BindingFlags.Public | BindingFlags.Instance);
@@ -1798,6 +1799,7 @@ namespace TABCoopMod.Core
                 Check(_fieldWorldGridEntitiesAtCell, "DXWorldGrid._EntitiesAtCell");
                 Check(_pDefPower, "ZXEntityDefaultParams.Power");
                 Check(_pDefDisableWithoutEnergy, "ZXEntityDefaultParams.DisableWithoutEnergy");
+                Check(_pDefEngSupply, "ZXEntityDefaultParams.EnergySupply");
                 Check(_pBldgDisabledNoEnergy, "Building.DisabledByNoEnoughEnergy");
                 Check(TypeSystemForBuildings, "Type ZX.Entities.SystemForBuildings");
                 Check(TypeHumanArmyUnit, "Type ZX.Entities.HumanArmyUnit");

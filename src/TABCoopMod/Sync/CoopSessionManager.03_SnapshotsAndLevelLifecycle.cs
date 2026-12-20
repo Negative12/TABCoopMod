@@ -2013,6 +2013,7 @@ namespace TABCoopMod.Sync
                         FactionContextManager.EnsureInitializedAfterRestore();
                         LockstepClock.NormalizeMovablesAndPhysicsState();
                         FactionOwnershipTracker.RefreshFallenCommandCentersAfterLoad();
+                        WonderCrowdfundManager.ReconcileStuckWondersAfterLoad();
                     }
                     CoopTechManager.RefreshSceneStateAfterLoad();
                     if (!string.IsNullOrWhiteSpace(HostOriginalSaveName)
@@ -2086,6 +2087,7 @@ namespace TABCoopMod.Sync
                         FactionContextManager.EnsureInitializedAfterRestore();
                         LockstepClock.NormalizeMovablesAndPhysicsState();
                         FactionOwnershipTracker.RefreshFallenCommandCentersAfterLoad();
+                        WonderCrowdfundManager.ReconcileStuckWondersAfterLoad();
                         BroadcastLobbyRoster();
                     }
                     else if (FactionOwnershipTracker.TryLoadOriginMetaFromScriptVariables(out _, out var savedArchonPreset))
@@ -2126,6 +2128,7 @@ namespace TABCoopMod.Sync
                 FactionContextManager.EnsureInitializedAfterRestore();
                 LockstepClock.NormalizeMovablesAndPhysicsState();
                 FactionOwnershipTracker.RefreshFallenCommandCentersAfterLoad();
+                WonderCrowdfundManager.ReconcileStuckWondersAfterLoad();
             }
             CoopTechManager.RefreshSceneStateAfterLoad();
             RestoreLocalControlGroupsAfterMidGameReload();

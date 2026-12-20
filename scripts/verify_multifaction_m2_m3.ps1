@@ -542,6 +542,10 @@ try {
     # P1 (or P2 if P1's crowded Day-11 base lacks a 4x4+margin plot in Tesla grid) places TheSpire using ReadyVoucher (0 extra resource cost!)
     $fsBeforeSpirePlace = Invoke-Control 27901 "faction_state"
     $g1BeforeSpire = ($fsBeforeSpirePlace.players | Where-Object { $_.playerId -eq 1 }).gold
+    $ownEngBeforeByPid = @{
+        1 = [int](($fsBeforeSpirePlace.players | Where-Object { $_.playerId -eq 1 }).ownEnergySupply)
+        2 = [int](($fsBeforeSpirePlace.players | Where-Object { $_.playerId -eq 2 }).ownEnergySupply)
+    }
     $spireBuilderPid = 1
     $placedSpire = Place-NearCcAutoColonists -Port 27901 -BuilderId $cc1.id -Cx ([Math]::Floor($cc1.x)) -Cy ([Math]::Floor($cc1.y)) -BuildingType "ZX.Entities.TheSpire" -SizeW 3 -SizeH 3
     if ($null -eq $placedSpire) {
@@ -588,7 +592,8 @@ try {
     Write-Host ("      Spire COMPLETED! SharedPool={0}/{1}, P1 Energy={2} (own {3}), P2 Energy={4} (own {5}), Gold1Before={6}->After={7}" -f `
         $fsFinalH.sharedEnergyNeeded, $fsFinalH.sharedEnergySupply, $p1Spire.energySupply, $p1Spire.ownEnergySupply, $p2Spire.energySupply, $p2Spire.ownEnergySupply, $g1BeforeSpire, $p1Spire.gold)
     $builderSpire = if ($spireBuilderPid -eq 2) { $p2Spire } else { $p1Spire }
-    Assert-True ($builderSpire.ownEnergySupply -ge 1200) "P$spireBuilderPid Spire must contribute scaled 1200 Energy (got $($builderSpire.ownEnergySupply))"
+    $builderOwnDelta = [int]$builderSpire.ownEnergySupply - [int]$ownEngBeforeByPid[$spireBuilderPid]
+    Assert-True ($builderOwnDelta -eq 1200) "P$spireBuilderPid Spire must contribute exact 1.5x scaled 1200 Energy (delta=$builderOwnDelta, before=$($ownEngBeforeByPid[$spireBuilderPid]), after=$($builderSpire.ownEnergySupply))"
     Assert-True ($p1Spire.energySupply -eq $fsFinalH.sharedEnergySupply -and $p2Spire.energySupply -eq $fsFinalH.sharedEnergySupply) "Shared Energy Grid must pool EnergySupply across P1 & P2"
     Assert-True ($fsFinalH.economyHash -eq $fsFinalC.economyHash) "Final EconomyHash MUST match between Host & Client ($($fsFinalH.economyHash) vs $($fsFinalC.economyHash))"
 

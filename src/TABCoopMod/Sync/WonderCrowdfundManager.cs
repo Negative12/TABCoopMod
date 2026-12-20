@@ -291,6 +291,19 @@ namespace TABCoopMod.Sync
             return ScaleCost(baseEnergy, PlayerCount);
         }
 
+        /// <summary>
+        /// Returns the extra energy delta needed on top of a Spire instance's already-read
+        /// TotalEnergySupply so scaling is idempotent whether Building.RecalcResources has
+        /// already written the scaled value (1200 in 2P / 1600 in 3P) or still holds the
+        /// vanilla unscaled value (800).
+        /// </summary>
+        public static int ComputeSpireEnergyScaleDelta(int currentTotalEnergySupply, int baseEnergy = 800)
+        {
+            if (baseEnergy <= 0) baseEnergy = 800;
+            int targetScaled = GetScaledSpireEnergy(baseEnergy);
+            return targetScaled > currentTotalEnergySupply ? (targetScaled - currentTotalEnergySupply) : 0;
+        }
+
         public static WonderState GetState(FunctionalWonderType kind) => _wonders[(int)kind];
 
         public static void Reset()
@@ -726,33 +739,118 @@ namespace TABCoopMod.Sync
         }
 
         /// <summary>
-        /// Called when a completed Functional Wonder is destroyed (e.g. TheSpire / TheAcademy).
-        /// Re-opens Phase -> BuildFunding (ResearchUnlocked remains true!) so the team can rebuild it.
+        /// Called when a Functional Wonder is destroyed or infected by zombies (either while under
+        /// construction or after completion). Matches vanilla TAB behavior (0% refund, clearing
+        /// escrow/building tracking while preserving ResearchUnlocked) so the team can rebuild it.
+        /// Manual UndoBuilding/Destroy cancels while under construction route through
+        /// <see cref="HandleConstructionCanceled"/> before Dispose runs.
         /// </summary>
-        public static void HandleWonderDestroyed(FunctionalWonderType kind, ulong entityId)
+        public static bool HandleWonderDestroyed(FunctionalWonderType kind, ulong entityId, bool recalculateFactions = true)
         {
-            if (!IsInitialized) return;
+            if (!IsInitialized || entityId == 0UL || (entityId & 0x8000000000000000UL) != 0UL) return false;
             var st = _wonders[(int)kind];
-            if (st == null) return;
-            if (st.BuildingEntityId != 0 && entityId != 0 && st.BuildingEntityId != entityId) return;
+            if (st == null) return false;
+            if (st.Phase != WonderPhase.Building && st.Phase != WonderPhase.Completed) return false;
+            if (st.BuildingEntityId != 0UL && st.BuildingEntityId != entityId) return false;
 
             bool wasBuilding = st.Phase == WonderPhase.Building;
-            if (wasBuilding)
+            ResetWonderToFunding(st, entityId, wasBuilding, "DESTROYED", recalculateFactions);
+            return true;
+        }
+
+        /// <summary>
+        /// Handles CommandCenter destruction/disposal while The Silent Beholder (Telescope) is
+        /// under construction on that CommandCenter. Never reverts a Completed Telescope because
+        /// full-map visibility is already granted globally.
+        /// </summary>
+        public static bool HandleCommandCenterDestroyed(ulong ccEntityId)
+        {
+            if (!IsInitialized || ccEntityId == 0UL || (ccEntityId & 0x8000000000000000UL) != 0UL) return false;
+            var st = _wonders[(int)FunctionalWonderType.Telescope];
+            if (st == null || st.Phase != WonderPhase.Building || st.BuildingEntityId != ccEntityId) return false;
+
+            ResetWonderToFunding(st, ccEntityId, wasBuilding: true, "CC_DESTROYED", recalculateFactions: false);
+            return true;
+        }
+
+        /// <summary>
+        /// Self-heals saves where a Functional Wonder was previously stuck in Building (or a
+        /// missing non-Telescope Completed wonder) with no matching live entity in the scene.
+        /// Must only be called after level entities are populated (e.g. OnLevelLoadComplete).
+        /// </summary>
+        public static void ReconcileStuckWondersAfterLoad()
+        {
+            var game = DXGame.Current;
+            if (!IsInitialized || !CoopSessionManager.IsMultiFactionActive || game == null) return;
+
+            bool spireReset = false;
+            for (int i = 0; i < 3; i++)
             {
-                HandleConstructionCanceled(kind, 50);
-                return;
+                var st = _wonders[i];
+                if (st == null) continue;
+                var kind = (FunctionalWonderType)i;
+                if (kind == FunctionalWonderType.Telescope)
+                {
+                    if (st.Phase != WonderPhase.Building) continue;
+                    Type ccType = GameBridge.TypeCommandCenter;
+                    if (ccType == null) continue;
+                    bool found = false;
+                    lock (DXGame.SyncLogic)
+                    {
+                        foreach (var ent in game.EntitiesOfType(ccType))
+                        {
+                            if (ent == null || ent.Disposed) continue;
+                            if (GameBridge.GetCommandCenterTelescopeEnabled(ent))
+                            {
+                                found = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!found)
+                        ResetWonderToFunding(st, st.BuildingEntityId, wasBuilding: true, "RECONCILE_MISSING", recalculateFactions: false);
+                }
+                else
+                {
+                    if (st.Phase != WonderPhase.Building && st.Phase != WonderPhase.Completed) continue;
+                    Type entType = kind == FunctionalWonderType.Academy ? GameBridge.TypeTheAcademy : GameBridge.TypeTheSpire;
+                    if (entType == null) continue;
+                    bool found = false;
+                    lock (DXGame.SyncLogic)
+                    {
+                        foreach (var ent in game.EntitiesOfType(entType))
+                        {
+                            if (ent == null || ent.Disposed || !GameBridge.IsPlayerEntity(ent)) continue;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found)
+                    {
+                        bool wasBuilding = st.Phase == WonderPhase.Building;
+                        ResetWonderToFunding(st, st.BuildingEntityId, wasBuilding, "RECONCILE_MISSING", recalculateFactions: false);
+                        if (kind == FunctionalWonderType.Spire)
+                            spireReset = true;
+                    }
+                }
             }
 
+            if (spireReset)
+                FactionContextManager.RecalculateAllFactions();
+        }
+
+        private static void ResetWonderToFunding(WonderState st, ulong entityId, bool wasBuilding, string reason, bool recalculateFactions)
+        {
             for (int p = 1; p <= 3; p++) st.PlayerBuildContrib[p].Clear();
             st.BuildContributed.Clear();
             st.BuilderPlayerId = 0;
             st.BuildingEntityId = 0;
             st.Phase = st.ResearchUnlocked ? WonderPhase.BuildFunding : WonderPhase.ResearchFunding;
 
-            if (kind == FunctionalWonderType.Spire)
+            if (recalculateFactions && st.Kind == FunctionalWonderType.Spire)
                 FactionContextManager.RecalculateAllFactions();
 
-            ModLogger.Info($"[WonderCrowdfund] {kind} DESTROYED (ent={entityId}). Phase -> {st.Phase}.");
+            ModLogger.Info($"[WonderCrowdfund] {st.Kind} {reason} (ent={entityId}, wasBuilding={wasBuilding}, refund=0%). Phase -> {st.Phase}.");
         }
 
         public static bool IsWonderBlockedGlobally(FunctionalWonderType kind)

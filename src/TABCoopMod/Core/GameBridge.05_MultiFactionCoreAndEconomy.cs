@@ -2487,6 +2487,22 @@ namespace TABCoopMod.Core
             try { _methodBuildingRecalcResources.Invoke(bldg, null); } catch { }
         }
 
+        public static int GetEntityDefaultEnergySupply(DXEntity entity, int fallback = 0)
+        {
+            if (entity == null || _pDefEngSupply == null) return fallback;
+            try
+            {
+                object dp = GetEntityDefaultParamsBoxed(entity);
+                if (dp == null) return fallback;
+                int val = (int)_pDefEngSupply.GetValue(dp);
+                return val > 0 ? val : fallback;
+            }
+            catch
+            {
+                return fallback;
+            }
+        }
+
         public static void ApplyBuildingEnergyOverride(object bldg, int newTotalEnergy)
         {
             if (bldg == null || _fBldgResCost == null || _pResEnergy == null) return;

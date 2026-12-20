@@ -388,11 +388,12 @@ namespace TABCoopMod.Patches
         [HarmonyPostfix]
         public static void Postfix(object __instance)
         {
-            if (!CoopSessionManager.IsMultiFactionActive || __instance == null)
+            if (!CoopSessionManager.IsMultiFactionActive || !WonderCrowdfundManager.IsInitialized || __instance == null)
                 return;
             if (GameBridge.TypeTheSpire != null && GameBridge.TypeTheSpire.IsInstanceOfType(__instance))
             {
-                int scaledEnergy = WonderCrowdfundManager.GetScaledSpireEnergy(800);
+                int baseEnergy = GameBridge.GetEntityDefaultEnergySupply(__instance as DXEntity, 800);
+                int scaledEnergy = WonderCrowdfundManager.GetScaledSpireEnergy(baseEnergy);
                 GameBridge.ApplyBuildingEnergyOverride(__instance, scaledEnergy);
             }
         }
@@ -726,7 +727,7 @@ namespace TABCoopMod.Patches
                             else
                             {
                                 // Completed Functional Wonder manually destroyed -> re-open BuildFunding
-                                WonderCrowdfundManager.HandleWonderDestroyed(wKind, exec.ID);
+                                WonderCrowdfundManager.HandleWonderDestroyed(wKind, exec.ID, recalculateFactions: false);
                             }
                         }
                     }
@@ -2164,7 +2165,7 @@ namespace TABCoopMod.Patches
                     && WonderCrowdfundManager.IsInitialized
                     && WonderCrowdfundManager.TryClassifyEntityType(deadEnt.GetType(), out var fKind))
                 {
-                    WonderCrowdfundManager.HandleWonderDestroyed(fKind, deadEnt.ID);
+                    WonderCrowdfundManager.HandleWonderDestroyed(fKind, deadEnt.ID, recalculateFactions: false);
                 }
             }
         }
@@ -2737,9 +2738,8 @@ namespace TABCoopMod.Patches
                                 supplyByOwner[bOwner] += totalEngSup;
                                 if (tSpire != null && tSpire.IsInstanceOfType(b) && WonderCrowdfundManager.IsInitialized)
                                 {
-                                    int scaledSpire = WonderCrowdfundManager.GetScaledSpireEnergy(totalEngSup > 0 ? totalEngSup : 800);
-                                    if (scaledSpire > totalEngSup)
-                                        supplyByOwner[bOwner] += (scaledSpire - totalEngSup);
+                                    int baseSpire = GameBridge.GetEntityDefaultEnergySupply(b, 800);
+                                    supplyByOwner[bOwner] += WonderCrowdfundManager.ComputeSpireEnergyScaleDelta(totalEngSup, baseSpire);
                                 }
                             }
                         }
