@@ -2,8 +2,10 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Reflection;
+using System.Reflection.Emit;
 using DXVision;
 using HarmonyLib;
+using TABCoopMod.Core;
 
 namespace TABCoopMod.Determinism.DeterministicPhysics
 {
@@ -432,27 +434,44 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
         }
     }
 
+    /// <summary>
+    /// Redirects the closed-generic <c>DXPhysicWorld.EntitiesAt&lt;ZXEntity&gt;(RectangleF, uint, List&lt;ZXEntity&gt;)</c>
+    /// call site in <c>ZXSystemGameLevel.OnKeyUp</c> via a transpiler because HarmonyX on Desktop CLR 4.6
+    /// throws <c>NotImplementedException</c> when patching closed-generic static methods directly.
+    /// </summary>
     [HarmonyPatch]
     public static class DetPhys_EntitiesAtAreaZXEntityPatch
     {
+        private static MethodInfo _targetEntitiesAtClosed;
+        private static readonly MethodInfo RedirectMethod =
+            AccessTools.Method(typeof(DetPhys_EntitiesAtAreaZXEntityPatch), nameof(EntitiesAtAreaZXEntityRedirect),
+                new[] { typeof(RectangleF), typeof(uint), typeof(List<ZX.Entities.ZXEntity>) });
+
         [HarmonyTargetMethod]
         public static MethodBase TargetMethod()
         {
             var zxEntityType = typeof(ZX.Entities.ZXEntity);
+            _targetEntitiesAtClosed = null;
             foreach (var m in typeof(DXPhysicWorld).GetMethods(BindingFlags.Public | BindingFlags.Static))
             {
                 if (m.Name != nameof(DXPhysicWorld.EntitiesAt) || !m.IsGenericMethodDefinition) continue;
                 var ps = m.GetParameters();
                 if (ps.Length == 3 && ps[0].ParameterType == typeof(RectangleF) && ps[1].ParameterType == typeof(uint))
-                    return m.MakeGenericMethod(zxEntityType);
+                {
+                    _targetEntitiesAtClosed = m.MakeGenericMethod(zxEntityType);
+                    break;
+                }
             }
-            return null;
+
+            Type lvlType = GameBridge.TypeZXSystemGameLevel ?? AccessTools.TypeByName(ObfuscatedSymbols.Type_ZXSystemGameLevel);
+            return lvlType != null ? AccessTools.DeclaredMethod(lvlType, "OnKeyUp", new[] { typeof(DXKeys) }) : null;
         }
 
-        [HarmonyPrefix]
-        public static bool Prefix(RectangleF area, uint mask, List<ZX.Entities.ZXEntity> l, ref List<ZX.Entities.ZXEntity> __result)
+        public static List<ZX.Entities.ZXEntity> EntitiesAtAreaZXEntityRedirect(RectangleF area, uint mask, List<ZX.Entities.ZXEntity> l)
         {
-            if (!DeterministicPhysicsWorld.IsActive) return true;
+            if (!DeterministicPhysicsWorld.IsActive)
+                return DXPhysicWorld.EntitiesAt<ZX.Entities.ZXEntity>(area, mask, l);
+
             if (l == null) l = new List<ZX.Entities.ZXEntity>();
             else l.Clear();
             var raw = new List<DXEntity>(32);
@@ -462,8 +481,37 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                 if (raw[i] is ZX.Entities.ZXEntity zxe)
                     l.Add(zxe);
             }
-            __result = l;
-            return false;
+            return l;
+        }
+
+        [HarmonyTranspiler]
+        public static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
+        {
+            int replaced = 0;
+            foreach (CodeInstruction inst in instructions)
+            {
+                if ((inst.opcode == OpCodes.Call || inst.opcode == OpCodes.Callvirt)
+                    && _targetEntitiesAtClosed != null
+                    && RedirectMethod != null
+                    && Equals(inst.operand, _targetEntitiesAtClosed))
+                {
+                    yield return new CodeInstruction(OpCodes.Call, RedirectMethod)
+                    {
+                        labels = inst.labels,
+                        blocks = inst.blocks
+                    };
+                    replaced++;
+                }
+                else
+                {
+                    yield return inst;
+                }
+            }
+
+            if (replaced > 0)
+                ModLogger.Info($"[DetPhys] Transpiled ZXSystemGameLevel.OnKeyUp EntitiesAt<ZXEntity> (replaced={replaced}).");
+            else
+                ModLogger.Warn("[DetPhys] DetPhys_EntitiesAtAreaZXEntityPatch found 0 EntitiesAt<ZXEntity> call sites in OnKeyUp.");
         }
     }
 

@@ -547,6 +547,28 @@ namespace TABCoopMod.Tests
             var target = DXBehaviourFixedPriorityCachePatch.TargetMethod();
             Assert.NotNull(target);
             Assert.Equal("Run", target.Name);
+            Assert.Equal(Core.ObfuscatedSymbols.Type_ZXBehaviour, target.DeclaringType?.FullName);
+
+            var orig = HarmonyLib.PatchProcessor.GetOriginalInstructions(target);
+            var rewritten = new List<HarmonyLib.CodeInstruction>(DXBehaviourFixedPriorityCachePatch.Transpiler(orig));
+            Assert.Contains(rewritten, ci =>
+                ci.operand is System.Reflection.MethodInfo mi && mi.Name == nameof(DXBehaviourFixedPriorityCachePatch.RunBaseWithFixedCache));
+        }
+
+        [Fact]
+        public void DetPhys_EntitiesAtAreaZXEntityPatch_TranspilesOnKeyUpCallSite()
+        {
+            Core.GameBridge.GameAssembly?.GetType(Core.ObfuscatedSymbols.Type_ZXSystemGameLevel);
+            TestRuntimeBootstrap.EnsureVanillaGameBridgeInitialized();
+
+            var target = DetPhys_EntitiesAtAreaZXEntityPatch.TargetMethod();
+            Assert.NotNull(target);
+            Assert.Equal("OnKeyUp", target.Name);
+
+            var orig = HarmonyLib.PatchProcessor.GetOriginalInstructions(target);
+            var rewritten = new List<HarmonyLib.CodeInstruction>(DetPhys_EntitiesAtAreaZXEntityPatch.Transpiler(orig));
+            Assert.Contains(rewritten, ci =>
+                ci.operand is System.Reflection.MethodInfo mi && mi.Name == nameof(DetPhys_EntitiesAtAreaZXEntityPatch.EntitiesAtAreaZXEntityRedirect));
         }
 
         [Fact]

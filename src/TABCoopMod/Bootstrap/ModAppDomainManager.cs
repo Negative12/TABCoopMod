@@ -158,7 +158,8 @@ namespace TABCoopMod.Bootstrap
                     catch (Exception patchEx)
                     {
                         failed++;
-                        ModLogger.WarnImmediate($"[Harmony] Skipped patch class {type.Name}: {patchEx.GetType().Name}: {patchEx.Message}");
+                        string detail = FormatExceptionChain(patchEx);
+                        ModLogger.WarnImmediate($"[Harmony] Skipped patch class {type.Name}: {detail}");
                     }
                 }
 
@@ -175,6 +176,24 @@ namespace TABCoopMod.Bootstrap
             {
                 ModLogger.Error("Exception in ModEntry.Initialize", ex);
             }
+        }
+        private static string FormatExceptionChain(Exception ex)
+        {
+            var sb = new System.Text.StringBuilder(256);
+            Exception cur = ex;
+            int depth = 0;
+            while (cur != null && depth < 6)
+            {
+                if (depth > 0) sb.Append(" ---> ");
+                sb.Append(cur.GetType().Name).Append(": ").Append(cur.Message);
+                if (cur.InnerException == null && !string.IsNullOrEmpty(cur.StackTrace))
+                {
+                    sb.Append(" | Stack: ").Append(cur.StackTrace.Replace("\r\n", " ").Replace("\n", " "));
+                }
+                cur = cur.InnerException;
+                depth++;
+            }
+            return sb.ToString();
         }
     }
 }
