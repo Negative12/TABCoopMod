@@ -689,7 +689,7 @@ namespace TABCoopMod.Determinism
                         il.Emit(OpCodes.Ldloc, locMov);
                         il.Emit(OpCodes.Ldflda, fMovTargetPos);
                         il.Emit(OpCodes.Call, mPfOptHasVal);
-                        il.Emit(OpCodes.Brfalse_S, lblCheckPendingPath);
+                        il.Emit(OpCodes.Brfalse, lblCheckPendingPath);
 
                         il.Emit(OpCodes.Ldloc, locMask);
                         il.Emit(OpCodes.Ldc_I4, StateBit_HasGoalOrTarget);
@@ -699,12 +699,12 @@ namespace TABCoopMod.Determinism
                         // Check pending path or newly computed path before allowing MovableMarchFar
                         il.Emit(OpCodes.Ldloc, locMov);
                         il.Emit(OpCodes.Ldfld, fMovPendingPath);
-                        il.Emit(OpCodes.Brtrue_S, lblAfterMov);
+                        il.Emit(OpCodes.Brtrue, lblAfterMov);
                         if (fMovNewPath != null)
                         {
                             il.Emit(OpCodes.Ldloc, locMov);
                             il.Emit(OpCodes.Ldfld, fMovNewPath);
-                            il.Emit(OpCodes.Brtrue_S, lblAfterMov);
+                            il.Emit(OpCodes.Brtrue, lblAfterMov);
                         }
 
                         // Compute squared distance to mov.TargetPosition.Value; if > 4.0f (2 cells), set MovableMarchFar
@@ -741,7 +741,7 @@ namespace TABCoopMod.Determinism
                         il.Emit(OpCodes.Mul);
                         il.Emit(OpCodes.Add);
                         il.Emit(OpCodes.Ldc_R4, 4.0f);
-                        il.Emit(OpCodes.Ble_Un_S, lblAfterMov);
+                        il.Emit(OpCodes.Ble_Un, lblAfterMov);
 
                         il.Emit(OpCodes.Ldloc, locMask);
                         il.Emit(OpCodes.Ldc_I4, StateBit_MovableMarchFar);
@@ -763,7 +763,7 @@ namespace TABCoopMod.Determinism
                                 il.Emit(OpCodes.Ldfld, fMovLastTarget);
                                 il.Emit(OpCodes.Ldloc, locTgtPos);
                                 il.Emit(OpCodes.Call, mPfOpEq);
-                                il.Emit(OpCodes.Brfalse_S, lblAfterMov);
+                                il.Emit(OpCodes.Brfalse, lblAfterMov);
 
                                 il.Emit(OpCodes.Ldloc, locMov);
                                 il.Emit(OpCodes.Ldfld, fMovDirectPath);
@@ -773,11 +773,11 @@ namespace TABCoopMod.Determinism
                                 il.Emit(OpCodes.Ldfld, fMovPathList);
                                 il.Emit(OpCodes.Stloc, locPathList);
                                 il.Emit(OpCodes.Ldloc, locPathList);
-                                il.Emit(OpCodes.Brfalse_S, lblAfterMov);
+                                il.Emit(OpCodes.Brfalse, lblAfterMov);
                                 il.Emit(OpCodes.Ldloc, locPathList);
                                 il.Emit(OpCodes.Callvirt, mListCount);
                                 il.Emit(OpCodes.Ldc_I4_1);
-                                il.Emit(OpCodes.Ble_S, lblAfterMov);
+                                il.Emit(OpCodes.Ble, lblAfterMov);
 
                                 il.MarkLabel(lblSetSafeParMov);
                                 il.Emit(OpCodes.Ldloc, locMask);
@@ -786,12 +786,12 @@ namespace TABCoopMod.Determinism
                                 il.Emit(OpCodes.Stloc, locMask);
                             }
                         }
-                        il.Emit(OpCodes.Br_S, lblAfterMov);
+                        il.Emit(OpCodes.Br, lblAfterMov);
 
                         il.MarkLabel(lblCheckPendingPath);
                         il.Emit(OpCodes.Ldloc, locMov);
                         il.Emit(OpCodes.Ldfld, fMovPendingPath);
-                        il.Emit(OpCodes.Brfalse_S, lblAfterMov);
+                        il.Emit(OpCodes.Brfalse, lblAfterMov);
                         il.Emit(OpCodes.Ldloc, locMask);
                         il.Emit(OpCodes.Ldc_I4, StateBit_HasGoalOrTarget);
                         il.Emit(OpCodes.Or);

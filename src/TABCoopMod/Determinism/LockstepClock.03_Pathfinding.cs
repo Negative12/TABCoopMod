@@ -171,7 +171,7 @@ namespace TABCoopMod.Determinism
 
                 int dx = nx >= endX ? (nx - endX) : (endX - nx);
                 int dy = ny >= endY ? (ny - endY) : (endY - ny);
-                int h = dx > dy ? (dx + (dy >> 1)) : (dy + (dx >> 1));
+                int h = dx > dy ? (dx * 100 + dy * 41) : (dy * 100 + dx * 41);
                 int f = newG + h;
 
                 _nodes[nIdx].PX = (ushort)lx;
@@ -218,7 +218,7 @@ namespace TABCoopMod.Determinism
                 int dx0 = start.X >= end.X ? (start.X - end.X) : (end.X - start.X);
                 int dy0 = start.Y >= end.Y ? (start.Y - end.Y) : (end.Y - start.Y);
                 bestDestiny = start;
-                int hBestDestiny = dx0 > dy0 ? (dx0 + (dy0 >> 1)) : (dy0 + (dx0 >> 1));
+                int hBestDestiny = dx0 > dy0 ? (dx0 * 100 + dy0 * 41) : (dy0 * 100 + dx0 * 41);
                 bestUpdated = false;
 
                 int startIdx = start.Y * gw + start.X;

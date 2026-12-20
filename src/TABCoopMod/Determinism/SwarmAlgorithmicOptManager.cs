@@ -28,7 +28,7 @@ namespace TABCoopMod.Determinism
     internal static class SwarmAlgorithmicOptManager
     {
         private const int MaxWorkers = 8;
-        private const int MaxCellCrowdDensity = 3;
+        private const int MaxCellCrowdDensity = 5;
 
         // =====================================================================
         // Module Toggles
@@ -341,7 +341,7 @@ namespace TABCoopMod.Determinism
                     var mGetDefParams = _tZXEntity != null ? AccessTools.Method(_tZXEntity, ObfuscatedSymbols.Method_ZXEntity_GetDefaultParams, Type.EmptyTypes) : null;
                     var mGetParams = _tZXEntity != null ? AccessTools.Method(_tZXEntity, ObfuscatedSymbols.Method_ZXEntity_GetParams, Type.EmptyTypes) : null;
                     var mCanAtkTarget = _tZXEntity != null ? AccessTools.Method(_tZXEntity, ObfuscatedSymbols.Method_ZXEntity_CanAttackTarget, new[] { typeof(DXEntity) }) : null;
-                    var mGetPathBlockMask = typeof(DXEntity).GetProperty("PathfindingBlockMask", F)?.GetGetMethod(true);
+                    var mGetPathMask = _tZXEntity != null ? _tZXEntity.GetProperty("PathfindingMask", F)?.GetGetMethod(true) : null;
 
                     var fMovEnable = tMov?.GetField(ObfuscatedSymbols.Field_CMovable_Enable, F);
                     var fMovTargetPos = tMov?.GetField(ObfuscatedSymbols.Field_CMovable_TargetPosition, F);
@@ -458,10 +458,10 @@ namespace TABCoopMod.Determinism
                     CompileM4Delegates(mod, tLife, tWatcher, tCmd, mGetLife, mGetDefParams, mGetParams, mCanAtkTarget);
 
                     // 6. Module M6: Fast kinematic step reader & Harpy jump state reader
-                    if (mGetPathBlockMask != null)
+                    if (mGetPathMask != null)
                     {
                         _fastGetKinematicInfo = CompileKinematicInfoReader(
-                            mod, _tZXEntity, tMov, mGetMov, mGetPathBlockMask,
+                            mod, _tZXEntity, tMov, mGetMov, mGetPathMask,
                             fMovEnable, fMovTargetPos, fMovPath, fMovSpeed, mMovIsJumping, mMovGetCellPt);
                     }
                     {
@@ -1358,7 +1358,7 @@ namespace TABCoopMod.Determinism
         }
 
         private static TryGetKinematicStepInfoDel CompileKinematicInfoReader(
-            Module mod, Type tZxEnt, Type tMov, MethodInfo mGetMov, MethodInfo mGetPathBlockMask,
+            Module mod, Type tZxEnt, Type tMov, MethodInfo mGetMov, MethodInfo mGetPathMask,
             FieldInfo fMovEnable, FieldInfo fMovTargetPos, FieldInfo fMovPath, FieldInfo fMovSpeed,
             MethodInfo mMovIsJumping, MethodInfo mMovGetCellPt)
         {
@@ -1451,8 +1451,8 @@ namespace TABCoopMod.Determinism
             il.Emit(OpCodes.Stind_R4);
 
             il.Emit(OpCodes.Ldarg_3);
-            il.Emit(OpCodes.Ldarg_0);
-            il.Emit(OpCodes.Callvirt, mGetPathBlockMask);
+            il.Emit(OpCodes.Ldloc, locZx);
+            il.Emit(OpCodes.Callvirt, mGetPathMask);
             il.Emit(OpCodes.Stind_I4);
 
             il.Emit(OpCodes.Ldc_I4_1);
@@ -2651,7 +2651,7 @@ namespace TABCoopMod.Determinism
                 _deferredMobilizations.Clear();
                 _deferredMobHead = 0;
                 DiagRoamerStaggerPending = 0;
-                if (curTick > 0 && (curTick % 120) == 0 && IsPostFinalSwarmSafetySweepActive())
+                if (curTick > 0 && IsPostFinalSwarmSafetySweepActive())
                     WakeStrayNonAttackingZombies(game, "FinalSwarmSafetySweep");
             }
         }
@@ -2815,6 +2815,7 @@ namespace TABCoopMod.Determinism
             public int NextCellY;
             public uint PathMask;
             public float LaneShift;
+            public bool WantPopWaypoint;
         }
 
         private const int MaxParksPerPhysicsStep = 768;
@@ -2866,6 +2867,8 @@ namespace TABCoopMod.Determinism
         /// </summary>
         internal static volatile int TestForcedFarKinematicState = -1;
         private static byte[] _crowdCellCount = Array.Empty<byte>();
+        private static readonly int[] _flankCandX = new int[4];
+        private static readonly int[] _flankCandY = new int[4];
         private static byte[] _farZone10Mask = new byte[128 * 128]; // 1 when Chebyshev <= 6 tiles (24..27 cells) from player
         private static int _farZoneTileDim;
 
@@ -3667,6 +3670,8 @@ namespace TABCoopMod.Determinism
             _kinematicCount = 0;
             _farKinematicEngaged = false;
             _farZoneTileDim = 0;
+            if (_crowdCellCount.Length > 0)
+                Array.Clear(_crowdCellCount, 0, _crowdCellCount.Length);
         }
 
         /// <summary>
@@ -3745,6 +3750,69 @@ namespace TABCoopMod.Determinism
             return true;
         }
 
+        /// <summary>
+        /// Produces up to 4 distinct forward or perpendicular lateral flank cells around (curX, curY),
+        /// excluding the already-rejected primary step (nextX, nextY) and never retreating backward.
+        /// </summary>
+        internal static int GetFlankCandidates(
+            int curX,
+            int curY,
+            int nextX,
+            int nextY,
+            float dx,
+            float dy,
+            bool preferPosPerp,
+            int[] outX,
+            int[] outY)
+        {
+            if (outX == null || outY == null || outX.Length < 4 || outY.Length < 4)
+                return 0;
+
+            int px = nextX > curX ? 1 : (nextX < curX ? -1 : 0);
+            int py = nextY > curY ? 1 : (nextY < curY ? -1 : 0);
+            if (px == 0 && py == 0)
+            {
+                if (Math.Abs(dx) >= Math.Abs(dy))
+                    px = dx >= 0f ? 1 : -1;
+                else
+                    py = dy >= 0f ? 1 : -1;
+            }
+
+            int pSign = preferPosPerp ? 1 : -1;
+            if (py == 0)
+            {
+                outX[0] = curX + px; outY[0] = curY + pSign;
+                outX[1] = curX + px; outY[1] = curY - pSign;
+                outX[2] = curX;      outY[2] = curY + pSign;
+                outX[3] = curX;      outY[3] = curY - pSign;
+                return 4;
+            }
+            if (px == 0)
+            {
+                outX[0] = curX + pSign; outY[0] = curY + py;
+                outX[1] = curX - pSign; outY[1] = curY + py;
+                outX[2] = curX + pSign; outY[2] = curY;
+                outX[3] = curX - pSign; outY[3] = curY;
+                return 4;
+            }
+
+            if (preferPosPerp)
+            {
+                outX[0] = curX + px; outY[0] = curY;
+                outX[1] = curX;      outY[1] = curY + py;
+                outX[2] = curX + px; outY[2] = curY - py;
+                outX[3] = curX - px; outY[3] = curY + py;
+            }
+            else
+            {
+                outX[0] = curX;      outY[0] = curY + py;
+                outX[1] = curX + px; outY[1] = curY;
+                outX[2] = curX - px; outY[2] = curY + py;
+                outX[3] = curX + px; outY[3] = curY - py;
+            }
+            return 4;
+        }
+
         internal static void AdvanceKinematicCrowdPostPhysicsStep()
         {
             if (_kinematicCount == 0 || !IsFarKinematicEngaged || _fastGetKinematicInfo == null)
@@ -3760,6 +3828,28 @@ namespace TABCoopMod.Determinism
             if (grid == null) return;
             int g0 = grid.GetLength(0);
             int g1 = grid.GetLength(1);
+            int totalCells = g0 * g1;
+            if (_crowdCellCount.Length < totalCells)
+                _crowdCellCount = new byte[totalCells];
+            else
+                Array.Clear(_crowdCellCount, 0, totalCells);
+
+            // Count ONLY living parked M6 zombies in _crowdCellCount so static props (trees, ore, ruins,
+            // buildings), projectiles, corpses, and local ambient entities never block marching hordes.
+            var ordered = _kinematicOrderedArr;
+            for (int i = 0; i < count; i++)
+            {
+                ParkedKinematicBody p = ordered[i];
+                DXEntity e = p?.Entity;
+                if (p == null || p.Unparked || e == null || e.Disposed) continue;
+                Point c = _fastGetRawCell(e);
+                if ((uint)c.X < (uint)g0 && (uint)c.Y < (uint)g1)
+                {
+                    int cIdx = c.Y * g0 + c.X;
+                    if (_crowdCellCount[cIdx] < 255)
+                        _crowdCellCount[cIdx]++;
+                }
+            }
 
             int posScaleInt = LockstepClock.EffectivePhysicsPosQuantScale;
             double scale = posScaleInt > 0 ? posScaleInt : 1024.0;
@@ -3793,6 +3883,9 @@ namespace TABCoopMod.Determinism
             // Phase B: Sequential commit ONLY for cross-cell moves (and rare unparks/removals) in ascending Entity.ID order.
             long queuedSteps = 0;
             bool anyRemovals = false;
+            byte[] crowd = _crowdCellCount;
+            int[] flankX = _flankCandX;
+            int[] flankY = _flankCandY;
 
             for (int w = 0; w < workers; w++)
             {
@@ -3812,32 +3905,31 @@ namespace TABCoopMod.Determinism
                     float candY = item.CandY;
                     int nextCellX = item.NextCellX;
                     int nextCellY = item.NextCellY;
+                    int chosenX = nextCellX;
+                    int chosenY = nextCellY;
                     bool accepted = false;
+                    bool flanked = false;
 
                     if ((uint)nextCellX < (uint)g0 && (uint)nextCellY < (uint)g1)
                     {
-                        var dstList = grid[nextCellX, nextCellY];
-                        int dstCnt = CountSyncedEntitiesInCell(dstList);
-                        if (dstCnt < MaxCellCrowdDensity
+                        if (crowd[nextCellY * g0 + nextCellX] < MaxCellCrowdDensity
                             && CanStepBetweenCells(curCell.X, curCell.Y, nextCellX, nextCellY, g0, g1, item.PathMask))
                         {
                             accepted = true;
                         }
                         else
                         {
-                            // Chokepoint lateral flanking: try cardinal step along X or Y if open & below density cap
-                            int sx = nextCellX > curCell.X ? 1 : (nextCellX < curCell.X ? -1 : (item.Dx >= 0f ? 1 : -1));
-                            int sy = nextCellY > curCell.Y ? 1 : (nextCellY < curCell.Y ? -1 : (item.Dy >= 0f ? 1 : -1));
-                            bool tryXFirst = (ent.HashCode & 1) == 0;
-                            for (int attempt = 0; attempt < 2 && !accepted; attempt++)
+                            // Deterministic 4-way forward/perpendicular flanking around saturated or blocked primary cells.
+                            bool preferPosPerp = (ent.HashCode & 1) == 0;
+                            int flankCount = GetFlankCandidates(
+                                curCell.X, curCell.Y, nextCellX, nextCellY,
+                                item.Dx, item.Dy, preferPosPerp, flankX, flankY);
+                            for (int attempt = 0; attempt < flankCount && !accepted; attempt++)
                             {
-                                bool doX = (attempt == 0) ? tryXFirst : !tryXFirst;
-                                int fx = doX ? (curCell.X + sx) : curCell.X;
-                                int fy = doX ? curCell.Y : (curCell.Y + sy);
+                                int fx = flankX[attempt];
+                                int fy = flankY[attempt];
                                 if ((uint)fx >= (uint)g0 || (uint)fy >= (uint)g1) continue;
-                                var fList = grid[fx, fy];
-                                int fCnt = CountSyncedEntitiesInCell(fList);
-                                if (fCnt < MaxCellCrowdDensity
+                                if (crowd[fy * g0 + fx] < MaxCellCrowdDensity
                                     && CanStepBetweenCells(curCell.X, curCell.Y, fx, fy, g0, g1, item.PathMask))
                                 {
                                     float fTargetX = fx + 0.5f + item.LaneShift * 0.5f;
@@ -3850,7 +3942,10 @@ namespace TABCoopMod.Determinism
                                         float s = Math.Min(item.StepDist, fLen) / fLen;
                                         candX = curPos.X + fdx * s;
                                         candY = curPos.Y + fdy * s;
+                                        chosenX = fx;
+                                        chosenY = fy;
                                         accepted = true;
+                                        flanked = true;
                                     }
                                 }
                             }
@@ -3869,15 +3964,17 @@ namespace TABCoopMod.Determinism
                         finalCy = (int)qy;
                         if (finalCx != curCell.X || finalCy != curCell.Y)
                         {
-                            if (!CanStepBetweenCells(curCell.X, curCell.Y, finalCx, finalCy, g0, g1, item.PathMask))
+                            if (!CanStepBetweenCells(curCell.X, curCell.Y, finalCx, finalCy, g0, g1, item.PathMask)
+                                || ((finalCx != chosenX || finalCy != chosenY) && crowd[finalCy * g0 + finalCx] >= MaxCellCrowdDensity))
+                            {
                                 accepted = false;
+                            }
                         }
                     }
 
                     if (!accepted)
                     {
-                        // Canyon saturated at MaxCellCrowdDensity or landing cell blocked/corner-cut:
-                        // queue smoothly in place (preserves Chokepoint Metering and prevents pocket leaks!).
+                        // Queue cleanly in place without discarding Path[0] so corners/chokepoints never desync waypoints.
                         queuedSteps++;
                         body.LastPositionComputed = curPos;
                         body.PositionComputed = curPos;
@@ -3885,15 +3982,29 @@ namespace TABCoopMod.Determinism
                         continue;
                     }
 
+                    if (!flanked && item.WantPopWaypoint)
+                        _fastSetMovPopFlag(ent, true);
+
                     PointF finalPos = new PointF(qx, qy);
 
                     body.LastPositionComputed = body.PositionComputed;
                     body.PositionComputed = finalPos;
                     _fastSetRawLastPos(ent, curPos);
                     if (finalCx != curCell.X || finalCy != curCell.Y)
+                    {
+                        if ((uint)curCell.X < (uint)g0 && (uint)curCell.Y < (uint)g1)
+                        {
+                            int curIdx = curCell.Y * g0 + curCell.X;
+                            if (crowd[curIdx] > 0) crowd[curIdx]--;
+                        }
+                        int dstIdx = finalCy * g0 + finalCx;
+                        if (crowd[dstIdx] < 255) crowd[dstIdx]++;
                         ent.Position = finalPos; // Updates DXWorldGrid._EntitiesAtCell
+                    }
                     else
+                    {
                         _fastSetRawPos(ent, finalPos);
+                    }
                 }
                 cq.Clear();
             }
@@ -3996,14 +4107,12 @@ namespace TABCoopMod.Determinism
                 float distSq = dx * dx + dy * dy;
                 float stepDist = Math.Min(0.80f, Math.Max(0.02f, speed * (1f / 6f)));
 
-                if (distSq <= stepDist * stepDist * 1.25f)
-                {
-                    if (hasWaypoints)
-                        _fastSetMovPopFlag(ent, true);
-                }
+                bool wantPop = hasWaypoints && distSq <= stepDist * stepDist * 1.25f;
 
                 if (distSq <= 1e-6f)
                 {
+                    if (wantPop)
+                        _fastSetMovPopFlag(ent, true);
                     parked.Body.LastPositionComputed = curPos;
                     parked.Body.PositionComputed = curPos;
                     _fastSetRawLastPos(ent, curPos);
@@ -4015,11 +4124,12 @@ namespace TABCoopMod.Determinism
                 float dirX = dx * invDist;
                 float dirY = dy * invDist;
 
-                // Subtle deterministic lane offset (-0.26, 0, +0.26) perpendicular to march direction for natural horde width
+                // Speed-invariant deterministic lane bias (-0.32, -0.10, +0.10, +0.32) perpendicular to march direction
                 int lane = (ent.HashCode & 3);
-                float laneShift = lane == 1 ? 0.26f : (lane == 2 ? -0.26f : 0f);
-                float candX = dist <= stepDist ? dest.X : (curPos.X + dirX * stepDist - dirY * laneShift * 0.15f);
-                float candY = dist <= stepDist ? dest.Y : (curPos.Y + dirY * stepDist + dirX * laneShift * 0.15f);
+                float laneShift = lane == 0 ? -0.32f : (lane == 1 ? -0.10f : (lane == 2 ? 0.10f : 0.32f));
+                float lateralStep = stepDist * laneShift * 0.6f;
+                float candX = dist <= stepDist ? dest.X : (curPos.X + dirX * stepDist - dirY * lateralStep);
+                float candY = dist <= stepDist ? dest.Y : (curPos.Y + dirY * stepDist + dirX * lateralStep);
 
                 int nextCellX = (int)candX;
                 int nextCellY = (int)candY;
@@ -4035,6 +4145,8 @@ namespace TABCoopMod.Determinism
                     int finalCy = (int)qy;
                     if (finalCx == curCell.X && finalCy == curCell.Y)
                     {
+                        if (wantPop)
+                            _fastSetMovPopFlag(ent, true);
                         PointF finalPos = new PointF(qx, qy);
                         parked.Body.LastPositionComputed = parked.Body.PositionComputed;
                         parked.Body.PositionComputed = finalPos;
@@ -4058,7 +4170,8 @@ namespace TABCoopMod.Determinism
                     NextCellX = nextCellX,
                     NextCellY = nextCellY,
                     PathMask = pathMask,
-                    LaneShift = laneShift
+                    LaneShift = laneShift,
+                    WantPopWaypoint = wantPop
                 });
             }
         }

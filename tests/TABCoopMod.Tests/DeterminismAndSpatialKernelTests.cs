@@ -2085,6 +2085,92 @@ namespace TABCoopMod.Tests
             Assert.False(SwarmAlgorithmicOptManager.CanStepBetweenCells(0, 0, -1, 0, gW, gH, IsOpen));// Out of bounds
         }
 
+        [Fact]
+        public void SwarmOptM6_GetFlankCandidates_ReturnsDistinctNonRetreatingCellsExcludingPrimary()
+        {
+            var outX = new int[4];
+            var outY = new int[4];
+
+            var cases = new[]
+            {
+                (curX: 10, curY: 10, nextX: 11, nextY: 10, dx: 2f, dy: 0f, preferPos: true),
+                (curX: 10, curY: 10, nextX: 9,  nextY: 10, dx: -2f, dy: 0f, preferPos: false),
+                (curX: 10, curY: 10, nextX: 10, nextY: 11, dx: 0f, dy: 2f, preferPos: true),
+                (curX: 10, curY: 10, nextX: 10, nextY: 9,  dx: 0f, dy: -2f, preferPos: false),
+                (curX: 10, curY: 10, nextX: 11, nextY: 11, dx: 2f, dy: 2f, preferPos: true),
+                (curX: 10, curY: 10, nextX: 9,  nextY: 11, dx: -2f, dy: 2f, preferPos: false),
+                (curX: 10, curY: 10, nextX: 11, nextY: 9,  dx: 2f, dy: -2f, preferPos: true),
+                (curX: 10, curY: 10, nextX: 9,  nextY: 9,  dx: -2f, dy: -2f, preferPos: false)
+            };
+
+            foreach (var c in cases)
+            {
+                int n = SwarmAlgorithmicOptManager.GetFlankCandidates(
+                    c.curX, c.curY, c.nextX, c.nextY, c.dx, c.dy, c.preferPos, outX, outY);
+                Assert.Equal(4, n);
+
+                int px = Math.Sign(c.nextX - c.curX);
+                int py = Math.Sign(c.nextY - c.curY);
+                var seen = new HashSet<long>();
+                for (int i = 0; i < n; i++)
+                {
+                    int fx = outX[i];
+                    int fy = outY[i];
+                    Assert.False(fx == c.nextX && fy == c.nextY);
+                    Assert.False(fx == c.curX && fy == c.curY);
+                    Assert.InRange(Math.Abs(fx - c.curX), 0, 1);
+                    Assert.InRange(Math.Abs(fy - c.curY), 0, 1);
+                    Assert.True((fx - c.curX) * px + (fy - c.curY) * py >= 0);
+                    Assert.True(seen.Add(((long)fx << 32) | (uint)fy));
+                }
+            }
+        }
+
+        [Fact]
+        public void DeterministicAStarSolver_OctileHeuristicFindsOptimalDetourWithoutCornerCut()
+        {
+            Type solverType = typeof(DeterministicPathfindingPatch).GetNestedType("DeterministicAStarSolver", BindingFlags.NonPublic);
+            Assert.NotNull(solverType);
+            MethodInfo solveMethod = solverType.GetMethod("SolveSimplified", BindingFlags.Public | BindingFlags.Instance);
+            Assert.NotNull(solveMethod);
+
+            const uint WallMask = 1u;
+            var grid = new uint[48, 48];
+            for (int y = 6; y <= 34; y++)
+                grid[20, y] = WallMask;
+
+            var solver = Activator.CreateInstance(solverType);
+            var path = (List<System.Drawing.Point>)solveMethod.Invoke(
+                solver, new object[] { grid, new System.Drawing.Point(5, 20), new System.Drawing.Point(35, 20), WallMask, true, null });
+
+            Assert.NotNull(path);
+            Assert.NotEmpty(path);
+            Assert.Equal(new System.Drawing.Point(35, 20), path[path.Count - 1]);
+
+            int prevX = 5, prevY = 20;
+            int totalCost = 0;
+            foreach (var wp in path)
+            {
+                int sx = Math.Sign(wp.X - prevX);
+                int sy = Math.Sign(wp.Y - prevY);
+                while (prevX != wp.X || prevY != wp.Y)
+                {
+                    if (sx != 0 && sy != 0)
+                    {
+                        Assert.Equal(0u, grid[prevX + sx, prevY] & WallMask);
+                        Assert.Equal(0u, grid[prevX, prevY + sy] & WallMask);
+                    }
+                    prevX += sx;
+                    prevY += sy;
+                    Assert.Equal(0u, grid[prevX, prevY] & WallMask);
+                    totalCost += (sx != 0 && sy != 0) ? 141 : 100;
+                }
+            }
+            // Optimal non-corner-cutting detour passes over (20,5) without cutting (20,6):
+            // (5,20)->(19,6) 14 diag (1974) + (19,6)->(19,5)->(20,5)->(21,5)->(21,6) 4 ortho (400) + (21,6)->(35,20) 14 diag (1974) = 4348.
+            Assert.Equal(4348, totalCost);
+        }
+
         private sealed class StubActiveTransport : TABCoopMod.Networking.INetworkTransport
         {
             private static readonly List<TABCoopMod.Networking.PeerInfo> EmptyPeers = new List<TABCoopMod.Networking.PeerInfo>(0);
