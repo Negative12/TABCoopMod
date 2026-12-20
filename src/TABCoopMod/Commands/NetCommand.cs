@@ -1114,7 +1114,7 @@ namespace TABCoopMod.Commands
             }
             if (!IsLiveExecutableEntityForPlayer(builder, netCmd.PlayerId)) return;
 
-            if (!GameBridge.CanPlaceBuildingAtTarget(buildingType, netCmd.TargetPosition, netCmd.TargetSize, netCmd.TargetOrigin, netCmd.PlayerId))
+            if (!GameBridge.CanPlaceBuildingAtTarget(buildingType, netCmd.TargetPosition, netCmd.TargetSize, netCmd.TargetOrigin, netCmd.PlayerId, checkWholeBuildingRules: false))
             {
                 LogRejected($"forceBuildCell:{netCmd.BuildingTypeName}", $"[CommandExecutor] Rejected force_place_building {netCmd.BuildingTypeName} at ({netCmd.TargetPosition.X:F1},{netCmd.TargetPosition.Y:F1}): target cells occupied or invalid.");
                 return;

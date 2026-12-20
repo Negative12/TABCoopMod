@@ -2,6 +2,8 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Drawing;
+using System.IO;
+using System.IO.Compression;
 using System.Reflection;
 using System.Reflection.Emit;
 using DXVision;
@@ -3374,6 +3376,244 @@ namespace TABCoopMod.Core
                 if (!reached) return false;
             }
             return true;
+        }
+
+        /// <summary>
+        /// Exports the currently loaded generated survival/multi-faction map into a GZip-compressed
+        /// .tabmap.bin v1 binary snapshot for offline AI teammate topology & surrogate training.
+        /// Read-only inspection; does not mutate any simulation state.
+        /// </summary>
+        public static Dictionary<string, object> ExportAiMapBinarySnapshot(string outputPath)
+        {
+            var res = new Dictionary<string, object>();
+            if (string.IsNullOrWhiteSpace(outputPath))
+            {
+                res["ok"] = false;
+                res["error"] = "outputPath is required";
+                return res;
+            }
+
+            DXLevel curLevel = DXLevel.Current;
+            if (curLevel == null || !TryGetGeneratedLevelContext(curLevel, out _, out _, out var layerTerrain, out var layerObj, out int gN, out _)
+                || layerTerrain == null || layerObj == null || gN <= 0)
+            {
+                res["ok"] = false;
+                res["error"] = "no active generated level layers available";
+                return res;
+            }
+
+            object survivalParams = GetGameStateProperty("SurvivalModeParams");
+            int survivalNCells = survivalParams != null ? GetRandomParamsNCells(survivalParams) : curLevel.NCells;
+            string themeStr = survivalParams != null
+                ? (AccessTools.Property(survivalParams.GetType(), "ThemeType")?.GetValue(survivalParams)?.ToString() ?? "BR")
+                : "BR";
+            byte themeId = 1;
+            if (Enum.TryParse<ZXMapThemeType>(themeStr, true, out var parsedTheme) && parsedTheme != ZXMapThemeType.None)
+                themeId = (byte)parsedTheme;
+
+            int seed = 0;
+            float factorPop = 1.0f;
+            float factorDuration = 1.0f;
+            int daysToWin = 0;
+            if (survivalParams != null)
+            {
+                Type spType = survivalParams.GetType();
+                object rawSeed = AccessTools.Property(spType, "Seed")?.GetValue(survivalParams);
+                if (rawSeed is int si) seed = si;
+                object rawPop = AccessTools.Property(spType, "FactorZombiePopulation")?.GetValue(survivalParams);
+                if (rawPop is float fp) factorPop = fp;
+                else if (rawPop is double dp) factorPop = (float)dp;
+                object rawDur = AccessTools.Property(spType, "FactorGameDuration")?.GetValue(survivalParams);
+                if (rawDur is float fd) factorDuration = fd;
+                else if (rawDur is double dd) factorDuration = (float)dd;
+                object rawDays = AccessTools.Property(spType, "NDaysToWin")?.GetValue(survivalParams);
+                if (rawDays != null)
+                {
+                    try { daysToWin = Convert.ToInt32(rawDays); } catch { }
+                }
+            }
+
+            if (daysToWin <= 0)
+                daysToWin = Math.Max(50, (int)Math.Round(100.0 * factorDuration));
+
+            var ccs = new List<(ushort x, ushort y, byte slot)>();
+            var oils = new List<(ushort x, ushort y)>();
+            var dooms = new List<(ushort x, ushort y, byte tier, ushort maxUnits)>();
+            var bosses = new List<(ushort x, ushort y, byte kind)>();
+            var zombies = new List<(ushort x, ushort y, byte tier)>();
+
+            Type nestType = GameAssembly?.GetType(ObfuscatedSymbols.Type_CInfectionNest);
+            if (DXGame.Current?.Entities != null)
+            {
+                foreach (var e in DXGame.Current.Entities)
+                {
+                    if (e == null || e.Disposed) continue;
+                    int ex = Math.Max(0, Math.Min(gN - 1, e.CellX));
+                    int ey = Math.Max(0, Math.Min(gN - 1, e.CellY));
+                    string tn = e.GetType().Name;
+
+                    if (IsCommandCenter(e))
+                    {
+                        byte owner = Sync.FactionOwnershipTracker.GetOwner(e);
+                        if (owner == 0) owner = (byte)(ccs.Count + 1);
+                        ccs.Add(((ushort)ex, (ushort)ey, owner));
+                        continue;
+                    }
+                    if (tn == "OilSource")
+                    {
+                        oils.Add(((ushort)ex, (ushort)ey));
+                        continue;
+                    }
+                    if (_typeZombie != null && _typeZombie.IsInstanceOfType(e))
+                    {
+                        if (tn.Contains("Mutant"))
+                            bosses.Add(((ushort)ex, (ushort)ey, (byte)1));
+                        else if (tn.Contains("Giant"))
+                            bosses.Add(((ushort)ex, (ushort)ey, (byte)2));
+                        else
+                        {
+                            byte zt = 0;
+                            if (tn.StartsWith("ZombieWeak", StringComparison.Ordinal)) zt = 0;
+                            else if (tn.StartsWith("ZombieMedium", StringComparison.Ordinal) || tn.StartsWith("ZombieWorker", StringComparison.Ordinal)) zt = 1;
+                            else if (tn.StartsWith("ZombieDressed", StringComparison.Ordinal)) zt = 2;
+                            else if (tn.StartsWith("ZombieStrong", StringComparison.Ordinal)) zt = 3;
+                            else if (tn == "ZombieVenom") zt = 4;
+                            else if (tn == "ZombieHarpy") zt = 5;
+                            zombies.Add(((ushort)ex, (ushort)ey, zt));
+                        }
+                        continue;
+                    }
+                    if (nestType != null && e.Components != null && e.Components.Exists(c => c != null && nestType.IsInstanceOfType(c)))
+                    {
+                        byte dtier = 1;
+                        ushort dmax = 40;
+                        if (tn.IndexOf("Large", StringComparison.OrdinalIgnoreCase) >= 0 || tn.IndexOf("Big", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            dtier = 3;
+                            dmax = 500;
+                        }
+                        else if (tn.IndexOf("Medium", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            dtier = 2;
+                            dmax = 150;
+                        }
+                        dooms.Add(((ushort)ex, (ushort)ey, dtier, dmax));
+                    }
+                }
+            }
+
+            ccs.Sort((a, b) => a.slot != b.slot ? a.slot.CompareTo(b.slot) : (a.x != b.x ? a.x.CompareTo(b.x) : a.y.CompareTo(b.y)));
+
+            int fallbackPCount = Sync.CoopBalanceManager.TestOverridePlayerCount
+                ?? (Sync.CoopSessionManager.IsSessionActive ? (Sync.CoopSessionManager.Transport?.ConnectedPeers?.Count ?? 0) + 1 : 1);
+            byte playerCount = (byte)Math.Max(1, Math.Min(3, ccs.Count > 1 ? ccs.Count : fallbackPCount));
+            byte gameMode = (byte)(Sync.FactionOwnershipTracker.IsInitialized || ccs.Count > 1 ? 1 : 0);
+            byte spawnMode = (byte)(Sync.FactionOwnershipTracker.ActiveSpawnMode == Sync.MultiFactionSpawnMode.Clustered ? 1 : 0);
+            var activePreset = Sync.CoopBalanceManager.TestOverridePreset ?? Sync.CoopSessionManager.BalancePreset;
+            byte balancePreset = activePreset == Sync.CoopBalancePreset.Vanilla
+                ? (byte)0
+                : (activePreset == Sync.CoopBalancePreset.BalancedPlus ? (byte)2 : (byte)1);
+
+            string dir = Path.GetDirectoryName(Path.GetFullPath(outputPath));
+            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+                Directory.CreateDirectory(dir);
+
+            int totalCells = gN * gN;
+            byte[] terrainBuf = new byte[totalCells];
+            byte[] objBuf = new byte[totalCells];
+            byte[] playBuf = new byte[totalCells];
+
+            for (int y = 0; y < gN; y++)
+            {
+                int rowOff = y * gN;
+                for (int x = 0; x < gN; x++)
+                {
+                    int idx = rowOff + x;
+                    int tv = (int)layerTerrain[x, y];
+                    terrainBuf[idx] = tv < 0 ? (byte)255 : (byte)tv;
+                    objBuf[idx] = (byte)(int)layerObj[x, y];
+                    playBuf[idx] = curLevel.IsCellInPlayableArea(new Point(x, y)) ? (byte)1 : (byte)0;
+                }
+            }
+
+            using (var fs = new FileStream(outputPath, FileMode.Create, FileAccess.Write, FileShare.Read))
+            using (var gz = new GZipStream(fs, CompressionMode.Compress))
+            using (var bw = new BinaryWriter(gz))
+            {
+                bw.Write(new byte[] { 0x54, 0x41, 0x42, 0x4D }); // "TABM"
+                bw.Write((ushort)1); // Version 1
+                bw.Write((ushort)gN);
+                bw.Write((ushort)Math.Max(0, survivalNCells));
+                bw.Write(themeId);
+                bw.Write(playerCount);
+                bw.Write(gameMode);
+                bw.Write(spawnMode);
+                bw.Write(balancePreset);
+                bw.Write((byte)0);
+                bw.Write(seed);
+                bw.Write(factorPop);
+                bw.Write(factorDuration);
+                bw.Write((ushort)Math.Max(1, daysToWin));
+
+                bw.Write(terrainBuf);
+                bw.Write(objBuf);
+                bw.Write(playBuf);
+
+                bw.Write((ushort)Math.Min(ushort.MaxValue, ccs.Count));
+                for (int i = 0; i < Math.Min(ushort.MaxValue, ccs.Count); i++)
+                {
+                    bw.Write(ccs[i].x);
+                    bw.Write(ccs[i].y);
+                    bw.Write(ccs[i].slot);
+                }
+
+                bw.Write((ushort)Math.Min(ushort.MaxValue, oils.Count));
+                for (int i = 0; i < Math.Min(ushort.MaxValue, oils.Count); i++)
+                {
+                    bw.Write(oils[i].x);
+                    bw.Write(oils[i].y);
+                }
+
+                bw.Write((ushort)Math.Min(ushort.MaxValue, dooms.Count));
+                for (int i = 0; i < Math.Min(ushort.MaxValue, dooms.Count); i++)
+                {
+                    bw.Write(dooms[i].x);
+                    bw.Write(dooms[i].y);
+                    bw.Write(dooms[i].tier);
+                    bw.Write(dooms[i].maxUnits);
+                }
+
+                bw.Write((ushort)Math.Min(ushort.MaxValue, bosses.Count));
+                for (int i = 0; i < Math.Min(ushort.MaxValue, bosses.Count); i++)
+                {
+                    bw.Write(bosses[i].x);
+                    bw.Write(bosses[i].y);
+                    bw.Write(bosses[i].kind);
+                }
+
+                bw.Write((uint)zombies.Count);
+                for (int i = 0; i < zombies.Count; i++)
+                {
+                    bw.Write(zombies[i].x);
+                    bw.Write(zombies[i].y);
+                    bw.Write(zombies[i].tier);
+                }
+            }
+
+            long bytesWritten = new FileInfo(outputPath).Length;
+            res["ok"] = true;
+            res["path"] = Path.GetFullPath(outputPath);
+            res["bytes"] = bytesWritten;
+            res["gridN"] = gN;
+            res["survivalNCells"] = survivalNCells;
+            res["theme"] = themeStr;
+            res["themeId"] = (int)themeId;
+            res["ccs"] = ccs.Count;
+            res["oils"] = oils.Count;
+            res["dooms"] = dooms.Count;
+            res["bosses"] = bosses.Count;
+            res["zombies"] = zombies.Count;
+            return res;
         }
 
         // ====================================================================

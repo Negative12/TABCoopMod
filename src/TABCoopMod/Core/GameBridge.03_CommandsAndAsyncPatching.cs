@@ -819,7 +819,13 @@ namespace TABCoopMod.Core
             return targetRect;
         }
 
-        public static bool CanPlaceBuildingAtTarget(Type buildingType, PointF targetPos, SizeF targetSize, PointF targetOrigin, byte actingOwner = 0)
+        public static bool CanPlaceBuildingAtTarget(
+            Type buildingType,
+            PointF targetPos,
+            SizeF targetSize,
+            PointF targetOrigin,
+            byte actingOwner = 0,
+            bool checkWholeBuildingRules = true)
         {
             if (buildingType == null) return false;
             if (string.Equals(buildingType.Name, "TheGreatTelescope", StringComparison.Ordinal))
@@ -866,9 +872,35 @@ namespace TABCoopMod.Core
                 PointF origPos = templateEntity.Position;
                 SizeF origSize = templateEntity.Size;
                 Point origCell = templateEntity.Cell;
+                object lvlSys = checkWholeBuildingRules ? LevelSystemInstance : null;
+                object origPendingCmd = null;
+                bool clearedPendingCmd = false;
+                object origPlaceErr = checkWholeBuildingRules ? _fEntityPlaceErrorMsg?.GetValue(null) : null;
                 try
                 {
                     templateEntity.CellArea = rect;
+                    if (checkWholeBuildingRules && _methodEntityCanPlaceAtCenter != null)
+                    {
+                        // Match vanilla OCellAreaCursor: run whole-building validation (CanBeBuiltAtCell) BEFORE
+                        // per-subcell checks so housing street access (MaxBuildingsAdjacent / MinEmptyCellsAdjacent),
+                        // NearWood / NearMineral / NearGrass / NearSea / OilSource targets, oil-margin, CC path
+                        // connectivity, and HasNearEnemies are enforced with 100% vanilla parity!
+                        // Temporarily clear pending UI Build command so an unrelated local cursor never triggers
+                        // a false resource check during spatial probing or remote/bonus placement.
+                        if (lvlSys != null && _fieldLevelSysPendingCmd != null)
+                        {
+                            origPendingCmd = _fieldLevelSysPendingCmd.GetValue(lvlSys);
+                            if (origPendingCmd != null)
+                            {
+                                _fieldLevelSysPendingCmd.SetValue(lvlSys, null);
+                                clearedPendingCmd = true;
+                            }
+                        }
+                        int centerX = rect.X + rect.Width / 2;
+                        int centerY = rect.Y + rect.Height / 2;
+                        if (!(bool)_methodEntityCanPlaceAtCenter.Invoke(templateEntity, new object[] { centerX, centerY }))
+                            return false;
+                    }
                     for (int x = rect.Left; x < rect.Right; x++)
                     {
                         for (int y = rect.Top; y < rect.Bottom; y++)
@@ -881,6 +913,10 @@ namespace TABCoopMod.Core
                 }
                 finally
                 {
+                    if (clearedPendingCmd && lvlSys != null && _fieldLevelSysPendingCmd != null)
+                        _fieldLevelSysPendingCmd.SetValue(lvlSys, origPendingCmd);
+                    if (checkWholeBuildingRules && _fEntityPlaceErrorMsg != null)
+                        _fEntityPlaceErrorMsg.SetValue(null, origPlaceErr);
                     templateEntity.Size = origSize;
                     templateEntity.Position = origPos;
                     templateEntity.Cell = origCell;

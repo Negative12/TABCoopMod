@@ -336,6 +336,8 @@ namespace TABCoopMod.Testing
                     return CapturePanoramaTool(args);
                 case "map_metrics":
                     return GameBridge.CollectCurrentMapMetrics();
+                case "export_ai_map_snapshot":
+                    return GameBridge.ExportAiMapBinarySnapshot(GetStr(args, "path"));
                 case "faction_state":
                     return GetFactionState();
                 case "wonder_status":
@@ -436,6 +438,14 @@ namespace TABCoopMod.Testing
                     return RunWorldCursorInteraction(args, performRightClick: false);
                 case "ui_right_click_entity":
                     return RunWorldCursorInteraction(args, performRightClick: true);
+                case "ai_live_obs":
+                    return AiLiveObsTool(args);
+                case "ai_place_wall_line":
+                    return AiPlaceWallLineTool(args);
+                case "ai_dump_rules":
+                    return AiDumpRulesTool(args);
+                case "ai_local_grid_48":
+                    return AiLocalGrid48Tool(args);
                 default: throw new InvalidOperationException($"unknown tool '{tool}'");
             }
         }
@@ -2298,6 +2308,9 @@ namespace TABCoopMod.Testing
         private static MethodInfo _cachedCalcYieldMethod;
         private static PropertyInfo _cachedCostWoodProp;
         private static PropertyInfo _cachedCostFoodProp;
+        private static PropertyInfo _cachedCostStoneProp;
+        private static PropertyInfo _cachedCostIronProp;
+        private static PropertyInfo _cachedCostOilProp;
 
         private static bool TryComputeWoodYield(Rectangle rect, DXEntity templateEntity, out int woodYield)
         {
@@ -2306,8 +2319,23 @@ namespace TABCoopMod.Testing
 
         private static bool TryComputeResourceYield(Rectangle rect, DXEntity templateEntity, out int woodYield, out int foodYield)
         {
+            return TryComputeFullResourceYield(rect, templateEntity, out woodYield, out foodYield, out _, out _, out _);
+        }
+
+        private static bool TryComputeFullResourceYield(
+            Rectangle rect,
+            DXEntity templateEntity,
+            out int woodYield,
+            out int foodYield,
+            out int stoneYield,
+            out int ironYield,
+            out int oilYield)
+        {
             woodYield = 0;
             foodYield = 0;
+            stoneYield = 0;
+            ironYield = 0;
+            oilYield = 0;
             DXGame game = DXGame.Current;
             if (game == null || templateEntity == null) return false;
             try
@@ -2319,6 +2347,9 @@ namespace TABCoopMod.Testing
                     _cachedCalcYieldMethod = null;
                     _cachedCostWoodProp = null;
                     _cachedCostFoodProp = null;
+                    _cachedCostStoneProp = null;
+                    _cachedCostIronProp = null;
+                    _cachedCostOilProp = null;
                     foreach (DXSystem sys in game.Systems)
                     {
                         if (sys == null) continue;
@@ -2332,6 +2363,9 @@ namespace TABCoopMod.Testing
                                 _cachedCalcYieldMethod = m;
                                 _cachedCostWoodProp = m.ReturnType.GetProperty("Wood", BindingFlags.Public | BindingFlags.Instance);
                                 _cachedCostFoodProp = m.ReturnType.GetProperty("Food", BindingFlags.Public | BindingFlags.Instance);
+                                _cachedCostStoneProp = m.ReturnType.GetProperty("Stone", BindingFlags.Public | BindingFlags.Instance);
+                                _cachedCostIronProp = m.ReturnType.GetProperty("Iron", BindingFlags.Public | BindingFlags.Instance);
+                                _cachedCostOilProp = m.ReturnType.GetProperty("Oil", BindingFlags.Public | BindingFlags.Instance);
                                 break;
                             }
                         }
@@ -2344,7 +2378,10 @@ namespace TABCoopMod.Testing
                 if (costObj == null) return false;
                 if (_cachedCostWoodProp != null) woodYield = (int)_cachedCostWoodProp.GetValue(costObj, null);
                 if (_cachedCostFoodProp != null) foodYield = (int)_cachedCostFoodProp.GetValue(costObj, null);
-                return _cachedCostWoodProp != null || _cachedCostFoodProp != null;
+                if (_cachedCostStoneProp != null) stoneYield = (int)_cachedCostStoneProp.GetValue(costObj, null);
+                if (_cachedCostIronProp != null) ironYield = (int)_cachedCostIronProp.GetValue(costObj, null);
+                if (_cachedCostOilProp != null) oilYield = (int)_cachedCostOilProp.GetValue(costObj, null);
+                return _cachedCostWoodProp != null || _cachedCostFoodProp != null || _cachedCostStoneProp != null;
             }
             catch
             {
@@ -2392,11 +2429,18 @@ namespace TABCoopMod.Testing
             int w = GetInt(args, "sizeW", 3);
             int h = GetInt(args, "sizeH", 3);
             int maxR = Math.Max(4, Math.Min(64, GetInt(args, "maxRadius", 28)));
+            int minR = Math.Max(0, Math.Min(maxR, GetInt(args, "minRadius", 4)));
             bool isSawmill = string.Equals(typeName, "ZX.Entities.Sawmill", StringComparison.Ordinal);
             int minWood = GetInt(args, "minWood", isSawmill ? 4 : 0);
             int minFood = GetInt(args, "minFood", 0);
             int idealFood = GetInt(args, "idealFood", Math.Max(minFood, 48));
+            int minStone = GetInt(args, "minStone", 0);
+            int minIron = GetInt(args, "minIron", 0);
+            int minOil = GetInt(args, "minOil", 0);
+            bool houseGrid = GetBool(args, "houseGrid", false);
             bool towardWood = GetBool(args, "towardWood", false);
+            float minEnemyClearance = Math.Max(0f, GetFloat(args, "minEnemyClearance", 0f));
+            bool preferSafeInner = GetBool(args, "preferSafeInner", false);
 
             Type bt = GameBridge.GameAssembly?.GetType(typeName);
             if (bt == null) throw new ArgumentException($"unknown building type '{typeName}'");
@@ -2409,16 +2453,63 @@ namespace TABCoopMod.Testing
             }
             var size = new SizeF(w, h);
 
+            // Fog-honest live enemy positions for safe building clearance & inner-pocket scoring
+            List<PointF> exploredThreats = null;
+            float minEnemyClearSq = minEnemyClearance * minEnemyClearance;
+            if (minEnemyClearance > 0f || preferSafeInner)
+            {
+                exploredThreats = new List<PointF>(128);
+                var gameCur = DXGame.Current;
+                var levelCur = DXLevel.Current;
+                int nCellsCur = levelCur != null ? Math.Max(64, levelCur.NCells) : 256;
+                int[] expArr = null;
+                object mlCur = GameBridge.GetMapLayersInstance();
+                if (mlCur != null)
+                {
+                    try
+                    {
+                        var fExpCur = HarmonyLib.AccessTools.Field(mlCur.GetType(), ObfuscatedSymbols.Field_MapLayers_ExploredCells);
+                        expArr = fExpCur?.GetValue(mlCur) as int[];
+                    }
+                    catch { }
+                }
+                Type tZom = GameBridge.GameAssembly?.GetType("ZX.Entities.Zombie");
+                if (gameCur?.Entities != null && tZom != null)
+                {
+                    foreach (var ent in gameCur.Entities)
+                    {
+                        if (ent == null || ent.Disposed) continue;
+                        if ((ent.ID & 0x8000000000000000UL) != 0) continue;
+                        if (!tZom.IsInstanceOfType(ent)) continue;
+                        if (GameBridge.GetLifeValue(ent) <= 0) continue;
+                        int ex = Math.Max(0, Math.Min(nCellsCur - 1, ent.CellX));
+                        int ey = Math.Max(0, Math.Min(nCellsCur - 1, ent.CellY));
+                        int eIdx = ey * nCellsCur + ex;
+                        if (expArr != null && (eIdx < 0 || eIdx >= expArr.Length || expArr[eIdx] == -16777216))
+                            continue;
+                        exploredThreats.Add(ent.Position);
+                    }
+                }
+            }
+
             int targetTreeX = 0, targetTreeY = 0;
             bool hasWoodGoal = towardWood && TryFindNearestWoodTarget(cx, cy, Math.Max(maxR, 56), out targetTreeX, out targetTreeY);
             bool foundAny = false;
             PointF bestPt = PointF.Empty;
             int bestWood = int.MinValue;
             int bestFood = int.MinValue;
+            int bestMineral = int.MinValue;
             double bestDistSq = double.MaxValue;
+            double bestSafeScore = double.NegativeInfinity;
+            int safeSearchStopR = int.MaxValue;
+            bool hasFallbackPt = false;
+            PointF fallbackPt = PointF.Empty;
+            double fallbackBestClearSq = -1.0;
 
-            for (int r = 4; r <= maxR; r++)
+            for (int r = minR; r <= maxR; r++)
             {
+                if (preferSafeInner && foundAny && r > safeSearchStopR)
+                    break;
                 int step = r <= 32 ? 1 : 2;
                 for (int dx = -r; dx <= r; dx += step)
                 {
@@ -2429,6 +2520,20 @@ namespace TABCoopMod.Testing
                         int iy = (int)cy + dy;
                         if (!DXWorldGrid.ExistCell(ix, iy) || !DXWorldGrid.IsCellAvailable(ix, iy))
                             continue;
+
+                        float nearestEnemySq = float.MaxValue;
+                        if (exploredThreats != null && exploredThreats.Count > 0)
+                        {
+                            for (int ti = 0; ti < exploredThreats.Count; ti++)
+                            {
+                                float tx = exploredThreats[ti].X - ix;
+                                float ty = exploredThreats[ti].Y - iy;
+                                float d2 = tx * tx + ty * ty;
+                                if (d2 < nearestEnemySq) nearestEnemySq = d2;
+                            }
+                            if (minEnemyClearance > 0f && nearestEnemySq < minEnemyClearSq)
+                                continue;
+                        }
 
                         var pt = new PointF(ix, iy);
                         if (!GameBridge.CanPlaceBuildingAtTarget(bt, pt, size, pt))
@@ -2488,12 +2593,75 @@ namespace TABCoopMod.Testing
                             continue;
                         }
 
+                        if ((minStone > 0 || minIron > 0 || minOil > 0) && tmpl != null)
+                        {
+                            Rectangle rect = GameBridge.ResolveBuildCellArea(tmpl, pt, size, pt);
+                            if (rect.Width > 0 && rect.Height > 0
+                                && TryComputeFullResourceYield(rect, tmpl, out _, out _, out int sy, out int iy2, out int oy))
+                            {
+                                int mv = minOil > 0 ? oy : (minIron > 0 ? iy2 : sy);
+                                int req = minOil > 0 ? minOil : (minIron > 0 ? minIron : minStone);
+                                if (mv > bestMineral)
+                                {
+                                    bestMineral = mv;
+                                    bestPt = pt;
+                                    if (mv >= req) foundAny = true;
+                                }
+                                if (mv >= Math.Max(req, minOil > 0 ? 10 : 4))
+                                {
+                                    return new Dictionary<string, object>
+                                    {
+                                        ["found"] = true,
+                                        ["x"] = pt.X,
+                                        ["y"] = pt.Y,
+                                        ["sizeW"] = w,
+                                        ["sizeH"] = h,
+                                        ["stoneYield"] = sy,
+                                        ["ironYield"] = iy2,
+                                        ["oilYield"] = oy
+                                    };
+                                }
+                            }
+                            continue;
+                        }
+
                         if (hasWoodGoal)
                         {
                             double d2 = (double)(ix - targetTreeX) * (ix - targetTreeX) + (double)(iy - targetTreeY) * (iy - targetTreeY);
                             if (d2 < bestDistSq)
                             {
                                 bestDistSq = d2;
+                                bestPt = pt;
+                                foundAny = true;
+                            }
+                            continue;
+                        }
+
+                        if (houseGrid)
+                        {
+                            // Keep 1-cell street corridors between 2x2 housing blocks so troops never trap themselves.
+                            if ((ix % 5) == 0 || (iy % 5) == 0)
+                            {
+                                if (!hasFallbackPt || nearestEnemySq > fallbackBestClearSq)
+                                {
+                                    hasFallbackPt = true;
+                                    fallbackPt = pt;
+                                    fallbackBestClearSq = nearestEnemySq;
+                                }
+                                continue;
+                            }
+                        }
+
+                        if (preferSafeInner)
+                        {
+                            double eDist = nearestEnemySq < 1e10f ? Math.Min(26.0, Math.Sqrt(nearestEnemySq)) : 26.0;
+                            double cDist = Math.Sqrt((double)dx * dx + (double)dy * dy);
+                            double score = eDist - 0.85 * cDist;
+                            if (!foundAny)
+                                safeSearchStopR = Math.Min(maxR, r + 3);
+                            if (score > bestSafeScore)
+                            {
+                                bestSafeScore = score;
                                 bestPt = pt;
                                 foundAny = true;
                             }
@@ -2524,7 +2692,20 @@ namespace TABCoopMod.Testing
                 };
                 if (bestWood > int.MinValue) res["woodYield"] = bestWood;
                 if (bestFood > int.MinValue) res["foodYield"] = bestFood;
+                if (bestMineral > int.MinValue) res["mineralYield"] = bestMineral;
                 return res;
+            }
+
+            if (hasFallbackPt)
+            {
+                return new Dictionary<string, object>
+                {
+                    ["found"] = true,
+                    ["x"] = fallbackPt.X,
+                    ["y"] = fallbackPt.Y,
+                    ["sizeW"] = w,
+                    ["sizeH"] = h
+                };
             }
 
             return new Dictionary<string, object> { ["found"] = false };
@@ -4136,6 +4317,960 @@ namespace TABCoopMod.Testing
                 ScheduleDeferredStage(2, FinalizeStage);
             }
             return null;
+        }
+
+        private static readonly string[] AiTrackedBuildingTypes = new[]
+        {
+            "ZX.Entities.TentHouse",
+            "ZX.Entities.CottageHouse",
+            "ZX.Entities.StoneHouse",
+            "ZX.Entities.EnergyWoodTower",
+            "ZX.Entities.MillWood",
+            "ZX.Entities.PowerPlant",
+            "ZX.Entities.HunterCottage",
+            "ZX.Entities.FishermanCottage",
+            "ZX.Entities.Farm",
+            "ZX.Entities.AdvancedFarm",
+            "ZX.Entities.Sawmill",
+            "ZX.Entities.Quarry",
+            "ZX.Entities.OilPlatform",
+            "ZX.Entities.WareHouse",
+            "ZX.Entities.Market",
+            "ZX.Entities.Bank",
+            "ZX.Entities.WoodWorkshop",
+            "ZX.Entities.StoneWorkshop",
+            "ZX.Entities.Foundry",
+            "ZX.Entities.SoldiersCenter",
+            "ZX.Entities.AdvancedUnitCenter",
+            "ZX.Entities.WallWood",
+            "ZX.Entities.GateWood",
+            "ZX.Entities.WallStone",
+            "ZX.Entities.GateStone",
+            "ZX.Entities.Ballista",
+            "ZX.Entities.ShockingTower",
+            "ZX.Entities.Executor",
+            "ZX.Entities.LookoutTower",
+            "ZX.Entities.RadarTower",
+            "ZX.Entities.WatchTowerWood",
+            "ZX.Entities.WatchTowerStone"
+        };
+
+        private static object AiLiveObsTool(Dictionary<string, object> args)
+        {
+            var game = DXGame.Current;
+            object ls = GameBridge.CurrentLevelState;
+            var level = DXLevel.Current;
+            if (game == null || ls == null || level == null)
+                return new Dictionary<string, object> { ["ok"] = false, ["error"] = "no active level" };
+
+            int nCells = Math.Max(64, level.NCells);
+            int gameMs = game.GameTimeInt;
+            object survivalParams = GameBridge.GetGameStateProperty("SurvivalModeParams");
+            int daysToWin = 100;
+            if (survivalParams != null)
+            {
+                try
+                {
+                    object dv = HarmonyLib.AccessTools.Property(survivalParams.GetType(), "NDaysToWin")?.GetValue(survivalParams);
+                    if (dv != null) daysToWin = Math.Max(20, Convert.ToInt32(dv));
+                }
+                catch { }
+            }
+
+            GameBridge.ReadRawLevelEconomyState(out var eco);
+            Determinism.DeterministicSandboxPatches.GetPerfMetrics(out double perfMspt, out double perfTps);
+
+            // 1. Fog-honest 32x32 coarse grids (Explored %, Live Bright Watched %, Energy %, LayerActivity peak noise)
+            const int G = 32;
+            const int ShadowUnwatchedArgb = -1610612736; // Color.FromArgb(160, Color.Black).ToArgb()
+            int[] explored32 = new int[G * G];
+            int[] watched32 = new int[G * G];
+            int[] energy32 = new int[G * G];
+            int[] noise32 = new int[G * G];
+            int[] exploredArr = null;
+            int[] visibleArr = null;
+            uint[,] energyGrid = null;
+            int[,] activityGrid = null;
+
+            object ml = GameBridge.GetMapLayersInstance();
+            if (ml != null)
+            {
+                try
+                {
+                    var fExp = HarmonyLib.AccessTools.Field(ml.GetType(), ObfuscatedSymbols.Field_MapLayers_ExploredCells);
+                    exploredArr = fExp?.GetValue(ml) as int[];
+                }
+                catch { }
+                try
+                {
+                    var fVis = HarmonyLib.AccessTools.Field(ml.GetType(), ObfuscatedSymbols.Field_MapLayers_VisibleCells);
+                    visibleArr = fVis?.GetValue(ml) as int[];
+                }
+                catch { }
+                try { energyGrid = GameBridge.GetMapLayersEnergyGrid(ml); } catch { }
+            }
+            try
+            {
+                activityGrid = HarmonyLib.AccessTools.Property(ls.GetType(), "LayerActivity")?.GetValue(ls) as int[,];
+            }
+            catch { }
+
+            int engW = energyGrid != null ? energyGrid.GetLength(0) : 0;
+            int engH = energyGrid != null ? energyGrid.GetLength(1) : 0;
+            int actW = activityGrid != null ? activityGrid.GetLength(0) : 0;
+            int actH = activityGrid != null ? activityGrid.GetLength(1) : 0;
+
+            for (int gy = 0; gy < G; gy++)
+            {
+                int y0 = gy * nCells / G;
+                int y1 = Math.Max(y0 + 1, (gy + 1) * nCells / G);
+                for (int gx = 0; gx < G; gx++)
+                {
+                    int x0 = gx * nCells / G;
+                    int x1 = Math.Max(x0 + 1, (gx + 1) * nCells / G);
+                    int tot = 0, expCnt = 0, watCnt = 0, engCnt = 0, maxAct = 0;
+                    int step = Math.Max(1, (x1 - x0) / 4);
+                    for (int y = y0; y < y1; y += step)
+                    {
+                        for (int x = x0; x < x1; x += step)
+                        {
+                            tot++;
+                            int eIdx = y * nCells + x;
+                            bool cellExp = exploredArr != null && eIdx >= 0 && eIdx < exploredArr.Length && exploredArr[eIdx] != -16777216;
+                            if (cellExp)
+                            {
+                                expCnt++;
+                                if (visibleArr != null && eIdx < visibleArr.Length && visibleArr[eIdx] != ShadowUnwatchedArgb)
+                                    watCnt++;
+                            }
+                            if (energyGrid != null && x < engW && y < engH && energyGrid[x, y] > 0u)
+                                engCnt++;
+                            int ax = x >> 2;
+                            int ay = y >> 2;
+                            if (activityGrid != null && ax < actW && ay < actH)
+                            {
+                                int av = activityGrid[ax, ay];
+                                if (av > maxAct) maxAct = av;
+                            }
+                        }
+                    }
+                    int idx = gy * G + gx;
+                    explored32[idx] = tot > 0 ? (expCnt * 100 / tot) : 0;
+                    watched32[idx] = tot > 0 ? (watCnt * 100 / tot) : 0;
+                    energy32[idx] = tot > 0 ? (engCnt * 100 / tot) : 0;
+                    noise32[idx] = maxAct;
+                }
+            }
+
+            // 2. Player entities, available tech/upgrades, and strictly Fog-Explored enemy sightings
+            var playerEnts = new List<object[]>(256);
+            var visibleEnemies = new List<object[]>(256);
+            var techCmds = new List<Dictionary<string, object>>(24);
+            var upgradeableHouses = new List<Dictionary<string, object>>(64);
+            DXEntity primaryCc = null;
+
+            Type typeZombie = GameBridge.GameAssembly?.GetType("ZX.Entities.Zombie");
+            Type typeTechCmd = GameBridge.GameAssembly?.GetType("ZX.Commands.Technology");
+            Type typeNest = GameBridge.GameAssembly?.GetType(ObfuscatedSymbols.Type_CInfectionNest);
+
+            if (game.Entities != null)
+            {
+                foreach (var e in game.Entities)
+                {
+                    if (e == null || e.Disposed) continue;
+                    if ((e.ID & 0x8000000000000000UL) != 0) continue;
+                    string tn = e.GetType().Name;
+                    if (tn.IndexOf("Projectile", StringComparison.OrdinalIgnoreCase) >= 0
+                        || tn.IndexOf("Proyectile", StringComparison.OrdinalIgnoreCase) >= 0)
+                        continue;
+
+                    if (GameBridge.IsPlayerEntity(e))
+                    {
+                        bool enabled = GameBridge.IsEntityEnabled(e);
+                        int hp = GameBridge.GetLifeValue(e);
+                        if (primaryCc == null && string.Equals(tn, "CommandCenter", StringComparison.Ordinal))
+                            primaryCc = e;
+
+                        playerEnts.Add(new object[]
+                        {
+                            e.ID.ToString(CultureInfo.InvariantCulture),
+                            tn,
+                            Math.Round(e.Position.X, 1),
+                            Math.Round(e.Position.Y, 1),
+                            hp,
+                            enabled ? 1 : 0
+                        });
+
+                        if (enabled && typeTechCmd != null
+                            && (tn == "WoodWorkshop" || tn == "StoneWorkshop" || tn == "Foundry"))
+                        {
+                            var avail = GameBridge.GetAvailableCommandsForEntity(e);
+                            if (avail != null)
+                            {
+                                foreach (object cmd in avail)
+                                {
+                                    if (cmd == null || !typeTechCmd.IsInstanceOfType(cmd)) continue;
+                                    bool canEx = GameBridge.CanExecuteCommandOnEntity(cmd, e);
+                                    GameBridge.TryGetCommandResourceCost(cmd, e, out var cost);
+                                    techCmds.Add(new Dictionary<string, object>
+                                    {
+                                        ["buildingId"] = e.ID.ToString(CultureInfo.InvariantCulture),
+                                        ["buildingType"] = tn,
+                                        ["cmdName"] = cmd.GetType().FullName,
+                                        ["canExecute"] = canEx,
+                                        ["costGold"] = cost.Gold
+                                    });
+                                }
+                            }
+                        }
+
+                        if (enabled && (tn == "TentHouse" || tn == "CottageHouse"))
+                        {
+                            object upgCmd = FindUpgradeCommand(e);
+                            if (upgCmd != null && GameBridge.CanExecuteCommandOnEntity(upgCmd, e))
+                            {
+                                upgradeableHouses.Add(new Dictionary<string, object>
+                                {
+                                    ["id"] = e.ID.ToString(CultureInfo.InvariantCulture),
+                                    ["type"] = tn,
+                                    ["x"] = Math.Round(e.Position.X, 1),
+                                    ["y"] = Math.Round(e.Position.Y, 1)
+                                });
+                            }
+                        }
+                        continue;
+                    }
+
+                    // Strict Fog-of-War gate: ONLY report enemies on explored cells (`exploredArr[ey*nCells + ex] != 0xFF000000`)!
+                    int ex = Math.Max(0, Math.Min(nCells - 1, e.CellX));
+                    int ey = Math.Max(0, Math.Min(nCells - 1, e.CellY));
+                    int eCellIdx = ey * nCells + ex;
+                    bool isExplored = exploredArr == null || (eCellIdx >= 0 && eCellIdx < exploredArr.Length && exploredArr[eCellIdx] != -16777216);
+                    if (!isExplored) continue;
+                    bool isWatched = visibleArr == null || (eCellIdx >= 0 && eCellIdx < visibleArr.Length && visibleArr[eCellIdx] != ShadowUnwatchedArgb);
+
+                    if (typeZombie != null && typeZombie.IsInstanceOfType(e))
+                    {
+                        if (GameBridge.GetLifeValue(e) <= 0) continue;
+                        int zt = 0;
+                        if (tn.Contains("Mutant")) zt = 6;
+                        else if (tn.Contains("Giant")) zt = 7;
+                        else if (tn.StartsWith("ZombieWeak", StringComparison.Ordinal)) zt = 0;
+                        else if (tn.StartsWith("ZombieMedium", StringComparison.Ordinal) || tn.StartsWith("ZombieWorker", StringComparison.Ordinal)) zt = 1;
+                        else if (tn.StartsWith("ZombieDressed", StringComparison.Ordinal)) zt = 2;
+                        else if (tn.StartsWith("ZombieStrong", StringComparison.Ordinal)) zt = 3;
+                        else if (tn == "ZombieVenom") zt = 4;
+                        else if (tn == "ZombieHarpy") zt = 5;
+                        visibleEnemies.Add(new object[] { zt, ex, ey, isWatched ? 1 : 0 });
+                    }
+                    else if (typeNest != null && e.Components != null && e.Components.Exists(c => c != null && typeNest.IsInstanceOfType(c)))
+                    {
+                        visibleEnemies.Add(new object[] { 8, ex, ey, isWatched ? 1 : 0 });
+                    }
+                }
+            }
+
+            // 3. Native build unlock & affordability table on CommandCenter
+            var buildCmdsReady = new Dictionary<string, bool>(AiTrackedBuildingTypes.Length);
+            if (primaryCc != null)
+            {
+                foreach (string bName in AiTrackedBuildingTypes)
+                {
+                    Type bt = GameBridge.GameAssembly?.GetType(bName);
+                    object bCmd = bt != null ? GameBridge.GetBuildCommandForType(bt) : null;
+                    bool ok = bCmd != null && GameBridge.CanExecuteCommandOnEntity(bCmd, primaryCc);
+                    buildCmdsReady[bName] = ok;
+                }
+            }
+
+            bool mayorOpen = Patches.MayorSyncPatch.IsActiveMayorWindowOpen();
+            int mayorCount = GameBridge.GetLevelCollectionCount("MayorStates");
+            List<Dictionary<string, object>> mayorCandidates = null;
+            if (mayorOpen || (game.Paused && !Determinism.LockstepClock.PausedBySession && mayorCount < 4))
+            {
+                int tier = Math.Max(1, Math.Min(4, mayorCount + 1));
+                mayorCandidates = GameBridge.GetMayorList(tier);
+            }
+
+            return new Dictionary<string, object>
+            {
+                ["ok"] = true,
+                ["tick"] = game.IAIterationInt,
+                ["gameTimeMs"] = gameMs,
+                ["colonyDay"] = gameMs / 60000,
+                ["colonyHour"] = (gameMs % 60000) * 24 / 60000,
+                ["survivalDaysToWin"] = daysToWin,
+                ["nCells"] = nCells,
+                ["paused"] = game.Paused,
+                ["gameSpeed"] = game.GameSpeed,
+                ["tps"] = Math.Round(perfTps, 1),
+                ["mspt"] = Math.Round(perfMspt, 1),
+                ["levelEnded"] = GameBridge.IsLevelEnded(),
+                ["endStatus"] = GameBridge.GetLevelEndStatus(),
+                ["mayorCount"] = mayorCount,
+                ["mayorWindowOpen"] = mayorOpen,
+                ["mayorCandidates"] = mayorCandidates,
+                ["economy"] = new Dictionary<string, object>
+                {
+                    ["gold"] = eco.Gold,
+                    ["goldProd"] = eco.GoldProd,
+                    ["goldByCc"] = eco.GoldByCc,
+                    ["armyGold"] = eco.ArmyGold,
+                    ["structGold"] = eco.StructGold,
+                    ["wood"] = eco.Wood,
+                    ["stone"] = eco.Stone,
+                    ["iron"] = eco.Iron,
+                    ["oil"] = eco.Oil,
+                    ["woodProd"] = eco.WoodProd,
+                    ["stoneProd"] = eco.StoneProd,
+                    ["ironProd"] = eco.IronProd,
+                    ["oilProd"] = eco.OilProd,
+                    ["storage"] = eco.ResourceStorage,
+                    ["colonists"] = eco.Colonists,
+                    ["maxColonists"] = eco.MaxColonists,
+                    ["foodFree"] = eco.FoodSupply - eco.FoodNeeded,
+                    ["workersFree"] = eco.WorkersSupply - eco.WorkersNeeded,
+                    ["energyFree"] = eco.EnergySupply - eco.EnergyNeeded,
+                    ["nMarkets"] = eco.NMarkets
+                },
+                ["explored32"] = explored32,
+                ["watched32"] = watched32,
+                ["energy32"] = energy32,
+                ["noise32"] = noise32,
+                ["playerEntities"] = playerEnts,
+                ["visibleEnemies"] = visibleEnemies,
+                ["buildCmdsReady"] = buildCmdsReady,
+                ["techCmds"] = techCmds,
+                ["upgradeableHouses"] = upgradeableHouses
+            };
+        }
+
+        private static object AiPlaceWallLineTool(Dictionary<string, object> args)
+        {
+            string wallType = GetStr(args, "wallType") ?? "ZX.Entities.WallWood";
+            string gateType = GetStr(args, "gateType") ?? "";
+            int x1 = (int)Math.Round(GetFloat(args, "x1", 0f));
+            int y1 = (int)Math.Round(GetFloat(args, "y1", 0f));
+            int x2 = (int)Math.Round(GetFloat(args, "x2", 0f));
+            int y2 = (int)Math.Round(GetFloat(args, "y2", 0f));
+            int maxWalls = Math.Max(1, Math.Min(24, GetInt(args, "maxWalls", 12)));
+            ulong builderId = GetULong(args, "builderId", 0);
+            var ids = builderId != 0UL ? new[] { builderId } : Array.Empty<ulong>();
+
+            Type wt = GameBridge.GameAssembly?.GetType(wallType);
+            if (wt == null) throw new ArgumentException($"unknown wallType '{wallType}'");
+            Type gt = !string.IsNullOrEmpty(gateType) ? GameBridge.GameAssembly?.GetType(gateType) : null;
+
+            int dx = Math.Abs(x2 - x1), dy = Math.Abs(y2 - y1);
+            int sx = x1 < x2 ? 1 : -1, sy = y1 < y2 ? 1 : -1;
+            int err = dx - dy;
+            var pts = new List<Point>(32);
+            int cx = x1, cy = y1;
+            for (int step = 0; step < 40; step++)
+            {
+                pts.Add(new Point(cx, cy));
+                if (cx == x2 && cy == y2) break;
+                int e2 = 2 * err;
+                if (e2 > -dy) { err -= dy; cx += sx; }
+                if (e2 < dx) { err += dx; cy += sy; }
+            }
+
+            int placedWalls = 0;
+            bool placedGate = false;
+            int midIdx = pts.Count / 2;
+            var size1 = new SizeF(1f, 1f);
+
+            if (gt != null && pts.Count >= 4)
+            {
+                DXEntity gTmpl = DXGame.Current?.GetEntityFromType(gt) as DXEntity;
+                SizeF gSize = gTmpl != null && gTmpl.CellSize.Width > 0
+                    ? new SizeF(gTmpl.CellSize.Width, gTmpl.CellSize.Height)
+                    : new SizeF(2f, 2f);
+                var gp = new PointF(pts[midIdx].X, pts[midIdx].Y);
+                if (DXWorldGrid.ExistCell(pts[midIdx].X, pts[midIdx].Y)
+                    && GameBridge.CanPlaceBuildingAtTarget(gt, gp, gSize, gp))
+                {
+                    CommandInterceptor.Dispatch(new NetCommand
+                    {
+                        Type = NetCommandType.PlaceBuilding,
+                        PlayerId = CommandInterceptor.LocalPlayerId,
+                        BuildingTypeName = gateType,
+                        ExecutorEntityIds = ids,
+                        TargetPosition = gp,
+                        TargetSize = gSize,
+                        TargetOrigin = gp
+                    });
+                    placedGate = true;
+                }
+            }
+
+            for (int i = 0; i < pts.Count && placedWalls < maxWalls; i++)
+            {
+                if (placedGate && Math.Abs(i - midIdx) <= 1) continue;
+                int px = pts[i].X, py = pts[i].Y;
+                if (!DXWorldGrid.ExistCell(px, py) || !DXWorldGrid.IsCellAvailable(px, py)) continue;
+                var pt = new PointF(px, py);
+                if (!GameBridge.CanPlaceBuildingAtTarget(wt, pt, size1, pt)) continue;
+
+                CommandInterceptor.Dispatch(new NetCommand
+                {
+                    Type = NetCommandType.PlaceBuilding,
+                    PlayerId = CommandInterceptor.LocalPlayerId,
+                    BuildingTypeName = wallType,
+                    ExecutorEntityIds = ids,
+                    TargetPosition = pt,
+                    TargetSize = size1,
+                    TargetOrigin = pt
+                });
+                placedWalls++;
+            }
+
+            return new Dictionary<string, object>
+            {
+                ["ok"] = placedWalls > 0 || placedGate,
+                ["placedWalls"] = placedWalls,
+                ["placedGate"] = placedGate,
+                ["linePoints"] = pts.Count
+            };
+        }
+
+        private static List<object> SerializeParamMods(object modsObj, BindingFlags bf)
+        {
+            var list = new List<object>();
+            if (!(modsObj is IEnumerable mods)) return list;
+            foreach (object mod in mods)
+            {
+                if (mod == null) continue;
+                var mt = mod.GetType();
+                var mrow = new Dictionary<string, object>();
+                foreach (string pn in new[] { "ParametersType", "TemplateName", "TemplateType", "Parameter", "Operator", "Value" })
+                {
+                    var p = mt.GetProperty(pn, bf);
+                    if (p == null || !p.CanRead) continue;
+                    object v = p.GetValue(mod);
+                    if (v == null) continue;
+                    if (v is Type ty) mrow[pn] = ty.Name;
+                    else if (v.GetType().IsEnum) mrow[pn] = v.ToString();
+                    else mrow[pn] = v;
+                }
+                if (mrow.Count > 0) list.Add(mrow);
+            }
+            return list;
+        }
+
+        private static object DumpObjectProps(object obj, string[] propNames, BindingFlags bf)
+        {
+            var row = new Dictionary<string, object>();
+            if (obj == null) return row;
+            var ot = obj.GetType();
+            foreach (string pName in propNames)
+            {
+                var prop = ot.GetProperty(pName, bf);
+                if (prop == null || !prop.CanRead) continue;
+                try
+                {
+                    object val = prop.GetValue(obj);
+                    if (val == null) continue;
+                    if (val is Type ty) row[pName] = ty.Name;
+                    else if (val.GetType().IsEnum) row[pName] = val.ToString();
+                    else if (val is float fv) row[pName] = (float.IsNaN(fv) || float.IsInfinity(fv)) ? 0.0 : Math.Round(fv, 5);
+                    else if (val is double dv) row[pName] = (double.IsNaN(dv) || double.IsInfinity(dv)) ? 0.0 : Math.Round(dv, 5);
+                    else if (val is int || val is long || val is bool || val is string || val is byte || val is short) row[pName] = val;
+                }
+                catch { }
+            }
+            return row;
+        }
+
+        private static object AiDumpRulesTool(Dictionary<string, object> args)
+        {
+            var game = DXGame.Current;
+            var asm = GameBridge.GameAssembly;
+            if (game == null || asm == null)
+                return new Dictionary<string, object> { ["ok"] = false, ["error"] = "no active game" };
+
+            var bf = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+            var sf = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+
+            // Dual-runtime reflection via ObfuscatedSymbols (works on both vanilla v1.0.14.29 and TABModLoader)
+            var mGetEntityParams = game.GetType().GetMethod(ObfuscatedSymbols.Method_ZXGame_GetEntityName, bf, null, new[] { typeof(Type) }, null);
+            var cmdBaseType = asm.GetType("ZX.Commands.ZXCommand");
+            MethodInfo mCmdGetGeneric = null;
+            if (cmdBaseType != null)
+            {
+                foreach (var mi in cmdBaseType.GetMethods(sf))
+                {
+                    if (mi.Name == ObfuscatedSymbols.Method_ZXCommand_GetGeneric && mi.IsGenericMethodDefinition && mi.GetParameters().Length == 0)
+                    {
+                        mCmdGetGeneric = mi;
+                        break;
+                    }
+                }
+            }
+            var mCmdGetByName = cmdBaseType?.GetMethod(ObfuscatedSymbols.Method_ZXCommand_GetByName, sf, null, new[] { typeof(string) }, null);
+            var mCmdGetParams = cmdBaseType?.GetMethod(ObfuscatedSymbols.Method_ZXEntity_GetDefaultParams, bf, null, Type.EmptyTypes, null);
+
+            string[] entityNames = new[]
+            {
+                "ZX.Entities.CommandCenter",
+                "ZX.Entities.TentHouse", "ZX.Entities.CottageHouse", "ZX.Entities.StoneHouse",
+                "ZX.Entities.EnergyWoodTower", "ZX.Entities.MillWood", "ZX.Entities.MillIron", "ZX.Entities.PowerPlant",
+                "ZX.Entities.HunterCottage", "ZX.Entities.FishermanCottage", "ZX.Entities.Farm", "ZX.Entities.AdvancedFarm",
+                "ZX.Entities.Sawmill", "ZX.Entities.Quarry", "ZX.Entities.AdvancedQuarry", "ZX.Entities.OilPlatform",
+                "ZX.Entities.WareHouse", "ZX.Entities.Market", "ZX.Entities.Bank", "ZX.Entities.TheInn",
+                "ZX.Entities.WoodWorkshop", "ZX.Entities.StoneWorkshop", "ZX.Entities.Foundry",
+                "ZX.Entities.SoldiersCenter", "ZX.Entities.AdvancedUnitCenter",
+                "ZX.Entities.WallWood", "ZX.Entities.GateWood", "ZX.Entities.WallStone", "ZX.Entities.GateStone",
+                "ZX.Entities.WatchTowerWood", "ZX.Entities.WatchTowerStone", "ZX.Entities.TrapStakes", "ZX.Entities.TrapBlades",
+                "ZX.Entities.Ballista", "ZX.Entities.ShockingTower", "ZX.Entities.Executor", "ZX.Entities.MachineGun",
+                "ZX.Entities.LookoutTower", "ZX.Entities.RadarTower",
+                "ZX.Entities.TheGreatTelescope", "ZX.Entities.TheAcademy", "ZX.Entities.TheSpire",
+                "ZX.Entities.TheTransmutator", "ZX.Entities.TheCrystalPalace", "ZX.Entities.TheVictorious",
+                "ZX.Entities.Ranger", "ZX.Entities.SoldierRegular", "ZX.Entities.Sniper",
+                "ZX.Entities.Lucifer", "ZX.Entities.Thanatos", "ZX.Entities.Titan",
+                "ZX.Entities.ZombieWeakA", "ZX.Entities.ZombieWeakB", "ZX.Entities.ZombieWeakC",
+                "ZX.Entities.ZombieWorkerA", "ZX.Entities.ZombieWorkerB",
+                "ZX.Entities.ZombieMediumA", "ZX.Entities.ZombieMediumB",
+                "ZX.Entities.ZombieDressedA", "ZX.Entities.ZombieStrongA",
+                "ZX.Entities.ZombieVenom", "ZX.Entities.ZombieHarpy", "ZX.Entities.ZombieGiant", "ZX.Entities.ZombieMutant",
+                "ZX.Entities.DoomBuildingSmall", "ZX.Entities.DoomBuildingMedium", "ZX.Entities.DoomBuildingLarge"
+            };
+
+            string[] entProps = new[]
+            {
+                "Colonists", "WorkersSupply", "WorkersNeeded", "FoodSupply", "FoodNeeded",
+                "EnergySupply", "EnergyNeeded", "GoldCost", "WoodCost", "StoneCost", "IronCost", "OilCost",
+                "GoldGen", "WoodGen", "StoneGen", "IronGen", "OilGen", "GoldGenPerColonist",
+                "ResourcesStorage", "ResourcesGenerationTimeFactor", "ResourceCollectionType",
+                "ResourceCollectionRadius", "ResourceCollectionCellValue",
+                "FactorProductionNearBuildings", "FactorGoldNearBuildings", "FactorFoodNeedNearBuildings",
+                "AffectedByEnhancerBuildings", "CanEnhanceNearBuildings", "ConvertResourcesIntoGold",
+                "EnergyTransferRadius", "WatchRange", "BuildingTimeFactor", "BuildingTime", "FactorResourcesReturn",
+                "MaxInstances", "MinColonistsRequisite", "ScorePoints",
+                "Life", "Armor", "DeffensesLife", "LifeRegenFactor", "WalkSpeed", "RunSpeed", "ActivityAwarenessFactor",
+                "VenomDamageFactor", "FireDamageFactor",
+                "DisableWithoutEnergy", "BuildingMargin", "SameBuildingMargin", "IgnoreBuildingsMargin",
+                "InfectionNestSize", "InfectionNestMaxUnits",
+                "UpgradeTo", "BuildingRequisite", "CommandRequisite", "MakeSoldiersVeteran", "ShowFullMap"
+            };
+
+            string[] cmdProps = new[]
+            {
+                "GoldCost", "WoodCost", "StoneCost", "IronCost", "OilCost",
+                "BuildingTimeFactor", "BuildingTime", "BuildingRequisite", "CommandRequisite",
+                "OnlyOneExecution", "Order", "Damage", "ActionRange", "EffectRadius",
+                "MinFactorDamageInArea", "DamageType", "Activity",
+                "TimeLoad", "TimeAction", "TimeUnload", "TimePreAction", "TimePostAction", "TimeFactorAction"
+            };
+
+            var entities = new Dictionary<string, object>();
+            foreach (string fullName in entityNames)
+            {
+                Type t = asm.GetType(fullName);
+                if (t == null) continue;
+                var row = new Dictionary<string, object>();
+                if (GameBridge.TryGetEntityResourcesCost(t, out int g, out int w, out int s, out int ir, out int o, out int f, out int wk, out int e))
+                {
+                    row["cost"] = new Dictionary<string, object>
+                    {
+                        ["gold"] = g, ["wood"] = w, ["stone"] = s, ["iron"] = ir, ["oil"] = o,
+                        ["food"] = f, ["workers"] = wk, ["energy"] = e
+                    };
+                }
+                try
+                {
+                    object dp = mGetEntityParams?.Invoke(game, new object[] { t });
+                    if (dp != null)
+                    {
+                        row["params"] = DumpObjectProps(dp, entProps, bf);
+                        var atk = new Dictionary<string, object>();
+                        foreach (string atkName in new[] { "AttackCommandBasic", "AttackCommandVeteran", "ExtraAttackCommand" })
+                        {
+                            object ac = dp.GetType().GetProperty(atkName, bf)?.GetValue(dp);
+                            if (ac is Type acType)
+                            {
+                                object resolved = null;
+                                if (mCmdGetGeneric != null) resolved = mCmdGetGeneric.MakeGenericMethod(acType).Invoke(null, null);
+                                if (resolved == null && mCmdGetByName != null) resolved = mCmdGetByName.Invoke(null, new object[] { acType.Name });
+                                ac = resolved;
+                            }
+                            else if (ac is string acStr && mCmdGetByName != null)
+                            {
+                                ac = mCmdGetByName.Invoke(null, new object[] { acStr });
+                            }
+                            object adp = ac != null ? mCmdGetParams?.Invoke(ac, null) : null;
+                            if (adp != null) atk[atkName] = DumpObjectProps(adp, cmdProps, bf);
+                        }
+                        if (atk.Count > 0) row["attacks"] = atk;
+                    }
+                }
+                catch { }
+                entities[t.Name] = row;
+            }
+
+            string[] techNames = new[]
+            {
+                "ZX.Commands.TechFarms", "ZX.Commands.TechWoodHouse", "ZX.Commands.TechWareHouse", "ZX.Commands.TechMarket",
+                "ZX.Commands.TechSniper", "ZX.Commands.TechBallista", "ZX.Commands.TechLookoutTower",
+                "ZX.Commands.TechStoneWorkshop", "ZX.Commands.TechPowerPlant", "ZX.Commands.TechStoneHouse",
+                "ZX.Commands.TechBank", "ZX.Commands.TechStoneWall", "ZX.Commands.TechShockingTower", "ZX.Commands.TechRadarTower",
+                "ZX.Commands.TechFoundry", "ZX.Commands.TechOilPlatform", "ZX.Commands.TechAdvancedUnitCenter",
+                "ZX.Commands.TechAdvancedFarm", "ZX.Commands.TechAdvancedQuarry", "ZX.Commands.TechIronMill",
+                "ZX.Commands.TechLucifer", "ZX.Commands.TechThanatos", "ZX.Commands.TechTitan",
+                "ZX.Commands.TechExecutor", "ZX.Commands.TechMachineGun", "ZX.Commands.TechTrapStakes", "ZX.Commands.TechTrapBlades",
+                "ZX.Commands.TechWatchTowerWood", "ZX.Commands.TechWatchTowerStone", "ZX.Commands.TechTheInn",
+                "ZX.Commands.TechTheGreatTelescope", "ZX.Commands.TechTheSoldierAcademy", "ZX.Commands.TechTheElectricSpire",
+                "ZX.Commands.TechTheCrystalPalace", "ZX.Commands.TechTheTransmutator", "ZX.Commands.TechTheVictorious"
+            };
+            var techs = new Dictionary<string, object>();
+            foreach (string tn in techNames)
+            {
+                Type tt = asm.GetType(tn);
+                if (tt == null || mCmdGetParams == null) continue;
+                try
+                {
+                    object cmd = null;
+                    if (mCmdGetGeneric != null && mCmdGetGeneric.IsGenericMethodDefinition)
+                        cmd = mCmdGetGeneric.MakeGenericMethod(tt).Invoke(null, null);
+                    if (cmd == null && mCmdGetByName != null)
+                        cmd = mCmdGetByName.Invoke(null, new object[] { tt.Name });
+                    object dp = cmd != null ? mCmdGetParams.Invoke(cmd, null) : null;
+                    if (dp != null) techs[tt.Name] = DumpObjectProps(dp, cmdProps, bf);
+                }
+                catch { }
+            }
+
+            // Dump all 4-tier ZXMayor entries
+            var mayors = new List<object>();
+            try
+            {
+                var mayorType = asm.GetType("ZX.ZXMayor");
+                var reg = mayorType?.GetField(ObfuscatedSymbols.Field_ZXMayor_Registry, sf)?.GetValue(null) as IDictionary;
+                if (reg != null)
+                {
+                    string[] mProps = new[] { "ID", "Level", "Active", "Custom", "ExtraGold", "ExtraWood", "ExtraStone", "ExtraIron", "ExtraOil", "IDBonusTechnologies", "IDBonusEntities" };
+                    foreach (DictionaryEntry de in reg)
+                    {
+                        object mv = de.Value;
+                        if (mv == null) continue;
+                        var mrow = (Dictionary<string, object>)DumpObjectProps(mv, mProps, bf);
+                        var mods = SerializeParamMods(mv.GetType().GetProperty("Mods", bf)?.GetValue(mv), bf);
+                        if (mods.Count > 0) mrow["Mods"] = mods;
+                        mayors.Add(mrow);
+                    }
+                }
+            }
+            catch { }
+
+            // Dump all 6 ZXMapTheme ScoreFactors, food factors & parameter modifiers
+            var themes = new Dictionary<string, object>();
+            try
+            {
+                var themeType = asm.GetType("ZX.GameSystems.ZXMapTheme");
+                var mAllThemes = themeType?.GetMethod(ObfuscatedSymbols.Method_ZXMapTheme_GetThemes, sf, null, Type.EmptyTypes, null);
+                var dict = mAllThemes?.Invoke(null, null) as IDictionary;
+                if (dict != null)
+                {
+                    string[] tProps = new[] { "IDTheme", "ScoreFactor", "EarthFoodFactor", "GrassFoodFactor", "TreesFoodFactor", "InfectionNestsFactor", "MinScoreFactorToUnlock" };
+                    foreach (DictionaryEntry de in dict)
+                    {
+                        object tv = de.Value;
+                        if (tv == null) continue;
+                        var trow = (Dictionary<string, object>)DumpObjectProps(tv, tProps, bf);
+                        var mods = SerializeParamMods(tv.GetType().GetProperty("Mods", bf)?.GetValue(tv), bf);
+                        if (mods.Count > 0) trow["Mods"] = mods;
+                        themes[de.Key.ToString()] = trow;
+                    }
+                }
+            }
+            catch { }
+
+            // Live upgrade delta costs (`ZXResourcesCost.operator -`: max(0, target - source))
+            var upgradePairs = new[]
+            {
+                new[] { "TentHouse", "CottageHouse" },
+                new[] { "CottageHouse", "StoneHouse" },
+                new[] { "MillWood", "MillIron" },
+                new[] { "Farm", "AdvancedFarm" },
+                new[] { "Quarry", "AdvancedQuarry" },
+                new[] { "WallWood", "WallStone" },
+                new[] { "GateWood", "GateStone" }
+            };
+            var upgrades = new Dictionary<string, object>();
+            foreach (var pair in upgradePairs)
+            {
+                if (entities.TryGetValue(pair[0], out object sObj) && entities.TryGetValue(pair[1], out object tObj)
+                    && sObj is Dictionary<string, object> sDict && tObj is Dictionary<string, object> tDict
+                    && sDict.TryGetValue("cost", out object scObj) && tDict.TryGetValue("cost", out object tcObj)
+                    && scObj is Dictionary<string, object> sc && tcObj is Dictionary<string, object> tc)
+                {
+                    var urow = new Dictionary<string, object>();
+                    foreach (var kv in tc)
+                    {
+                        int sv = sc.TryGetValue(kv.Key, out object svObj) ? Convert.ToInt32(svObj) : 0;
+                        int tv = Convert.ToInt32(kv.Value);
+                        urow[kv.Key] = Math.Max(0, tv - sv);
+                    }
+                    upgrades[pair[0] + "_to_" + pair[1]] = urow;
+                }
+            }
+
+            return new Dictionary<string, object>
+            {
+                ["ok"] = true,
+                ["generation_interval_ms"] = 28000,
+                ["building_time_formula"] = "round(1.4 * BuildingTimeFactor * 20) seconds",
+                ["entities"] = entities,
+                ["techs"] = techs,
+                ["upgrades"] = upgrades,
+                ["mayors_count"] = mayors.Count,
+                ["mayors"] = mayors,
+                ["themes"] = themes,
+                ["has_entity_params_method"] = mGetEntityParams != null,
+                ["has_cmd_params_method"] = mCmdGetParams != null
+            };
+        }
+
+        /// <summary>
+        /// Fog-honest 48x48 local grid probe centered at `(cx, cy)` for `SpatialPlacementUNet`.
+        /// Unexplored cells are strictly zeroed/masked (`terrain=255, objects=0, oil=0, legal=0`),
+        /// and `legal` + `yield` use the exact vanilla `CanPlaceBuildingAtTarget` and
+        /// `TryComputeFullResourceYield` helpers on powered available cells only.
+        /// </summary>
+        private static object AiLocalGrid48Tool(Dictionary<string, object> args)
+        {
+            const int S = 48;
+            const int Half = 24;
+            var game = DXGame.Current;
+            var level = DXLevel.Current;
+            if (game == null || level == null
+                || !GameBridge.TryGetGeneratedLevelContext(level, out _, out _, out var layerTerrain, out var layerObj, out int gN, out _)
+                || layerTerrain == null || layerObj == null || gN <= 0)
+            {
+                return new Dictionary<string, object> { ["ok"] = false, ["error"] = "no active level layers" };
+            }
+
+            string typeName = GetStr(args, "buildingType") ?? "ZX.Entities.TentHouse";
+            int cxI = (int)Math.Round(GetFloat(args, "cx"));
+            int cyI = (int)Math.Round(GetFloat(args, "cy"));
+            int x0 = cxI - Half;
+            int y0 = cyI - Half;
+            int maxR = Math.Max(4, Math.Min(Half, GetInt(args, "maxRadius", Half)));
+            float minEnemyClearance = Math.Max(0f, GetFloat(args, "minEnemyClearance", 0f));
+            float minEnemyClearSq = minEnemyClearance * minEnemyClearance;
+            int minWood = GetInt(args, "minWood", 0);
+            int minFood = GetInt(args, "minFood", 0);
+            int minStone = GetInt(args, "minStone", 0);
+            int minIron = GetInt(args, "minIron", 0);
+            int minOil = GetInt(args, "minOil", 0);
+            string yieldKind = (GetStr(args, "yieldKind") ?? "auto").ToLowerInvariant();
+
+            Type bt = GameBridge.GameAssembly?.GetType(typeName);
+            if (bt == null)
+                return new Dictionary<string, object> { ["ok"] = false, ["error"] = $"unknown building type '{typeName}'" };
+
+            int w = 2, h = 2;
+            DXEntity tmpl = game.GetEntityFromType(bt) as DXEntity;
+            if (tmpl != null && tmpl.CellSize.Width > 0 && tmpl.CellSize.Height > 0)
+            {
+                w = tmpl.CellSize.Width;
+                h = tmpl.CellSize.Height;
+            }
+            var size = new SizeF(w, h);
+
+            if (yieldKind == "auto")
+            {
+                if (minWood > 0 || typeName.EndsWith(".Sawmill", StringComparison.Ordinal)) yieldKind = "wood";
+                else if (minFood > 0 || typeName.EndsWith(".Farm", StringComparison.Ordinal)
+                    || typeName.EndsWith(".AdvancedFarm", StringComparison.Ordinal)
+                    || typeName.EndsWith(".HunterCottage", StringComparison.Ordinal)
+                    || typeName.EndsWith(".FishermanCottage", StringComparison.Ordinal)) yieldKind = "food";
+                else if (minIron > 0) yieldKind = "iron";
+                else if (minStone > 0 || typeName.EndsWith(".Quarry", StringComparison.Ordinal)
+                    || typeName.EndsWith(".AdvancedQuarry", StringComparison.Ordinal)) yieldKind = "stone";
+                else if (minOil > 0 || typeName.EndsWith(".OilPlatform", StringComparison.Ordinal)) yieldKind = "oil";
+                else yieldKind = "none";
+            }
+            bool needYield = tmpl != null && yieldKind != "none";
+
+            int nCells = Math.Max(64, level.NCells);
+            int[] expArr = null;
+            uint[,] energyGrid = null;
+            object ml = GameBridge.GetMapLayersInstance();
+            if (ml != null)
+            {
+                try
+                {
+                    var fExp = HarmonyLib.AccessTools.Field(ml.GetType(), ObfuscatedSymbols.Field_MapLayers_ExploredCells);
+                    expArr = fExp?.GetValue(ml) as int[];
+                }
+                catch { }
+                try { energyGrid = GameBridge.GetMapLayersEnergyGrid(ml); } catch { }
+            }
+            int engW = energyGrid != null ? energyGrid.GetLength(0) : 0;
+            int engH = energyGrid != null ? energyGrid.GetLength(1) : 0;
+
+            byte[] terrain = new byte[S * S];
+            byte[] objects = new byte[S * S];
+            byte[] flags = new byte[S * S];
+            byte[] yieldBuf = new byte[S * S];
+            byte[] oilBuf = new byte[S * S];
+            for (int i = 0; i < S * S; i++) terrain[i] = 255;
+
+            // Collect fog-honest explored OilSources (in-window) and living Zombies (for clearance + outer 8-dir threat)
+            double[] outerDir = new double[8];
+            var exploredThreats = minEnemyClearance > 0f ? new List<PointF>(128) : null;
+            Type tZom = GameBridge.GameAssembly?.GetType("ZX.Entities.Zombie");
+            if (game.Entities != null)
+            {
+                foreach (var ent in game.Entities)
+                {
+                    if (ent == null || ent.Disposed) continue;
+                    if ((ent.ID & 0x8000000000000000UL) != 0) continue;
+                    int ex = ent.CellX;
+                    int ey = ent.CellY;
+                    if (ex < 0 || ey < 0 || ex >= nCells || ey >= nCells) continue;
+                    int eIdx = ey * nCells + ex;
+                    if (expArr != null && (eIdx < 0 || eIdx >= expArr.Length || expArr[eIdx] == -16777216))
+                        continue;
+
+                    string tn = ent.GetType().Name;
+                    if (tn == "OilSource")
+                    {
+                        int lx = ex - x0;
+                        int ly = ey - y0;
+                        if (lx >= 0 && lx < S && ly >= 0 && ly < S)
+                            oilBuf[ly * S + lx] = 1;
+                        continue;
+                    }
+                    if (tZom != null && tZom.IsInstanceOfType(ent) && GameBridge.GetLifeValue(ent) > 0)
+                    {
+                        float ddx = ent.Position.X - cxI;
+                        float ddy = ent.Position.Y - cyI;
+                        float rrSq = ddx * ddx + ddy * ddy;
+                        if (exploredThreats != null && rrSq <= (Half + minEnemyClearance + 4f) * (Half + minEnemyClearance + 4f))
+                            exploredThreats.Add(ent.Position);
+                        if (rrSq >= 22f * 22f && rrSq <= 72f * 72f)
+                        {
+                            double ang = Math.Atan2(ddy, ddx);
+                            int sec = ((int)Math.Floor((ang + Math.PI / 8.0) / (Math.PI / 4.0))) & 7;
+                            double wt = 1.4;
+                            if (tn.IndexOf("Giant", StringComparison.OrdinalIgnoreCase) >= 0) wt = 180.0;
+                            else if (tn.IndexOf("Mutant", StringComparison.OrdinalIgnoreCase) >= 0) wt = 90.0;
+                            else if (tn.IndexOf("Chubby", StringComparison.OrdinalIgnoreCase) >= 0) wt = 6.0;
+                            else if (tn.IndexOf("Venom", StringComparison.OrdinalIgnoreCase) >= 0 || tn.IndexOf("Harpy", StringComparison.OrdinalIgnoreCase) >= 0) wt = 3.0;
+                            outerDir[sec] += wt;
+                        }
+                    }
+                }
+            }
+            for (int k = 0; k < 8; k++)
+                outerDir[k] = Math.Round(Math.Tanh(outerDir[k] / 180.0), 4);
+
+            int legalCount = 0;
+            for (int ly = 0; ly < S; ly++)
+            {
+                int wy = y0 + ly;
+                if (wy < 0 || wy >= gN || wy >= nCells) continue;
+                int rowOff = ly * S;
+                int expRow = wy * nCells;
+                int absDy = Math.Abs(wy - cyI);
+                for (int lx = 0; lx < S; lx++)
+                {
+                    int wx = x0 + lx;
+                    if (wx < 0 || wx >= gN || wx >= nCells) continue;
+                    int eIdx = expRow + wx;
+                    bool cellExp = expArr == null || (eIdx >= 0 && eIdx < expArr.Length && expArr[eIdx] != -16777216);
+                    if (!cellExp) continue;
+
+                    int oIdx = rowOff + lx;
+                    int tv = (int)layerTerrain[wx, wy];
+                    terrain[oIdx] = tv < 0 ? (byte)255 : (byte)tv;
+                    objects[oIdx] = (byte)(int)layerObj[wx, wy];
+
+                    bool cellPlay = level.IsCellInPlayableArea(new Point(wx, wy));
+                    bool cellEng = energyGrid != null && wx < engW && wy < engH && energyGrid[wx, wy] > 0u;
+                    byte fl = 1;
+                    if (cellPlay) fl |= 2;
+                    if (cellEng) fl |= 4;
+
+                    if (cellPlay && cellEng && absDy <= maxR && Math.Abs(wx - cxI) <= maxR
+                        && DXWorldGrid.ExistCell(wx, wy) && DXWorldGrid.IsCellAvailable(wx, wy))
+                    {
+                        bool clearOk = true;
+                        if (exploredThreats != null)
+                        {
+                            for (int ti = 0; ti < exploredThreats.Count; ti++)
+                            {
+                                float tx = exploredThreats[ti].X - wx;
+                                float ty = exploredThreats[ti].Y - wy;
+                                if (tx * tx + ty * ty < minEnemyClearSq)
+                                {
+                                    clearOk = false;
+                                    break;
+                                }
+                            }
+                        }
+
+                        if (clearOk)
+                        {
+                            var pt = new PointF(wx, wy);
+                            if (GameBridge.CanPlaceBuildingAtTarget(bt, pt, size, pt))
+                            {
+                                bool yieldOk = true;
+                                byte yByte = 0;
+                                if (needYield)
+                                {
+                                    Rectangle rect = GameBridge.ResolveBuildCellArea(tmpl, pt, size, pt);
+                                    if (rect.Width > 0 && rect.Height > 0
+                                        && TryComputeFullResourceYield(rect, tmpl, out int wyld, out int fyld, out int syld, out int iyld, out int oyld))
+                                    {
+                                        int val = 0;
+                                        switch (yieldKind)
+                                        {
+                                            case "wood": val = wyld; yieldOk = wyld >= Math.Max(minWood, 1); break;
+                                            case "food": val = fyld; yieldOk = fyld >= Math.Max(minFood, 1); break;
+                                            case "stone": val = syld; yieldOk = syld >= Math.Max(minStone, 1); break;
+                                            case "iron": val = iyld; yieldOk = iyld >= Math.Max(minIron, 1); break;
+                                            case "oil": val = oyld; yieldOk = oyld >= Math.Max(minOil, 1); break;
+                                        }
+                                        yByte = (byte)Math.Max(0, Math.Min(255, val));
+                                    }
+                                    else
+                                    {
+                                        yieldOk = false;
+                                    }
+                                }
+
+                                if (yieldOk)
+                                {
+                                    fl |= 8;
+                                    yieldBuf[oIdx] = yByte;
+                                    legalCount++;
+                                }
+                            }
+                        }
+                    }
+                    flags[oIdx] = fl;
+                }
+            }
+
+            return new Dictionary<string, object>
+            {
+                ["ok"] = true,
+                ["x0"] = x0,
+                ["y0"] = y0,
+                ["sizeW"] = w,
+                ["sizeH"] = h,
+                ["gridN"] = gN,
+                ["legalCount"] = legalCount,
+                ["terrainB64"] = Convert.ToBase64String(terrain),
+                ["objectsB64"] = Convert.ToBase64String(objects),
+                ["flagsB64"] = Convert.ToBase64String(flags),
+                ["yieldB64"] = Convert.ToBase64String(yieldBuf),
+                ["oilB64"] = Convert.ToBase64String(oilBuf),
+                ["outerDir"] = outerDir,
+            };
         }
     }
 }
