@@ -1791,7 +1791,11 @@ namespace TABCoopMod.Sync
                     {
                         if (num51 >= 60 && dMin >= effOuterStart)
                         {
-                            baseCell = PickTendencyEliteEnum((int)((cellHash >> 12) % 100UL), num49 > 2, wChubby, wVenom, wHarpy);
+                            // Preserve native uniform Powerful1/Powerful2 (1/3 Chubby, 1/3 Venom, 1/3 Harpy);
+                            // apply MutationTendency weights only to promoted low/mid-tier spawns below.
+                            baseCell = num49 <= 2
+                                ? ZXMapLayerZombies.Powerful1
+                                : ZXMapLayerZombies.Powerful2;
                         }
                         else if (num51 >= 40 && dMin >= minStrong)
                         {
