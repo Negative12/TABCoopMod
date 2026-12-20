@@ -446,6 +446,8 @@ namespace TABCoopMod.Testing
                     return AiDumpRulesTool(args);
                 case "ai_local_grid_48":
                     return AiLocalGrid48Tool(args);
+                case "adjutant_control":
+                    return AdjutantControlTool(args);
                 default: throw new InvalidOperationException($"unknown tool '{tool}'");
             }
         }
@@ -5270,6 +5272,86 @@ namespace TABCoopMod.Testing
                 ["yieldB64"] = Convert.ToBase64String(yieldBuf),
                 ["oilB64"] = Convert.ToBase64String(oilBuf),
                 ["outerDir"] = outerDir,
+            };
+        }
+
+        private static object AdjutantControlTool(Dictionary<string, object> args)
+        {
+            string op = (GetStr(args, "op") ?? "status").Trim().ToLowerInvariant();
+            int squadId = GetInt(args, "squadId", AI.TacticalAdjutantManager.SelectedSquadId);
+
+            switch (op)
+            {
+                case "toggle_drawer":
+                    UI.TacticalAdjutantPanel.ToggleDrawer();
+                    break;
+                case "toggle_help":
+                    if (!UI.TacticalAdjutantPanel.IsDrawerOpen)
+                        UI.TacticalAdjutantPanel.ToggleDrawer();
+                    typeof(UI.TacticalAdjutantPanel).GetProperty("IsHelpOpen", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static)
+                        ?.SetValue(null, !UI.TacticalAdjutantPanel.IsHelpOpen, null);
+                    if (args != null && args.ContainsKey("tab"))
+                    {
+                        typeof(UI.TacticalAdjutantPanel).GetProperty("ActiveHelpTab", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static)
+                            ?.SetValue(null, Math.Max(0, Math.Min(2, GetInt(args, "tab", 0))), null);
+                    }
+                    break;
+                case "create_squad":
+                {
+                    string modeStr = (GetStr(args, "mode") ?? "semi").ToLowerInvariant();
+                    var m = modeStr == "local" ? AI.AdjutantSquadMode.LocalAssist : AI.AdjutantSquadMode.SemiAuto;
+                    AI.TacticalAdjutantManager.CreateSquadFromSelection(m);
+                    break;
+                }
+                case "cycle_mode":
+                    AI.TacticalAdjutantManager.CycleSquadMode(squadId);
+                    break;
+                case "toggle_noise":
+                    AI.TacticalAdjutantManager.ToggleSquadWeaponsFree(squadId);
+                    break;
+                case "set_sector":
+                    AI.TacticalAdjutantManager.AssignSquadSector(
+                        squadId,
+                        new PointF(GetFloat(args, "x", 128f), GetFloat(args, "y", 128f)),
+                        GetFloat(args, "radius", AI.TacticalAdjutantManager.DefaultSectorRadius));
+                    break;
+                case "silence_retreat":
+                    AI.TacticalAdjutantManager.TriggerSilenceRetreat(squadId);
+                    break;
+                case "disband":
+                    AI.TacticalAdjutantManager.DisbandSquad(squadId);
+                    break;
+            }
+
+            AI.TacticalAdjutantManager.GetSummaryCounts(out int running, out int empty, out int totalUnits);
+            var squadList = new List<Dictionary<string, object>>();
+            foreach (var sq in AI.TacticalAdjutantManager.Squads)
+            {
+                squadList.Add(new Dictionary<string, object>
+                {
+                    ["id"] = sq.Id,
+                    ["name"] = sq.GetDisplayName(),
+                    ["mode"] = sq.Mode.ToString(),
+                    ["weaponsFree"] = sq.WeaponsFree,
+                    ["hasSector"] = sq.HasCustomSector,
+                    ["sectorRadius"] = sq.SectorRadius,
+                    ["autoAccept"] = sq.AutoAcceptNewUnits,
+                    ["softCap"] = sq.SoftCap,
+                    ["unitCount"] = sq.UnitIds.Count
+                });
+            }
+
+            return new Dictionary<string, object>
+            {
+                ["ok"] = true,
+                ["available"] = AI.TacticalAdjutantManager.IsAvailableInCurrentLevel(),
+                ["drawerOpen"] = UI.TacticalAdjutantPanel.IsDrawerOpen,
+                ["helpOpen"] = UI.TacticalAdjutantPanel.IsHelpOpen,
+                ["masterPaused"] = AI.TacticalAdjutantManager.MasterPaused,
+                ["runningSquads"] = running,
+                ["emptyActiveSquads"] = empty,
+                ["totalManagedUnits"] = totalUnits,
+                ["squads"] = squadList
             };
         }
     }

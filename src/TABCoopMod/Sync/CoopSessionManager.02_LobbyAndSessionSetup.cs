@@ -1159,6 +1159,8 @@ namespace TABCoopMod.Sync
             UI.AllyAlertToggleButton.Reset();
             UI.PerfOverlayRenderer.Reset();
             UI.SnapshotProgressOverlay.Reset();
+            AI.TacticalAdjutantManager.Reset();
+            UI.TacticalAdjutantPanel.Reset();
             ClearDisconnectAlertAndReservations();
             _pendingOpenGameMenuAfterPause = false;
             _pendingOpenGameMenuRequestedAtTicks = -1.0;
@@ -1308,6 +1310,8 @@ namespace TABCoopMod.Sync
             UI.AllyAlertToggleButton.Reset();
             UI.PerfOverlayRenderer.Reset();
             UI.SnapshotProgressOverlay.Reset();
+            AI.TacticalAdjutantManager.Reset();
+            UI.TacticalAdjutantPanel.Reset();
             ClearDisconnectAlertAndReservations();
             _pendingOpenGameMenuAfterPause = false;
             _pendingOpenGameMenuRequestedAtTicks = -1.0;

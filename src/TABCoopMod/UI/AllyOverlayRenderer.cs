@@ -735,6 +735,9 @@ namespace TABCoopMod.UI
         [HarmonyPrefix]
         public static bool Prefix()
         {
+            if (TacticalAdjutantPanel.IsInterceptingSceneLeftMouse)
+                return false;
+
             if (!CoopSessionManager.IsSessionActive || !CoopSessionManager.IsInSyncedLevel) return true;
             if (LockstepClock.LoadingLevel || DXModalScreen.IsInModal) return true;
 

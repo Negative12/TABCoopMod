@@ -84,6 +84,19 @@ namespace TABCoopMod.Patches
                     return false;
                 }
 
+                DXKeys adjKey = LocalPreferencesStore.AdjutantPanelToggleKey;
+                if (adjKey != DXKeys.None
+                    && __0 == adjKey
+                    && !LockstepClock.LoadingLevel
+                    && !DXModalScreen.IsInModal
+                    && !CustomLevelRuntimeManager.HasActiveBlockingPopup
+                    && AI.TacticalAdjutantManager.IsAvailableInCurrentLevel())
+                {
+                    UI.TacticalAdjutantPanel.ToggleDrawer();
+                    __result = true;
+                    return false;
+                }
+
                 if (TowerGarrisonManager.TryHandleKeyDown(__0))
                 {
                     __result = true;

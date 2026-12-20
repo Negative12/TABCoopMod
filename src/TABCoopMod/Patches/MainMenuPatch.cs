@@ -138,6 +138,8 @@ namespace TABCoopMod.Patches
                     DXGame.Current.SetGameTime(0.0);
                 }
                 CoopLobbyWindow.OnMainMenuLoadComplete();
+                AI.TacticalAdjutantManager.Reset();
+                UI.TacticalAdjutantPanel.Reset();
                 GameBridge.ClearWaitCursor();
             }
             catch (Exception ex)

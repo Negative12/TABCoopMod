@@ -23,6 +23,13 @@
   </ItemGroup>
 
   <ItemGroup>
+    <None Remove="Resources\tab_exp_micro_v2_10.tbm" />
+    <EmbeddedResource Include="Resources\tab_exp_micro_v2_10.tbm" WithCulture="false">
+      <LogicalName>TABCoopMod.Resources.tab_exp_micro_v2_10.tbm</LogicalName>
+    </EmbeddedResource>
+  </ItemGroup>
+
+  <ItemGroup>
     <Reference Include="System.Windows.Forms" />
     <Reference Include="System.Drawing" />
     <Reference Include="System.Web.Extensions" />

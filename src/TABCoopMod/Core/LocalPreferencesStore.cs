@@ -22,6 +22,8 @@ namespace TABCoopMod.Core
         private static volatile int _languagePref; // 0 = Auto (follow game), 1 = Zh, 2 = En
         private static volatile bool _experimentalPhysicsOverride; // Default off; host lobby preference synced to clients via LobbyRoster/SessionStart
         private static volatile bool _experimentalParallelLogic; // Default off; host lobby preference synced to clients via LobbyRoster/SessionStart
+        private static volatile DXKeys _adjutantPanelToggleKey = DXKeys.F8;
+        private static volatile bool _adjutantPermanentReleaseOnRightClick; // Default false: right-click suspends 6s then auto-resumes
 
         public enum ModLanguagePref
         {
@@ -125,6 +127,24 @@ namespace TABCoopMod.Core
             }
         }
 
+        public static DXKeys AdjutantPanelToggleKey
+        {
+            get
+            {
+                if (!_loaded) EnsureLoaded();
+                return _adjutantPanelToggleKey;
+            }
+        }
+
+        public static bool AdjutantPermanentReleaseOnRightClick
+        {
+            get
+            {
+                if (!_loaded) EnsureLoaded();
+                return _adjutantPermanentReleaseOnRightClick;
+            }
+        }
+
         public static void EnsureLoaded()
         {
             if (_loaded) return;
@@ -192,6 +212,18 @@ namespace TABCoopMod.Core
                                 _experimentalParallelLogic = true;
                             else if (value == "0" || value.Equals("false", StringComparison.OrdinalIgnoreCase))
                                 _experimentalParallelLogic = false;
+                        }
+                        else if (key.Equals("adjutant_panel_key", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (Enum.TryParse<DXKeys>(value, true, out var parsedAdjKey))
+                                _adjutantPanelToggleKey = parsedAdjKey;
+                        }
+                        else if (key.Equals("adjutant_perm_release_right_click", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (value == "1" || value.Equals("true", StringComparison.OrdinalIgnoreCase))
+                                _adjutantPermanentReleaseOnRightClick = true;
+                            else if (value == "0" || value.Equals("false", StringComparison.OrdinalIgnoreCase))
+                                _adjutantPermanentReleaseOnRightClick = false;
                         }
                     }
                 }
@@ -300,6 +332,22 @@ namespace TABCoopMod.Core
             return next;
         }
 
+        public static void SetAdjutantPermanentReleaseOnRightClick(bool permanentRelease)
+        {
+            EnsureLoaded();
+            if (_adjutantPermanentReleaseOnRightClick == permanentRelease) return;
+            _adjutantPermanentReleaseOnRightClick = permanentRelease;
+            Save();
+            ModLogger.Info($"[LocalPreferencesStore] AdjutantPermanentReleaseOnRightClick set to {permanentRelease}.");
+        }
+
+        public static bool ToggleAdjutantPermanentReleaseOnRightClick()
+        {
+            bool next = !AdjutantPermanentReleaseOnRightClick;
+            SetAdjutantPermanentReleaseOnRightClick(next);
+            return next;
+        }
+
         /// <summary>
         /// Pure read-only check whether local alerts/voices/blinks for <paramref name="entity"/> should be suppressed.
         /// Never mutates FactionOwnershipTracker state so asymmetric toggle settings across peers remain 100% lockstep-safe.
@@ -343,6 +391,9 @@ namespace TABCoopMod.Core
                     sb.AppendLine("experimental_physics_override=" + (_experimentalPhysicsOverride ? "1" : "0"));
                     sb.AppendLine("# Experimental: two-phase parallel logic executor for non-Zone0 safe zombies (0 = off, 1 = on)");
                     sb.AppendLine("experimental_parallel_logic=" + (_experimentalParallelLogic ? "1" : "0"));
+                    sb.AppendLine("# Tactical Adjutant unit micro-assist HUDhotkey (e.g. F8, None) & right-click release mode (0 = 6s temp suspend, 1 = permanent)");
+                    sb.AppendLine("adjutant_panel_key=" + _adjutantPanelToggleKey);
+                    sb.AppendLine("adjutant_perm_release_right_click=" + (_adjutantPermanentReleaseOnRightClick ? "1" : "0"));
                     File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
                 }
                 catch (Exception ex)

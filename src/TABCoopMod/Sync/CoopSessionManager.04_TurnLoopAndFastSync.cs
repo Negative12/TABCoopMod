@@ -66,6 +66,8 @@ namespace TABCoopMod.Sync
                 UI.AllyOverlayRenderer.UpdateUnitFactionRings();
             UI.PerfOverlayRenderer.Tick();
             UI.SnapshotProgressOverlay.Tick();
+            AI.TacticalAdjutantManager.Tick();
+            UI.TacticalAdjutantPanel.Tick();
             CustomLevelAssetSync.Tick();
 
             if (!string.IsNullOrEmpty(_pendingVersionMismatchAlert)

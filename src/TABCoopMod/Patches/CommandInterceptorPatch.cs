@@ -447,6 +447,17 @@ namespace TABCoopMod.Patches
         {
             if (TABCoopMod.Sync.CoopSessionManager.IsGameplayInputLocked)
                 return false;
+
+            if (!CommandExecutor.IsReplayingCommand
+                && !LockstepClock.IsSimulationThreadActive
+                && !AI.TacticalAdjutantManager.IsAdjutantDispatching
+                && (DXGame.Current == null || DXGame.Current.IsDrawingThread))
+            {
+                ulong[] localSel = GameBridge.GetSelectedPlayerEntityIds();
+                if (localSel != null && localSel.Length > 0)
+                    AI.TacticalAdjutantManager.NotifyLocalPlayerManualOrder(__0, localSel, __1, 0UL);
+            }
+
             if (!CommandInterceptor.IsInterceptionEnabled || CommandExecutor.IsReplayingCommand || LockstepClock.IsSimulationThreadActive)
                 return true;
 
@@ -566,6 +577,22 @@ namespace TABCoopMod.Patches
         {
             if (TABCoopMod.Sync.CoopSessionManager.IsGameplayInputLocked)
                 return false;
+
+            if (!CommandExecutor.IsReplayingCommand
+                && !CommandInterceptor.InQueueAutoAdvance
+                && !CommandInterceptor.SuppressIndividualMoveExecution
+                && !LockstepClock.IsSimulationThreadActive
+                && !AI.TacticalAdjutantManager.IsAdjutantDispatching
+                && (DXGame.Current == null || DXGame.Current.IsDrawingThread))
+            {
+                var localExec = __0 as DXEntity;
+                if (localExec != null && GameBridge.IsPlayerEntity(localExec) && !GameBridge.IsWeaponSubCommand(__instance))
+                {
+                    GameBridge.UnpackCommandTarget(__1, out ulong tEntId, out PointF tPos, out _, out _);
+                    AI.TacticalAdjutantManager.NotifyLocalPlayerManualOrder(__instance, new[] { localExec.ID }, tPos, tEntId);
+                }
+            }
+
             if (!CommandInterceptor.IsInterceptionEnabled || CommandExecutor.IsReplayingCommand || CommandInterceptor.InQueueAutoAdvance)
                 return true;
 
@@ -999,6 +1026,34 @@ namespace TABCoopMod.Patches
             Testing.ControlServer.NotifySceneRightClick();
             if (TABCoopMod.Sync.CoopSessionManager.IsGameplayInputLocked)
                 return false;
+
+            // Alt + Right-Click quick defense sector placement for the currently selected Semi-Auto Tactical Adjutant squad
+            if (!CommandExecutor.IsReplayingCommand
+                && !LockstepClock.IsSimulationThreadActive
+                && AI.TacticalAdjutantManager.IsAvailableInCurrentLevel())
+            {
+                if (AI.TacticalAdjutantManager.PickingSectorSquadId != 0)
+                {
+                    AI.TacticalAdjutantManager.PickingSectorSquadId = 0;
+                    return false;
+                }
+
+                var input = DXInputState.Current;
+                if (input != null && input.IsKeyPressed(DXKeys.Menu))
+                {
+                    var selSq = AI.TacticalAdjutantManager.GetSquadById(AI.TacticalAdjutantManager.SelectedSquadId);
+                    if (selSq != null
+                        && selSq.Mode == AI.AdjutantSquadMode.SemiAuto
+                        && GameBridge.TryGetMouseWorldPosition(out PointF mwPos, out _)
+                        && mwPos != PointF.Empty)
+                    {
+                        float r = selSq.HasCustomSector ? selSq.SectorRadius : AI.TacticalAdjutantManager.DefaultSectorRadius;
+                        AI.TacticalAdjutantManager.AssignSquadSector(selSq.Id, mwPos, r);
+                        return false;
+                    }
+                }
+            }
+
             if (!CommandInterceptor.IsInterceptionEnabled || CommandExecutor.IsReplayingCommand || LockstepClock.IsSimulationThreadActive)
                 return true;
 

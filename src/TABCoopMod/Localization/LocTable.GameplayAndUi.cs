@@ -175,6 +175,174 @@ namespace TABCoopMod.Localization
             Add("custom.16200_host_diff", "等待房主选择 16200 子难度...", "Waiting for Host to select 16200 sub-difficulty...");
             Add("custom.16200_host_diff_decide", "等待房主拍板选择 16200 子难度...", "Host decides the 16200 sub-difficulty...");
             Add("custom.16200_ally_tech", "队友 P{0} 购买了科技点升级（剩余科技点: {1}）", "Ally P{0} bought a Tech Point upgrade (remaining: {1})");
+
+            // Tactical Adjutant (Unit Micro-Assist HUD & 3-Tab Handbook)
+            Add("adj.capsule_idle", "副官: 待命", "Adjutant: Standby");
+            Add("adj.capsule_paused", "副官: 总暂停 ({0}兵)", "Adjutant: Paused ({0})");
+            Add("adj.capsule_empty_warn", "副官: {0}队 · {1}空 ({2}兵)", "Adjutant: {0} Sq · {1} Empty ({2})");
+            Add("adj.capsule_running", "副官: {0}队运行 ({1}兵)", "Adjutant: {0} Active ({1})");
+
+            Add("adj.win_title", "战术副官 · 托管编队列表", "Tactical Adjutant · Managed Squads");
+            Add("adj.help_title", "战术副官 · 模式与兵种效果手册", "Tactical Adjutant · Handbook");
+            Add("adj.count_badge", "共 {0} 队 · 无上限", "{0} Squad(s) · Unlimited");
+            Add("adj.help_badge", "非模态速查", "Non-Modal Guide");
+
+            Add("adj.btn_create", "+ 新建托管队", "+ New Squad");
+            Add("adj.btn_create_n", "+ 新建托管队 (选{0}兵)", "+ New Squad ({0} sel)");
+            Add("adj.btn_eject", "移出托管", "Release");
+            Add("adj.btn_merge_short", "+并", "+Add");
+            Add("adj.btn_silence_retreat", "消音撤", "Silent Ret.");
+            Add("adj.btn_back_list", "返回列表", "Back");
+            Add("adj.chk_perm_release", "右键永久退队", "RMB Perm. Release");
+
+            Add("adj.col_name", "编队 / 人数 (单击选·双击跳)", "Squad / Size (Click/Dbl)");
+            Add("adj.col_mode", "托管模式", "Mode");
+            Add("adj.col_noise", "交战纪律", "Discipline");
+            Add("adj.col_sector", "巡防范围", "Sector");
+            Add("adj.col_beacon", "收新兵", "Recruit");
+            Add("adj.col_ops", "并入/散", "Add/Del");
+            Add("adj.empty_hint", "暂无托管编队 — 框选作战单位后点上方「+ 新建托管队」即可无限添加", "No managed squads — select combat units and click '+ New Squad' above");
+
+            Add("adj.mode_semi", "半托管", "Semi-Auto");
+            Add("adj.mode_local", "局部辅", "Local");
+            Add("adj.mode_paused", "已暂停", "Paused");
+            Add("adj.noise_quiet", "控噪", "Quiet");
+            Add("adj.noise_free", "全开", "Loud");
+            Add("adj.sec_local6", "局部6格", "Leash 6c");
+            Add("adj.sec_picking", "拖拽中..", "Drag..");
+            Add("adj.sec_radius", "防区{0}g", "Zone {0}c");
+            Add("adj.sec_all_base", "全基地", "All Base");
+            Add("adj.beacon_on", "收✓", "On✓");
+            Add("adj.beacon_off", "关", "Off");
+            Add("adj.cap_label", "#{0} 巡防上限", "#{0} Patrol Cap");
+            Add("adj.cap_none", "未选编队", "No Squad");
+
+            Add("adj.squad_default_name", "#{0} 托管编队", "#{0} Squad");
+            Add("adj.dir_home_patrol", "家防巡逻队", "Home Patrol");
+            Add("adj.dir_center", "中枢防区", "Core Guard");
+            Add("adj.dir_n", "北侧防区", "North Guard");
+            Add("adj.dir_ne", "东北防区", "NE Guard");
+            Add("adj.dir_e", "东侧防区", "East Guard");
+            Add("adj.dir_se", "东南防区", "SE Guard");
+            Add("adj.dir_s", "南侧防区", "South Guard");
+            Add("adj.dir_sw", "西南防区", "SW Guard");
+            Add("adj.dir_w", "西侧防区", "West Guard");
+            Add("adj.dir_nw", "西北防区", "NW Guard");
+
+            Add("adj.world_sec_dragging", "{0} 防区半径: {1}格 (松开确认)", "{0} Sector Radius: {1}c (Release)");
+            Add("adj.world_sec_preview", "{0}: 左键单击(22格)或按住拖拽(12~36格)", "{0}: LMB click (22c) or drag (12-36c)");
+
+            Add("adj.toast_master_paused", "战术副官已总暂停（单位保持当前位置）", "Tactical Adjutant paused");
+            Add("adj.toast_master_resumed", "战术副官已恢复托管运行", "Tactical Adjutant resumed");
+            Add("adj.toast_need_select_units", "请先在战场框选至少 1 名己方常规作战单位", "Select at least 1 controllable combat unit first");
+            Add("adj.toast_created", "已创建【{0}】({1} 名单位加入托管)", "Created [{0}] ({1} unit(s) managed)");
+            Add("adj.toast_created_detach", "已创建【{0}】({1} 人，其中 {2} 人自动从旧编队剥离)", "Created [{0}] ({1} unit(s), {2} moved from prior squad)");
+            Add("adj.toast_merged", "已将 {0} 名单位并入【{1}】(现共 {2} 人)", "Merged {0} unit(s) into [{1}] (now {2})");
+            Add("adj.toast_ejected_units", "已将 {0} 名选中单位移出托管，恢复自由手操", "Released {0} selected unit(s) from Adjutant");
+            Add("adj.toast_disbanded", "已解散【{0}】，所属单位保留原地待命", "Disbanded [{0}] — units remain in place");
+            Add("adj.toast_sector_set", "已划定【{0}】专属防区 (半径 {1} 格)", "Assigned [{0}] sector (radius {1} cells)");
+            Add("adj.toast_sector_cleared", "【{0}】已恢复为全基地自动外围巡防", "[{0}] restored to full-base perimeter defense");
+            Add("adj.toast_silence_retreat", "【{0}】执行消音回撤：全程禁火退回主基地", "[{0}] Silent Retreat: holding fire back to Command Center");
+            Add("adj.toast_perm_released", "右键手操已将 {0} 名单位永久移出托管编队", "Right-click permanently released {0} unit(s) from squad");
+            Add("adj.toast_local_leash_hint", "局部辅助模式下移动边界由玩家 A/H 锚点(6格牵引绳)控制", "In Local Assist mode, leash is anchored to your A-move / Hold (6c) point");
+            Add("adj.toast_pick_sector_prompt", "请在战场左键单击(22格)或按住拖拽(12~36格)划定【{0}】防区，右键取消", "LMB click (22c) or drag (12-36c) on map to set [{0}] sector (RMB cancel)");
+
+            Add("adj.htab_modes", "① 模式与状态表", "1. Modes & States");
+            Add("adj.htab_units", "② 兵种控噪差异表", "2. Unit Behaviors");
+            Add("adj.htab_rules", "③ 无上限列表规则", "3. Squad Rules");
+            Add("adj.help_footer", "✦ 纯本地非模态浮层，联机查阅绝不暂停队友；列表超 8 队支持鼠标滚轮翻窗，[防区] 按钮支持右键三档与滚轮±2格微调", "✦ Non-modal local overlay (never pauses co-op allies); wheel-scroll >8 squads; RMB/wheel on [Sector] adjusts radius");
+
+            // Help Tab 0: Modes & States (6x4)
+            Add("adj.hm_h0", "托管模式 / 状态", "Mode / State");
+            Add("adj.hm_h1", "触发方式", "How to Trigger");
+            Add("adj.hm_h2", "闲时走位与接敌微操表现", "Idle Positioning & Combat Micro");
+            Add("adj.hm_h3", "边界与脚环", "Bounds & Ring");
+
+            Add("adj.hm_r0c0", "局部 · 控噪推进", "Local · Push");
+            Add("adj.hm_r0c1", "设[局部辅] + A点地", "Set [Local] + A-Move");
+            Add("adj.hm_r0c2", "沿点击方向推进；残血(<55%)后拉风筝、遇特感切最强、枪声近红线自动点刹", "Push along vector; <55% HP kite back, focus specials, auto-brake gunfire noise");
+            Add("adj.hm_r0c3", "不跨区乱跑；实线环", "No cross-base; solid");
+
+            Add("adj.hm_r1c0", "局部 · 就地驻防", "Local · Hold");
+            Add("adj.hm_r1c1", "设[局部辅] + 按H/S", "Set [Local] + H/S");
+            Add("adj.hm_r1c2", "锁定当前位置为锚点；口内微退拉扯+切特感；城墙后纯站桩隔墙输出", "Anchor at spot; micro-kite in choke; stand firm behind walls without running out");
+            Add("adj.hm_r1c3", "硬锁6格绳；实线环", "6c hard leash; solid");
+
+            Add("adj.hm_r2c0", "半托管 · 全基地", "Semi · All Base");
+            Add("adj.hm_r2c1", "设[半托管]+[全基地]", "[Semi] + [All Base]");
+            Add("adj.hm_r2c2", "自动分散站到最外围7栋无墙建筑外5格撑视野；哪边受袭就近派兵跨区拦截", "Spread 5c outside 7 outer buildings for vision; dispatch closest guards to attacks");
+            Add("adj.hm_r2c3", "禁入黑雾/恶魔村", "No black-fog/Doom");
+
+            Add("adj.hm_r3c0", "半托管 · 专属防区", "Semi · Sector");
+            Add("adj.hm_r3c1", "点[防区]拖拽/Alt+右", "Drag [Sector]/Alt+RMB");
+            Add("adj.hm_r3c2", "仅护卫所划圆形防区(12~36格)内的建筑与敌军，适合分矿路口划片值守", "Guard strictly buildings & threats inside circular sector (12-36c)");
+            Add("adj.hm_r3c3", "死守本圆不跨区", "Stays inside circle");
+
+            Add("adj.hm_r4c0", "一键消音回撤", "Silent Retreat");
+            Add("adj.hm_r4c1", "点底栏 [消音撤]", "Click [Silent Ret.]");
+            Add("adj.hm_r4c2", "立即中断开火前摇，全程强制闭嘴纯移动退回主基地安全圈后转入驻防", "Hold all fire immediately and pure-move back to Command Center safety");
+            Add("adj.hm_r4c3", "防边退边开枪引怪", "Zero gunfire aggro");
+
+            Add("adj.hm_r5c0", "手操右键 / 进塔", "Manual RMB / Tower");
+            Add("adj.hm_r5c1", "右键移动 或 F进塔", "RMB Move or F Tower");
+            Add("adj.hm_r5c2", "右键0ms最高优抢占赶路(默认停6s后自动归队)；按F进塔挂起、按V出塔恢复", "RMB preempts immediately (resumes after 6s); F tower suspends, V resumes");
+            Add("adj.hm_r5c3", "暂挂为虚线脚环", "Dashed ring while off");
+
+            // Help Tab 1: Unit Behaviors (5x4)
+            Add("adj.hu_h0", "兵种类型", "Unit Type");
+            Add("adj.hu_h1", "控噪优先 (默认)", "Quiet Discipline (Default)");
+            Add("adj.hu_h2", "火力全开 (尸潮/攻坚)", "Loud / Weapons Free");
+            Add("adj.hu_h3", "专属微操保护", "Special Micro Guard");
+
+            Add("adj.hu_r0c0", "游侠 (噪音1)", "Ranger (Noise 1)");
+            Add("adj.hu_r0c1", "主力静音哨兵：主动外推5格无声清内圈慢尸与抓墙怪", "Silent sentry: pushes 5c out to clear close walkers quietly");
+            Add("adj.hu_r0c2", "全速走射风筝，替后排枪兵/狙击拉扯跑尸", "Full-speed kiting & screening for backline");
+            Add("adj.hu_r0c3", "残血<55%高频后拉", "<55% HP fast kite");
+
+            Add("adj.hu_r1c0", "士兵 (噪音3)", "Soldier (Noise 3)");
+            Add("adj.hu_r1c1", "严控枪声：禁追外圈睡怪，4×4格噪音过高自动停火内退", "Strict noise cap: never chases sleepers; brakes fire on high noise");
+            Add("adj.hu_r1c2", "解除枪声刹车，顶在狙击前倾泻火力并切特感", "Unlocks sustained fire in front of snipers");
+            Add("adj.hu_r1c3", "近身才微退保阵型", "Short-step pullback");
+
+            Add("adj.hu_r2c0", "狙击手 (噪音10)", "Sniper (Noise 10)");
+            Add("adj.hu_r2c1", "控制推进防齐射爆表，进射程优先点杀高危目标", "Paced shots to avoid noise spikes; snipes high-threat foes");
+            Add("adj.hu_r2c2", "视野出现胖子/毒液/女妖/巨人秒切最强目标", "Auto-switches TargetStrongest on Chubby/Venom/Harpy/Giant");
+            Add("adj.hu_r2c3", "保护1.66s瞄准前摇", "1.66s windup guard");
+
+            Add("adj.hu_r3c0", "死神/泰坦 (500)", "Thanatos/Titan");
+            Add("adj.hu_r3c1", "野区零散小怪克制开炮，严防一炮引来半图高达", "Restrains rockets on stray walkers to prevent Mutant pulls");
+            Add("adj.hu_r3c2", "彻底解封重火力，朝密集尸群倾泻范围溅射", "Full AOE barrage against dense swarms");
+            Add("adj.hu_r3c3", "保护2.46s架炮读条", "2.46s windup guard");
+
+            Add("adj.hu_r4c0", "路西法/变异者", "Lucifer / Mutant");
+            Add("adj.hu_r4c1", "不参与外围游走探路，防误踩恶魔村触发暴兵", "Stays off outer scouting to avoid waking Doom Villages");
+            Add("adj.hu_r4c2", "顶死在墙后或阵线最前排持续喷火/抗线", "Holds frontline / behind walls to tank & flame");
+            Add("adj.hu_r4c3", "禁风筝豁免不卖后排", "Never kites backward");
+
+            // Help Tab 2: Unlimited List & Squad Rules (5x3)
+            Add("adj.hr_h0", "列表与编队机制", "Mechanism");
+            Add("adj.hr_h1", "设计细节与防乱保护", "Design & Safety Guardrail");
+            Add("adj.hr_h2", "快捷操作方式", "Shortcut / Control");
+
+            Add("adj.hr_r0c0", "单行直控不折叠", "1-Row Direct Control");
+            Add("adj.hr_r0c1", "每队压为单横行，模式/控噪/防区/收兵/并入全部外露，无二次展开跳动", "All toggles exposed on one compact row with zero accordion jumping");
+            Add("adj.hr_r0c2", "左键循环模式；右键秒暂停", "LMB cycle mode; RMB pause");
+
+            Add("adj.hr_r1c0", "动态行高无上限", "Unlimited Squads");
+            Add("adj.hr_r1c1", "1~8队按实际行数自适应高度不挡小地图；第9队起锁8行可视窗无限扩展", "1-8 rows auto-size; 9+ squads slice cleanly in an 8-row virtual view");
+            Add("adj.hr_r1c2", "列表滚轮滑动或点 [▲/▼]", "Mouse wheel or [▲/▼]");
+
+            Add("adj.hr_r2c0", "顶栏单胶囊极简", "Single Top Capsule");
+            Add("adj.hr_r2c1", "单人自动贴左上角(10,10)，多人顺延顶栏；若有分队全灭自动琥珀色提示", "Auto-docks (10,10) in solo & top row in co-op; amber hint on empty squad");
+            Add("adj.hr_r2c2", "按 F8 或右键胶囊开关面板", "Press F8 or RMB capsule");
+
+            Add("adj.hr_r3c0", "防幽灵吸兵规则", "Anti-Steal Recruit");
+            Add("adj.hr_r3c1", "仅第1支巡防队默认开[收✓]，新建第2+队默认[关]；满上限自动溢出留集结点", "Only 1st squad defaults [On✓], 2nd+ default [Off]; overflow stays at rally");
+            Add("adj.hr_r3c2", "底栏 [-][+] 随时调上限", "Use bottom [-][+] for cap");
+
+            Add("adj.hr_r4c0", "防区半径 12~36格", "Sector Size 12-36c");
+            Add("adj.hr_r4c1", "支持在战场按住拖拽拉圆，与神经微操模型 36 格线性感知域严格对齐", "Click-drag circle on map, aligned with neural model's 36-cell receptive field");
+            Add("adj.hr_r4c2", "按钮右键切三档 / 滚轮±2格", "RMB 3 presets / Wheel ±2c");
         }
     }
 }
