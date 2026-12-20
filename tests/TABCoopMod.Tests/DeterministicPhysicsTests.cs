@@ -625,5 +625,200 @@ namespace TABCoopMod.Tests
                 LockstepClock.LogicThreadId = prevThread;
             }
         }
+
+        [Fact]
+        public void QueryRadius_And_QueryArea_GridAccelerated_MatchesBruteForceExact_AndZeroAllocates()
+        {
+            using (var engGrid = new DeterministicPhysicsEngine())
+            using (var engRef = new DeterministicPhysicsEngine())
+            {
+                engGrid.ConfiguredWorkers = 2;
+                engRef.ConfiguredWorkers = 1;
+
+                var rng = new Random(20261220);
+                var handlesGrid = new List<IntPtr>();
+                var handlesRef = new List<IntPtr>();
+                var ents = new List<DXEntity>();
+
+                // Add static walls
+                for (int w = 0; w < 24; w++)
+                {
+                    float wx = 20f + (w % 6) * 14f;
+                    float wy = 20f + (w / 6) * 14f;
+                    var e = MakeStubEntity(100UL + (ulong)w);
+                    var b = MakeStubBody(e, DXPhysicalShape.Rectangle);
+                    IntPtr hg = engGrid.CreateBody(DXPhysicalShape.Rectangle, 0f, wx, wy, 2f, 1f, DXBodyType.Static, b, e);
+                    IntPtr hr = engRef.CreateBody(DXPhysicalShape.Rectangle, 0f, wx, wy, 2f, 1f, DXBodyType.Static, b, e);
+                    engGrid.SetCategoryMask(hg, 1u); engRef.SetCategoryMask(hr, 1u);
+                }
+
+                // Add 800 mixed dynamic bodies: regular, large (r=0.72), on-map CollisionMask=0, off-map parked, and rotated rect
+                for (int i = 0; i < 800; i++)
+                {
+                    var e = MakeStubEntity(1000UL + (ulong)i);
+                    float x = (i < 750) ? (10f + (float)rng.NextDouble() * 110f) : (-50f - (i % 10));
+                    float y = (i < 750) ? (10f + (float)rng.NextDouble() * 110f) : (-50f - (i / 10));
+                    bool isLarge = (i >= 700 && i < 720);
+                    bool isMaskZero = (i >= 720 && i < 750);
+                    float rad = isLarge ? 0.72f : 0.28f;
+                    var b = MakeStubBody(e, DXPhysicalShape.Circle);
+                    IntPtr hg = engGrid.CreateBody(DXPhysicalShape.Circle, isLarge ? 25f : 1f, x, y, rad, 0f, DXBodyType.Dynamic, b, e);
+                    IntPtr hr = engRef.CreateBody(DXPhysicalShape.Circle, isLarge ? 25f : 1f, x, y, rad, 0f, DXBodyType.Dynamic, b, e);
+                    uint cat = (i % 2 == 0) ? 4u : 8u;
+                    uint col = isMaskZero ? 0u : uint.MaxValue;
+                    engGrid.SetCategoryMask(hg, cat); engGrid.SetCollisionMask(hg, col);
+                    engRef.SetCategoryMask(hr, cat); engRef.SetCollisionMask(hr, col);
+                    if (i < 700)
+                    {
+                        float vx = (float)(rng.NextDouble() * 4.0 - 2.0);
+                        float vy = (float)(rng.NextDouble() * 4.0 - 2.0);
+                        engGrid.SetVelocity(hg, vx, vy);
+                        engRef.SetVelocity(hr, vx, vy);
+                    }
+                    ents.Add(e);
+                    handlesGrid.Add(hg);
+                    handlesRef.Add(hr);
+                }
+
+                // Dynamic rotated rect (TrainCarriage)
+                var eRect = MakeStubEntity(9999UL);
+                var bRect = MakeStubBody(eRect, DXPhysicalShape.Rectangle);
+                IntPtr hrg = engGrid.CreateBody(DXPhysicalShape.Rectangle, 1000f, 60f, 60f, 3f, 1.5f, DXBodyType.Dynamic, bRect, eRect);
+                IntPtr hrr = engRef.CreateBody(DXPhysicalShape.Rectangle, 1000f, 60f, 60f, 3f, 1.5f, DXBodyType.Dynamic, bRect, eRect);
+                engGrid.SetCategoryMask(hrg, 4u); engGrid.SetAngleDegrees(hrg, 35f);
+                engRef.SetCategoryMask(hrr, 4u); engRef.SetAngleDegrees(hrr, 35f);
+
+                // Step both identically so engGrid builds its 1x1 dynamic query grid
+                for (int step = 0; step < 3; step++)
+                {
+                    engGrid.Step();
+                    engRef.Step();
+                }
+
+                // Mutate positions across cell boundaries & collision masks OUTSIDE Step() on both engines
+                for (int m = 0; m < 40; m++)
+                {
+                    int idx = m * 17;
+                    float nx = 15f + (float)rng.NextDouble() * 95f;
+                    float ny = 15f + (float)rng.NextDouble() * 95f;
+                    engGrid.SetPosition(handlesGrid[idx], nx, ny);
+                    engRef.SetPosition(handlesRef[idx], nx, ny);
+                }
+                // Wake 5 off-map bodies onto the map outside Step()
+                for (int m = 755; m < 760; m++)
+                {
+                    engGrid.SetPosition(handlesGrid[m], 45f + (m - 755) * 2f, 45f);
+                    engRef.SetPosition(handlesRef[m], 45f + (m - 755) * 2f, 45f);
+                    engGrid.SetCollisionMask(handlesGrid[m], uint.MaxValue);
+                    engRef.SetCollisionMask(handlesRef[m], uint.MaxValue);
+                }
+
+                // Force engRef onto full-scan path via MarkTopologyDirty while engGrid stays on grid-accelerated path
+                engRef.MarkTopologyDirty();
+
+                var listGrid = new List<DXEntity>(64);
+                var listRef = new List<DXEntity>(64);
+                for (int q = 0; q < 80; q++)
+                {
+                    float cx = 10f + (float)rng.NextDouble() * 110f;
+                    float cy = 10f + (float)rng.NextDouble() * 110f;
+                    float rad = 1.5f + (float)rng.NextDouble() * 8.5f;
+                    uint mask = (q % 3 == 0) ? 13u : ((q % 3 == 1) ? 4u : 12u);
+
+                    listGrid.Clear();
+                    listRef.Clear();
+                    engGrid.QueryRadius(new PointF(cx, cy), rad, mask, listGrid);
+                    engRef.QueryRadius(new PointF(cx, cy), rad, mask, listRef);
+                    Assert.Equal(listRef.Count, listGrid.Count);
+                    for (int k = 0; k < listRef.Count; k++)
+                        Assert.Equal(listRef[k].ID, listGrid[k].ID);
+
+                    var rect = new RectangleF(cx - rad, cy - rad, rad * 2f, rad * 2f);
+                    listGrid.Clear();
+                    listRef.Clear();
+                    engGrid.QueryArea(rect, mask, listGrid);
+                    engRef.QueryArea(rect, mask, listRef);
+                    Assert.Equal(listRef.Count, listGrid.Count);
+                    for (int k = 0; k < listRef.Count; k++)
+                        Assert.Equal(listRef[k].ID, listGrid[k].ID);
+                }
+
+                // Verify zero Gen0 allocations across 5,000 steady-state QueryRadius + QueryArea calls
+                listGrid.Clear();
+                engGrid.QueryRadius(new PointF(50f, 50f), 6f, 13u, listGrid);
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+                int gen0Before = GC.CollectionCount(0);
+                for (int i = 0; i < 5000; i++)
+                {
+                    listGrid.Clear();
+                    engGrid.QueryRadius(new PointF(40f + (i & 31), 40f + ((i >> 5) & 31)), 5f, 13u, listGrid);
+                }
+                int gen0After = GC.CollectionCount(0);
+                Assert.Equal(gen0Before, gen0After);
+            }
+        }
+
+        [Fact]
+        public void Precomputed9ColorSolver_DenseWallAndChokepoint_W1_W2_W4_BitExact()
+        {
+            ulong RunDense(int workers, out int tunneled)
+            {
+                using (var eng = new DeterministicPhysicsEngine())
+                {
+                    eng.ConfiguredWorkers = workers;
+                    // Build a 1-tile stone wall with a narrow 3-tile chokepoint
+                    for (int y = 20; y <= 60; y++)
+                    {
+                        if (y >= 39 && y <= 41) continue;
+                        var we = MakeStubEntity(500UL + (ulong)y);
+                        var wb = MakeStubBody(we, DXPhysicalShape.Rectangle);
+                        IntPtr wh = eng.CreateBody(DXPhysicalShape.Rectangle, 0f, 50.5f, y + 0.5f, 1f, 1f, DXBodyType.Static, wb, we);
+                        eng.SetCategoryMask(wh, 1u);
+                        eng.SetCollisionMask(wh, uint.MaxValue);
+                    }
+
+                    var dynHandles = new List<IntPtr>(1200);
+                    for (int i = 0; i < 1200; i++)
+                    {
+                        var e = MakeStubEntity(10000UL + (ulong)i);
+                        var b = MakeStubBody(e, DXPhysicalShape.Circle);
+                        float x = 35f + (i % 15) * 0.85f;
+                        float y = 22f + (i / 15) * 0.45f;
+                        IntPtr h = eng.CreateBody(DXPhysicalShape.Circle, 1f, x, y, 0.28f, 0f, DXBodyType.Dynamic, b, e);
+                        eng.SetCategoryMask(h, 4u);
+                        eng.SetCollisionMask(h, uint.MaxValue);
+                        dynHandles.Add(h);
+                    }
+
+                    for (int step = 0; step < 30; step++)
+                    {
+                        for (int i = 0; i < dynHandles.Count; i++)
+                            ApplyMovableForce(eng, dynHandles[i], 65f, 40.5f, 2.5f, 1f);
+                        eng.Step();
+                    }
+
+                    tunneled = 0;
+                    for (int i = 0; i < dynHandles.Count; i++)
+                    {
+                        PointF p = eng.GetPosition(dynHandles[i]);
+                        if (p.X > 51.0f && (p.Y < 38.5f || p.Y > 42.5f))
+                            tunneled++;
+                    }
+                    return eng.ComputeExactFixedHash();
+                }
+            }
+
+            ulong h1 = RunDense(1, out int t1);
+            ulong h2 = RunDense(2, out int t2);
+            ulong h4 = RunDense(4, out int t4);
+
+            Assert.Equal(0, t1);
+            Assert.Equal(0, t2);
+            Assert.Equal(0, t4);
+            Assert.Equal(h1, h2);
+            Assert.Equal(h1, h4);
+        }
     }
 }

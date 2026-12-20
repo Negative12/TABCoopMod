@@ -3024,7 +3024,8 @@ namespace TABCoopMod.Determinism
             bool wantKin = SwarmAlgorithmicOptManager.IsFarKinematicEngaged || SwarmAlgorithmicOptManager.HasParkedOrPendingKinematicBodies;
             if (!wantDorm && !wantKin)
                 return false;
-            if (!LockstepClock.NativePhysicsDirectAccessor.IsEnabled)
+            bool detPhys = DeterministicPhysics.DeterministicPhysicsWorld.IsActive;
+            if (!detPhys && !LockstepClock.NativePhysicsDirectAccessor.IsEnabled)
                 return false;
 
             var bodies = DXPhysicWorld.Bodies;
@@ -3061,7 +3062,9 @@ namespace TABCoopMod.Determinism
                     if (wantDorm && entId != 0UL && (uint)rawIdx < (uint)dormLen
                         && dormIdArr[rawIdx] == entId
                         && (dormArr[rawIdx] == dormStamp || dormArr[rawIdx] == int.MaxValue)
-                        && LockstepClock.NativePhysicsDirectAccessor.IsBodyAtRestZeroVelAndForce(b.Handle))
+                        && (detPhys
+                            ? DeterministicPhysics.DeterministicPhysicsWorld.IsBodyAtRestZeroVelAndForce(b.Handle)
+                            : LockstepClock.NativePhysicsDirectAccessor.IsBodyAtRestZeroVelAndForce(b.Handle)))
                     {
                         skipped++;
                         continue;

@@ -1575,7 +1575,11 @@ namespace TABCoopMod.Determinism
                     parkedKinematicCount: _kinematicCount,
                     configuredWorkers: Math.Min(MaxWorkers, Math.Max(1, TestHarnessConfig.ParallelWorkers)));
             }
-            if (workerCount <= 1)
+            bool hasDorm = ZombieSimulationLodManager.TryGetDormancyTableForPhys1(out int[] dormArr, out ulong[] dormIdArr, out int dormStamp);
+            // When workerCount <= 1 (1-core Client or low awake count), still run worker 0 inline whenever
+            // DetPhys, dormancy, or M6 parking is active (or total >= 128) so W=1 and W=4 execute the
+            // EXACT SAME steering math, direct handle writes, and M6/dormant skip logic without Parallel.For overhead.
+            if (workerCount <= 1 && !detPhys && !hasDorm && _kinematicCount == 0 && total < 128)
                 return false;
 
             var game = DXGame.Current;
@@ -1583,15 +1587,22 @@ namespace TABCoopMod.Determinism
                 ? (int)DXGame.LastGameTimeIAUpdate
                 : (game?.GameTimeInt ?? 0);
 
-            bool hasDorm = ZombieSimulationLodManager.TryGetDormancyTableForPhys1(out int[] dormArr, out ulong[] dormIdArr, out int dormStamp);
             bool samplePerf = DeterministicSandboxPatches.DiagPerfSamplingActive;
 
-            Parallel.For(0, workerCount, w =>
+            if (workerCount <= 1)
             {
-                int wStart = start + (int)(((long)total * w) / workerCount);
-                int wEnd = start + (int)(((long)total * (w + 1)) / workerCount);
-                RunParallelPhys1Worker(w, bodies, wStart, wEnd, simTimeInt, hasDorm, dormArr, dormIdArr, dormStamp, detPhys);
-            });
+                workerCount = 1;
+                RunParallelPhys1Worker(0, bodies, start, end, simTimeInt, hasDorm, dormArr, dormIdArr, dormStamp, detPhys);
+            }
+            else
+            {
+                Parallel.For(0, workerCount, w =>
+                {
+                    int wStart = start + (int)(((long)total * w) / workerCount);
+                    int wEnd = start + (int)(((long)total * (w + 1)) / workerCount);
+                    RunParallelPhys1Worker(w, bodies, wStart, wEnd, simTimeInt, hasDorm, dormArr, dormIdArr, dormStamp, detPhys);
+                });
+            }
 
             // Phase 1B: Drain all sleeping-island / non-standard / braking bodies strictly in ascending index order.
             long totalFast = 0;

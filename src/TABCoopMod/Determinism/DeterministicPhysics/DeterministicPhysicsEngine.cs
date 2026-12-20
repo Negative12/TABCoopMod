@@ -87,6 +87,67 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
             public ulong EntityId;
         }
 
+        private struct DynContact
+        {
+            public int A;
+            public int B;
+            public int Nx;
+            public int Ny;
+            public int WaQ24;
+            public int AllowInward;
+            public int TargetSep;
+            public int _pad;
+        }
+
+        private struct StaticContact
+        {
+            public int BodyIdx;
+            public int Nx;
+            public int Ny;
+            public int AllowInward;
+            public int NegGap;
+            public int _pad;
+        }
+
+        private sealed class QueryScratch
+        {
+            public int[] SeenStamp = new int[4096];
+            public int Stamp;
+            public readonly List<int> HitSlots = new List<int>(64);
+            public readonly List<DXEntity> NearestTmp = new List<DXEntity>(32);
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public int BeginQuery(int minSlotCap)
+            {
+                if (SeenStamp.Length < minSlotCap)
+                    SeenStamp = new int[Math.Max(minSlotCap, SeenStamp.Length * 2)];
+                int st = ++Stamp;
+                if (st == int.MaxValue)
+                {
+                    Array.Clear(SeenStamp, 0, SeenStamp.Length);
+                    Stamp = 1;
+                    st = 1;
+                }
+                HitSlots.Clear();
+                return st;
+            }
+        }
+
+        [ThreadStatic]
+        private static QueryScratch _queryScratch;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static QueryScratch GetQueryScratch()
+        {
+            var s = _queryScratch;
+            if (s == null)
+            {
+                s = new QueryScratch();
+                _queryScratch = s;
+            }
+            return s;
+        }
+
         private readonly DeterministicPhysicsWorkerPool _pool = new DeterministicPhysicsWorkerPool();
 
         // Body slot pool (index 0 is reserved/invalid)
@@ -123,10 +184,22 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
         private int _touchedCount;
         private readonly int[][] _colorCells = new int[9][];
         private readonly int[] _colorCounts = new int[9];
-        private int _colorCursor;
 
         // Dynamic query grid cache (retains last step's cell-sorted regular dynamic bodies for RayCast/Query)
         private bool _dynQueryGridValid;
+        private int[] _onMapUngriddedDynSlots = new int[256];
+        private int _onMapUngriddedDynCount;
+        private readonly int[] _movedOutsideStepSlots = new int[256];
+        private int _movedOutsideStepCount;
+
+        // Precomputed per-(color, worker) contact lists built once per Step() before the solver iterations.
+        // Eliminates (iters - 1)x redundant ISqrt64, 64-bit divisions, and non-touching neighbor scans.
+        private const int ColorWorkerBuckets = 9 * DeterministicPhysicsWorkerPool.MaxWorkers;
+        private readonly DynContact[][] _colDynContacts = new DynContact[ColorWorkerBuckets][];
+        private readonly int[] _colDynCounts = new int[ColorWorkerBuckets];
+        private readonly StaticContact[][] _colStatContacts = new StaticContact[ColorWorkerBuckets][];
+        private readonly int[] _colStatCounts = new int[ColorWorkerBuckets];
+        private readonly int[] _colorHasWork = new int[9];
 
         // Per-step SoA scratch buffers (grown on demand to match _dynCount)
         private int _soaCap;
@@ -182,6 +255,11 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
         {
             for (int c = 0; c < 9; c++)
                 _colorCells[c] = new int[GridCells / 9 + 1024];
+            for (int b = 0; b < ColorWorkerBuckets; b++)
+            {
+                _colDynContacts[b] = new DynContact[256];
+                _colStatContacts[b] = new StaticContact[64];
+            }
             EnsureSoaCapacity(2048);
         }
 
@@ -241,8 +319,20 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
             _dynTopologyDirty = true;
             _staticGridDirty = true;
             _dynQueryGridValid = false;
+            _onMapUngriddedDynCount = 0;
+            _movedOutsideStepCount = 0;
             ClearTouchedDynamicCells();
             _pool.Park();
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void MarkDynamicMovedOutsideStep(int slotIdx)
+        {
+            if (!_dynQueryGridValid) return;
+            if (_movedOutsideStepCount < _movedOutsideStepSlots.Length)
+                _movedOutsideStepSlots[_movedOutsideStepCount++] = slotIdx;
+            else
+                _dynQueryGridValid = false;
         }
 
         public IntPtr CreateBody(
@@ -361,10 +451,14 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
             int qy = FixedMath.FloatToQ16(y);
             if (s.Px != qx || s.Py != qy)
             {
+                int oldPx = s.Px;
+                int oldPy = s.Py;
                 s.Px = qx;
                 s.Py = qy;
                 if (s.BodyType == DXBodyType.Static)
                     _staticGridDirty = true;
+                else if (_dynQueryGridValid && ((oldPx >> FixedMath.Shift) != (qx >> FixedMath.Shift) || (oldPy >> FixedMath.Shift) != (qy >> FixedMath.Shift)))
+                    MarkDynamicMovedOutsideStep(idx);
             }
         }
 
@@ -566,6 +660,8 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
             }
             if (s.BodyType == DXBodyType.Static)
                 _staticGridDirty = true;
+            else if (_dynQueryGridValid)
+                MarkDynamicMovedOutsideStep(idx);
         }
 
         public uint GetCategoryMask(IntPtr handle)
@@ -616,6 +712,8 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                 s.CollisionMask = mask;
                 if (s.BodyType == DXBodyType.Static)
                     _staticGridDirty = true;
+                else if (_dynQueryGridValid)
+                    MarkDynamicMovedOutsideStep(idx);
             }
         }
 
@@ -933,24 +1031,33 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
             ClearTouchedDynamicCells();
             int touched = 0;
             _largeCount = 0;
+            _onMapUngriddedDynCount = 0;
 
             for (int i = 0; i < dynN; i++)
             {
                 int slotIdx = _dynSlots[i];
                 ref BodySlot s = ref _slots[slotIdx];
 
+                int cx = s.Px >> FixedMath.Shift;
+                int cy = s.Py >> FixedMath.Shift;
+                bool inMapWindow = cx >= -4 && cx < GridW + 4 && cy >= -4 && cy < GridH + 4;
+
                 // Shape-less or zero-collision-mask bodies (e.g. dormant zombies, M6-parked, StuckOnBuildings):
                 // skip collision pair grid completely, just integrate free motion cleanly below!
                 if (s.Shape == DXPhysicalShape.None || s.CollisionMask == 0u)
                 {
                     _bodyCell[i] = -2;
+                    if (s.Shape != DXPhysicalShape.None && inMapWindow)
+                    {
+                        if (_onMapUngriddedDynCount >= _onMapUngriddedDynSlots.Length)
+                            Array.Resize(ref _onMapUngriddedDynSlots, _onMapUngriddedDynSlots.Length * 2);
+                        _onMapUngriddedDynSlots[_onMapUngriddedDynCount++] = slotIdx;
+                    }
                     continue;
                 }
 
                 // Off-map dormant parking coordinates (< -10 or > 522) skip grid safely
-                int cx = s.Px >> FixedMath.Shift;
-                int cy = s.Py >> FixedMath.Shift;
-                if (cx < -4 || cx >= GridW + 4 || cy < -4 || cy >= GridH + 4)
+                if (!inMapWindow)
                 {
                     _bodyCell[i] = -2;
                     continue;
@@ -1097,116 +1204,292 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                 });
             }
 
-            for (int iter = 0; iter < iters; iter++)
+            // Phase 2.5: Precompute 9-color contact lists ONCE per step (100% parallel across all 9 colors).
+            // All start-of-step positions, normals, ISqrt64, and mass-weight divisions are invariant across
+            // all solver iterations; precomputing eliminates (iters - 1)x redundant square roots, 64-bit
+            // divisions, and non-touching neighbor scans while guaranteeing W=1 == W=2 == W=4 bit-exactness
+            // because cells of the same color have strictly disjoint 3x3 neighborhoods.
+            int activeColorMask = 0;
+            if (regCount > 0)
             {
-                bool rev = (iter & 1) != 0;
-                for (int stepC = 0; stepC < 9; stepC++)
+                _pool.Run(w =>
                 {
-                    int col = rev ? (8 - stepC) : stepC;
-                    int colCount = _colorCounts[col];
-                    if (colCount == 0) continue;
-                    int[] colCellList = _colorCells[col];
-                    int curCol = col;
-                    bool isRev = rev;
-                    Volatile.Write(ref _colorCursor, 0);
-
-                    _pool.Run(w =>
+                    fixed (int* sPx = _sPx, sPy = _sPy, sRad = _sRad, sMass = _sMass,
+                           pCellStart = _cellStart, pCellCnt = _cellCounts,
+                           pStatStart = _statStart, pStatIdx = _statIndices)
+                    fixed (uint* sCat = _sCat, sCol = _sCol)
+                    fixed (ulong* sId = _sId)
+                    fixed (StaticGeom* pStats = _statics)
                     {
-                        fixed (int* sPx = _sPx, sPy = _sPy, sVx = _sVx, sVy = _sVy, sBx = _sBx, sBy = _sBy, sRad = _sRad, sMass = _sMass,
-                               pCellStart = _cellStart, pCellCnt = _cellCounts, pColCells = colCellList,
-                               pStatStart = _statStart, pStatIdx = _statIndices)
-                        fixed (uint* sCat = _sCat, sCol = _sCol)
-                        fixed (ulong* sId = _sId)
-                        fixed (StaticGeom* pStats = _statics)
+                        for (int col = 0; col < 9; col++)
                         {
-                            const int Batch = 8;
-                            while (true)
+                            int bucket = col * DeterministicPhysicsWorkerPool.MaxWorkers + w;
+                            int colCount = _colorCounts[col];
+                            if (colCount == 0)
                             {
-                                int idx0 = Interlocked.Add(ref _colorCursor, Batch) - Batch;
-                                if (idx0 >= colCount) break;
-                                int idx1 = idx0 + Batch;
-                                if (idx1 > colCount) idx1 = colCount;
+                                _colDynCounts[bucket] = 0;
+                                _colStatCounts[bucket] = 0;
+                                continue;
+                            }
 
-                                for (int k = idx0; k < idx1; k++)
+                            int[] colCellList = _colorCells[col];
+                            var dynBuf = _colDynContacts[bucket];
+                            int dynCap = dynBuf.Length;
+                            int dynCnt = 0;
+                            var statBuf = _colStatContacts[bucket];
+                            int statCap = statBuf.Length;
+                            int statCnt = 0;
+
+                            // Interleaved stride balances dense wall clusters evenly across workers with zero atomics
+                            for (int k = w; k < colCount; k += workers)
+                            {
+                                int cid = colCellList[k];
+                                int i0 = pCellStart[cid];
+                                int i1 = i0 + pCellCnt[cid];
+
+                                // 1. Static wall contacts for bodies inside cid
+                                int st0 = pStatStart[cid], st1 = pStatStart[cid + 1];
+                                if (st0 < st1)
                                 {
-                                    int cid = pColCells[k];
-                                    int i0 = pCellStart[cid];
-                                    int i1 = i0 + pCellCnt[cid];
-
-                                    int st0 = pStatStart[cid], st1 = pStatStart[cid + 1];
-                                    if (st0 < st1)
-                                    {
-                                        for (int i = i0; i < i1; i++)
-                                        {
-                                            long vx = sVx[i], vy = sVy[i], bx = sBx[i], by = sBy[i];
-                                            SolveStaticFused(sPx[i], sPy[i], ref vx, ref vy, ref bx, ref by, sRad[i], sCat[i], sCol[i], margin, dtQ24, st0, st1, pStatIdx, pStats);
-                                            sVx[i] = (int)vx; sVy[i] = (int)vy; sBx[i] = (int)bx; sBy[i] = (int)by;
-                                        }
-                                    }
-
-                                    // Internal cell pairs (i < j)
                                     for (int i = i0; i < i1; i++)
-                                        for (int j = i + 1; j < i1; j++)
-                                            ResolvePairFused(i, j, sPx, sPy, sRad, sMass, sCat, sCol, sVx, sVy, sBx, sBy, sId, margin, slop, bias, omega, dtQ24);
-
-                                    // Cross-cell pairs (exact 1x coverage per sweep)
-                                    int cx = cid & 511, cy = cid >> 9;
-                                    for (int dy = -1; dy <= 1; dy++)
                                     {
-                                        int ny = cy + dy;
-                                        if ((uint)ny >= GridH) continue;
-                                        int nyMod3 = (ny % 3) * 3;
-                                        int rowBase = ny << 9;
-                                        for (int dx = -1; dx <= 1; dx++)
+                                        long px = sPx[i], py = sPy[i];
+                                        int rad = sRad[i];
+                                        uint dCat = sCat[i], dCol = sCol[i];
+                                        for (int sk = st0; sk < st1; sk++)
                                         {
-                                            if (dx == 0 && dy == 0) continue;
-                                            int nx = cx + dx;
-                                            if ((uint)nx >= GridW) continue;
-                                            int nCol = nyMod3 + (nx % 3);
-                                            if (isRev ? (nCol >= curCol) : (nCol <= curCol)) continue;
-
-                                            int ncid = rowBase | nx;
-                                            int ncnt = pCellCnt[ncid];
-                                            if (ncnt == 0) continue;
-                                            int j0 = pCellStart[ncid], j1 = j0 + ncnt;
-
-                                            for (int i = i0; i < i1; i++)
-                                                for (int j = j0; j < j1; j++)
-                                                    ResolvePairFused(i, j, sPx, sPy, sRad, sMass, sCat, sCol, sVx, sVy, sBx, sBy, sId, margin, slop, bias, omega, dtQ24);
-
-                                            int nst0 = pStatStart[ncid], nst1 = pStatStart[ncid + 1];
-                                            if (nst0 < nst1)
+                                            StaticGeom* g = pStats + pStatIdx[sk];
+                                            if ((dCat & g->CollisionMask) == 0u || (g->CategoryMask & dCol) == 0u) continue;
+                                            if (!ComputeStaticContact(px, py, rad, margin, g, out long nx, out long ny, out long gap))
+                                                continue;
+                                            if (statCnt >= statCap)
                                             {
-                                                for (int j = j0; j < j1; j++)
-                                                {
-                                                    long vx = sVx[j], vy = sVy[j], bx = sBx[j], by = sBy[j];
-                                                    SolveStaticFused(sPx[j], sPy[j], ref vx, ref vy, ref bx, ref by, sRad[j], sCat[j], sCol[j], margin, dtQ24, nst0, nst1, pStatIdx, pStats);
-                                                    sVx[j] = (int)vx; sVy[j] = (int)vy; sBx[j] = (int)bx; sBy[j] = (int)by;
-                                                }
+                                                statCap *= 2;
+                                                Array.Resize(ref statBuf, statCap);
+                                                _colStatContacts[bucket] = statBuf;
                                             }
+                                            ref StaticContact sc = ref statBuf[statCnt++];
+                                            sc.BodyIdx = i;
+                                            sc.Nx = (int)nx;
+                                            sc.Ny = (int)ny;
+                                            sc.AllowInward = gap > 0 ? (int)(-(gap * 12L)) : 0;
+                                            sc.NegGap = (int)(-gap);
                                         }
                                     }
+                                }
 
-                                    if (st0 < st1)
+                                // 2. Intra-cell dynamic pairs (i < j)
+                                for (int i = i0; i < i1; i++)
+                                {
+                                    long pxa = sPx[i], pya = sPy[i];
+                                    int ra = sRad[i];
+                                    long ma = sMass[i];
+                                    uint catA = sCat[i], colA = sCol[i];
+                                    ulong idA = sId[i];
+                                    for (int j = i + 1; j < i1; j++)
                                     {
+                                        if ((catA & sCol[j]) == 0u || (sCat[j] & colA) == 0u) continue;
+                                        long sumR = (long)ra + sRad[j];
+                                        long effD = sumR + margin;
+                                        long dx = (long)sPx[j] - pxa;
+                                        if (dx >= effD || dx <= -effD) continue;
+                                        long dy = (long)sPy[j] - pya;
+                                        if (dy >= effD || dy <= -effD) continue;
+                                        long d2 = dx * dx + dy * dy;
+                                        if (d2 >= effD * effD) continue;
+
+                                        long dist, nx, ny;
+                                        if (d2 == 0)
+                                        {
+                                            dist = 0;
+                                            ulong h = (idA ^ sId[j]) & 7UL;
+                                            nx = (h == 0 || h == 4) ? (h == 0 ? FixedMath.One : -FixedMath.One) : ((h == 1 || h == 7) ? 46341L : ((h == 3 || h == 5) ? -46341L : 0L));
+                                            ny = (h == 2 || h == 6) ? (h == 2 ? FixedMath.One : -FixedMath.One) : ((h == 1 || h == 3) ? 46341L : ((h == 5 || h == 7) ? -46341L : 0L));
+                                        }
+                                        else
+                                        {
+                                            dist = FixedMath.ISqrt64((ulong)d2);
+                                            nx = (dx << FixedMath.Shift) / dist;
+                                            ny = (dy << FixedMath.Shift) / dist;
+                                        }
+
+                                        long mb = sMass[j];
+                                        long wa = (mb << FixedMath.Q24) / (ma + mb);
+                                        long gap = dist - sumR;
+                                        long targetSep = gap < -slop
+                                            ? (((-gap - slop) * bias) >> FixedMath.Shift)
+                                            : (gap > 0 ? -gap : 0L);
+
+                                        if (dynCnt >= dynCap)
+                                        {
+                                            dynCap *= 2;
+                                            Array.Resize(ref dynBuf, dynCap);
+                                            _colDynContacts[bucket] = dynBuf;
+                                        }
+                                        ref DynContact dc = ref dynBuf[dynCnt++];
+                                        dc.A = i;
+                                        dc.B = j;
+                                        dc.Nx = (int)nx;
+                                        dc.Ny = (int)ny;
+                                        dc.WaQ24 = (int)wa;
+                                        dc.AllowInward = gap > 0 ? (int)(-(gap * 12L)) : 0;
+                                        dc.TargetSep = (int)targetSep;
+                                    }
+                                }
+
+                                // 3. Cross-cell dynamic pairs (exact 1x coverage: nCol > col)
+                                int cx = cid & 511, cy = cid >> 9;
+                                for (int dyCell = -1; dyCell <= 1; dyCell++)
+                                {
+                                    int nyCell = cy + dyCell;
+                                    if ((uint)nyCell >= GridH) continue;
+                                    int nyMod3 = (nyCell % 3) * 3;
+                                    int rowBase = nyCell << 9;
+                                    for (int dxCell = -1; dxCell <= 1; dxCell++)
+                                    {
+                                        if (dxCell == 0 && dyCell == 0) continue;
+                                        int nxCell = cx + dxCell;
+                                        if ((uint)nxCell >= GridW) continue;
+                                        int nCol = nyMod3 + (nxCell % 3);
+                                        if (nCol <= col) continue;
+
+                                        int ncid = rowBase | nxCell;
+                                        int ncnt = pCellCnt[ncid];
+                                        if (ncnt == 0) continue;
+                                        int j0 = pCellStart[ncid], j1 = j0 + ncnt;
+
                                         for (int i = i0; i < i1; i++)
                                         {
-                                            long vx = sVx[i], vy = sVy[i], bx = sBx[i], by = sBy[i];
-                                            SolveStaticFused(sPx[i], sPy[i], ref vx, ref vy, ref bx, ref by, sRad[i], sCat[i], sCol[i], margin, dtQ24, st0, st1, pStatIdx, pStats);
-                                            sVx[i] = (int)vx; sVy[i] = (int)vy; sBx[i] = (int)bx; sBy[i] = (int)by;
+                                            long pxa = sPx[i], pya = sPy[i];
+                                            int ra = sRad[i];
+                                            long ma = sMass[i];
+                                            uint catA = sCat[i], colA = sCol[i];
+                                            ulong idA = sId[i];
+                                            for (int j = j0; j < j1; j++)
+                                            {
+                                                if ((catA & sCol[j]) == 0u || (sCat[j] & colA) == 0u) continue;
+                                                long sumR = (long)ra + sRad[j];
+                                                long effD = sumR + margin;
+                                                long dx = (long)sPx[j] - pxa;
+                                                if (dx >= effD || dx <= -effD) continue;
+                                                long dy = (long)sPy[j] - pya;
+                                                if (dy >= effD || dy <= -effD) continue;
+                                                long d2 = dx * dx + dy * dy;
+                                                if (d2 >= effD * effD) continue;
+
+                                                long dist, nx, ny;
+                                                if (d2 == 0)
+                                                {
+                                                    dist = 0;
+                                                    ulong h = (idA ^ sId[j]) & 7UL;
+                                                    nx = (h == 0 || h == 4) ? (h == 0 ? FixedMath.One : -FixedMath.One) : ((h == 1 || h == 7) ? 46341L : ((h == 3 || h == 5) ? -46341L : 0L));
+                                                    ny = (h == 2 || h == 6) ? (h == 2 ? FixedMath.One : -FixedMath.One) : ((h == 1 || h == 3) ? 46341L : ((h == 5 || h == 7) ? -46341L : 0L));
+                                                }
+                                                else
+                                                {
+                                                    dist = FixedMath.ISqrt64((ulong)d2);
+                                                    nx = (dx << FixedMath.Shift) / dist;
+                                                    ny = (dy << FixedMath.Shift) / dist;
+                                                }
+
+                                                long mb = sMass[j];
+                                                long wa = (mb << FixedMath.Q24) / (ma + mb);
+                                                long gap = dist - sumR;
+                                                long targetSep = gap < -slop
+                                                    ? (((-gap - slop) * bias) >> FixedMath.Shift)
+                                                    : (gap > 0 ? -gap : 0L);
+
+                                                if (dynCnt >= dynCap)
+                                                {
+                                                    dynCap *= 2;
+                                                    Array.Resize(ref dynBuf, dynCap);
+                                                    _colDynContacts[bucket] = dynBuf;
+                                                }
+                                                ref DynContact dc = ref dynBuf[dynCnt++];
+                                                dc.A = i;
+                                                dc.B = j;
+                                                dc.Nx = (int)nx;
+                                                dc.Ny = (int)ny;
+                                                dc.WaQ24 = (int)wa;
+                                                dc.AllowInward = gap > 0 ? (int)(-(gap * 12L)) : 0;
+                                                dc.TargetSep = (int)targetSep;
+                                            }
                                         }
                                     }
                                 }
                             }
+
+                            _colDynCounts[bucket] = dynCnt;
+                            _colStatCounts[bucket] = statCnt;
                         }
-                    });
+                    }
+                });
+
+                for (int col = 0; col < 9; col++)
+                {
+                    int sum = 0;
+                    int baseB = col * DeterministicPhysicsWorkerPool.MaxWorkers;
+                    for (int w = 0; w < workers; w++)
+                        sum += _colDynCounts[baseB + w] + _colStatCounts[baseB + w];
+                    _colorHasWork[col] = sum;
+                    if (sum > 0) activeColorMask |= (1 << col);
                 }
+            }
 
-                if (_largeCount > 0)
-                    ResolveLargeFused(margin, slop, bias, omega, dtQ24);
+            if (activeColorMask != 0 || _largeCount > 0 || _dynRectCount > 0)
+            {
+                for (int iter = 0; iter < iters; iter++)
+                {
+                    bool rev = (iter & 1) != 0;
+                    if (activeColorMask != 0)
+                    {
+                        for (int stepC = 0; stepC < 9; stepC++)
+                        {
+                            int col = rev ? (8 - stepC) : stepC;
+                            if ((activeColorMask & (1 << col)) == 0) continue;
+                            int baseB = col * DeterministicPhysicsWorkerPool.MaxWorkers;
+                            bool isRev = rev;
 
-                if (_dynRectCount > 0)
-                    ResolveDynamicRectsFused(margin, slop, bias, omega, dtQ24);
+                            _pool.Run(w =>
+                            {
+                                int bucket = baseB + w;
+                                int dCnt = _colDynCounts[bucket];
+                                int sCnt = _colStatCounts[bucket];
+                                if (dCnt == 0 && sCnt == 0) return;
+
+                                fixed (int* sVx = _sVx, sVy = _sVy, sBx = _sBx, sBy = _sBy)
+                                fixed (DynContact* pDyn = _colDynContacts[bucket])
+                                fixed (StaticContact* pStat = _colStatContacts[bucket])
+                                {
+                                    if (!isRev)
+                                    {
+                                        for (int k = 0; k < sCnt; k++)
+                                            SolvePrecomputedStatic(pStat + k, sVx, sVy, sBx, sBy, dtQ24);
+                                        for (int k = 0; k < dCnt; k++)
+                                            SolvePrecomputedDyn(pDyn + k, sVx, sVy, sBx, sBy, omega, dtQ24);
+                                        for (int k = 0; k < sCnt; k++)
+                                            SolvePrecomputedStatic(pStat + k, sVx, sVy, sBx, sBy, dtQ24);
+                                    }
+                                    else
+                                    {
+                                        for (int k = sCnt - 1; k >= 0; k--)
+                                            SolvePrecomputedStatic(pStat + k, sVx, sVy, sBx, sBy, dtQ24);
+                                        for (int k = dCnt - 1; k >= 0; k--)
+                                            SolvePrecomputedDyn(pDyn + k, sVx, sVy, sBx, sBy, omega, dtQ24);
+                                        for (int k = sCnt - 1; k >= 0; k--)
+                                            SolvePrecomputedStatic(pStat + k, sVx, sVy, sBx, sBy, dtQ24);
+                                    }
+                                }
+                            });
+                        }
+                    }
+
+                    if (_largeCount > 0)
+                        ResolveLargeFused(margin, slop, bias, omega, dtQ24);
+
+                    if (_dynRectCount > 0)
+                        ResolveDynamicRectsFused(margin, slop, bias, omega, dtQ24);
+                }
             }
 
             // Phase 4: Integrate p += v*dt + b + Swept-Slide Static Clamp + Write Back (100% parallel)
@@ -1308,6 +1591,7 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                 }
             }
 
+            _movedOutsideStepCount = 0;
             _dynQueryGridValid = true;
             _pool.Park();
 
@@ -1651,46 +1935,45 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static void ResolvePairFused(
-            int a, int b, int* sPx, int* sPy, int* sRad, int* sMass, uint* sCat, uint* sCol,
-            int* sVx, int* sVy, int* sBx, int* sBy, ulong* sId,
-            long margin, long slop, long bias, long omega, long dtQ24)
+        private static void SolvePrecomputedStatic(
+            StaticContact* c, int* sVx, int* sVy, int* sBx, int* sBy, long dtQ24)
         {
-            if ((sCat[a] & sCol[b]) == 0u || (sCat[b] & sCol[a]) == 0u) return;
-
-            long sumR = (long)sRad[a] + sRad[b];
-            long effD = sumR + margin;
-            long dx = (long)sPx[b] - sPx[a];
-            if (dx >= effD || dx <= -effD) return;
-            long dy = (long)sPy[b] - sPy[a];
-            if (dy >= effD || dy <= -effD) return;
-            long d2 = dx * dx + dy * dy;
-            if (d2 >= effD * effD) return;
-
-            long dist, nx, ny;
-            if (d2 == 0)
+            int i = c->BodyIdx;
+            long vx = sVx[i], vy = sVy[i], bx = sBx[i], by = sBy[i];
+            long nx = c->Nx, ny = c->Ny;
+            long vn = (vx * nx + vy * ny) >> FixedMath.Shift;
+            long allowInward = c->AllowInward;
+            if (vn < allowInward)
             {
-                dist = 0;
-                ulong h = (sId[a] ^ sId[b]) & 7UL;
-                nx = (h == 0 || h == 4) ? (h == 0 ? FixedMath.One : -FixedMath.One) : ((h == 1 || h == 7) ? 46341L : ((h == 3 || h == 5) ? -46341L : 0L));
-                ny = (h == 2 || h == 6) ? (h == 2 ? FixedMath.One : -FixedMath.One) : ((h == 1 || h == 3) ? 46341L : ((h == 5 || h == 7) ? -46341L : 0L));
-            }
-            else
-            {
-                dist = FixedMath.ISqrt64((ulong)d2);
-                nx = (dx << FixedMath.Shift) / dist;
-                ny = (dy << FixedMath.Shift) / dist;
+                long corr = allowInward - vn;
+                vx += (corr * nx) >> FixedMath.Shift;
+                vy += (corr * ny) >> FixedMath.Shift;
+                sVx[i] = (int)vx;
+                sVy[i] = (int)vy;
             }
 
-            long ma = sMass[a], mb = sMass[b];
-            long wa = (mb << FixedMath.Q24) / (ma + mb);
+            long totDispN = ((((vx * dtQ24) >> FixedMath.Q24) + bx) * nx + (((vy * dtQ24) >> FixedMath.Q24) + by) * ny) >> FixedMath.Shift;
+            long err = (long)c->NegGap - totDispN;
+            if (err > 0)
+            {
+                sBx[i] = (int)(bx + ((err * nx) >> FixedMath.Shift));
+                sBy[i] = (int)(by + ((err * ny) >> FixedMath.Shift));
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void SolvePrecomputedDyn(
+            DynContact* c, int* sVx, int* sVy, int* sBx, int* sBy, long omega, long dtQ24)
+        {
+            int a = c->A, b = c->B;
+            long nx = c->Nx, ny = c->Ny;
+            long wa = c->WaQ24;
             long wb = FixedMath.OneQ24 - wa;
-            long gap = dist - sumR;
 
-            long allowInward = gap > 0 ? -(gap * 12L) : 0L;
             long rvx = (long)sVx[b] - sVx[a];
             long rvy = (long)sVy[b] - sVy[a];
             long vn = (rvx * nx + rvy * ny) >> FixedMath.Shift;
+            long allowInward = c->AllowInward;
             if (vn < allowInward)
             {
                 long jn = allowInward - vn;
@@ -1704,18 +1987,10 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                 rvy = (long)sVy[b] - sVy[a];
             }
 
-            long targetSep;
-            if (gap < -slop)
-                targetSep = (((-gap - slop) * bias) >> FixedMath.Shift);
-            else if (gap > 0)
-                targetSep = -gap;
-            else
-                targetSep = 0L;
-
             long relDispX = ((rvx * dtQ24) >> FixedMath.Q24) + ((long)sBx[b] - sBx[a]);
             long relDispY = ((rvy * dtQ24) >> FixedMath.Q24) + ((long)sBy[b] - sBy[a]);
             long curSep = (relDispX * nx + relDispY * ny) >> FixedMath.Shift;
-            long err = targetSep - curSep;
+            long err = (long)c->TargetSep - curSep;
             if (err > 0)
             {
                 long effErr = (err * omega) >> FixedMath.Shift;
@@ -2238,13 +2513,20 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
             long qr = Math.Max(0L, FixedMath.FloatToQ16(Math.Abs(radius)));
             long qr2 = qr * qr;
 
-            int x0 = Math.Max(0, (int)((qx - qr) >> FixedMath.Shift) - 1);
-            int x1 = Math.Min(GridW - 1, (int)((qx + qr) >> FixedMath.Shift) + 1);
-            int y0 = Math.Max(0, (int)((qy - qr) >> FixedMath.Shift) - 1);
-            int y1 = Math.Min(GridH - 1, (int)((qy + qr) >> FixedMath.Shift) + 1);
+            int rawX0 = (int)((qx - qr) >> FixedMath.Shift) - 1;
+            int rawX1 = (int)((qx + qr) >> FixedMath.Shift) + 1;
+            int rawY0 = (int)((qy - qr) >> FixedMath.Shift) - 1;
+            int rawY1 = (int)((qy + qr) >> FixedMath.Shift) + 1;
 
-            var seen = new HashSet<int>();
-            var hitSlots = new List<int>(32);
+            int x0 = Math.Max(0, rawX0);
+            int x1 = Math.Min(GridW - 1, rawX1);
+            int y0 = Math.Max(0, rawY0);
+            int y1 = Math.Min(GridH - 1, rawY1);
+
+            QueryScratch scratch = GetQueryScratch();
+            int stamp = scratch.BeginQuery(_nextSlot);
+            int[] seenStamp = scratch.SeenStamp;
+            List<int> hitSlots = scratch.HitSlots;
 
             // 1. Statics
             for (int cy = y0; cy <= y1; cy++)
@@ -2258,42 +2540,142 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                     {
                         ref StaticGeom g = ref _statics[_statIndices[k]];
                         if ((g.CategoryMask & mask) == 0u) continue;
-                        if (seen.Contains(g.Slot)) continue;
+                        int gSlot = g.Slot;
+                        if (seenStamp[gSlot] == stamp) continue;
                         fixed (StaticGeom* gp = &_statics[_statIndices[k]])
                         {
                             if (IsNearStatic(qx, qy, qr, qr2, gp))
                             {
-                                seen.Add(g.Slot);
-                                hitSlots.Add(g.Slot);
+                                seenStamp[gSlot] = stamp;
+                                hitSlots.Add(gSlot);
                             }
                         }
                     }
                 }
             }
 
-            // 2. Dynamic bodies
+            // 2. Dynamic bodies (O(K_local) spatial grid when valid, exact full-scan fallback otherwise)
             if ((mask & ~1u) != 0u)
             {
-                if (_dynTopologyDirty) RebuildDynamicTopologyInternal(GetSlotComparer());
-                for (int i = 0; i < _dynCount; i++)
+                bool useGrid = _dynQueryGridValid && !_dynTopologyDirty
+                    && rawX0 >= -4 && rawX1 < GridW + 4 && rawY0 >= -4 && rawY1 < GridH + 4;
+                if (useGrid)
                 {
-                    int slotIdx = _dynSlots[i];
-                    ref BodySlot ds = ref _slots[slotIdx];
-                    if (!ds.Alive || ds.Shape == DXPhysicalShape.None || (ds.CategoryMask & mask) == 0u) continue;
-                    long sumR = qr + ds.RadiusQ16;
-                    long dx = ds.Px - qx, dy = ds.Py - qy;
-                    if (Math.Abs(dx) > sumR || Math.Abs(dy) > sumR) continue;
-                    if (dx * dx + dy * dy <= sumR * sumR && seen.Add(slotIdx))
-                        hitSlots.Add(slotIdx);
+                    // Expand cell window by +1 cell to cover bodies that shifted across a cell boundary during Step Phase 4
+                    int gx0 = Math.Max(0, rawX0 - 1);
+                    int gx1 = Math.Min(GridW - 1, rawX1 + 1);
+                    int gy0 = Math.Max(0, rawY0 - 1);
+                    int gy1 = Math.Min(GridH - 1, rawY1 + 1);
+
+                    for (int cy = gy0; cy <= gy1; cy++)
+                    {
+                        int rb = cy << 9;
+                        for (int cx = gx0; cx <= gx1; cx++)
+                        {
+                            int cid = rb | cx;
+                            int cnt = _cellCounts[cid];
+                            if (cnt == 0) continue;
+                            int j0 = _cellStart[cid], j1 = j0 + cnt;
+                            for (int j = j0; j < j1; j++)
+                            {
+                                int slotIdx = _sortedToSlot[j];
+                                if (seenStamp[slotIdx] == stamp) continue;
+                                ref BodySlot ds = ref _slots[slotIdx];
+                                if (!ds.Alive || ds.Shape == DXPhysicalShape.None || (ds.CategoryMask & mask) == 0u) continue;
+                                long sumR = qr + ds.RadiusQ16;
+                                long dx = ds.Px - qx, dy = ds.Py - qy;
+                                if (Math.Abs(dx) > sumR || Math.Abs(dy) > sumR) continue;
+                                if (dx * dx + dy * dy <= sumR * sumR)
+                                {
+                                    seenStamp[slotIdx] = stamp;
+                                    hitSlots.Add(slotIdx);
+                                }
+                            }
+                        }
+                    }
+
+                    // Large dynamic circles (>0.5 radius), on-map CollisionMask==0 bodies, and bodies moved outside Step()
+                    for (int li = 0; li < _largeCount; li++)
+                    {
+                        int slotIdx = _largeSlots[li];
+                        if (seenStamp[slotIdx] == stamp) continue;
+                        ref BodySlot ds = ref _slots[slotIdx];
+                        if (!ds.Alive || ds.Shape == DXPhysicalShape.None || (ds.CategoryMask & mask) == 0u) continue;
+                        long sumR = qr + ds.RadiusQ16;
+                        long dx = ds.Px - qx, dy = ds.Py - qy;
+                        if (Math.Abs(dx) > sumR || Math.Abs(dy) > sumR) continue;
+                        if (dx * dx + dy * dy <= sumR * sumR)
+                        {
+                            seenStamp[slotIdx] = stamp;
+                            hitSlots.Add(slotIdx);
+                        }
+                    }
+                    for (int ui = 0; ui < _onMapUngriddedDynCount; ui++)
+                    {
+                        int slotIdx = _onMapUngriddedDynSlots[ui];
+                        if (seenStamp[slotIdx] == stamp) continue;
+                        ref BodySlot ds = ref _slots[slotIdx];
+                        if (!ds.Alive || ds.Shape == DXPhysicalShape.None || (ds.CategoryMask & mask) == 0u) continue;
+                        long sumR = qr + ds.RadiusQ16;
+                        long dx = ds.Px - qx, dy = ds.Py - qy;
+                        if (Math.Abs(dx) > sumR || Math.Abs(dy) > sumR) continue;
+                        if (dx * dx + dy * dy <= sumR * sumR)
+                        {
+                            seenStamp[slotIdx] = stamp;
+                            hitSlots.Add(slotIdx);
+                        }
+                    }
+                    for (int mi = 0; mi < _movedOutsideStepCount; mi++)
+                    {
+                        int slotIdx = _movedOutsideStepSlots[mi];
+                        if (seenStamp[slotIdx] == stamp) continue;
+                        ref BodySlot ds = ref _slots[slotIdx];
+                        if (!ds.Alive || ds.Shape == DXPhysicalShape.None || (ds.CategoryMask & mask) == 0u) continue;
+                        if (ds.BodyType != DXBodyType.Dynamic && ds.BodyType != DXBodyType.Kinematic) continue;
+                        if (ds.IsLocalCosmetic) continue;
+                        if (ds.Shape == DXPhysicalShape.Rectangle) continue;
+                        long sumR = qr + ds.RadiusQ16;
+                        long dx = ds.Px - qx, dy = ds.Py - qy;
+                        if (Math.Abs(dx) > sumR || Math.Abs(dy) > sumR) continue;
+                        if (dx * dx + dy * dy <= sumR * sumR)
+                        {
+                            seenStamp[slotIdx] = stamp;
+                            hitSlots.Add(slotIdx);
+                        }
+                    }
                 }
+                else
+                {
+                    if (_dynTopologyDirty) RebuildDynamicTopologyInternal(GetSlotComparer());
+                    for (int i = 0; i < _dynCount; i++)
+                    {
+                        int slotIdx = _dynSlots[i];
+                        if (seenStamp[slotIdx] == stamp) continue;
+                        ref BodySlot ds = ref _slots[slotIdx];
+                        if (!ds.Alive || ds.Shape == DXPhysicalShape.None || (ds.CategoryMask & mask) == 0u) continue;
+                        long sumR = qr + ds.RadiusQ16;
+                        long dx = ds.Px - qx, dy = ds.Py - qy;
+                        if (Math.Abs(dx) > sumR || Math.Abs(dy) > sumR) continue;
+                        if (dx * dx + dy * dy <= sumR * sumR)
+                        {
+                            seenStamp[slotIdx] = stamp;
+                            hitSlots.Add(slotIdx);
+                        }
+                    }
+                }
+
                 for (int ri = 0; ri < _dynRectCount; ri++)
                 {
                     int slotIdx = _dynRectSlots[ri];
+                    if (seenStamp[slotIdx] == stamp) continue;
                     ref BodySlot sr = ref _slots[slotIdx];
                     if (!sr.Alive || (sr.CategoryMask & mask) == 0u) continue;
                     StaticGeom obb = BuildTempRectGeom(slotIdx, in sr);
-                    if (IsNearStatic(qx, qy, qr, qr2, &obb) && seen.Add(slotIdx))
+                    if (IsNearStatic(qx, qy, qr, qr2, &obb))
+                    {
+                        seenStamp[slotIdx] = stamp;
                         hitSlots.Add(slotIdx);
+                    }
                 }
             }
 
@@ -2318,13 +2700,20 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
             long maxX = FixedMath.FloatToQ16(area.Right);
             long maxY = FixedMath.FloatToQ16(area.Bottom);
 
-            int x0 = Math.Max(0, (int)(minX >> FixedMath.Shift) - 1);
-            int x1 = Math.Min(GridW - 1, (int)(maxX >> FixedMath.Shift) + 1);
-            int y0 = Math.Max(0, (int)(minY >> FixedMath.Shift) - 1);
-            int y1 = Math.Min(GridH - 1, (int)(maxY >> FixedMath.Shift) + 1);
+            int rawX0 = (int)(minX >> FixedMath.Shift) - 1;
+            int rawX1 = (int)(maxX >> FixedMath.Shift) + 1;
+            int rawY0 = (int)(minY >> FixedMath.Shift) - 1;
+            int rawY1 = (int)(maxY >> FixedMath.Shift) + 1;
 
-            var seen = new HashSet<int>();
-            var hitSlots = new List<int>(32);
+            int x0 = Math.Max(0, rawX0);
+            int x1 = Math.Min(GridW - 1, rawX1);
+            int y0 = Math.Max(0, rawY0);
+            int y1 = Math.Min(GridH - 1, rawY1);
+
+            QueryScratch scratch = GetQueryScratch();
+            int stamp = scratch.BeginQuery(_nextSlot);
+            int[] seenStamp = scratch.SeenStamp;
+            List<int> hitSlots = scratch.HitSlots;
 
             for (int cy = y0; cy <= y1; cy++)
             {
@@ -2338,23 +2727,95 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                         ref StaticGeom g = ref _statics[_statIndices[k]];
                         if ((g.CategoryMask & mask) == 0u) continue;
                         if (g.MaxX < minX || g.MinX > maxX || g.MaxY < minY || g.MinY > maxY) continue;
-                        if (seen.Add(g.Slot))
-                            hitSlots.Add(g.Slot);
+                        int gSlot = g.Slot;
+                        if (seenStamp[gSlot] != stamp)
+                        {
+                            seenStamp[gSlot] = stamp;
+                            hitSlots.Add(gSlot);
+                        }
                     }
                 }
             }
 
             if ((mask & ~1u) != 0u)
             {
-                if (_dynTopologyDirty) RebuildDynamicTopologyInternal(GetSlotComparer());
-                for (int i = 0; i < _dynCount; i++)
+                bool useGrid = _dynQueryGridValid && !_dynTopologyDirty
+                    && rawX0 >= -4 && rawX1 < GridW + 4 && rawY0 >= -4 && rawY1 < GridH + 4;
+                if (useGrid)
                 {
-                    int slotIdx = _dynSlots[i];
-                    ref BodySlot ds = ref _slots[slotIdx];
-                    if (!ds.Alive || ds.Shape == DXPhysicalShape.None || (ds.CategoryMask & mask) == 0u) continue;
-                    if (ds.Px + ds.RadiusQ16 < minX || ds.Px - ds.RadiusQ16 > maxX || ds.Py + ds.RadiusQ16 < minY || ds.Py - ds.RadiusQ16 > maxY) continue;
-                    if (seen.Add(slotIdx))
+                    int gx0 = Math.Max(0, rawX0 - 1);
+                    int gx1 = Math.Min(GridW - 1, rawX1 + 1);
+                    int gy0 = Math.Max(0, rawY0 - 1);
+                    int gy1 = Math.Min(GridH - 1, rawY1 + 1);
+
+                    for (int cy = gy0; cy <= gy1; cy++)
+                    {
+                        int rb = cy << 9;
+                        for (int cx = gx0; cx <= gx1; cx++)
+                        {
+                            int cid = rb | cx;
+                            int cnt = _cellCounts[cid];
+                            if (cnt == 0) continue;
+                            int j0 = _cellStart[cid], j1 = j0 + cnt;
+                            for (int j = j0; j < j1; j++)
+                            {
+                                int slotIdx = _sortedToSlot[j];
+                                if (seenStamp[slotIdx] == stamp) continue;
+                                ref BodySlot ds = ref _slots[slotIdx];
+                                if (!ds.Alive || ds.Shape == DXPhysicalShape.None || (ds.CategoryMask & mask) == 0u) continue;
+                                if (ds.Px + ds.RadiusQ16 < minX || ds.Px - ds.RadiusQ16 > maxX || ds.Py + ds.RadiusQ16 < minY || ds.Py - ds.RadiusQ16 > maxY) continue;
+                                seenStamp[slotIdx] = stamp;
+                                hitSlots.Add(slotIdx);
+                            }
+                        }
+                    }
+
+                    for (int li = 0; li < _largeCount; li++)
+                    {
+                        int slotIdx = _largeSlots[li];
+                        if (seenStamp[slotIdx] == stamp) continue;
+                        ref BodySlot ds = ref _slots[slotIdx];
+                        if (!ds.Alive || ds.Shape == DXPhysicalShape.None || (ds.CategoryMask & mask) == 0u) continue;
+                        if (ds.Px + ds.RadiusQ16 < minX || ds.Px - ds.RadiusQ16 > maxX || ds.Py + ds.RadiusQ16 < minY || ds.Py - ds.RadiusQ16 > maxY) continue;
+                        seenStamp[slotIdx] = stamp;
                         hitSlots.Add(slotIdx);
+                    }
+                    for (int ui = 0; ui < _onMapUngriddedDynCount; ui++)
+                    {
+                        int slotIdx = _onMapUngriddedDynSlots[ui];
+                        if (seenStamp[slotIdx] == stamp) continue;
+                        ref BodySlot ds = ref _slots[slotIdx];
+                        if (!ds.Alive || ds.Shape == DXPhysicalShape.None || (ds.CategoryMask & mask) == 0u) continue;
+                        if (ds.Px + ds.RadiusQ16 < minX || ds.Px - ds.RadiusQ16 > maxX || ds.Py + ds.RadiusQ16 < minY || ds.Py - ds.RadiusQ16 > maxY) continue;
+                        seenStamp[slotIdx] = stamp;
+                        hitSlots.Add(slotIdx);
+                    }
+                    for (int mi = 0; mi < _movedOutsideStepCount; mi++)
+                    {
+                        int slotIdx = _movedOutsideStepSlots[mi];
+                        if (seenStamp[slotIdx] == stamp) continue;
+                        ref BodySlot ds = ref _slots[slotIdx];
+                        if (!ds.Alive || ds.Shape == DXPhysicalShape.None || (ds.CategoryMask & mask) == 0u) continue;
+                        if (ds.BodyType != DXBodyType.Dynamic && ds.BodyType != DXBodyType.Kinematic) continue;
+                        if (ds.IsLocalCosmetic || ds.Shape == DXPhysicalShape.Rectangle) continue;
+                        if (ds.Px + ds.RadiusQ16 < minX || ds.Px - ds.RadiusQ16 > maxX || ds.Py + ds.RadiusQ16 < minY || ds.Py - ds.RadiusQ16 > maxY) continue;
+                        seenStamp[slotIdx] = stamp;
+                        hitSlots.Add(slotIdx);
+                    }
+                }
+                else
+                {
+                    if (_dynTopologyDirty) RebuildDynamicTopologyInternal(GetSlotComparer());
+                    for (int i = 0; i < _dynCount; i++)
+                    {
+                        int slotIdx = _dynSlots[i];
+                        if (seenStamp[slotIdx] == stamp) continue;
+                        ref BodySlot ds = ref _slots[slotIdx];
+                        if (!ds.Alive || ds.Shape == DXPhysicalShape.None || (ds.CategoryMask & mask) == 0u) continue;
+                        if (ds.Px + ds.RadiusQ16 < minX || ds.Px - ds.RadiusQ16 > maxX || ds.Py + ds.RadiusQ16 < minY || ds.Py - ds.RadiusQ16 > maxY) continue;
+                        seenStamp[slotIdx] = stamp;
+                        hitSlots.Add(slotIdx);
+                    }
                 }
             }
 
@@ -2370,7 +2831,9 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
 
         public DXEntity GetNearestEntity(PointF p, float radius, uint mask)
         {
-            var list = new List<DXEntity>(16);
+            QueryScratch scratch = GetQueryScratch();
+            List<DXEntity> list = scratch.NearestTmp;
+            list.Clear();
             QueryRadius(p, radius, mask, list);
             DXEntity best = null;
             double bestD2 = double.MaxValue;
@@ -2386,6 +2849,7 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                     best = e;
                 }
             }
+            list.Clear();
             return best;
         }
 
