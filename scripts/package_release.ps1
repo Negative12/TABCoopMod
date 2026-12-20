@@ -1,10 +1,10 @@
-# package_release.ps1
+﻿# package_release.ps1
 # Builds TABCoopMod (Release) and packages a drag-and-drop archive into dist/
 # containing ONLY runtime files + a plain-text user guide (no install scripts).
 
 param(
     [string]$WorkspaceDir = "",
-    [string]$Version = "v0.3.11"
+    [string]$Version = "v0.3.12"
 )
 
 $ErrorActionPreference = "Stop"
@@ -44,7 +44,7 @@ Copy-Item $workshopLevelPath (Join-Path $stageDir "CustomLevel.TABLevel") -Force
 
 [System.IO.File]::WriteAllText((Join-Path $stageDir "steam_appid.txt"), "644930")
 
-$asmVersion = "0.3.11.0"
+$asmVersion = "0.3.12.0"
 if ($Version -match '(\d+)\.(\d+)\.(\d+)') {
     $asmVersion = "$($Matches[1]).$($Matches[2]).$($Matches[3]).0"
 }

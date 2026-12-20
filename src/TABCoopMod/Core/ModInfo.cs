@@ -10,9 +10,9 @@ namespace TABCoopMod.Core
     /// </summary>
     public static class ModInfo
     {
-        public const string Version = "0.3.11";
+        public const string Version = "0.3.12";
         public const string Tag = "v" + Version;
-        public const string AssemblyVersion = "0.3.11.0";
+        public const string AssemblyVersion = "0.3.12.0";
 
         /// <summary>
         /// Dynamic network handshake tag carrying both TABCoopMod version and runtime environment
