@@ -854,10 +854,60 @@ namespace TABCoopMod.Patches
                 return;
             }
 
+            if (GameBridge.IsCommandCenter(__instance))
+            {
+                byte prevCcOwner = FactionOwnershipTracker.GetOwner(__instance.ID);
+                ModLogger.Warn($"[FactionOwnership] Patch_DXEntity_Dispose_CleanupOwner disposing CommandCenter ID={__instance.ID} at ({__instance.CellX},{__instance.CellY}) (prevOwner=P{prevCcOwner}, alive={GameBridge.IsEntityAlive(__instance)}, infected={GameBridge.IsBuildingInfected(__instance)}, inScene={__instance.InScene}, tick={DXGame.Current?.IAIterationInt ?? -1}, thread={System.Threading.Thread.CurrentThread.ManagedThreadId}).");
+            }
             FactionOwnershipTracker.RememberInstanceOwnerBeforeDispose(__instance);
             FactionOwnershipTracker.RemoveEntity(__instance.ID);
             if (GameBridge.IsCommandCenter(__instance))
                 GameBridge.InvalidateCommandCenterCache();
+        }
+    }
+
+    /// <summary>
+    /// Ensures ZXSystemGameLevel's Select CommandCenter action (bottom-right Select Base button &amp;
+    /// CommandCenter hotkey) always points to the local player's own live CommandCenter rather than
+    /// a null/disposed reference or a teammate's CommandCenter (which CSelectable ownership filtering
+    /// would silently block). Pure local UI state: never mutates synced ownership tables.
+    /// </summary>
+    [HarmonyPatch]
+    public static class Patch_LevelSys_SelectCommandCenter
+    {
+        public static MethodBase TargetMethod()
+        {
+            return GameBridge.ResolveLevelSysSelectCommandCenterMethod();
+        }
+
+        [HarmonyPrefix]
+        public static void Prefix()
+        {
+            if (LockstepClock.LoadingLevel)
+                return;
+
+            if (CoopSessionManager.IsMultiFactionActive && FactionOwnershipTracker.IsInitialized)
+            {
+                byte localId = CommandInterceptor.LocalPlayerId;
+                DXEntity myCc = FactionOwnershipTracker.GetPrimaryCommandCenterForPlayer(localId);
+                if (myCc != null)
+                {
+                    GameBridge.SetLevelSysCurrentCommandCenter(myCc);
+                }
+                else if (!FactionOwnershipTracker.IsExiled(localId))
+                {
+                    FactionOwnershipTracker.LogCommandCenterOwnerDiagnostic("SelectBaseButton", localId);
+                }
+                return;
+            }
+
+            DXEntity curCc = GameBridge.GetLevelSysCurrentCommandCenter();
+            if (curCc == null || curCc.Disposed || !GameBridge.IsEntityAlive(curCc))
+            {
+                var aliveCcs = GameBridge.GetAllCommandCenters(aliveOnly: true);
+                if (aliveCcs.Count > 0)
+                    GameBridge.SetLevelSysCurrentCommandCenter(aliveCcs[0]);
+            }
         }
     }
 

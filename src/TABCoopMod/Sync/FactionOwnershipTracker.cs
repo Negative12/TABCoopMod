@@ -343,8 +343,9 @@ namespace TABCoopMod.Sync
         public static int EnsureUnownedPlayerEntitiesAssigned()
         {
             if (!IsInitialized) return 0;
+            int repairedCcs = RepairAliveCommandCenterOwners("EnsureUnownedPlayerEntitiesAssigned");
             var ccs = GameBridge.GetAllCommandCenters(aliveOnly: true);
-            if (ccs.Count == 0) return 0;
+            if (ccs.Count == 0) return repairedCcs;
 
             var ccOwners = new List<(DXEntity Cc, byte PlayerId)>(ccs.Count);
             lock (_sync)
@@ -355,7 +356,7 @@ namespace TABCoopMod.Sync
                         ccOwners.Add((ccs[i], pid));
                 }
             }
-            if (ccOwners.Count == 0) return 0;
+            if (ccOwners.Count == 0) return repairedCcs;
 
             var game = DXGame.Current;
             var entities = GameBridge.GetEntitiesList(game);
@@ -380,7 +381,361 @@ namespace TABCoopMod.Sync
                 ModLogger.Info($"[FactionOwnership] Assigned {newlyAssigned} unowned player entity/entities to nearest tracked CC without altering existing owners.");
             }
             InstallControlFilterIfNeeded();
-            return newlyAssigned;
+            return repairedCcs + newlyAssigned;
+        }
+
+        private static byte TryGetExplicitTagOwner(DXEntity ent)
+        {
+            if (ent == null) return 0;
+            string nid = GameBridge.GetEntityNameId(ent);
+            if (string.IsNullOrEmpty(nid)) return 0;
+            if (string.Equals(nid, "TABCOOP_OWNER_P1", StringComparison.OrdinalIgnoreCase)) return 1;
+            if (string.Equals(nid, "TABCOOP_OWNER_P2", StringComparison.OrdinalIgnoreCase)) return 2;
+            if (string.Equals(nid, "TABCOOP_OWNER_P3", StringComparison.OrdinalIgnoreCase)) return 3;
+            return 0;
+        }
+
+        private static int CountNearbyOwnedStructuresLocked(Point ccCell, byte slot, IList<DXEntity> entities)
+        {
+            if (entities == null || slot < 1 || slot > 3) return 0;
+            int count = 0;
+            for (int i = 0; i < entities.Count; i++)
+            {
+                var ent = entities[i];
+                if (ent == null || ent.Disposed || ent.ID == 0UL) continue;
+                if (!_entityOwners.TryGetValue(ent.ID, out byte owner) || owner != slot) continue;
+                if (GameBridge.IsCommandCenter(ent) || !GameBridge.IsPlayerEntity(ent)) continue;
+                long dx = ent.CellX - ccCell.X;
+                long dy = ent.CellY - ccCell.Y;
+                if (dx * dx + dy * dy <= 1600L)
+                    count++;
+            }
+            return count;
+        }
+
+        /// <summary>
+        /// Deterministically repairs live player CommandCenters whose ownership entry was lost or
+        /// misassigned to a teammate (e.g. legacy saves or pre-fix fallback leaks). Runs only from
+        /// deterministic synchronized boundaries so Host and all Clients compute identical state.
+        /// Never steals a CC for an exiled player and never overrides explicit TABCOOP_OWNER_P* tags.
+        /// </summary>
+        public static int RepairAliveCommandCenterOwners(string reason, int tick = -1)
+        {
+            if (!IsInitialized) return 0;
+            var allCcs = GameBridge.GetAllCommandCenters(aliveOnly: false);
+            var allEntities = GameBridge.GetEntitiesList(DXGame.Current);
+            return RepairAliveCommandCenterOwnersCore(allCcs, allEntities, reason, tick);
+        }
+
+        internal static int RepairAliveCommandCenterOwnersCore(
+            IList<DXEntity> allCcs,
+            IList<DXEntity> allEntities,
+            string reason,
+            int tick = -1)
+        {
+            if (!IsInitialized || allCcs == null || allCcs.Count == 0) return 0;
+
+            var aliveCcs = new List<DXEntity>(allCcs.Count);
+            lock (_sync)
+            {
+                for (int i = 0; i < allCcs.Count; i++)
+                {
+                    var cc = allCcs[i];
+                    if (cc == null || cc.Disposed || cc.ID == 0UL || (cc.ID & 0x8000000000000000UL) != 0) continue;
+                    if (_handledDestroyedCcIds.Contains(cc.ID)) continue;
+                    if (!GameBridge.IsPlayerEntity(cc) || !GameBridge.IsEntityAlive(cc)) continue;
+                    aliveCcs.Add(cc);
+                }
+            }
+            if (aliveCcs.Count == 0) return 0;
+            aliveCcs.Sort((a, b) => a.ID.CompareTo(b.ID));
+
+            var participating = GetSwarmParticipatingSlotsSorted();
+            var activeSlots = new List<byte>(3);
+            var repaired = new List<(DXEntity Cc, byte PrevOwner, byte NewOwner, string MatchReason)>();
+
+            lock (_sync)
+            {
+                var slotSet = new SortedSet<byte>();
+                for (int i = 0; i < participating.Count; i++)
+                {
+                    byte s = participating[i];
+                    if (s >= 1 && s <= 3) slotSet.Add(s);
+                }
+                int activeCnt = Math.Min(3, (int)ActivePlayerCount);
+                for (byte s = 1; s <= activeCnt; s++)
+                    slotSet.Add(s);
+
+                foreach (byte s in slotSet)
+                {
+                    if (!_exiledPlayers.Contains(s))
+                        activeSlots.Add(s);
+                }
+                if (activeSlots.Count == 0) return 0;
+
+                var ccsByOwner = new Dictionary<byte, List<DXEntity>>(3);
+                for (byte s = 1; s <= 3; s++)
+                    ccsByOwner[s] = new List<DXEntity>(2);
+
+                var unownedCcs = new List<DXEntity>(aliveCcs.Count);
+                for (int i = 0; i < aliveCcs.Count; i++)
+                {
+                    var cc = aliveCcs[i];
+                    if (_entityOwners.TryGetValue(cc.ID, out byte pid)
+                        && pid >= 1 && pid <= 3
+                        && !_exiledPlayers.Contains(pid))
+                    {
+                        ccsByOwner[pid].Add(cc);
+                    }
+                    else
+                    {
+                        unownedCcs.Add(cc);
+                    }
+                }
+
+                // Backfill missing _lastKnownCcCells for clean uniquely-owned alive CCs.
+                for (byte s = 1; s <= 3; s++)
+                {
+                    if (ccsByOwner[s].Count == 1 && !_lastKnownCcCells.ContainsKey(s))
+                        _lastKnownCcCells[s] = ccsByOwner[s][0].Cell;
+                }
+
+                var missingSlots = new List<byte>(3);
+                for (int i = 0; i < activeSlots.Count; i++)
+                {
+                    byte s = activeSlots[i];
+                    if (ccsByOwner[s].Count == 0)
+                        missingSlots.Add(s);
+                }
+
+                // Case A: Repair alive CommandCenters that lost their owner entry (or belonged to an exiled slot).
+                for (int i = 0; i < unownedCcs.Count; i++)
+                {
+                    var cc = unownedCcs[i];
+                    _entityOwners.TryGetValue(cc.ID, out byte prevOwner);
+                    byte resolved = 0;
+                    string matchReason = null;
+
+                    byte explicitSlot = TryGetExplicitTagOwner(cc);
+                    if (explicitSlot != 0 && activeSlots.Contains(explicitSlot))
+                    {
+                        resolved = explicitSlot;
+                        matchReason = "explicit-tag";
+                    }
+
+                    if (resolved == 0)
+                    {
+                        byte bound = _pendingInstanceOwners.TryGetValue(cc, out var box) ? box.Owner : (byte)0;
+                        if (bound >= 1 && bound <= 3 && activeSlots.Contains(bound)
+                            && (missingSlots.Count == 0 || missingSlots.Contains(bound)))
+                        {
+                            resolved = bound;
+                            matchReason = "bound-instance";
+                        }
+                    }
+
+                    if (resolved == 0)
+                    {
+                        for (int m = 0; m < missingSlots.Count; m++)
+                        {
+                            byte s = missingSlots[m];
+                            if (_lastKnownCcCells.TryGetValue(s, out Point knownCell) && knownCell == cc.Cell)
+                            {
+                                resolved = s;
+                                matchReason = "known-cc-cell(missing)";
+                                break;
+                            }
+                        }
+                    }
+
+                    if (resolved == 0 && missingSlots.Count == 0)
+                    {
+                        for (int a = 0; a < activeSlots.Count; a++)
+                        {
+                            byte s = activeSlots[a];
+                            if (_lastKnownCcCells.TryGetValue(s, out Point knownCell) && knownCell == cc.Cell)
+                            {
+                                resolved = s;
+                                matchReason = "known-cc-cell";
+                                break;
+                            }
+                        }
+                    }
+
+                    if (resolved == 0 && missingSlots.Count == 1)
+                    {
+                        resolved = missingSlots[0];
+                        matchReason = "unique-missing-slot";
+                    }
+                    else if (resolved == 0 && missingSlots.Count > 1)
+                    {
+                        byte bestSlot = 0;
+                        long bestDistSq = long.MaxValue;
+                        int bestNear = -1;
+                        for (int m = 0; m < missingSlots.Count; m++)
+                        {
+                            byte s = missingSlots[m];
+                            int near = CountNearbyOwnedStructuresLocked(cc.Cell, s, allEntities);
+                            long distSq = long.MaxValue;
+                            if (_lastKnownCcCells.TryGetValue(s, out Point knownCell))
+                            {
+                                long dx = cc.CellX - knownCell.X;
+                                long dy = cc.CellY - knownCell.Y;
+                                distSq = dx * dx + dy * dy;
+                            }
+                            bool better = bestSlot == 0
+                                || (distSq < bestDistSq)
+                                || (distSq == bestDistSq && near > bestNear)
+                                || (distSq == bestDistSq && near == bestNear && s < bestSlot);
+                            if (better)
+                            {
+                                bestSlot = s;
+                                bestDistSq = distSq;
+                                bestNear = near;
+                            }
+                        }
+                        if (bestSlot != 0)
+                        {
+                            resolved = bestSlot;
+                            matchReason = bestDistSq < long.MaxValue ? "nearest-known-cc-cell" : "nearby-structures";
+                        }
+                    }
+                    else if (resolved == 0 && activeSlots.Count > 0)
+                    {
+                        byte bestSlot = activeSlots[0];
+                        int bestNear = -1;
+                        for (int a = 0; a < activeSlots.Count; a++)
+                        {
+                            byte s = activeSlots[a];
+                            int near = CountNearbyOwnedStructuresLocked(cc.Cell, s, allEntities);
+                            if (near > bestNear || (near == bestNear && s < bestSlot))
+                            {
+                                bestNear = near;
+                                bestSlot = s;
+                            }
+                        }
+                        resolved = bestSlot;
+                        matchReason = bestNear > 0 ? "nearby-structures(extra)" : "active-slot-fallback";
+                    }
+
+                    if (resolved >= 1 && resolved <= 3)
+                    {
+                        _entityOwners[cc.ID] = resolved;
+                        _lastKnownCcCells[resolved] = cc.Cell;
+                        ccsByOwner[resolved].Add(cc);
+                        missingSlots.Remove(resolved);
+                        repaired.Add((cc, prevOwner, resolved, matchReason ?? "repaired"));
+                    }
+                }
+
+                // Case B: Recover a non-exiled slot with 0 alive CCs when another slot holds >=2 alive CCs
+                // (repairs corrupted saves where a teammate accidentally absorbed the player's CC).
+                for (int mi = 0; mi < missingSlots.Count; mi++)
+                {
+                    byte mPid = missingSlots[mi];
+                    bool hasKnownMCell = _lastKnownCcCells.TryGetValue(mPid, out Point mCell);
+
+                    DXEntity bestCc = null;
+                    byte bestDupPid = 0;
+                    int bestConfidence = 0; // 2 = exact known CC cell, 1 = strictly more nearby owned structures
+                    int bestMargin = 0;
+                    string bestMatchReason = null;
+
+                    for (byte dupPid = 1; dupPid <= 3; dupPid++)
+                    {
+                        var dupList = ccsByOwner[dupPid];
+                        if (dupList.Count < 2) continue;
+
+                        bool hasKnownDupCell = _lastKnownCcCells.TryGetValue(dupPid, out Point dupCell);
+                        for (int ci = 0; ci < dupList.Count; ci++)
+                        {
+                            var cc = dupList[ci];
+                            if (TryGetExplicitTagOwner(cc) != 0) continue;
+
+                            int confidence = 0;
+                            int margin = 0;
+                            string matchReason = null;
+
+                            if (hasKnownMCell && mCell == cc.Cell && (!hasKnownDupCell || dupCell != cc.Cell))
+                            {
+                                confidence = 2;
+                                margin = int.MaxValue;
+                                matchReason = "dup-cc-known-cell";
+                            }
+                            else
+                            {
+                                int mNear = CountNearbyOwnedStructuresLocked(cc.Cell, mPid, allEntities);
+                                int dNear = CountNearbyOwnedStructuresLocked(cc.Cell, dupPid, allEntities);
+                                if (mNear > dNear && mNear > 0)
+                                {
+                                    // Ensure dupPid still retains at least one other CC that fits dupPid better or matches dupCell.
+                                    bool dupRetainsOwnCc = false;
+                                    for (int oi = 0; oi < dupList.Count; oi++)
+                                    {
+                                        if (oi == ci) continue;
+                                        var other = dupList[oi];
+                                        if (hasKnownDupCell && other.Cell == dupCell)
+                                        {
+                                            dupRetainsOwnCc = true;
+                                            break;
+                                        }
+                                        int otherD = CountNearbyOwnedStructuresLocked(other.Cell, dupPid, allEntities);
+                                        int otherM = CountNearbyOwnedStructuresLocked(other.Cell, mPid, allEntities);
+                                        if (otherD >= otherM)
+                                        {
+                                            dupRetainsOwnCc = true;
+                                            break;
+                                        }
+                                    }
+                                    if (dupRetainsOwnCc)
+                                    {
+                                        confidence = 1;
+                                        margin = mNear - dNear;
+                                        matchReason = $"dup-cc-nearby-structures({mNear}>{dNear})";
+                                    }
+                                }
+                            }
+
+                            if (confidence > bestConfidence
+                                || (confidence == bestConfidence && confidence > 0 && margin > bestMargin)
+                                || (confidence == bestConfidence && confidence > 0 && margin == bestMargin && (bestCc == null || cc.ID < bestCc.ID)))
+                            {
+                                bestConfidence = confidence;
+                                bestMargin = margin;
+                                bestCc = cc;
+                                bestDupPid = dupPid;
+                                bestMatchReason = matchReason;
+                            }
+                        }
+                    }
+
+                    if (bestCc != null && bestDupPid != 0)
+                    {
+                        _entityOwners[bestCc.ID] = mPid;
+                        _lastKnownCcCells[mPid] = bestCc.Cell;
+                        ccsByOwner[bestDupPid].Remove(bestCc);
+                        ccsByOwner[mPid].Add(bestCc);
+                        repaired.Add((bestCc, bestDupPid, mPid, bestMatchReason ?? "dup-cc-repaired"));
+                    }
+                }
+            }
+
+            if (repaired.Count == 0) return 0;
+
+            byte localId = CommandInterceptor.LocalPlayerId;
+            for (int i = 0; i < repaired.Count; i++)
+            {
+                var r = repaired[i];
+                GameBridge.RefreshEntityFactionColor(r.Cc, GetPlayerColor(r.NewOwner));
+                GameBridge.EnsureCanonicalCommandableCacheForType(r.Cc.GetType());
+                if (r.NewOwner == localId)
+                    GameBridge.SetLevelSysCurrentCommandCenter(r.Cc);
+                ModLogger.Warn($"[FactionOwnership] Repaired alive CommandCenter ID={r.Cc.ID} at ({r.Cc.CellX},{r.Cc.CellY}): P{r.PrevOwner} -> P{r.NewOwner} (reason={reason}, match={r.MatchReason}, tick={tick}).");
+            }
+            GameBridge.InvalidateCommandCenterCache();
+            if (FactionContextManager.IsInitialized && !TABCoopMod.Determinism.LockstepClock.LoadingLevel)
+                FactionContextManager.RecalculateAllFactions();
+            return repaired.Count;
         }
 
         private static int _totalHealedUnowned;
@@ -489,12 +844,13 @@ namespace TABCoopMod.Sync
         {
             if (!IsInitialized || !CoopSessionManager.IsMultiFactionActive || TABCoopMod.Determinism.LockstepClock.LoadingLevel)
                 return 0;
+            int repairedCcs = RepairAliveCommandCenterOwners("AuditAndHealUnownedEntities", tick);
             var game = DXGame.Current;
             var entities = GameBridge.GetEntitiesList(game);
-            if (entities == null || entities.Count == 0) return 0;
+            if (entities == null || entities.Count == 0) return repairedCcs;
 
             var ccs = GameBridge.GetAllCommandCenters(aliveOnly: true);
-            if (ccs.Count == 0) return 0;
+            if (ccs.Count == 0) return repairedCcs;
             var ccOwners = new List<(DXEntity Cc, byte PlayerId)>(ccs.Count);
             lock (_sync)
             {
@@ -504,7 +860,7 @@ namespace TABCoopMod.Sync
                         ccOwners.Add((ccs[i], pid));
                 }
             }
-            if (ccOwners.Count == 0) return 0;
+            if (ccOwners.Count == 0) return repairedCcs;
 
             long auditStart = System.Diagnostics.Stopwatch.GetTimestamp();
             int healed = 0;
@@ -533,7 +889,7 @@ namespace TABCoopMod.Sync
                     FactionContextManager.RecalculateAllFactions();
                 GameBridge.InvalidateCommandCenterCache();
             }
-            return healed;
+            return repairedCcs + healed;
         }
 
         public static void Reset(bool preservePendingGeneration = false)
@@ -554,6 +910,7 @@ namespace TABCoopMod.Sync
                 _fallenOriginBuildings.Clear();
                 _slotBindings.Clear();
                 _totalHealedUnowned = 0;
+                _lastCcDiagLogTimestamp = 0;
                 lock (_loggedOwnerlessRejections) _loggedOwnerlessRejections.Clear();
                 _pendingInstanceOwners = new System.Runtime.CompilerServices.ConditionalWeakTable<DXEntity, OwnerBox>();
                 ActivePlayerCount = 0;
@@ -961,6 +1318,13 @@ namespace TABCoopMod.Sync
             byte owner = GetOwner(entity.ID);
             if (owner != 0) return owner;
 
+            // CommandCenter ownership must NEVER be inferred from an unrelated ActiveCommandPlayerId,
+            // ActiveSpawningOwner, or proximity to a teammate's CommandCenter.
+            if (GameBridge.IsCommandCenter(entity))
+            {
+                return ResolveUnownedCommandCenterOwner(entity);
+            }
+
             owner = GetBoundInstanceOwner(entity);
             if (owner == 0 && Patches.FactionSpawnContext.ActiveSpawningOwner != 0)
                 owner = Patches.FactionSpawnContext.ActiveSpawningOwner;
@@ -1014,34 +1378,95 @@ namespace TABCoopMod.Sync
             return owner;
         }
 
+        private static byte ResolveUnownedCommandCenterOwner(DXEntity cc)
+        {
+            if (cc == null || cc.Disposed) return 0;
+
+            bool isPreview = (cc.ID & 0x8000000000000000UL) != 0 || cc.CellX < 0 || cc.CellY < 0;
+            if (isPreview)
+            {
+                byte boundPreview = GetBoundInstanceOwner(cc);
+                return boundPreview != 0 ? boundPreview : Patches.CommandInterceptor.LocalPlayerId;
+            }
+
+            var game = DXGame.Current;
+            if (game != null && !ReferenceEquals(game.GetEntityByID(cc.ID), cc))
+                return GetBoundInstanceOwner(cc);
+
+            bool alreadyDestroyed;
+            lock (_sync) alreadyDestroyed = _handledDestroyedCcIds.Contains(cc.ID);
+            if (alreadyDestroyed || !GameBridge.IsEntityAlive(cc))
+                return GetBoundInstanceOwner(cc);
+
+            if (IsInitialized && GameBridge.IsPlayerEntity(cc))
+            {
+                if (game != null)
+                {
+                    RepairAliveCommandCenterOwners("ResolveOrAssignOwner", game.IAIterationInt);
+                }
+                else
+                {
+                    // Offline/unit-test path without a live DXGame.Current: still deterministically
+                    // repair using the single CC and persisted _lastKnownCcCells / bound owner.
+                    RepairAliveCommandCenterOwnersCore(new[] { cc }, null, "ResolveOrAssignOwner");
+                }
+                byte healed = GetOwner(cc.ID);
+                if (healed != 0) return healed;
+            }
+
+            return GetBoundInstanceOwner(cc);
+        }
+
         public static void SetOwner(ulong entityId, byte playerId)
         {
             if (entityId == 0UL || (entityId & 0x8000000000000000UL) != 0)
                 return;
+            byte prevOwner;
             lock (_sync)
             {
+                _entityOwners.TryGetValue(entityId, out prevOwner);
                 if (playerId == 0)
                     _entityOwners.Remove(entityId);
                 else
                     _entityOwners[entityId] = playerId;
             }
-            if (CoopSessionManager.IsMultiFactionActive && playerId >= 1 && playerId <= 3)
+            if (CoopSessionManager.IsMultiFactionActive)
             {
                 var ent = DXGame.Current?.GetEntityByID(entityId);
-                if (ent != null) GameBridge.RefreshEntityFactionColor(ent, GetPlayerColor(playerId));
+                if (ent != null)
+                {
+                    if (prevOwner != playerId && IsInitialized && !TABCoopMod.Determinism.LockstepClock.LoadingLevel && GameBridge.IsCommandCenter(ent))
+                    {
+                        ModLogger.Warn($"[FactionOwnership] CommandCenter ID={entityId} at ({ent.CellX},{ent.CellY}) owner changed P{prevOwner} -> P{playerId} (alive={GameBridge.IsEntityAlive(ent)}, infected={GameBridge.IsBuildingInfected(ent)}, disposed={ent.Disposed}, tick={DXGame.Current?.IAIterationInt ?? -1}, cmdP={Commands.CommandExecutor.ActiveCommandPlayerId}, spawnP={Patches.FactionSpawnContext.ActiveSpawningOwner}).");
+                    }
+                    if (playerId >= 1 && playerId <= 3)
+                        GameBridge.RefreshEntityFactionColor(ent, GetPlayerColor(playerId));
+                }
             }
         }
 
         public static void RemoveEntity(ulong entityId)
         {
             if (entityId == 0UL) return;
+            byte prevOwner;
+            bool alreadyHandledDestroyed;
             lock (_sync)
             {
+                _entityOwners.TryGetValue(entityId, out prevOwner);
+                alreadyHandledDestroyed = _handledDestroyedCcIds.Contains(entityId);
                 _entityOwners.Remove(entityId);
                 _zombieSwarmTargets.Remove(entityId);
                 if (_infectedOriginOwners.Remove(entityId))
                     _hasInfectedOriginOwners = _infectedOriginOwners.Count > 0;
                 _fallenOriginBuildings.Remove(entityId);
+            }
+            if (prevOwner != 0 && !alreadyHandledDestroyed && CoopSessionManager.IsMultiFactionActive && IsInitialized && !TABCoopMod.Determinism.LockstepClock.LoadingLevel)
+            {
+                var ent = DXGame.Current?.GetEntityByID(entityId);
+                if (ent != null && GameBridge.IsCommandCenter(ent))
+                {
+                    ModLogger.Warn($"[FactionOwnership] CommandCenter ID={entityId} at ({ent.CellX},{ent.CellY}) removed from _entityOwners (prevOwner=P{prevOwner}, alive={GameBridge.IsEntityAlive(ent)}, infected={GameBridge.IsBuildingInfected(ent)}, disposed={ent.Disposed}, inScene={ent.InScene}, tick={DXGame.Current?.IAIterationInt ?? -1}, thread={System.Threading.Thread.CurrentThread.ManagedThreadId}).");
+                }
             }
         }
 
@@ -1363,6 +1788,8 @@ namespace TABCoopMod.Sync
             if (_entityOwners.ContainsKey(entity.ID)) return;
             if (entity.GetType() == typeof(DXEntity) || GameBridge.IsColonistType(entity.GetType())) return;
             if (!GameBridge.IsPlayerEntity(entity)) return;
+            // Never assign an unowned CommandCenter to a teammate's CommandCenter by proximity.
+            if (GameBridge.IsCommandCenter(entity)) return;
 
             byte bestPid = 1;
             long bestDistSq = long.MaxValue;
@@ -1943,13 +2370,85 @@ namespace TABCoopMod.Sync
                 RedirectZombiesAwayFromFallenCommandCenter(null);
         }
 
+        private static long _lastCcDiagLogTimestamp;
+
+        internal static void LogCommandCenterOwnerDiagnostic(string context, byte requestedPlayerId)
+        {
+            long now = System.Diagnostics.Stopwatch.GetTimestamp();
+            long minDelta = System.Diagnostics.Stopwatch.Frequency * 2L;
+            if (_lastCcDiagLogTimestamp != 0 && (now - _lastCcDiagLogTimestamp) < minDelta)
+                return;
+            _lastCcDiagLogTimestamp = now;
+
+            try
+            {
+                var allCcs = GameBridge.GetAllCommandCenters(aliveOnly: false);
+                var lvlSysCc = GameBridge.GetLevelSysCurrentCommandCenter();
+                var sb = new System.Text.StringBuilder(256);
+                sb.Append("[FactionOwnership] Missing primary CC diagnostic (ctx=").Append(context)
+                  .Append(", reqP=").Append(requestedPlayerId)
+                  .Append(", localP=").Append(CommandInterceptor.LocalPlayerId)
+                  .Append(", init=").Append(IsInitialized)
+                  .Append(", activePlayers=").Append(ActivePlayerCount)
+                  .Append(", exiled=").Append(IsExiled(requestedPlayerId))
+                  .Append(", levelSysCc=").Append(lvlSysCc != null ? lvlSysCc.ID.ToString() : "null")
+                  .Append(", ccCount=").Append(allCcs.Count)
+                  .Append(", tick=").Append(DXGame.Current?.IAIterationInt ?? -1)
+                  .Append(")");
+
+                lock (_sync)
+                {
+                    if (_lastKnownCcCells.Count > 0)
+                    {
+                        sb.Append(" knownCells={");
+                        bool first = true;
+                        foreach (var kv in _lastKnownCcCells.OrderBy(k => k.Key))
+                        {
+                            if (!first) sb.Append(',');
+                            first = false;
+                            sb.Append('P').Append(kv.Key).Append(":(").Append(kv.Value.X).Append(',').Append(kv.Value.Y).Append(')');
+                        }
+                        sb.Append('}');
+                    }
+                }
+
+                for (int i = 0; i < allCcs.Count; i++)
+                {
+                    var cc = allCcs[i];
+                    if (cc == null) continue;
+                    sb.Append(" | CC#").Append(i)
+                      .Append("(id=").Append(cc.ID)
+                      .Append(",cell=(").Append(cc.CellX).Append(',').Append(cc.CellY).Append(')')
+                      .Append(",owner=P").Append(GetOwner(cc.ID))
+                      .Append(",bound=P").Append(GetBoundInstanceOwner(cc))
+                      .Append(",player=").Append(GameBridge.IsPlayerEntity(cc))
+                      .Append(",alive=").Append(GameBridge.IsEntityAlive(cc))
+                      .Append(",inf=").Append(GameBridge.IsBuildingInfected(cc))
+                      .Append(",disp=").Append(cc.Disposed)
+                      .Append(",inScene=").Append(cc.InScene)
+                      .Append(",selEn=").Append(GameBridge.IsEntitySelectableEnabled(cc))
+                      .Append(')');
+                }
+                ModLogger.Warn(sb.ToString());
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[FactionOwnership] LogCommandCenterOwnerDiagnostic failed ({context}): {ex.Message}");
+            }
+        }
+
         public static void CenterLocalCameraOnOwnBase(bool selectCc)
         {
             if (!CoopSessionManager.IsMultiFactionActive) return;
 
             byte localId = CommandInterceptor.LocalPlayerId;
             DXEntity myCc = GetPrimaryCommandCenterForPlayer(localId);
-            if (myCc == null) return;
+            if (myCc == null)
+            {
+                if (!IsExiled(localId))
+                    LogCommandCenterOwnerDiagnostic("CenterLocalCameraOnOwnBase", localId);
+                return;
+            }
 
             GameBridge.SetLevelSysCurrentCommandCenter(myCc);
             float curW = DXScene.Current != null ? DXScene.Current.CameraArea.Width : 0f;

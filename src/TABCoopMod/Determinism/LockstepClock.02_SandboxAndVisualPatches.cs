@@ -570,6 +570,14 @@ namespace TABCoopMod.Determinism
             }
         }
 
+        internal static bool HasDeferredStartFrameMethods()
+        {
+            lock (_deferredAsyncLock)
+            {
+                return _deferredAsyncStartFrame.Count > 0;
+            }
+        }
+
         internal static volatile bool DeferPreTickPostMethods;
 
         internal static void EnqueueDeferredAsyncPostMethod(DeferredPostQueueKind kind, Action action)

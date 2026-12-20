@@ -3246,4 +3246,53 @@ namespace TABCoopMod.Determinism
             return true;
         }
     }
+
+    /// <summary>
+    /// Prevents vanilla Build's 200ms drop-in DXClip callbacks (OnAdvance / OnFinished) from invoking
+    /// Gate.#=zjW0eE04hU68t() after a Gate has been removed from the scene or disposed (e.g. cancelled
+    /// or overwritten during Wall/Gate/Tower placement). Without this guard, Gate.#=zjW0eE04hU68t()
+    /// only checks SceneObject != null and calls #=z79Okis774X8C.AddToScene(), leaking a ghost door
+    /// DXObject tagged with the dead Gate that intercepts clicks and cannot be selected or demolished.
+    /// </summary>
+    [HarmonyPatch]
+    public static class GateVisualUpdateIsolationPatch
+    {
+        public static MethodBase TargetMethod()
+        {
+            return GameBridge.ResolveGateVisualUpdateMethod();
+        }
+
+        [HarmonyPrefix]
+        public static bool Prefix(DXEntity __instance)
+        {
+            if (__instance == null || __instance.Disposed || !__instance.InScene)
+                return false;
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Prevents deferred Build DXClip OnFinished / CWall.OnSceneAdded FinishFrame callbacks from running
+    /// CWall.#=zeQ_RfOvz5lzF() on a Wall/Gate/Tower that has already been removed from the scene or
+    /// disposed, which otherwise re-creates orphaned wall-connector DXObjects tagged with the dead entity.
+    /// </summary>
+    [HarmonyPatch]
+    public static class CWallRefreshVisualGuardPatch
+    {
+        public static MethodBase TargetMethod()
+        {
+            return GameBridge.ResolveCWallRefreshVisualMethod();
+        }
+
+        [HarmonyPrefix]
+        public static bool Prefix(DXComponent __instance)
+        {
+            if (__instance == null)
+                return false;
+            DXEntity ent = __instance.Entity;
+            if (ent == null || ent.Disposed || !ent.InScene)
+                return false;
+            return true;
+        }
+    }
 }

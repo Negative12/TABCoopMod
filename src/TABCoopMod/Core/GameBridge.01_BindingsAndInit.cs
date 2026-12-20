@@ -2021,10 +2021,14 @@ namespace TABCoopMod.Core
                 Check(ResolveCEntityWatcherGetWallInRouteMethod(), "CEntityWatcher.GetWallInRoute");
                 Check(GetCWallPlacementGridField(), "CWall.WallGrid(bool[,])");
                 ResolveGatePhysicsRebuildTargets(out MethodInfo gateRebuildMethod, out FieldInfo gatePillarA, out FieldInfo gatePillarB, out MethodInfo gateIsRotatedGetter);
+                Check(ResolveGateVisualUpdateMethod(), "Gate.RefreshVisualAndPhysics");
                 Check(gateRebuildMethod, "Gate.RebuildPhysics");
                 Check(gatePillarA, "Gate.PillarBodyA");
                 Check(gatePillarB, "Gate.PillarBodyB");
                 Check(gateIsRotatedGetter, "Gate.get_IsRotated");
+                Check(ResolveCWallRefreshVisualMethod(), "CWall.RefreshWallPieces");
+                Check(ResolveLevelSysSelectCommandCenterMethod(), "ZXSystemGameLevel.SelectCommandCenter");
+                Check(_fieldPostMethodsPendingQueue, "DXPostMethodManager._PendingMethods");
 
                 // 30. Stage C Save/Load Precision & Target Normalization Bindings
                 Check(TypePickableItem, "Type ZX.Entities.PickableItem");

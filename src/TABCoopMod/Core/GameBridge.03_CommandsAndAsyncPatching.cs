@@ -1213,10 +1213,17 @@ namespace TABCoopMod.Core
                 ent.InvokeAddToScene();
                 FlushStartFramePostMethods();
 
-                if (Sync.CoopSessionManager.IsMultiFactionActive && ownerPlayerId >= 1 && ownerPlayerId <= 3)
+                if (Sync.CoopSessionManager.IsMultiFactionActive)
                 {
-                    Sync.FactionOwnershipTracker.SetOwner(hostEntityId, ownerPlayerId);
-                    RefreshEntityFactionColor(ent, Sync.FactionOwnershipTracker.GetPlayerColor(ownerPlayerId));
+                    if (ownerPlayerId >= 1 && ownerPlayerId <= 3)
+                    {
+                        Sync.FactionOwnershipTracker.SetOwner(hostEntityId, ownerPlayerId);
+                        RefreshEntityFactionColor(ent, Sync.FactionOwnershipTracker.GetPlayerColor(ownerPlayerId));
+                    }
+                    else if (Sync.FactionOwnershipTracker.GetOwner(hostEntityId) == 0)
+                    {
+                        Sync.FactionOwnershipTracker.TryHealUnownedEntity(ent);
+                    }
                 }
 
                 if (life > 0)
@@ -1799,10 +1806,17 @@ namespace TABCoopMod.Core
                 if (attackCommandCenter)
                     SetUnitAttackCommandCenter(ent, true);
 
-                if (Sync.CoopSessionManager.IsMultiFactionActive && ownerPlayerId >= 1 && ownerPlayerId <= 3)
+                if (Sync.CoopSessionManager.IsMultiFactionActive)
                 {
-                    Sync.FactionOwnershipTracker.SetOwner(hostEntityId, ownerPlayerId);
-                    RefreshEntityFactionColor(ent, Sync.FactionOwnershipTracker.GetPlayerColor(ownerPlayerId));
+                    if (ownerPlayerId >= 1 && ownerPlayerId <= 3)
+                    {
+                        Sync.FactionOwnershipTracker.SetOwner(hostEntityId, ownerPlayerId);
+                        RefreshEntityFactionColor(ent, Sync.FactionOwnershipTracker.GetPlayerColor(ownerPlayerId));
+                    }
+                    else if (Sync.FactionOwnershipTracker.GetOwner(hostEntityId) == 0)
+                    {
+                        Sync.FactionOwnershipTracker.TryHealUnownedEntity(ent);
+                    }
                 }
 
                 if (life > 0)
@@ -1925,6 +1939,22 @@ namespace TABCoopMod.Core
             catch { }
         }
 
+        private static readonly FieldInfo _fieldPostMethodsPendingQueue =
+            AccessTools.Field(typeof(DXPostMethodManager), "_PendingMethods");
+
+        private static bool HasPendingPostMethods(DXPostMethodManager q)
+        {
+            if (q == null) return false;
+            try
+            {
+                var pending = _fieldPostMethodsPendingQueue?.GetValue(q) as System.Collections.Concurrent.ConcurrentQueue<Action>;
+                if (pending != null)
+                    return !pending.IsEmpty;
+            }
+            catch { }
+            return false;
+        }
+
         public static void FlushStartFramePostMethods()
         {
             var game = DXGame.Current;
@@ -1940,17 +1970,23 @@ namespace TABCoopMod.Core
                 Determinism.DeterministicSandboxPatches.DeferPreTickPostMethods = false;
             try
             {
-                if (!Determinism.DeterministicSandboxPatches.IsAsyncTickInFlight)
-                    Determinism.DeterministicSandboxPatches.DrainDeferredStartFrameToEngine(game);
-
-                // Drain up to 3 waves so nested InvokeOnStartFrame chains (e.g. Wall->Gate 2048u
-                // overwrite queuing Destroy + Build + InvokeAddToScene) settle inside the same
+                // Drain until both deferred async start-frame actions and DXPostMethodManager's
+                // queue are empty (bounded to prevent runaway recursion), so multi-wall/trap
+                // overwrite chains (e.g. 3-wall Gate or 4-wall WatchTower queuing Destroy +
+                // Build + InvokeAddToScene across >3 waves) settle completely inside the same
                 // deterministic command replay and faction ownership scope.
-                for (int pass = 0; pass < 3; pass++)
+                const int MaxDrainPasses = 16;
+                for (int pass = 0; pass < MaxDrainPasses; pass++)
                 {
-                    if (!Determinism.DeterministicSandboxPatches.IsAsyncTickInFlight)
+                    bool canDrainDeferred = !Determinism.DeterministicSandboxPatches.IsAsyncTickInFlight;
+                    if (canDrainDeferred)
                         Determinism.DeterministicSandboxPatches.DrainDeferredStartFrameToEngine(game);
+
                     q.ExecuteAll();
+
+                    bool moreDeferred = canDrainDeferred && Determinism.DeterministicSandboxPatches.HasDeferredStartFrameMethods();
+                    if (!moreDeferred && !HasPendingPostMethods(q))
+                        break;
                 }
             }
             catch (Exception ex)

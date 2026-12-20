@@ -9,6 +9,7 @@ using System.Threading;
 using DXPlatform_Desktop;
 using DXVision;
 using HarmonyLib;
+using TABCoopMod.Commands;
 using TABCoopMod.Core;
 using TABCoopMod.Determinism;
 using TABCoopMod.Patches;
@@ -264,6 +265,254 @@ namespace TABCoopMod.Tests
             finally
             {
                 harmony.UnpatchAll(harmony.Id);
+            }
+        }
+
+        private static DXEntity CreateSyntheticEntity(Type entityType, ulong id, Point cell)
+        {
+            var ent = (DXEntity)FormatterServices.GetUninitializedObject(entityType);
+            ent.ID = id;
+            FieldInfo fCell = AccessTools.Field(typeof(DXEntity), "_Cell");
+            Assert.NotNull(fCell);
+            fCell.SetValue(ent, cell);
+            return ent;
+        }
+
+        private static void SetSyntheticInScene(DXEntity ent, bool inScene)
+        {
+            if (inScene)
+            {
+                var obj = (DXObject)FormatterServices.GetUninitializedObject(typeof(DXObject));
+                var scene = (DXScene)FormatterServices.GetUninitializedObject(typeof(DXScene));
+                FieldInfo fScene = AccessTools.Field(typeof(DXObject), "_Scene");
+                Assert.NotNull(fScene);
+                fScene.SetValue(obj, scene);
+                ent.SceneObject = obj;
+            }
+            else
+            {
+                ent.SceneObject = null;
+            }
+        }
+
+        private static void SetSyntheticDisposed(DXEntity ent, bool disposed)
+        {
+            MethodInfo setter = AccessTools.Property(typeof(DXEntity), "Disposed")?.GetSetMethod(true);
+            Assert.NotNull(setter);
+            setter.Invoke(ent, new object[] { disposed });
+        }
+
+        [Fact]
+        public void GateVisualAndCWallRefreshGuards_AndSelectCcPatch_ResolveTargetsAndGuardLifecycle()
+        {
+            TestRuntimeBootstrap.EnsureVanillaGameBridgeInitialized();
+
+            MethodInfo gateVisualMethod = GameBridge.ResolveGateVisualUpdateMethod();
+            Assert.NotNull(gateVisualMethod);
+            Assert.Equal("ZX.Entities.Gate", gateVisualMethod.DeclaringType?.FullName);
+            Assert.Equal(gateVisualMethod, GateVisualUpdateIsolationPatch.TargetMethod());
+
+            MethodInfo cWallRefreshMethod = GameBridge.ResolveCWallRefreshVisualMethod();
+            Assert.NotNull(cWallRefreshMethod);
+            Assert.Equal("ZX.Components.CWall", cWallRefreshMethod.DeclaringType?.FullName);
+            Assert.Equal(cWallRefreshMethod, CWallRefreshVisualGuardPatch.TargetMethod());
+
+            MethodInfo selectCcMethod = GameBridge.ResolveLevelSysSelectCommandCenterMethod();
+            Assert.NotNull(selectCcMethod);
+            Assert.Equal(GameBridge.TypeZXSystemGameLevel, selectCcMethod.DeclaringType);
+            Assert.Equal(selectCcMethod, Patch_LevelSys_SelectCommandCenter.TargetMethod());
+
+            // Verify Gate visual guard skips null, out-of-scene, and disposed Gates while allowing live in-scene Gates.
+            Type gateBase = GameBridge.GameAssembly.GetType("ZX.Entities.Gate");
+            Type concreteGate = AccessTools.GetTypesFromAssembly(gateBase.Assembly)
+                .First(t => t != null && !t.IsAbstract && gateBase.IsAssignableFrom(t));
+            var gate = CreateSyntheticEntity(concreteGate, 5001UL, new Point(10, 10));
+
+            Assert.False(GateVisualUpdateIsolationPatch.Prefix(null));
+            Assert.False(GateVisualUpdateIsolationPatch.Prefix(gate)); // SceneObject == null => !InScene
+
+            SetSyntheticInScene(gate, true);
+            Assert.True(GateVisualUpdateIsolationPatch.Prefix(gate));
+
+            SetSyntheticDisposed(gate, true);
+            Assert.False(GateVisualUpdateIsolationPatch.Prefix(gate));
+
+            // Verify CWall visual refresh guard skips null, detached, out-of-scene, and disposed Walls.
+            Type cWallType = GameBridge.GameAssembly.GetType("ZX.Components.CWall");
+            var cWall = (DXComponent)FormatterServices.GetUninitializedObject(cWallType);
+            Assert.False(CWallRefreshVisualGuardPatch.Prefix(null));
+            Assert.False(CWallRefreshVisualGuardPatch.Prefix(cWall)); // Entity == null
+
+            var liveWall = CreateSyntheticEntity(concreteGate, 5002UL, new Point(12, 12));
+            PropertyInfo pCompEntity = AccessTools.Property(typeof(DXComponent), "Entity");
+            Assert.NotNull(pCompEntity);
+            pCompEntity.SetValue(cWall, liveWall);
+            Assert.False(CWallRefreshVisualGuardPatch.Prefix(cWall)); // !InScene
+
+            SetSyntheticInScene(liveWall, true);
+            Assert.True(CWallRefreshVisualGuardPatch.Prefix(cWall));
+
+            SetSyntheticDisposed(liveWall, true);
+            Assert.False(CWallRefreshVisualGuardPatch.Prefix(cWall));
+        }
+
+        [Fact]
+        public void FlushStartFramePostMethods_DrainsDeepNestedOverwriteChainsBeyondThreeWaves()
+        {
+            TestRuntimeBootstrap.EnsureVanillaGameBridgeInitialized();
+
+            DXGame prevGame = DXGame.Current;
+            bool prevDefer = DeterministicSandboxPatches.DeferPreTickPostMethods;
+            Assert.False(DeterministicSandboxPatches.IsAsyncTickInFlight);
+            var dummyGame = (DXGame)FormatterServices.GetUninitializedObject(typeof(DummyDXGame));
+
+            FieldInfo fPostStart = AccessTools.Field(typeof(DXGame), "PostMethods_OnStartFrame");
+            PropertyInfo pPostStart = AccessTools.Property(typeof(DXGame), "PostMethods_OnStartFrame");
+            var postMgr = new DXPostMethodManager();
+            if (fPostStart != null)
+                fPostStart.SetValue(dummyGame, postMgr);
+            else if (pPostStart != null && pPostStart.GetSetMethod(true) != null)
+                pPostStart.GetSetMethod(true).Invoke(dummyGame, new object[] { postMgr });
+            else
+            {
+                FieldInfo backing = AccessTools.Field(typeof(DXGame), "<PostMethods_OnStartFrame>k__BackingField");
+                Assert.NotNull(backing);
+                backing.SetValue(dummyGame, postMgr);
+            }
+
+            DXGame.Current = dummyGame;
+            try
+            {
+                int executedWaves = 0;
+                const int TotalWaves = 6; // Exceeds the old hardcoded 3-pass limit (e.g. 4-wall WatchTower / 5-wall overwrite chains).
+
+                void ScheduleWave(int wave)
+                {
+                    DeterministicSandboxPatches.EnqueueDeferredAsyncPostMethod(
+                        DeterministicSandboxPatches.DeferredPostQueueKind.StartFrame,
+                        () =>
+                        {
+                            executedWaves++;
+                            if (wave < TotalWaves)
+                                ScheduleWave(wave + 1);
+                        });
+                }
+
+                ScheduleWave(1);
+                Assert.True(DeterministicSandboxPatches.HasDeferredStartFrameMethods());
+
+                GameBridge.FlushStartFramePostMethods();
+
+                Assert.Equal(TotalWaves, executedWaves);
+                Assert.False(DeterministicSandboxPatches.HasDeferredStartFrameMethods());
+            }
+            finally
+            {
+                DeterministicSandboxPatches.DeferPreTickPostMethods = prevDefer;
+                DXGame.Current = prevGame;
+            }
+        }
+
+        [Fact]
+        public void CommandCenterOwnership_NeverHijackedByCommandContext_AndSelfHealsUnownedAndDuplicate()
+        {
+            TestRuntimeBootstrap.EnsureVanillaGameBridgeInitialized();
+
+            byte prevCmdPlayer = CommandExecutor.ActiveCommandPlayerId;
+            byte prevSpawnOwner = FactionSpawnContext.ActiveSpawningOwner;
+            DXGame prevGame = DXGame.Current;
+
+            const BindingFlags StaticAll = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+            PropertyInfo pInit = typeof(FactionOwnershipTracker).GetProperty(nameof(FactionOwnershipTracker.IsInitialized), StaticAll);
+            PropertyInfo pCount = typeof(FactionOwnershipTracker).GetProperty(nameof(FactionOwnershipTracker.ActivePlayerCount), StaticAll);
+            FieldInfo fLastKnownCcCells = typeof(FactionOwnershipTracker).GetField("_lastKnownCcCells", StaticAll);
+            FieldInfo fExiled = typeof(FactionOwnershipTracker).GetField("_exiledPlayers", StaticAll);
+            Assert.NotNull(pInit);
+            Assert.NotNull(pCount);
+            Assert.NotNull(fLastKnownCcCells);
+            Assert.NotNull(fExiled);
+
+            try
+            {
+                DXGame.Current = null;
+                FactionOwnershipTracker.Reset();
+                pInit.GetSetMethod(true).Invoke(null, new object[] { true });
+                pCount.GetSetMethod(true).Invoke(null, new object[] { (byte)2 });
+
+                var ccCells = (Dictionary<byte, Point>)fLastKnownCcCells.GetValue(null);
+                var exiledSet = (HashSet<byte>)fExiled.GetValue(null);
+
+                Type ccType = GameBridge.TypeCommandCenter;
+                Type wallType = GameBridge.GameAssembly.GetType("ZX.Entities.WallWood") ?? GameBridge.TypeStructure;
+                Assert.NotNull(ccType);
+                Assert.NotNull(wallType);
+
+                var cc1 = CreateSyntheticEntity(ccType, 1001UL, new Point(40, 40));
+                var cc2 = CreateSyntheticEntity(ccType, 1002UL, new Point(200, 200));
+                var p1Wall = CreateSyntheticEntity(wallType, 2001UL, new Point(44, 42));
+                var p2Wall = CreateSyntheticEntity(wallType, 2002UL, new Point(204, 202));
+
+                ccCells[1] = cc1.Cell;
+                ccCells[2] = cc2.Cell;
+                FactionOwnershipTracker.SetOwner(cc2.ID, 2);
+                FactionOwnershipTracker.SetOwner(p1Wall.ID, 1);
+                FactionOwnershipTracker.SetOwner(p2Wall.ID, 2);
+
+                // Scenario 1: cc1 lost its owner entry while P2 is executing a command.
+                // ResolveOrAssignOwner must NOT hijack cc1 to P2 via ActiveCommandPlayerId/ActiveSpawningOwner;
+                // it must deterministically restore P1 via _lastKnownCcCells / missing non-exiled slot.
+                CommandExecutor.ActiveCommandPlayerId = 2;
+                FactionSpawnContext.ActiveSpawningOwner = 2;
+                byte resolvedCc1 = FactionOwnershipTracker.ResolveOrAssignOwner(cc1);
+                Assert.Equal((byte)1, resolvedCc1);
+                Assert.Equal((byte)1, FactionOwnershipTracker.GetOwner(cc1.ID));
+
+                // Scenario 2: Corrupted save where P1 is non-exiled with 0 CCs and P2 erroneously owns BOTH alive CCs.
+                // RepairAliveCommandCenterOwnersCore must restore cc1 back to P1 and keep cc2 on P2.
+                FactionOwnershipTracker.SetOwner(cc1.ID, 2);
+                Assert.Equal((byte)2, FactionOwnershipTracker.GetOwner(cc1.ID));
+
+                int repairedDup = FactionOwnershipTracker.RepairAliveCommandCenterOwnersCore(
+                    new DXEntity[] { cc1, cc2 },
+                    new DXEntity[] { cc1, cc2, p1Wall, p2Wall },
+                    "UnitTest_CorruptedSave");
+                Assert.Equal(1, repairedDup);
+                Assert.Equal((byte)1, FactionOwnershipTracker.GetOwner(cc1.ID));
+                Assert.Equal((byte)2, FactionOwnershipTracker.GetOwner(cc2.ID));
+
+                // Scenario 3: Corrupted save WITHOUT _lastKnownCcCells (legacy v1..v5 save) must still recover via nearby owned structures.
+                ccCells.Clear();
+                FactionOwnershipTracker.SetOwner(cc1.ID, 2);
+                int repairedByStructures = FactionOwnershipTracker.RepairAliveCommandCenterOwnersCore(
+                    new DXEntity[] { cc1, cc2 },
+                    new DXEntity[] { cc1, cc2, p1Wall, p2Wall },
+                    "UnitTest_LegacySaveByStructures");
+                Assert.Equal(1, repairedByStructures);
+                Assert.Equal((byte)1, FactionOwnershipTracker.GetOwner(cc1.ID));
+                Assert.Equal((byte)2, FactionOwnershipTracker.GetOwner(cc2.ID));
+
+                // Scenario 4: AssignEntityToNearestCcLocked must never assign an unowned CommandCenter to a teammate's CC.
+                FactionOwnershipTracker.SetOwner(cc1.ID, 0);
+                MethodInfo mAssignNearest = typeof(FactionOwnershipTracker).GetMethod("AssignEntityToNearestCcLocked", StaticAll);
+                Assert.NotNull(mAssignNearest);
+                mAssignNearest.Invoke(null, new object[] { cc1, new List<(DXEntity Cc, byte PlayerId)> { (cc2, 2) } });
+                Assert.Equal((byte)0, FactionOwnershipTracker.GetOwner(cc1.ID));
+
+                // Scenario 5: Legitimately exiled P1 must NEVER steal P2's surviving CC.
+                exiledSet.Add(1);
+                int repairedWhileExiled = FactionOwnershipTracker.RepairAliveCommandCenterOwnersCore(
+                    new DXEntity[] { cc2 },
+                    new DXEntity[] { cc2, p2Wall },
+                    "UnitTest_ExiledP1");
+                Assert.Equal(0, repairedWhileExiled);
+                Assert.Equal((byte)2, FactionOwnershipTracker.GetOwner(cc2.ID));
+            }
+            finally
+            {
+                CommandExecutor.ActiveCommandPlayerId = prevCmdPlayer;
+                FactionSpawnContext.ActiveSpawningOwner = prevSpawnOwner;
+                DXGame.Current = prevGame;
+                FactionOwnershipTracker.Reset();
             }
         }
     }

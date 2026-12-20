@@ -3324,10 +3324,167 @@ namespace TABCoopMod.Core
         }
 
         private static bool _gateTargetsResolved;
+        private static MethodInfo _gateVisualUpdateMethod;
         private static MethodInfo _gateRebuildPhysicsMethod;
         private static FieldInfo _gatePillarAField;
         private static FieldInfo _gatePillarBField;
         private static MethodInfo _gateIsRotatedGetter;
+        private static bool _cWallRefreshVisualResolved;
+        private static MethodInfo _cWallRefreshVisualMethod;
+        private static bool _levelSysSelectCcResolved;
+        private static MethodInfo _levelSysSelectCcMethod;
+
+        private static bool TryGetLdcI4(CodeInstruction ins, out int value)
+        {
+            value = 0;
+            if (ins == null) return false;
+            OpCode op = ins.opcode;
+            if (op == OpCodes.Ldc_I4_M1) { value = -1; return true; }
+            if (op == OpCodes.Ldc_I4_0) { value = 0; return true; }
+            if (op == OpCodes.Ldc_I4_1) { value = 1; return true; }
+            if (op == OpCodes.Ldc_I4_2) { value = 2; return true; }
+            if (op == OpCodes.Ldc_I4_3) { value = 3; return true; }
+            if (op == OpCodes.Ldc_I4_4) { value = 4; return true; }
+            if (op == OpCodes.Ldc_I4_5) { value = 5; return true; }
+            if (op == OpCodes.Ldc_I4_6) { value = 6; return true; }
+            if (op == OpCodes.Ldc_I4_7) { value = 7; return true; }
+            if (op == OpCodes.Ldc_I4_8) { value = 8; return true; }
+            if (op == OpCodes.Ldc_I4_S && ins.operand is sbyte sb) { value = sb; return true; }
+            if (op == OpCodes.Ldc_I4 && ins.operand is int i32) { value = i32; return true; }
+            return false;
+        }
+
+        /// <summary>
+        /// Structurally resolves ZX.Entities.Gate's DXClip-invoked visual/physics refresh method
+        /// (Gate.#=zjW0eE04hU68t() in vanilla) via Gate.set_IsRotated, working identically across
+        /// Vanilla and TABModLoader runtimes.
+        /// </summary>
+        public static MethodInfo ResolveGateVisualUpdateMethod()
+        {
+            ResolveGatePhysicsRebuildTargets(out _, out _, out _, out _);
+            return _gateVisualUpdateMethod;
+        }
+
+        /// <summary>
+        /// Structurally resolves ZX.Components.CWall's wall-piece visual refresh method
+        /// (CWall.#=zeQ_RfOvz5lzF() in vanilla) via CWall.OnEntityAttached -> EventOnUpdate handler,
+        /// working identically across Vanilla and TABModLoader runtimes.
+        /// </summary>
+        public static MethodInfo ResolveCWallRefreshVisualMethod()
+        {
+            if (!_cWallRefreshVisualResolved)
+            {
+                _cWallRefreshVisualResolved = true;
+                try
+                {
+                    Type tCWall = GameAssembly?.GetType("ZX.Components.CWall");
+                    MethodInfo onAttached = tCWall != null
+                        ? AccessTools.DeclaredMethod(tCWall, "OnEntityAttached", Type.EmptyTypes)
+                        : null;
+                    MethodInfo updateHandler = null;
+                    if (onAttached != null)
+                    {
+                        foreach (var ins in PatchProcessor.GetOriginalInstructions(onAttached))
+                        {
+                            if (ins.opcode == OpCodes.Ldftn
+                                && ins.operand is MethodInfo mi
+                                && mi.DeclaringType == tCWall
+                                && !mi.IsStatic
+                                && mi.GetParameters().Length == 0
+                                && mi.ReturnType == typeof(void))
+                            {
+                                updateHandler = mi;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (updateHandler != null)
+                    {
+                        foreach (var ins in PatchProcessor.GetOriginalInstructions(updateHandler))
+                        {
+                            if ((ins.opcode == OpCodes.Call || ins.opcode == OpCodes.Callvirt)
+                                && ins.operand is MethodInfo mi
+                                && mi.DeclaringType == tCWall
+                                && !mi.IsStatic
+                                && mi.GetParameters().Length == 0
+                                && mi.ReturnType == typeof(void))
+                            {
+                                _cWallRefreshVisualMethod = mi;
+                                break;
+                            }
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    ModLogger.Verbose($"[GameBridge] CWall refresh visual method resolution failed: {ex.Message}");
+                }
+            }
+            return _cWallRefreshVisualMethod;
+        }
+
+        /// <summary>
+        /// Structurally resolves ZXSystemGameLevel's Select CommandCenter method
+        /// (#=zphbOny2NE9iK() in vanilla, invoked by both the bottom-right Select Base button and the
+        /// CommandCenter hotkey) via ZXSystemGameLevel.OnKeyDown(DXKeys) IL inspection.
+        /// </summary>
+        public static MethodInfo ResolveLevelSysSelectCommandCenterMethod()
+        {
+            if (!_levelSysSelectCcResolved)
+            {
+                _levelSysSelectCcResolved = true;
+                try
+                {
+                    MethodInfo onKeyDown = TypeZXSystemGameLevel != null
+                        ? AccessTools.DeclaredMethod(TypeZXSystemGameLevel, "OnKeyDown", new[] { typeof(DXKeys) })
+                        : null;
+                    if (onKeyDown != null)
+                    {
+                        var il = PatchProcessor.GetOriginalInstructions(onKeyDown);
+                        int targetCmd = (int)ZXKeyboardCommand.CommandCenter;
+                        for (int i = 1; i < il.Count; i++)
+                        {
+                            if ((il[i].opcode == OpCodes.Call || il[i].opcode == OpCodes.Callvirt)
+                                && il[i].operand is MethodInfo keyCheck
+                                && keyCheck.IsStatic
+                                && keyCheck.ReturnType == typeof(bool))
+                            {
+                                var ps = keyCheck.GetParameters();
+                                if (ps.Length == 2
+                                    && ps[0].ParameterType == typeof(DXKeys)
+                                    && ps[1].ParameterType == typeof(ZXKeyboardCommand)
+                                    && TryGetLdcI4(il[i - 1], out int cmdVal)
+                                    && cmdVal == targetCmd)
+                                {
+                                    int scanEnd = Math.Min(il.Count, i + 8);
+                                    for (int j = i + 1; j < scanEnd; j++)
+                                    {
+                                        if ((il[j].opcode == OpCodes.Call || il[j].opcode == OpCodes.Callvirt)
+                                            && il[j].operand is MethodInfo mi
+                                            && mi.DeclaringType == TypeZXSystemGameLevel
+                                            && !mi.IsStatic
+                                            && mi.GetParameters().Length == 0
+                                            && mi.ReturnType == typeof(void))
+                                        {
+                                            _levelSysSelectCcMethod = mi;
+                                            break;
+                                        }
+                                    }
+                                    if (_levelSysSelectCcMethod != null)
+                                        break;
+                                }
+                            }
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    ModLogger.Verbose($"[GameBridge] ZXSystemGameLevel.SelectCommandCenter resolution failed: {ex.Message}");
+                }
+            }
+            return _levelSysSelectCcMethod;
+        }
 
         /// <summary>
         /// Structurally resolves ZX.Entities.Gate's DXClip-invoked physics rebuild callback and its two
@@ -3369,6 +3526,7 @@ namespace TABCoopMod.Core
                                 }
                             }
                         }
+                        _gateVisualUpdateMethod = visualAndPhysMethod;
 
                         MethodInfo rebuildMethod = null;
                         if (visualAndPhysMethod != null)
