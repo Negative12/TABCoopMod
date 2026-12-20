@@ -208,6 +208,23 @@ namespace TABCoopMod.Determinism
             }
         }
 
+        [HarmonyPostfix]
+        public static void Postfix(object __instance, DXLevel __0)
+        {
+            if (__instance == null || __0 == null)
+                return;
+            if (!Sync.CoopBalanceManager.ShouldPruneDisconnectedInitialZombies(__0))
+                return;
+            try
+            {
+                Sync.MultiBaseMapGenerator.PruneDisconnectedInitialZombiesAfterDraw(__instance, __0);
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[MapDrawerPatch] Post-draw zombie connectivity cleanup failed: {ex.Message}");
+            }
+        }
+
         [HarmonyFinalizer]
         public static void Finalizer(MapDrawerScopeState __state)
         {

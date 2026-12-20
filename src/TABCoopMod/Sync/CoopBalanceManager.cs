@@ -2,6 +2,7 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Runtime.CompilerServices;
 using DXVision;
 using TABCoopMod.Core;
 using TABCoopMod.Localization;
@@ -50,6 +51,27 @@ namespace TABCoopMod.Sync
 
         [ThreadStatic]
         private static List<GameBridge.MapThemeBalanceSnapshot> _themeSnapshots;
+
+        private static readonly ConditionalWeakTable<DXLevel, object> _generatedModLevels =
+            new ConditionalWeakTable<DXLevel, object>();
+
+        internal static void MarkGeneratedModLevel(DXLevel level)
+        {
+            if (level == null) return;
+            _generatedModLevels.Remove(level);
+            _generatedModLevels.Add(level, level);
+        }
+
+        internal static bool ShouldPruneDisconnectedInitialZombies(DXLevel level)
+        {
+            if (level == null) return false;
+            if (_generatedModLevels.TryGetValue(level, out _)) return true;
+            return CoopSessionManager.IsSessionActive
+                && CoopSessionManager.Transport != null
+                && CoopSessionManager.Transport.IsHost
+                && CoopSessionManager.HostLaunchIntent == HostLaunchKind.NewSurvival
+                && FactionOwnershipTracker.IsModCreatedLevel;
+        }
 
         // Explicit test-only overrides used solely by ControlServer "start_survival_gen"
         // when rendering deterministic same-seed panorama comparisons.
@@ -486,6 +508,7 @@ namespace TABCoopMod.Sync
                 }
 
                 bool extrasSet = GameBridge.AddLevelStateCommandCenterExtras(profile.ExtraWorkers, profile.ExtraFood);
+                MarkGeneratedModLevel(generatedLevel);
 
                 ModLogger.Info(
                     $"[CoopBalance] Post-gen complete: players={profile.PlayerCount}, multiBases={multiBaseCount}, rerolls={rerollAttempt}, NCells={GameBridge.GetRandomParamsNCells(randomLevelParams)}, " +

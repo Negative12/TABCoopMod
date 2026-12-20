@@ -229,6 +229,7 @@ namespace TABCoopMod.Sync
                 clusters,
                 chosenSpots,
                 extraEntities,
+                mainWalkable,
                 layerTerrain,
                 layerObjects,
                 playable,
@@ -1332,6 +1333,7 @@ namespace TABCoopMod.Sync
             List<NestCluster> clusters,
             List<Point> baseSpots,
             List<DXEntity> extraEntities,
+            bool[,] mainWalkable,
             DXGridLayerEnum<ZXMapLayerTerrainType> layerTerrain,
             DXGridLayerEnum<ZXMapLayerObjectType> layerObjects,
             RectangleF playable,
@@ -1379,11 +1381,12 @@ namespace TABCoopMod.Sync
                 double dMin = MinDistanceToBases(cl.Centroid.X, cl.Centroid.Y, baseSpots);
                 double edgeMin = MinEntityDistanceToBases(cl.Entities, baseSpots);
                 bool insideBounds = IsWithinSafePlayable(cl.Centroid.X, cl.Centroid.Y, playable, gN, 18f);
-                if (dMin >= 28 + cl.Radius && edgeMin >= 34.0 && insideBounds)
+                bool onMainland = mainWalkable == null || HasMaskHitNear(mainWalkable, cl.Centroid.X, cl.Centroid.Y, 2, gN);
+                if (onMainland && dMin >= 28 + cl.Radius && edgeMin >= 34.0 && insideBounds)
                 {
                     placedCentroids.Add(cl.Centroid);
                 }
-                else if (i == bestCloseCandidateIdx)
+                else if (onMainland && i == bestCloseCandidateIdx)
                 {
                     placedCentroids.Add(cl.Centroid);
                     exemptClusterIdx = i;
@@ -1400,7 +1403,7 @@ namespace TABCoopMod.Sync
             for (int u = 0; u < unsafeIdx.Count; u++)
             {
                 var cl = clusters[unsafeIdx[u]];
-                Point? newSpot = FindDoomVillageSpot(baseSpots, placedCentroids, layerTerrain, layerObjects, playable, gN, cl.Radius, ref rng);
+                Point? newSpot = FindDoomVillageSpot(baseSpots, placedCentroids, mainWalkable, layerTerrain, layerObjects, playable, gN, cl.Radius, ref rng);
                 if (!newSpot.HasValue)
                 {
                     for (int k = 0; k < cl.Entities.Count; k++)
@@ -1435,11 +1438,12 @@ namespace TABCoopMod.Sync
                 if (spawnMode == MultiFactionSpawnMode.Separated && placedCentroids.Count == targetMinClusters - 1 && NextInt(ref rng, 100) < 35)
                 {
                     Point center = new Point(gN / 2, gN / 2);
-                    if (MinDistanceToBases(center.X, center.Y, baseSpots) >= 40 && !TooCloseToAny(center.X, center.Y, placedCentroids, 24))
+                    bool centerOnMainland = mainWalkable == null || HasMaskHitNear(mainWalkable, center.X, center.Y, 2, gN);
+                    if (centerOnMainland && MinDistanceToBases(center.X, center.Y, baseSpots) >= 40 && !TooCloseToAny(center.X, center.Y, placedCentroids, 24))
                         extraSpot = center;
                 }
                 if (!extraSpot.HasValue)
-                    extraSpot = FindDoomVillageSpot(baseSpots, placedCentroids, layerTerrain, layerObjects, playable, gN, 9, ref rng);
+                    extraSpot = FindDoomVillageSpot(baseSpots, placedCentroids, mainWalkable, layerTerrain, layerObjects, playable, gN, 9, ref rng);
 
                 if (!extraSpot.HasValue) break;
 
@@ -1511,6 +1515,7 @@ namespace TABCoopMod.Sync
         private static Point? FindDoomVillageSpot(
             List<Point> baseSpots,
             List<Point> existingVillages,
+            bool[,] mainWalkable,
             DXGridLayerEnum<ZXMapLayerTerrainType> layerTerrain,
             DXGridLayerEnum<ZXMapLayerObjectType> layerObjects,
             RectangleF playable,
@@ -1531,6 +1536,7 @@ namespace TABCoopMod.Sync
                     int y = 24 + NextInt(ref rng, Math.Max(1, gN - 48));
                     if (!IsWithinSafePlayable(x, y, playable, gN, 20f)) continue;
                     if (!IsCellWalkable(layerTerrain, layerObjects, gN, x, y)) continue;
+                    if (mainWalkable != null && !mainWalkable[x, y]) continue;
                     double dMin = MinDistanceToBases(x, y, baseSpots);
                     if (dMin < minClear || dMin > maxBaseDist) continue;
                     if (TooCloseToAny(x, y, existingVillages, minVillageSep)) continue;
@@ -1710,6 +1716,17 @@ namespace TABCoopMod.Sync
                 : minPowerful;
 
             bool is16200Env = OneSixTwoZeroZeroManager.IsEnvironmentActive || OneSixTwoZeroZeroManager.IsActive;
+            // Recompute connectivity from all base spots AFTER simulating ZXMapDrawer's 2x2 even-grid
+            // Mountain snapping so neither regular zombies, filler spawns, nor Bosses ever land inside
+            // mountain-sealed pockets or detached islands (matching and strengthening vanilla array2).
+            bool[,] postSnapReachable = BuildPostSnapReachableMask(
+                layerTerrain,
+                layerObjects,
+                playable,
+                gN,
+                baseSpots,
+                applyMountainSnap: true,
+                out bool[,] snappedMountain);
             bool[,] enclosedPocketMask = is16200Env
                 ? BuildExteriorEnclosedPocketMask(layerTerrain, layerObjects, playable, gN)
                 : null;
@@ -1745,6 +1762,8 @@ namespace TABCoopMod.Sync
                     var o = layerObjects[x, y];
                     if ((t != ZXMapLayerTerrainType.Earth && t != ZXMapLayerTerrainType.Grass)
                         || o == ZXMapLayerObjectType.Mountain
+                        || snappedMountain[x, y]
+                        || !postSnapReachable[x, y]
                         || o == ZXMapLayerObjectType.Tree
                         || villageMask[x, y])
                     {
@@ -1976,7 +1995,9 @@ namespace TABCoopMod.Sync
                 var b = existingBosses[i];
                 bool isMutant = GameBridge.TypeZombieMutant != null && GameBridge.TypeZombieMutant.IsInstanceOfType(b);
                 double minReq = isMutant ? 64.0 : 70.0;
-                bool needsRelocate = MinDistanceToBases(b.CellX, b.CellY, baseSpots) < minReq;
+                bool bossDisconnected = b.CellX < 0 || b.CellY < 0 || b.CellX >= gN || b.CellY >= gN
+                    || snappedMountain[b.CellX, b.CellY] || !postSnapReachable[b.CellX, b.CellY];
+                bool needsRelocate = bossDisconnected || MinDistanceToBases(b.CellX, b.CellY, baseSpots) < minReq;
                 if (is16200Env && !needsRelocate)
                 {
                     if (enclosedPocketMask != null && b.CellX >= 0 && b.CellY >= 0 && b.CellX < gN && b.CellY < gN && enclosedPocketMask[b.CellX, b.CellY])
@@ -1999,7 +2020,10 @@ namespace TABCoopMod.Sync
                         i % baseSpots.Count,
                         ref rng,
                         is16200Env,
-                        enclosedPocketMask);
+                        enclosedPocketMask,
+                        postSnapReachable,
+                        snappedMountain,
+                        villageMask);
                     if (spot.HasValue)
                     {
                         b.Cell = spot.Value;
@@ -2016,7 +2040,21 @@ namespace TABCoopMod.Sync
                 for (int g = 0; g < condensedGiants; g++)
                 {
                     int sectorIdx = g % baseSpots.Count;
-                    Point? spot = FindOuterBossSpot(baseSpots, placedBossSpots, layerTerrain, layerObjects, playable, gN, 85.0, sectorIdx, ref rng);
+                    Point? spot = FindOuterBossSpot(
+                        baseSpots,
+                        placedBossSpots,
+                        layerTerrain,
+                        layerObjects,
+                        playable,
+                        gN,
+                        85.0,
+                        sectorIdx,
+                        ref rng,
+                        is16200OuterMode: false,
+                        enclosedPocketMask: null,
+                        reachableMask: postSnapReachable,
+                        blockedMountainMask: snappedMountain,
+                        excludedMask: villageMask);
                     if (!spot.HasValue) continue;
 
                     DXEntity giant = giantTemplate.CreateInstance();
@@ -2041,7 +2079,10 @@ namespace TABCoopMod.Sync
             int preferredSectorIdx,
             ref ulong rng,
             bool is16200OuterMode = false,
-            bool[,] enclosedPocketMask = null)
+            bool[,] enclosedPocketMask = null,
+            bool[,] reachableMask = null,
+            bool[,] blockedMountainMask = null,
+            bool[,] excludedMask = null)
         {
             Point center = new Point(gN / 2, gN / 2);
             Point prefBase = baseSpots[preferredSectorIdx % baseSpots.Count];
@@ -2071,6 +2112,9 @@ namespace TABCoopMod.Sync
 
                     if (!IsWithinSafePlayable(x, y, playable, gN, 14f)) continue;
                     if (!IsCellWalkable(layerTerrain, layerObjects, gN, x, y)) continue;
+                    if (blockedMountainMask != null && blockedMountainMask[x, y]) continue;
+                    if (reachableMask != null && !reachableMask[x, y]) continue;
+                    if (excludedMask != null && excludedMask[x, y]) continue;
                     if (enclosedPocketMask != null && enclosedPocketMask[x, y]) continue;
                     if (minCenterDist > 0.0 && Math.Sqrt(DistSq(x, y, center.X, center.Y)) < minCenterDist) continue;
                     if (MinDistanceToBases(x, y, baseSpots) < minBaseDist) continue;
@@ -2079,6 +2123,285 @@ namespace TABCoopMod.Sync
                 }
             }
             return null;
+        }
+
+        private static bool HasMaskHitNear(bool[,] mask, int cx, int cy, int radius, int gN)
+        {
+            if (mask == null) return true;
+            for (int x = Math.Max(0, cx - radius); x <= Math.Min(gN - 1, cx + radius); x++)
+                for (int y = Math.Max(0, cy - radius); y <= Math.Min(gN - 1, cy + radius); y++)
+                    if (mask[x, y]) return true;
+            return false;
+        }
+
+        /// <summary>
+        /// Mirrors ZXMapDrawer's exact 2x2 even-grid Mountain alignment pass (i = 8..2*((gN-2)/2)-2, j = 4..gN-4 step 2):
+        /// an even-corner Mountain expands to the full 2x2 block, while a non-Mountain even corner clears the other 3 cells.
+        /// </summary>
+        internal static void ApplyMountain2x2EvenGridSnap(bool[,] origMountain, bool[,] snappedMountain, int gN)
+        {
+            if (origMountain == null || snappedMountain == null || gN <= 0)
+                return;
+
+            for (int x = 0; x < gN; x++)
+                for (int y = 0; y < gN; y++)
+                    snappedMountain[x, y] = origMountain[x, y];
+
+            int halfEnd = (gN - 2) / 2;
+            for (int bi = 4; bi < halfEnd; bi++)
+            {
+                int i = 2 * bi;
+                if (i + 1 >= gN) continue;
+                for (int j = 4; j < gN - 2; j += 2)
+                {
+                    if (j + 1 >= gN) continue;
+                    if (origMountain[i, j])
+                    {
+                        snappedMountain[i, j + 1] = true;
+                        snappedMountain[i + 1, j + 1] = true;
+                        snappedMountain[i + 1, j] = true;
+                    }
+                    else
+                    {
+                        snappedMountain[i + 1, j] = false;
+                        snappedMountain[i + 1, j + 1] = false;
+                        snappedMountain[i, j + 1] = false;
+                    }
+                }
+            }
+        }
+
+        /// <summary>
+        /// 4-connected BFS reachability from all CommandCenter starter pads across walkable land.
+        /// Matches PathFinderFast's non-corner-cutting walkability and ignores buildings so Doom Villages
+        /// or starter CCs never artificially seal off exterior ground.
+        /// </summary>
+        internal static bool[,] ComputeReachableMaskFromBases(
+            bool[,] terrainLand,
+            bool[,] mountain,
+            bool[,] tree,
+            bool[,] inPlayable,
+            int gN,
+            IList<Point> seedBases)
+        {
+            var reachable = new bool[gN, gN];
+            if (terrainLand == null || mountain == null || tree == null || seedBases == null || seedBases.Count == 0 || gN <= 4)
+                return reachable;
+
+            bool IsPassable(int x, int y)
+            {
+                if ((uint)x >= (uint)gN || (uint)y >= (uint)gN) return false;
+                if (inPlayable != null && !inPlayable[x, y]) return false;
+                return terrainLand[x, y] && !mountain[x, y] && !tree[x, y];
+            }
+
+            var qx = new int[Math.Max(1024, gN * 4)];
+            var qy = new int[qx.Length];
+            int head = 0, tail = 0;
+
+            void EnqueueCell(int x, int y)
+            {
+                if (!IsPassable(x, y) || reachable[x, y]) return;
+                reachable[x, y] = true;
+                if (tail >= qx.Length)
+                {
+                    Array.Resize(ref qx, qx.Length * 2);
+                    Array.Resize(ref qy, qy.Length * 2);
+                }
+                qx[tail] = x;
+                qy[tail] = y;
+                tail++;
+            }
+
+            for (int b = 0; b < seedBases.Count; b++)
+            {
+                Point bp = seedBases[b];
+                for (int dx = -4; dx <= 4; dx++)
+                    for (int dy = -4; dy <= 4; dy++)
+                        EnqueueCell(bp.X + dx, bp.Y + dy);
+            }
+
+            while (head < tail)
+            {
+                int px = qx[head];
+                int py = qy[head];
+                head++;
+
+                EnqueueCell(px + 1, py);
+                EnqueueCell(px - 1, py);
+                EnqueueCell(px, py + 1);
+                EnqueueCell(px, py - 1);
+            }
+
+            return reachable;
+        }
+
+        internal static bool[,] BuildPostSnapReachableMask(
+            DXGridLayerEnum<ZXMapLayerTerrainType> layerTerrain,
+            DXGridLayerEnum<ZXMapLayerObjectType> layerObjects,
+            RectangleF playable,
+            int gN,
+            IList<Point> seedBases,
+            bool applyMountainSnap,
+            out bool[,] effectiveMountain)
+        {
+            var terrainLand = new bool[gN, gN];
+            var origMountain = new bool[gN, gN];
+            var tree = new bool[gN, gN];
+            var inPlayable = new bool[gN, gN];
+
+            for (int x = 0; x < gN; x++)
+            {
+                for (int y = 0; y < gN; y++)
+                {
+                    var tr = layerTerrain[x, y];
+                    var ob = layerObjects[x, y];
+                    terrainLand[x, y] = tr == ZXMapLayerTerrainType.Earth || tr == ZXMapLayerTerrainType.Grass;
+                    origMountain[x, y] = ob == ZXMapLayerObjectType.Mountain;
+                    tree[x, y] = ob == ZXMapLayerObjectType.Tree;
+                    inPlayable[x, y] = IsCellInPlayableArea(x, y, playable, gN);
+                }
+            }
+
+            if (applyMountainSnap)
+            {
+                effectiveMountain = new bool[gN, gN];
+                ApplyMountain2x2EvenGridSnap(origMountain, effectiveMountain, gN);
+            }
+            else
+            {
+                effectiveMountain = origMountain;
+            }
+
+            return ComputeReachableMaskFromBases(terrainLand, effectiveMountain, tree, inPlayable, gN, seedBases);
+        }
+
+        /// <summary>
+        /// Post-ZXMapDrawer safety pass for Mod-generated survival maps: removes any non-Boss zombie
+        /// (and relocates any Boss when a safe reachable outer spot exists) left inside an isolated
+        /// pocket sealed off by ZXMapDrawer's 2x2 even-grid Mountain alignment.
+        /// </summary>
+        internal static void PruneDisconnectedInitialZombiesAfterDraw(object mapDrawer, DXLevel level)
+        {
+            if (mapDrawer == null || level == null || level.Entities == null || level.Entities.Count == 0)
+                return;
+
+            if (!GameBridge.TryGetMapDrawerLayers(
+                    mapDrawer,
+                    out DXGridLayerEnum<ZXMapLayerTerrainType> layerTerrain,
+                    out DXGridLayerEnum<ZXMapLayerObjectType> layerObjects,
+                    out int gN)
+                || layerTerrain == null || layerObjects == null || gN <= 8)
+            {
+                return;
+            }
+
+            var entities = level.Entities;
+            var ccCells = new List<Point>(4);
+            var existingBossSpots = new List<Point>(16);
+            bool[,] villageMask = null;
+
+            for (int i = 0; i < entities.Count; i++)
+            {
+                DXEntity ent = entities[i];
+                if (ent == null || ent.Disposed) continue;
+                if (GameBridge.IsCommandCenter(ent))
+                {
+                    ccCells.Add(ent.Cell);
+                }
+                else if (GameBridge.IsInfectionNestEntity(ent))
+                {
+                    if (villageMask == null) villageMask = new bool[gN, gN];
+                    Rectangle area = ent.CellArea;
+                    int x0 = Math.Max(0, area.Left - 1);
+                    int y0 = Math.Max(0, area.Top - 1);
+                    int x1 = Math.Min(gN - 1, area.Right + 1);
+                    int y1 = Math.Min(gN - 1, area.Bottom + 1);
+                    for (int vx = x0; vx <= x1; vx++)
+                        for (int vy = y0; vy <= y1; vy++)
+                            villageMask[vx, vy] = true;
+                }
+                else if (GameBridge.IsBossZombieType(ent.GetType()))
+                {
+                    existingBossSpots.Add(ent.Cell);
+                }
+            }
+
+            if (ccCells.Count == 0)
+                return;
+
+            bool[,] reachable = BuildPostSnapReachableMask(
+                layerTerrain,
+                layerObjects,
+                level.PlayableArea,
+                gN,
+                ccCells,
+                applyMountainSnap: false,
+                out bool[,] liveMountain);
+
+            int pruned = 0;
+            int relocatedBosses = 0;
+            int stuckBosses = 0;
+            ulong bossRng = Mix64((ulong)(uint)Determinism.LockstepClock.EffectiveLoadSeed ^ 0x5052554E45424F53UL);
+
+            for (int i = entities.Count - 1; i >= 0; i--)
+            {
+                DXEntity ent = entities[i];
+                if (ent == null || ent.Disposed) continue;
+                Type et = ent.GetType();
+                if (!GameBridge.IsZombieType(et)) continue;
+
+                int cx = ent.CellX;
+                int cy = ent.CellY;
+                if (cx >= 0 && cy >= 0 && cx < gN && cy < gN && !liveMountain[cx, cy] && reachable[cx, cy])
+                    continue;
+
+                if (GameBridge.IsBossZombieType(et))
+                {
+                    bool isMutant = GameBridge.TypeZombieMutant != null && GameBridge.TypeZombieMutant.IsInstanceOfType(ent);
+                    double minReq = isMutant ? 64.0 : 70.0;
+                    Point? spot = FindOuterBossSpot(
+                        ccCells,
+                        existingBossSpots,
+                        layerTerrain,
+                        layerObjects,
+                        level.PlayableArea,
+                        gN,
+                        minReq,
+                        relocatedBosses % ccCells.Count,
+                        ref bossRng,
+                        is16200OuterMode: false,
+                        enclosedPocketMask: null,
+                        reachableMask: reachable,
+                        blockedMountainMask: liveMountain,
+                        excludedMask: villageMask);
+                    if (spot.HasValue)
+                    {
+                        ent.Cell = spot.Value;
+                        existingBossSpots.Add(spot.Value);
+                        relocatedBosses++;
+                    }
+                    else
+                    {
+                        stuckBosses++;
+                    }
+                    continue;
+                }
+
+                try
+                {
+                    if (ent.InScene) ent.RemoveFromScene();
+                }
+                catch { }
+                entities.RemoveAt(i);
+                try { DXEntityPool.Free(ent); } catch { }
+                pruned++;
+            }
+
+            if (pruned > 0 || relocatedBosses > 0 || stuckBosses > 0)
+            {
+                ModLogger.Info($"[MultiBaseMapGen] Post-draw connectivity cleanup: pruned={pruned} disconnected zombies, relocatedBosses={relocatedBosses}, unrelocatedBosses={stuckBosses}.");
+            }
         }
 
         internal static bool[,] BuildExteriorEnclosedPocketMask(

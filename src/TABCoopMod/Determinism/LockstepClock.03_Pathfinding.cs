@@ -983,6 +983,62 @@ namespace TABCoopMod.Determinism
             }
         }
 
+        internal static bool TryCollectReachableComponentIds(
+            int cellSize,
+            uint mask,
+            IList<Point> seedCells,
+            out int[] compIds,
+            out int width,
+            out int height,
+            out HashSet<int> reachableCompIds)
+        {
+            compIds = null;
+            width = 0;
+            height = 0;
+            reachableCompIds = null;
+            if (seedCells == null || seedCells.Count == 0)
+                return false;
+
+            EnsureGridAccessorBound();
+            var grids = _fastGetGrids?.Invoke();
+            int safeCellSize = cellSize < 1 ? 1 : cellSize;
+            if (grids == null || !grids.TryGetValue(safeCellSize, out uint[,] grid) || grid == null)
+                return false;
+
+            int curVer = System.Threading.Volatile.Read(ref _gridMutationVersion);
+            CompMapEntry comp = GetOrBuildComponentMap(safeCellSize, mask, grid, curVer);
+            if (comp == null)
+                return false;
+
+            var set = new HashSet<int>();
+            for (int i = 0; i < seedCells.Count; i++)
+            {
+                Point p = seedCells[i];
+                GetStartCompIds(comp, p, out int c0, out int c1, out int c2, out int c3, out _);
+                if (c0 > 0) set.Add(c0);
+                if (c1 > 0) set.Add(c1);
+                if (c2 > 0) set.Add(c2);
+                if (c3 > 0) set.Add(c3);
+            }
+            if (set.Count == 0)
+                return false;
+
+            compIds = comp.CompIds;
+            width = comp.Width;
+            height = comp.Height;
+            reachableCompIds = set;
+            return true;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static bool IsCellInAnyComponent(int[] compIds, int width, int height, int x, int y, HashSet<int> allowed)
+        {
+            if (compIds == null || allowed == null || allowed.Count == 0 || (uint)x >= (uint)width || (uint)y >= (uint)height)
+                return false;
+            int cid = compIds[y * width + x];
+            return cid > 0 && allowed.Contains(cid);
+        }
+
         private static bool MatchesAnyComp(int candidate, int c0, int c1, int c2, int c3) =>
             candidate != 0 && (candidate == c0 || candidate == c1 || candidate == c2 || candidate == c3);
 

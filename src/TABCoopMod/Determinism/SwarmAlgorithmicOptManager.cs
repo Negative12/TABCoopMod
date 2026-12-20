@@ -3689,6 +3689,62 @@ namespace TABCoopMod.Determinism
             return synced;
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static bool CanStepBetweenCells(
+            int curX,
+            int curY,
+            int dstX,
+            int dstY,
+            int g0,
+            int g1,
+            uint pathMask)
+        {
+            if ((uint)dstX >= (uint)g0 || (uint)dstY >= (uint)g1)
+                return false;
+            int dx = dstX - curX;
+            int dy = dstY - curY;
+            if (dx > 1 || dx < -1 || dy > 1 || dy < -1)
+                return false;
+            if (!DXWorldGrid.IsCellAvailable(new Point(dstX, dstY), pathMask))
+                return false;
+            if (dx != 0 && dy != 0)
+            {
+                // Match PathFinderFast non-corner-cutting rule so M6 never squeezes diagonally into sealed pockets.
+                if (!DXWorldGrid.IsCellAvailable(new Point(curX, dstY), pathMask)
+                    || !DXWorldGrid.IsCellAvailable(new Point(dstX, curY), pathMask))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static bool CanStepBetweenCells(
+            int curX,
+            int curY,
+            int dstX,
+            int dstY,
+            int g0,
+            int g1,
+            Func<int, int, bool> isCellAvailable)
+        {
+            if (isCellAvailable == null || (uint)dstX >= (uint)g0 || (uint)dstY >= (uint)g1)
+                return false;
+            int dx = dstX - curX;
+            int dy = dstY - curY;
+            if (dx > 1 || dx < -1 || dy > 1 || dy < -1)
+                return false;
+            if (!isCellAvailable(dstX, dstY))
+                return false;
+            if (dx != 0 && dy != 0)
+            {
+                if (!isCellAvailable(curX, dstY) || !isCellAvailable(dstX, curY))
+                    return false;
+            }
+            return true;
+        }
+
         internal static void AdvanceKinematicCrowdPostPhysicsStep()
         {
             if (_kinematicCount == 0 || !IsFarKinematicEngaged || _fastGetKinematicInfo == null)
@@ -3763,7 +3819,7 @@ namespace TABCoopMod.Determinism
                         var dstList = grid[nextCellX, nextCellY];
                         int dstCnt = CountSyncedEntitiesInCell(dstList);
                         if (dstCnt < MaxCellCrowdDensity
-                            && DXWorldGrid.IsCellAvailable(new Point(nextCellX, nextCellY), item.PathMask))
+                            && CanStepBetweenCells(curCell.X, curCell.Y, nextCellX, nextCellY, g0, g1, item.PathMask))
                         {
                             accepted = true;
                         }
@@ -3782,7 +3838,7 @@ namespace TABCoopMod.Determinism
                                 var fList = grid[fx, fy];
                                 int fCnt = CountSyncedEntitiesInCell(fList);
                                 if (fCnt < MaxCellCrowdDensity
-                                    && DXWorldGrid.IsCellAvailable(new Point(fx, fy), item.PathMask))
+                                    && CanStepBetweenCells(curCell.X, curCell.Y, fx, fy, g0, g1, item.PathMask))
                                 {
                                     float fTargetX = fx + 0.5f + item.LaneShift * 0.5f;
                                     float fTargetY = fy + 0.5f - item.LaneShift * 0.5f;
@@ -3801,9 +3857,27 @@ namespace TABCoopMod.Determinism
                         }
                     }
 
+                    float qx = 0f, qy = 0f;
+                    int finalCx = curCell.X, finalCy = curCell.Y;
+                    if (accepted)
+                    {
+                        qx = (float)(Math.Round(candX * scale) * invScale);
+                        qy = (float)(Math.Round(candY * scale) * invScale);
+                        if (qx < 0f) qx = 0f; else if (qx >= nCells) qx = maxCoord;
+                        if (qy < 0f) qy = 0f; else if (qy >= nCells) qy = maxCoord;
+                        finalCx = (int)qx;
+                        finalCy = (int)qy;
+                        if (finalCx != curCell.X || finalCy != curCell.Y)
+                        {
+                            if (!CanStepBetweenCells(curCell.X, curCell.Y, finalCx, finalCy, g0, g1, item.PathMask))
+                                accepted = false;
+                        }
+                    }
+
                     if (!accepted)
                     {
-                        // Canyon saturated at MaxCellCrowdDensity: queue smoothly in place (preserves Chokepoint Metering!)
+                        // Canyon saturated at MaxCellCrowdDensity or landing cell blocked/corner-cut:
+                        // queue smoothly in place (preserves Chokepoint Metering and prevents pocket leaks!).
                         queuedSteps++;
                         body.LastPositionComputed = curPos;
                         body.PositionComputed = curPos;
@@ -3811,13 +3885,7 @@ namespace TABCoopMod.Determinism
                         continue;
                     }
 
-                    float qx = (float)(Math.Round(candX * scale) * invScale);
-                    float qy = (float)(Math.Round(candY * scale) * invScale);
-                    if (qx < 0f) qx = 0f; else if (qx >= nCells) qx = maxCoord;
-                    if (qy < 0f) qy = 0f; else if (qy >= nCells) qy = maxCoord;
                     PointF finalPos = new PointF(qx, qy);
-                    int finalCx = (int)qx;
-                    int finalCy = (int)qy;
 
                     body.LastPositionComputed = body.PositionComputed;
                     body.PositionComputed = finalPos;

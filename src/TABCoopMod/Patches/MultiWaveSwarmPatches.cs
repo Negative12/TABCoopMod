@@ -307,13 +307,76 @@ namespace TABCoopMod.Patches
             return true;
         }
 
+        private static bool TryGetBaseConnectivityContext(
+            uint blockMask,
+            out int[] compIds,
+            out int width,
+            out int height,
+            out HashSet<int> reachableCompIds)
+        {
+            compIds = null;
+            width = 0;
+            height = 0;
+            reachableCompIds = null;
+
+            var ccs = GameBridge.GetAllCommandCenters();
+            if (ccs == null || ccs.Count == 0)
+                return false;
+
+            var seeds = new List<Point>(ccs.Count * 16);
+            for (int i = 0; i < ccs.Count; i++)
+            {
+                DXEntity cc = ccs[i];
+                if (cc == null || cc.Disposed) continue;
+                Rectangle area = cc.CellArea;
+                if (area.Width > 0 && area.Height > 0)
+                {
+                    for (int x = area.Left - 1; x <= area.Right; x++)
+                    {
+                        seeds.Add(new Point(x, area.Top - 1));
+                        seeds.Add(new Point(x, area.Bottom));
+                    }
+                    for (int y = area.Top; y < area.Bottom; y++)
+                    {
+                        seeds.Add(new Point(area.Left - 1, y));
+                        seeds.Add(new Point(area.Right, y));
+                    }
+                }
+                else
+                {
+                    seeds.Add(cc.Cell);
+                }
+            }
+
+            if (seeds.Count == 0)
+                return false;
+
+            // Exclude OutsideMap and player-built Structure bits so border wave boxes and player walls
+            // never falsely mark a valid exterior approach lane as permanently disconnected.
+            uint geoMask = (blockMask & ~((uint)ZXBlockMask.OutsideMap | (uint)ZXBlockMask.Structure)) | (uint)ZXBlockMask.Geography;
+            return Determinism.DeterministicPathfindingPatch.TryCollectReachableComponentIds(
+                1,
+                geoMask,
+                seeds,
+                out compIds,
+                out width,
+                out height,
+                out reachableCompIds);
+        }
+
         private static int ScoreSpawnBoxForSeed(
             RectangleF area,
             bool isWorldCoords,
             int dispersion,
             uint blockMask,
             int candidateSeed,
+            int[] compIds,
+            int compW,
+            int compH,
+            HashSet<int> ccCompIds,
             out bool centerClear3x3,
+            out bool centerReachable,
+            out int reachableSamples,
             out PointF worldCenter)
         {
             RectangleF box = ComputePinnedSceneBox(area, dispersion, candidateSeed);
@@ -322,8 +385,12 @@ namespace TABCoopMod.Patches
             worldCenter = isWorldCoords ? sceneCenter : DXWorldGrid.WorldPointFromScenePoint(sceneCenter);
             Point centerCell = DXWorldGrid.CellFromPoint(worldCenter);
             centerClear3x3 = IsArea3x3AvailableWithMask(centerCell, blockMask);
+            bool hasConn = ccCompIds != null && ccCompIds.Count > 0;
+            centerReachable = !hasConn || Determinism.DeterministicPathfindingPatch.IsCellInAnyComponent(
+                compIds, compW, compH, centerCell.X, centerCell.Y, ccCompIds);
 
             int openCount = 0;
+            reachableSamples = 0;
             for (int iu = 0; iu < 5; iu++)
             {
                 float sx = box.Left + box.Width * ((iu + 0.5f) * 0.2f);
@@ -333,7 +400,14 @@ namespace TABCoopMod.Patches
                     PointF wp = isWorldCoords ? new PointF(sx, sy) : DXWorldGrid.WorldPointFromScenePoint(new PointF(sx, sy));
                     Point wc = DXWorldGrid.CellFromPoint(wp);
                     if (DXWorldGrid.ExistCell(wc, 1) && DXWorldGrid.IsCellAvailable(wc, blockMask))
+                    {
                         openCount++;
+                        if (!hasConn || Determinism.DeterministicPathfindingPatch.IsCellInAnyComponent(
+                            compIds, compW, compH, wc.X, wc.Y, ccCompIds))
+                        {
+                            reachableSamples++;
+                        }
+                    }
                 }
             }
             return openCount;
@@ -352,6 +426,13 @@ namespace TABCoopMod.Patches
             RectangleF area = genEntity.Area;
             if (blockMask == 0u) blockMask = 1u;
 
+            bool hasConn = TryGetBaseConnectivityContext(
+                blockMask,
+                out int[] compIds,
+                out int compW,
+                out int compH,
+                out HashSet<int> ccCompIds);
+
             int bestSeed = baseSeed;
             int bestRank = -1;
             bestOpenSamples = 0;
@@ -361,8 +442,23 @@ namespace TABCoopMod.Patches
             for (int attempt = 0; attempt < maxAttempts; attempt++)
             {
                 int candSeed = attempt == 0 ? baseSeed : MixPeriodicSpawnSeed(baseSeed, attempt);
-                int open = ScoreSpawnBoxForSeed(area, isWorld, dispersion, blockMask, candSeed, out bool clear3, out PointF wc);
-                int rank = (clear3 ? 100 : 0) + open;
+                int open = ScoreSpawnBoxForSeed(
+                    area,
+                    isWorld,
+                    dispersion,
+                    blockMask,
+                    candSeed,
+                    compIds,
+                    compW,
+                    compH,
+                    ccCompIds,
+                    out bool clear3,
+                    out bool centerReachable,
+                    out int reachableOpen,
+                    out PointF wc);
+                int rank = hasConn
+                    ? (centerReachable ? 1000 : 0) + (clear3 ? 100 : 0) + reachableOpen * 2 + open
+                    : (clear3 ? 100 : 0) + open;
                 if (rank > bestRank)
                 {
                     bestRank = rank;
@@ -370,10 +466,20 @@ namespace TABCoopMod.Patches
                     bestOpenSamples = open;
                     chosenWorldCenter = wc;
                 }
-                if (clear3 && open >= 22)
+                if (clear3 && (!hasConn ? open >= 22 : (centerReachable && reachableOpen >= 22)))
                     return candSeed;
             }
             return bestSeed;
+        }
+
+        internal static bool TryGetBaseConnectivityForUnitSpawn(
+            uint blockMask,
+            out int[] compIds,
+            out int width,
+            out int height,
+            out HashSet<int> reachableCompIds)
+        {
+            return TryGetBaseConnectivityContext(blockMask, out compIds, out width, out height, out reachableCompIds);
         }
 
         /// <summary>
@@ -2085,10 +2191,22 @@ namespace TABCoopMod.Patches
                                 __state.SavedArea,
                                 snap.Dispersion,
                                 snap.Seed);
+                            uint pinConnMask = 1u;
+                            if (cursor < end && buf[cursor] != null)
+                                pinConnMask |= buf[cursor].PathfindingBlockMask;
+                            bool hasPinConn = MultiWaveSwarmContext.TryGetBaseConnectivityForUnitSpawn(
+                                pinConnMask,
+                                out int[] pinCompIds,
+                                out int pinCompW,
+                                out int pinCompH,
+                                out HashSet<int> pinCcComps);
                             for (int k = cursor; k < end; k++)
                             {
                                 var z = buf[k];
                                 if (z == null || z.Disposed) continue;
+                                PointF fallbackWp = PointF.Empty;
+                                bool hasFallback = false;
+                                bool placedReachable = false;
                                 for (int t = 0; t < 16; t++)
                                 {
                                     int sMix = snap.Seed ^ (int)z.ID ^ (t * 0x45D9F3B);
@@ -2098,13 +2216,32 @@ namespace TABCoopMod.Patches
                                     Point wc = DXWorldGrid.CellFromPoint(wp);
                                     if (DXWorldGrid.ExistCell(wc, 1) && DXWorldGrid.IsCellAvailable(wc, z.PathfindingBlockMask))
                                     {
-                                        z.Position = wp;
-                                        if (z.SceneObject != null)
+                                        if (!hasFallback)
                                         {
-                                            z.SceneObject.Area = z.Area;
-                                            z.SceneObject.Z = z.GetZ();
+                                            fallbackWp = wp;
+                                            hasFallback = true;
                                         }
-                                        break;
+                                        if (!hasPinConn || Determinism.DeterministicPathfindingPatch.IsCellInAnyComponent(
+                                            pinCompIds, pinCompW, pinCompH, wc.X, wc.Y, pinCcComps))
+                                        {
+                                            z.Position = wp;
+                                            if (z.SceneObject != null)
+                                            {
+                                                z.SceneObject.Area = z.Area;
+                                                z.SceneObject.Z = z.GetZ();
+                                            }
+                                            placedReachable = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (!placedReachable && hasFallback)
+                                {
+                                    z.Position = fallbackWp;
+                                    if (z.SceneObject != null)
+                                    {
+                                        z.SceneObject.Area = z.Area;
+                                        z.SceneObject.Z = z.GetZ();
                                     }
                                 }
                             }

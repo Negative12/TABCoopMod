@@ -28,6 +28,23 @@ namespace TABCoopMod.Core
             return _propMapDrawerLayerZombies.GetValue(mapDrawer) as DXGridLayerEnum<ZXMapLayerZombies>;
         }
 
+        public static bool TryGetMapDrawerLayers(
+            object mapDrawer,
+            out DXGridLayerEnum<ZXMapLayerTerrainType> layerTerrain,
+            out DXGridLayerEnum<ZXMapLayerObjectType> layerObjects,
+            out int nCells)
+        {
+            layerTerrain = null;
+            layerObjects = null;
+            nCells = 0;
+            if (mapDrawer == null) return false;
+            layerTerrain = _propMapDrawerLayerTerrain?.GetValue(mapDrawer) as DXGridLayerEnum<ZXMapLayerTerrainType>;
+            layerObjects = _propMapDrawerLayerObjects?.GetValue(mapDrawer) as DXGridLayerEnum<ZXMapLayerObjectType>;
+            object rawN = _propMapDrawerNCells?.GetValue(mapDrawer);
+            if (rawN != null) nCells = Convert.ToInt32(rawN);
+            return layerTerrain != null && layerObjects != null && nCells > 0;
+        }
+
         public static DXRange<int> GetMapThemeNumDoomVillages(object themeObj)
         {
             if (themeObj == null || _propMapThemeNumDoomVillages == null) return default(DXRange<int>);

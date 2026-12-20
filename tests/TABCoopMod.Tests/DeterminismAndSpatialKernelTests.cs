@@ -1996,6 +1996,95 @@ namespace TABCoopMod.Tests
             Assert.Equal(0, SwarmAlgorithmicOptManager.CountSyncedEntitiesInCell(null));
         }
 
+        [Fact]
+        public void PostMountainSnapConnectivity_ExcludesSealedPocketCarvedCavityAndDetachedIsland()
+        {
+            const int gN = 32;
+            var terrainLand = new bool[gN, gN];
+            var origMountain = new bool[gN, gN];
+            var tree = new bool[gN, gN];
+            var inPlayable = new bool[gN, gN];
+
+            for (int x = 0; x < gN; x++)
+            {
+                for (int y = 0; y < gN; y++)
+                {
+                    terrainLand[x, y] = true;
+                    inPlayable[x, y] = x >= 2 && y >= 2 && x < gN - 2 && y < gN - 2;
+                }
+            }
+
+            // Scenario A: Pocket at (20..21, 10..11) sealed on 3 sides by even-aligned mountains;
+            // pre-snap it connects through (19, 11) -> (18, 11), but even corner (18, 10)=Mountain
+            // expands to (19, 10)/(18, 11)/(19, 11) and seals the corridor in ZXMapDrawer.
+            for (int x = 18; x <= 23; x++)
+            {
+                for (int y = 8; y <= 13; y++)
+                {
+                    bool inPocket = (x == 20 || x == 21) && (y == 10 || y == 11);
+                    bool inPreSnapGap = (x == 18 || x == 19) && y == 11;
+                    if (!inPocket && !inPreSnapGap)
+                        origMountain[x, y] = true;
+                }
+            }
+            origMountain[18, 10] = true;
+            origMountain[19, 10] = false;
+
+            // Scenario B: Non-mountain even corner (20, 20) clears odd mountain neighbors (21, 20), (20, 21), (21, 21)
+            // into a 2x2 enclosed cavity surrounded by an outer mountain ring.
+            for (int x = 18; x <= 23; x++)
+                for (int y = 18; y <= 23; y++)
+                    origMountain[x, y] = true;
+            origMountain[20, 20] = false;
+
+            // Scenario C: Island separated from mainland by a complete ring of trees.
+            for (int x = 5; x <= 7; x++)
+                for (int y = 25; y <= 27; y++)
+                    tree[x, y] = !(x == 6 && y == 26);
+
+            var bases = new List<System.Drawing.Point> { new System.Drawing.Point(12, 12) };
+
+            bool[,] preSnapReach = TABCoopMod.Sync.MultiBaseMapGenerator.ComputeReachableMaskFromBases(
+                terrainLand, origMountain, tree, inPlayable, gN, bases);
+            Assert.True(preSnapReach[20, 11]); // Connected before ZXMapDrawer 2x2 snap
+
+            var snappedMountain = new bool[gN, gN];
+            TABCoopMod.Sync.MultiBaseMapGenerator.ApplyMountain2x2EvenGridSnap(origMountain, snappedMountain, gN);
+
+            Assert.True(snappedMountain[19, 11]);  // Expanded mountain seals pre-snap gap
+            Assert.False(snappedMountain[21, 20]); // Cleared by non-mountain even corner (20, 20)
+            Assert.False(snappedMountain[20, 21]);
+            Assert.False(snappedMountain[21, 21]);
+
+            bool[,] postSnapReach = TABCoopMod.Sync.MultiBaseMapGenerator.ComputeReachableMaskFromBases(
+                terrainLand, snappedMountain, tree, inPlayable, gN, bases);
+
+            Assert.True(postSnapReach[14, 12]);   // Mainland connected
+            Assert.False(postSnapReach[20, 10]);  // Sealed by 2x2 mountain snap
+            Assert.False(postSnapReach[20, 11]);
+            Assert.False(postSnapReach[20, 20]);  // Carved 2x2 cavity inside mountains
+            Assert.False(postSnapReach[21, 21]);
+            Assert.False(postSnapReach[6, 26]);   // Tree-enclosed island
+        }
+
+        [Fact]
+        public void SwarmOptM6_CanStepBetweenCells_BlocksCornerCuttingBlockedTargetsAndOversizedSteps()
+        {
+            const int gW = 6, gH = 6;
+            var blocked = new bool[gW, gH];
+            blocked[2, 3] = true;
+            blocked[3, 2] = true;
+
+            bool IsOpen(int x, int y) => !blocked[x, y];
+
+            Assert.True(SwarmAlgorithmicOptManager.CanStepBetweenCells(2, 2, 2, 1, gW, gH, IsOpen));  // Cardinal open
+            Assert.True(SwarmAlgorithmicOptManager.CanStepBetweenCells(1, 1, 2, 2, gW, gH, IsOpen));  // Diagonal open
+            Assert.False(SwarmAlgorithmicOptManager.CanStepBetweenCells(2, 2, 3, 3, gW, gH, IsOpen)); // Diagonal corner-cut
+            Assert.False(SwarmAlgorithmicOptManager.CanStepBetweenCells(2, 2, 2, 3, gW, gH, IsOpen)); // Blocked target
+            Assert.False(SwarmAlgorithmicOptManager.CanStepBetweenCells(1, 1, 3, 1, gW, gH, IsOpen)); // >1 cell jump
+            Assert.False(SwarmAlgorithmicOptManager.CanStepBetweenCells(0, 0, -1, 0, gW, gH, IsOpen));// Out of bounds
+        }
+
         private sealed class StubActiveTransport : TABCoopMod.Networking.INetworkTransport
         {
             private static readonly List<TABCoopMod.Networking.PeerInfo> EmptyPeers = new List<TABCoopMod.Networking.PeerInfo>(0);
