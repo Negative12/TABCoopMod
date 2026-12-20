@@ -52,3 +52,13 @@ assets/workshop/
 
 #考虑适配的其他mod参考
 referencemod/
+
+# AI teammate training datasets, runs & binary model weights
+ai_trainer/data/
+ai_trainer/runs/
+ai_trainer/models/*.onnx
+ai_trainer/models/*.onnx.data
+ai_trainer/models/*.pt
+ai_trainer/models/*.pth
+ai_trainer/**/__pycache__/
+ai_trainer/.pytest_cache/

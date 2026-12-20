@@ -1,0 +1,87 @@
+{
+  "corpus": {
+    "total_real_maps": 71,
+    "train_maps": 57,
+    "heldout_test_maps": 14,
+    "reused_cached_npz": true
+  },
+  "training": {
+    "parameters": 786399,
+    "bc_samples": 128000,
+    "bc_initial_loss": 1.0289,
+    "bc_final_loss": 0.429,
+    "ppo_total_env_steps": 3145728,
+    "ppo_last_update": {
+      "update": 96.0,
+      "difficulty": 1.15,
+      "pg_loss": -0.0201,
+      "vf_loss": 0.1796,
+      "mean_rew": 0.0379,
+      "win_rate": 0.1472
+    },
+    "eval_standard_diff": {
+      "evaluated_matches": 512.0,
+      "win_rate": 0.6602
+    },
+    "pt_checkpoint": "D:\\ClaudeCodeProject\\TABCoopMod\\ai_trainer\\runs\\prod_vanilla_v1\\tab_teammate_vanilla.pt",
+    "onnx_path": "D:\\ClaudeCodeProject\\TABCoopMod\\ai_trainer\\runs\\prod_vanilla_v1\\tab_teammate_vanilla.onnx",
+    "onnx_size_bytes": 3257070,
+    "onnx_export_note": null,
+    "elapsed_sec": 1588.63
+  },
+  "onnx_runtime_cpu": {
+    "onnx_size_bytes": 3257070.0,
+    "onnx_size_mb": 3.106,
+    "max_abs_diff_action_logits": 3e-06,
+    "max_abs_diff_target_logits": 1.5e-05,
+    "max_abs_diff_value": 2e-06,
+    "cpu_1thread_mean_ms": 0.898,
+    "cpu_1thread_p50_ms": 0.858,
+    "cpu_1thread_p95_ms": 1.081
+  },
+  "heldout_generalization": {
+    "difficulty_tiers": {
+      "standard_100_300pct": {
+        "trained_b1_win_rate": 0.7715,
+        "heuristic_win_rate": 0.5781,
+        "random_masked_win_rate": 0.4219
+      },
+      "hard_500_800pct": {
+        "trained_b1_win_rate": 0.4902,
+        "heuristic_win_rate": 0.3086,
+        "random_masked_win_rate": 0.1055
+      },
+      "extreme_900pct_plus": {
+        "trained_b1_win_rate": 0.3027,
+        "heuristic_win_rate": 0.1797,
+        "random_masked_win_rate": 0.0234
+      }
+    },
+    "per_theme_hard_085": {
+      "AL": {
+        "matches": 115,
+        "win_rate": 0.5304
+      },
+      "BR": {
+        "matches": 130,
+        "win_rate": 0.6615
+      },
+      "DS": {
+        "matches": 143,
+        "win_rate": 0.5734
+      },
+      "FA": {
+        "matches": 52,
+        "win_rate": 1.0
+      },
+      "TM": {
+        "matches": 45,
+        "win_rate": 0.9556
+      },
+      "VO": {
+        "matches": 283,
+        "win_rate": 0.2968
+      }
+    }
+  }
+}

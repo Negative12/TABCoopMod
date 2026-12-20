@@ -1,0 +1,172 @@
+{
+  "v2_training": {
+    "parameters": 786399,
+    "bc_samples": 0,
+    "bc_initial_loss": null,
+    "bc_final_loss": null,
+    "ppo_total_env_steps": 6553600,
+    "ppo_last_update": {
+      "update": 200.0,
+      "difficulty": 1.15,
+      "pg_loss": -0.0243,
+      "vf_loss": 0.0073,
+      "mean_rew": 0.0083,
+      "win_rate": 0.3929
+    },
+    "eval_standard_diff": {
+      "evaluated_matches": 512.0,
+      "win_rate": 0.3848,
+      "mean_survival_ratio": 0.8206,
+      "mean_vanilla_score": 55324.9,
+      "mean_peak_colonists": 372.5,
+      "composite_rank_score": 1.3162
+    },
+    "pt_checkpoint": "D:\\ClaudeCodeProject\\TABCoopMod\\ai_trainer\\runs\\prod_vanilla_v2_extended\\tab_teammate_vanilla.pt",
+    "onnx_path": "D:\\ClaudeCodeProject\\TABCoopMod\\ai_trainer\\runs\\prod_vanilla_v2_extended\\tab_teammate_vanilla.onnx",
+    "onnx_size_bytes": 3257070,
+    "onnx_export_note": null,
+    "elapsed_sec": 2209.39
+  },
+  "v2_sec_per_ppo_update": 11.05,
+  "v1_sec_per_ppo_update": 14.67,
+  "onnx_runtime_cpu": {
+    "onnx_size_bytes": 3257070.0,
+    "onnx_size_mb": 3.106,
+    "max_abs_diff_action_logits": 2e-06,
+    "max_abs_diff_target_logits": 9e-06,
+    "max_abs_diff_value": 0.0,
+    "cpu_1thread_mean_ms": 0.894,
+    "cpu_1thread_p50_ms": 0.843,
+    "cpu_1thread_p95_ms": 1.066
+  },
+  "heldout_strict_evaluation": {
+    "strict_difficulty_tiers": {
+      "standard_100_300pct": {
+        "v2_finetuned": {
+          "evaluated_matches": 512.0,
+          "win_rate": 0.5566,
+          "mean_survival_ratio": 0.901,
+          "mean_vanilla_score": 32688.3,
+          "mean_peak_colonists": 304.9,
+          "composite_rank_score": 1.22
+        },
+        "v1_zeroshot_in_strict": {
+          "evaluated_matches": 512.0,
+          "win_rate": 0.166,
+          "mean_survival_ratio": 0.5504,
+          "mean_vanilla_score": 9343.5,
+          "mean_peak_colonists": 104.6,
+          "composite_rank_score": 0.2368
+        },
+        "heuristic_in_strict": {
+          "win_rate": 0.2109,
+          "mean_survival_ratio": 0.4552,
+          "mean_vanilla_score": 16261.7,
+          "mean_peak_colonists": 479.1
+        },
+        "random_masked_in_strict": {
+          "win_rate": 0.0,
+          "mean_survival_ratio": 0.2314,
+          "mean_vanilla_score": 3936.9
+        }
+      },
+      "hard_500_800pct": {
+        "v2_finetuned": {
+          "evaluated_matches": 512.0,
+          "win_rate": 0.4512,
+          "mean_survival_ratio": 0.8468,
+          "mean_vanilla_score": 46263.6,
+          "mean_peak_colonists": 317.1,
+          "composite_rank_score": 1.2805
+        },
+        "v1_zeroshot_in_strict": {
+          "evaluated_matches": 512.0,
+          "win_rate": 0.043,
+          "mean_survival_ratio": 0.4273,
+          "mean_vanilla_score": 7516.7,
+          "mean_peak_colonists": 91.2,
+          "composite_rank_score": 0.0773
+        },
+        "heuristic_in_strict": {
+          "win_rate": 0.0469,
+          "mean_survival_ratio": 0.2756,
+          "mean_vanilla_score": 10403.7,
+          "mean_peak_colonists": 325.6
+        },
+        "random_masked_in_strict": {
+          "win_rate": 0.0,
+          "mean_survival_ratio": 0.2086,
+          "mean_vanilla_score": 3424.7
+        }
+      },
+      "extreme_900pct_plus": {
+        "v2_finetuned": {
+          "evaluated_matches": 512.0,
+          "win_rate": 0.3457,
+          "mean_survival_ratio": 0.8038,
+          "mean_vanilla_score": 54798.6,
+          "mean_peak_colonists": 328.5,
+          "composite_rank_score": 1.2308
+        },
+        "v1_zeroshot_in_strict": {
+          "evaluated_matches": 512.0,
+          "win_rate": 0.0234,
+          "mean_survival_ratio": 0.348,
+          "mean_vanilla_score": 7051.8,
+          "mean_peak_colonists": 88.7,
+          "composite_rank_score": 0.0448
+        },
+        "heuristic_in_strict": {
+          "win_rate": 0.0508,
+          "mean_survival_ratio": 0.2443,
+          "mean_vanilla_score": 11864.0,
+          "mean_peak_colonists": 320.7
+        },
+        "random_masked_in_strict": {
+          "win_rate": 0.0,
+          "mean_survival_ratio": 0.1926,
+          "mean_vanilla_score": 3574.3
+        }
+      }
+    },
+    "strict_per_theme_hard_085": {
+      "AL": {
+        "matches": 112,
+        "win_rate": 0.0,
+        "mean_survival_ratio": 0.4768,
+        "mean_vanilla_score": 8342.1
+      },
+      "BR": {
+        "matches": 127,
+        "win_rate": 0.6693,
+        "mean_survival_ratio": 0.9806,
+        "mean_vanilla_score": 34254.4
+      },
+      "DS": {
+        "matches": 153,
+        "win_rate": 0.2222,
+        "mean_survival_ratio": 0.8162,
+        "mean_vanilla_score": 29057.5
+      },
+      "FA": {
+        "matches": 50,
+        "win_rate": 0.84,
+        "mean_survival_ratio": 0.9809,
+        "mean_vanilla_score": 37662.8
+      },
+      "TM": {
+        "matches": 45,
+        "win_rate": 1.0,
+        "mean_survival_ratio": 1.0,
+        "mean_vanilla_score": 75803.9
+      },
+      "VO": {
+        "matches": 281,
+        "win_rate": 0.5125,
+        "mean_survival_ratio": 0.9099,
+        "mean_vanilla_score": 71528.0
+      }
+    }
+  },
+  "total_wall_sec": 2613.04
+}

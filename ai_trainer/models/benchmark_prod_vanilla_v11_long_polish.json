@@ -1,0 +1,2441 @@
+{
+  "run_name": "prod_vanilla_v11_long_polish",
+  "baseline_checkpoint": "D:\\ClaudeCodeProject\\TABCoopMod\\ai_trainer\\runs\\prod_vanilla_v10_exact_coop\\tab_teammate_vanilla.pt",
+  "training": {
+    "parameters": 786399,
+    "bc_samples": 0,
+    "bc_initial_loss": null,
+    "bc_final_loss": null,
+    "ppo_total_env_steps": 19660800,
+    "ppo_history": [
+      {
+        "update": 1.0,
+        "difficulty": 0.55,
+        "pg_loss": 0.0156,
+        "vf_loss": 0.0134,
+        "mean_rew": 0.0023,
+        "win_rate": 0.0
+      },
+      {
+        "update": 2.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.0271,
+        "vf_loss": 0.0118,
+        "mean_rew": 0.0034,
+        "win_rate": 0.0066
+      },
+      {
+        "update": 3.0,
+        "difficulty": 0.85,
+        "pg_loss": 0.0025,
+        "vf_loss": 0.0149,
+        "mean_rew": 0.0036,
+        "win_rate": 0.0285
+      },
+      {
+        "update": 4.0,
+        "difficulty": 1.15,
+        "pg_loss": 0.0124,
+        "vf_loss": 0.0279,
+        "mean_rew": 0.0031,
+        "win_rate": 0.0323
+      },
+      {
+        "update": 5.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0214,
+        "vf_loss": 0.0219,
+        "mean_rew": 0.0031,
+        "win_rate": 0.0531
+      },
+      {
+        "update": 6.0,
+        "difficulty": 0.55,
+        "pg_loss": -0.0004,
+        "vf_loss": 0.0217,
+        "mean_rew": 0.0033,
+        "win_rate": 0.0363
+      },
+      {
+        "update": 7.0,
+        "difficulty": 0.85,
+        "pg_loss": 0.0378,
+        "vf_loss": 0.0195,
+        "mean_rew": 0.0033,
+        "win_rate": 0.0237
+      },
+      {
+        "update": 8.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.0082,
+        "vf_loss": 0.0199,
+        "mean_rew": 0.0028,
+        "win_rate": 0.0442
+      },
+      {
+        "update": 9.0,
+        "difficulty": 1.15,
+        "pg_loss": 0.0147,
+        "vf_loss": 0.0287,
+        "mean_rew": 0.0034,
+        "win_rate": 0.0589
+      },
+      {
+        "update": 10.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.012,
+        "vf_loss": 0.0296,
+        "mean_rew": 0.0037,
+        "win_rate": 0.057
+      },
+      {
+        "update": 11.0,
+        "difficulty": 0.55,
+        "pg_loss": 0.0183,
+        "vf_loss": 0.0281,
+        "mean_rew": 0.0033,
+        "win_rate": 0.033
+      },
+      {
+        "update": 12.0,
+        "difficulty": 0.85,
+        "pg_loss": 0.0246,
+        "vf_loss": 0.0299,
+        "mean_rew": 0.0032,
+        "win_rate": 0.0349
+      },
+      {
+        "update": 13.0,
+        "difficulty": 0.85,
+        "pg_loss": 0.0047,
+        "vf_loss": 0.0216,
+        "mean_rew": 0.0032,
+        "win_rate": 0.0376
+      },
+      {
+        "update": 14.0,
+        "difficulty": 1.15,
+        "pg_loss": 0.0206,
+        "vf_loss": 0.0214,
+        "mean_rew": 0.0033,
+        "win_rate": 0.0404
+      },
+      {
+        "update": 15.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0289,
+        "vf_loss": 0.037,
+        "mean_rew": 0.0033,
+        "win_rate": 0.0548
+      },
+      {
+        "update": 16.0,
+        "difficulty": 0.55,
+        "pg_loss": -0.0019,
+        "vf_loss": 0.0226,
+        "mean_rew": 0.0034,
+        "win_rate": 0.0511
+      },
+      {
+        "update": 17.0,
+        "difficulty": 0.85,
+        "pg_loss": 0.0154,
+        "vf_loss": 0.0269,
+        "mean_rew": 0.0033,
+        "win_rate": 0.0459
+      },
+      {
+        "update": 18.0,
+        "difficulty": 0.85,
+        "pg_loss": 0.0092,
+        "vf_loss": 0.0238,
+        "mean_rew": 0.0031,
+        "win_rate": 0.0445
+      },
+      {
+        "update": 19.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0023,
+        "vf_loss": 0.0403,
+        "mean_rew": 0.0031,
+        "win_rate": 0.0495
+      },
+      {
+        "update": 20.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0387,
+        "vf_loss": 0.0262,
+        "mean_rew": 0.0027,
+        "win_rate": 0.0364
+      },
+      {
+        "update": 21.0,
+        "difficulty": 0.55,
+        "pg_loss": 0.0228,
+        "vf_loss": 0.0385,
+        "mean_rew": 0.0033,
+        "win_rate": 0.0477
+      },
+      {
+        "update": 22.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.026,
+        "vf_loss": 0.0296,
+        "mean_rew": 0.0032,
+        "win_rate": 0.0215
+      },
+      {
+        "update": 23.0,
+        "difficulty": 0.85,
+        "pg_loss": 0.0032,
+        "vf_loss": 0.0207,
+        "mean_rew": 0.003,
+        "win_rate": 0.0601
+      },
+      {
+        "update": 24.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0167,
+        "vf_loss": 0.0435,
+        "mean_rew": 0.0031,
+        "win_rate": 0.0372
+      },
+      {
+        "update": 25.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0243,
+        "vf_loss": 0.0449,
+        "mean_rew": 0.0037,
+        "win_rate": 0.0912
+      },
+      {
+        "update": 26.0,
+        "difficulty": 0.55,
+        "pg_loss": -0.0237,
+        "vf_loss": 0.0259,
+        "mean_rew": 0.0029,
+        "win_rate": 0.0369
+      },
+      {
+        "update": 27.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.0049,
+        "vf_loss": 0.0271,
+        "mean_rew": 0.0028,
+        "win_rate": 0.0338
+      },
+      {
+        "update": 28.0,
+        "difficulty": 0.85,
+        "pg_loss": 0.0022,
+        "vf_loss": 0.0255,
+        "mean_rew": 0.0027,
+        "win_rate": 0.0285
+      },
+      {
+        "update": 29.0,
+        "difficulty": 1.15,
+        "pg_loss": 0.0046,
+        "vf_loss": 0.0287,
+        "mean_rew": 0.0029,
+        "win_rate": 0.0717
+      },
+      {
+        "update": 30.0,
+        "difficulty": 1.15,
+        "pg_loss": 0.0196,
+        "vf_loss": 0.0309,
+        "mean_rew": 0.003,
+        "win_rate": 0.0421
+      },
+      {
+        "update": 31.0,
+        "difficulty": 0.55,
+        "pg_loss": -0.0078,
+        "vf_loss": 0.027,
+        "mean_rew": 0.0033,
+        "win_rate": 0.0467
+      },
+      {
+        "update": 32.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.0122,
+        "vf_loss": 0.0244,
+        "mean_rew": 0.0032,
+        "win_rate": 0.0537
+      },
+      {
+        "update": 33.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.0156,
+        "vf_loss": 0.0256,
+        "mean_rew": 0.0031,
+        "win_rate": 0.056
+      },
+      {
+        "update": 34.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0141,
+        "vf_loss": 0.027,
+        "mean_rew": 0.003,
+        "win_rate": 0.0657
+      },
+      {
+        "update": 35.0,
+        "difficulty": 1.15,
+        "pg_loss": 0.0338,
+        "vf_loss": 0.0282,
+        "mean_rew": 0.0032,
+        "win_rate": 0.0658
+      },
+      {
+        "update": 36.0,
+        "difficulty": 0.55,
+        "pg_loss": -0.0207,
+        "vf_loss": 0.0327,
+        "mean_rew": 0.0031,
+        "win_rate": 0.0496
+      },
+      {
+        "update": 37.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.0332,
+        "vf_loss": 0.0288,
+        "mean_rew": 0.0033,
+        "win_rate": 0.0803
+      },
+      {
+        "update": 38.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.0334,
+        "vf_loss": 0.0219,
+        "mean_rew": 0.0033,
+        "win_rate": 0.0459
+      },
+      {
+        "update": 39.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0509,
+        "vf_loss": 0.0332,
+        "mean_rew": 0.0033,
+        "win_rate": 0.064
+      },
+      {
+        "update": 40.0,
+        "difficulty": 1.15,
+        "pg_loss": 0.0095,
+        "vf_loss": 0.0416,
+        "mean_rew": 0.0031,
+        "win_rate": 0.0529
+      },
+      {
+        "update": 41.0,
+        "difficulty": 0.55,
+        "pg_loss": 0.009,
+        "vf_loss": 0.0322,
+        "mean_rew": 0.003,
+        "win_rate": 0.0689
+      },
+      {
+        "update": 42.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.026,
+        "vf_loss": 0.0242,
+        "mean_rew": 0.0031,
+        "win_rate": 0.0504
+      },
+      {
+        "update": 43.0,
+        "difficulty": 0.85,
+        "pg_loss": 0.0168,
+        "vf_loss": 0.028,
+        "mean_rew": 0.0031,
+        "win_rate": 0.0482
+      },
+      {
+        "update": 44.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0014,
+        "vf_loss": 0.0273,
+        "mean_rew": 0.0029,
+        "win_rate": 0.0434
+      },
+      {
+        "update": 45.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0109,
+        "vf_loss": 0.0429,
+        "mean_rew": 0.0032,
+        "win_rate": 0.0411
+      },
+      {
+        "update": 46.0,
+        "difficulty": 0.55,
+        "pg_loss": 0.0112,
+        "vf_loss": 0.0224,
+        "mean_rew": 0.0033,
+        "win_rate": 0.0769
+      },
+      {
+        "update": 47.0,
+        "difficulty": 0.85,
+        "pg_loss": 0.0077,
+        "vf_loss": 0.0203,
+        "mean_rew": 0.0031,
+        "win_rate": 0.0507
+      },
+      {
+        "update": 48.0,
+        "difficulty": 0.85,
+        "pg_loss": 0.0081,
+        "vf_loss": 0.0292,
+        "mean_rew": 0.0029,
+        "win_rate": 0.035
+      },
+      {
+        "update": 49.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0209,
+        "vf_loss": 0.0425,
+        "mean_rew": 0.0037,
+        "win_rate": 0.0607
+      },
+      {
+        "update": 50.0,
+        "difficulty": 1.15,
+        "pg_loss": 0.0226,
+        "vf_loss": 0.0435,
+        "mean_rew": 0.0038,
+        "win_rate": 0.0881
+      },
+      {
+        "update": 51.0,
+        "difficulty": 0.55,
+        "pg_loss": -0.0332,
+        "vf_loss": 0.0287,
+        "mean_rew": 0.0033,
+        "win_rate": 0.0359
+      },
+      {
+        "update": 52.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.0301,
+        "vf_loss": 0.0257,
+        "mean_rew": 0.0033,
+        "win_rate": 0.0544
+      },
+      {
+        "update": 53.0,
+        "difficulty": 0.85,
+        "pg_loss": 0.0315,
+        "vf_loss": 0.0216,
+        "mean_rew": 0.0029,
+        "win_rate": 0.029
+      },
+      {
+        "update": 54.0,
+        "difficulty": 1.15,
+        "pg_loss": 0.012,
+        "vf_loss": 0.0328,
+        "mean_rew": 0.0029,
+        "win_rate": 0.0331
+      },
+      {
+        "update": 55.0,
+        "difficulty": 1.15,
+        "pg_loss": 0.0247,
+        "vf_loss": 0.0443,
+        "mean_rew": 0.0039,
+        "win_rate": 0.1033
+      },
+      {
+        "update": 56.0,
+        "difficulty": 0.55,
+        "pg_loss": -0.0125,
+        "vf_loss": 0.0302,
+        "mean_rew": 0.0034,
+        "win_rate": 0.0538
+      },
+      {
+        "update": 57.0,
+        "difficulty": 0.85,
+        "pg_loss": 0.0096,
+        "vf_loss": 0.0263,
+        "mean_rew": 0.0032,
+        "win_rate": 0.061
+      },
+      {
+        "update": 58.0,
+        "difficulty": 0.85,
+        "pg_loss": 0.008,
+        "vf_loss": 0.0196,
+        "mean_rew": 0.0031,
+        "win_rate": 0.0329
+      },
+      {
+        "update": 59.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0202,
+        "vf_loss": 0.0415,
+        "mean_rew": 0.0032,
+        "win_rate": 0.0649
+      },
+      {
+        "update": 60.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0192,
+        "vf_loss": 0.0334,
+        "mean_rew": 0.0032,
+        "win_rate": 0.0494
+      },
+      {
+        "update": 61.0,
+        "difficulty": 0.55,
+        "pg_loss": -0.0126,
+        "vf_loss": 0.0354,
+        "mean_rew": 0.0034,
+        "win_rate": 0.0694
+      },
+      {
+        "update": 62.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.0328,
+        "vf_loss": 0.0207,
+        "mean_rew": 0.0032,
+        "win_rate": 0.0376
+      },
+      {
+        "update": 63.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.0178,
+        "vf_loss": 0.0286,
+        "mean_rew": 0.0032,
+        "win_rate": 0.0444
+      },
+      {
+        "update": 64.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0114,
+        "vf_loss": 0.0342,
+        "mean_rew": 0.0033,
+        "win_rate": 0.0656
+      },
+      {
+        "update": 65.0,
+        "difficulty": 1.15,
+        "pg_loss": 0.0336,
+        "vf_loss": 0.0252,
+        "mean_rew": 0.0032,
+        "win_rate": 0.0937
+      },
+      {
+        "update": 66.0,
+        "difficulty": 0.55,
+        "pg_loss": 0.0002,
+        "vf_loss": 0.0307,
+        "mean_rew": 0.0033,
+        "win_rate": 0.0528
+      },
+      {
+        "update": 67.0,
+        "difficulty": 0.85,
+        "pg_loss": 0.0137,
+        "vf_loss": 0.0232,
+        "mean_rew": 0.0035,
+        "win_rate": 0.0475
+      },
+      {
+        "update": 68.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.0089,
+        "vf_loss": 0.0259,
+        "mean_rew": 0.0032,
+        "win_rate": 0.0712
+      },
+      {
+        "update": 69.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0182,
+        "vf_loss": 0.0367,
+        "mean_rew": 0.0035,
+        "win_rate": 0.0508
+      },
+      {
+        "update": 70.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0358,
+        "vf_loss": 0.0429,
+        "mean_rew": 0.0034,
+        "win_rate": 0.0742
+      },
+      {
+        "update": 71.0,
+        "difficulty": 0.55,
+        "pg_loss": 0.0236,
+        "vf_loss": 0.0358,
+        "mean_rew": 0.0036,
+        "win_rate": 0.0688
+      },
+      {
+        "update": 72.0,
+        "difficulty": 0.85,
+        "pg_loss": 0.0148,
+        "vf_loss": 0.0254,
+        "mean_rew": 0.003,
+        "win_rate": 0.0381
+      },
+      {
+        "update": 73.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.0271,
+        "vf_loss": 0.0245,
+        "mean_rew": 0.003,
+        "win_rate": 0.036
+      },
+      {
+        "update": 74.0,
+        "difficulty": 1.15,
+        "pg_loss": 0.0063,
+        "vf_loss": 0.0292,
+        "mean_rew": 0.0032,
+        "win_rate": 0.0653
+      },
+      {
+        "update": 75.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0112,
+        "vf_loss": 0.031,
+        "mean_rew": 0.0041,
+        "win_rate": 0.1095
+      },
+      {
+        "update": 76.0,
+        "difficulty": 0.55,
+        "pg_loss": -0.0162,
+        "vf_loss": 0.0307,
+        "mean_rew": 0.0035,
+        "win_rate": 0.0578
+      },
+      {
+        "update": 77.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.0296,
+        "vf_loss": 0.0295,
+        "mean_rew": 0.0033,
+        "win_rate": 0.058
+      },
+      {
+        "update": 78.0,
+        "difficulty": 0.85,
+        "pg_loss": 0.0018,
+        "vf_loss": 0.0199,
+        "mean_rew": 0.0031,
+        "win_rate": 0.0395
+      },
+      {
+        "update": 79.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0045,
+        "vf_loss": 0.0397,
+        "mean_rew": 0.0035,
+        "win_rate": 0.061
+      },
+      {
+        "update": 80.0,
+        "difficulty": 1.15,
+        "pg_loss": 0.0168,
+        "vf_loss": 0.0307,
+        "mean_rew": 0.0037,
+        "win_rate": 0.0594
+      },
+      {
+        "update": 81.0,
+        "difficulty": 0.55,
+        "pg_loss": -0.0137,
+        "vf_loss": 0.0254,
+        "mean_rew": 0.0031,
+        "win_rate": 0.0296
+      },
+      {
+        "update": 82.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.0296,
+        "vf_loss": 0.0283,
+        "mean_rew": 0.0035,
+        "win_rate": 0.0352
+      },
+      {
+        "update": 83.0,
+        "difficulty": 0.85,
+        "pg_loss": 0.0003,
+        "vf_loss": 0.02,
+        "mean_rew": 0.0029,
+        "win_rate": 0.0269
+      },
+      {
+        "update": 84.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.029,
+        "vf_loss": 0.0453,
+        "mean_rew": 0.0033,
+        "win_rate": 0.0759
+      },
+      {
+        "update": 85.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0067,
+        "vf_loss": 0.0492,
+        "mean_rew": 0.0036,
+        "win_rate": 0.0865
+      },
+      {
+        "update": 86.0,
+        "difficulty": 0.55,
+        "pg_loss": -0.0214,
+        "vf_loss": 0.0371,
+        "mean_rew": 0.0038,
+        "win_rate": 0.0584
+      },
+      {
+        "update": 87.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.0193,
+        "vf_loss": 0.0256,
+        "mean_rew": 0.0033,
+        "win_rate": 0.059
+      },
+      {
+        "update": 88.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.0235,
+        "vf_loss": 0.0241,
+        "mean_rew": 0.0035,
+        "win_rate": 0.0561
+      },
+      {
+        "update": 89.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0089,
+        "vf_loss": 0.032,
+        "mean_rew": 0.0034,
+        "win_rate": 0.0544
+      },
+      {
+        "update": 90.0,
+        "difficulty": 1.15,
+        "pg_loss": 0.0115,
+        "vf_loss": 0.027,
+        "mean_rew": 0.0037,
+        "win_rate": 0.0749
+      },
+      {
+        "update": 91.0,
+        "difficulty": 0.55,
+        "pg_loss": -0.0207,
+        "vf_loss": 0.0376,
+        "mean_rew": 0.0038,
+        "win_rate": 0.0835
+      },
+      {
+        "update": 92.0,
+        "difficulty": 0.85,
+        "pg_loss": 0.0013,
+        "vf_loss": 0.0276,
+        "mean_rew": 0.0033,
+        "win_rate": 0.0531
+      },
+      {
+        "update": 93.0,
+        "difficulty": 0.85,
+        "pg_loss": 0.0061,
+        "vf_loss": 0.0213,
+        "mean_rew": 0.0032,
+        "win_rate": 0.0634
+      },
+      {
+        "update": 94.0,
+        "difficulty": 1.15,
+        "pg_loss": 0.008,
+        "vf_loss": 0.0357,
+        "mean_rew": 0.0032,
+        "win_rate": 0.0498
+      },
+      {
+        "update": 95.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0224,
+        "vf_loss": 0.0325,
+        "mean_rew": 0.0035,
+        "win_rate": 0.0576
+      },
+      {
+        "update": 96.0,
+        "difficulty": 0.55,
+        "pg_loss": -0.0042,
+        "vf_loss": 0.0325,
+        "mean_rew": 0.0036,
+        "win_rate": 0.0725
+      },
+      {
+        "update": 97.0,
+        "difficulty": 0.85,
+        "pg_loss": 0.024,
+        "vf_loss": 0.0228,
+        "mean_rew": 0.0035,
+        "win_rate": 0.0558
+      },
+      {
+        "update": 98.0,
+        "difficulty": 0.85,
+        "pg_loss": 0.0336,
+        "vf_loss": 0.0277,
+        "mean_rew": 0.0033,
+        "win_rate": 0.0516
+      },
+      {
+        "update": 99.0,
+        "difficulty": 1.15,
+        "pg_loss": 0.0165,
+        "vf_loss": 0.034,
+        "mean_rew": 0.0038,
+        "win_rate": 0.0942
+      },
+      {
+        "update": 100.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0322,
+        "vf_loss": 0.0314,
+        "mean_rew": 0.0039,
+        "win_rate": 0.1058
+      },
+      {
+        "update": 101.0,
+        "difficulty": 0.55,
+        "pg_loss": -0.0285,
+        "vf_loss": 0.0296,
+        "mean_rew": 0.0035,
+        "win_rate": 0.0473
+      },
+      {
+        "update": 102.0,
+        "difficulty": 0.85,
+        "pg_loss": 0.0164,
+        "vf_loss": 0.0245,
+        "mean_rew": 0.0034,
+        "win_rate": 0.0592
+      },
+      {
+        "update": 103.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.007,
+        "vf_loss": 0.0265,
+        "mean_rew": 0.0031,
+        "win_rate": 0.0382
+      },
+      {
+        "update": 104.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0186,
+        "vf_loss": 0.0419,
+        "mean_rew": 0.0033,
+        "win_rate": 0.0416
+      },
+      {
+        "update": 105.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0283,
+        "vf_loss": 0.0394,
+        "mean_rew": 0.0034,
+        "win_rate": 0.0565
+      },
+      {
+        "update": 106.0,
+        "difficulty": 0.55,
+        "pg_loss": 0.032,
+        "vf_loss": 0.0388,
+        "mean_rew": 0.0039,
+        "win_rate": 0.0923
+      },
+      {
+        "update": 107.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.031,
+        "vf_loss": 0.0305,
+        "mean_rew": 0.0035,
+        "win_rate": 0.046
+      },
+      {
+        "update": 108.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.0049,
+        "vf_loss": 0.0282,
+        "mean_rew": 0.0032,
+        "win_rate": 0.0606
+      },
+      {
+        "update": 109.0,
+        "difficulty": 1.15,
+        "pg_loss": 0.0161,
+        "vf_loss": 0.0283,
+        "mean_rew": 0.0033,
+        "win_rate": 0.0463
+      },
+      {
+        "update": 110.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0119,
+        "vf_loss": 0.0472,
+        "mean_rew": 0.0042,
+        "win_rate": 0.129
+      },
+      {
+        "update": 111.0,
+        "difficulty": 0.55,
+        "pg_loss": -0.0106,
+        "vf_loss": 0.0358,
+        "mean_rew": 0.0039,
+        "win_rate": 0.0859
+      },
+      {
+        "update": 112.0,
+        "difficulty": 0.85,
+        "pg_loss": 0.0213,
+        "vf_loss": 0.025,
+        "mean_rew": 0.0037,
+        "win_rate": 0.0757
+      },
+      {
+        "update": 113.0,
+        "difficulty": 0.85,
+        "pg_loss": 0.0013,
+        "vf_loss": 0.0231,
+        "mean_rew": 0.0033,
+        "win_rate": 0.0493
+      },
+      {
+        "update": 114.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0131,
+        "vf_loss": 0.0355,
+        "mean_rew": 0.0032,
+        "win_rate": 0.0611
+      },
+      {
+        "update": 115.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.043,
+        "vf_loss": 0.0353,
+        "mean_rew": 0.0036,
+        "win_rate": 0.0728
+      },
+      {
+        "update": 116.0,
+        "difficulty": 0.55,
+        "pg_loss": -0.002,
+        "vf_loss": 0.0319,
+        "mean_rew": 0.0036,
+        "win_rate": 0.0748
+      },
+      {
+        "update": 117.0,
+        "difficulty": 0.85,
+        "pg_loss": 0.0172,
+        "vf_loss": 0.0264,
+        "mean_rew": 0.0036,
+        "win_rate": 0.1017
+      },
+      {
+        "update": 118.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.0025,
+        "vf_loss": 0.027,
+        "mean_rew": 0.0033,
+        "win_rate": 0.0598
+      },
+      {
+        "update": 119.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0056,
+        "vf_loss": 0.047,
+        "mean_rew": 0.0032,
+        "win_rate": 0.0634
+      },
+      {
+        "update": 120.0,
+        "difficulty": 1.15,
+        "pg_loss": 0.0158,
+        "vf_loss": 0.0333,
+        "mean_rew": 0.0038,
+        "win_rate": 0.056
+      },
+      {
+        "update": 121.0,
+        "difficulty": 0.55,
+        "pg_loss": 0.0302,
+        "vf_loss": 0.0264,
+        "mean_rew": 0.0021,
+        "win_rate": 0.0
+      },
+      {
+        "update": 122.0,
+        "difficulty": 0.85,
+        "pg_loss": 0.0102,
+        "vf_loss": 0.0159,
+        "mean_rew": 0.0032,
+        "win_rate": 0.0
+      },
+      {
+        "update": 123.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.0286,
+        "vf_loss": 0.0206,
+        "mean_rew": 0.0034,
+        "win_rate": 0.0105
+      },
+      {
+        "update": 124.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0377,
+        "vf_loss": 0.0273,
+        "mean_rew": 0.003,
+        "win_rate": 0.0219
+      },
+      {
+        "update": 125.0,
+        "difficulty": 1.15,
+        "pg_loss": 0.0397,
+        "vf_loss": 0.0429,
+        "mean_rew": 0.0033,
+        "win_rate": 0.0437
+      },
+      {
+        "update": 126.0,
+        "difficulty": 0.55,
+        "pg_loss": 0.0047,
+        "vf_loss": 0.0422,
+        "mean_rew": 0.0036,
+        "win_rate": 0.0394
+      },
+      {
+        "update": 127.0,
+        "difficulty": 0.85,
+        "pg_loss": 0.0076,
+        "vf_loss": 0.0259,
+        "mean_rew": 0.0039,
+        "win_rate": 0.0621
+      },
+      {
+        "update": 128.0,
+        "difficulty": 0.85,
+        "pg_loss": 0.001,
+        "vf_loss": 0.0233,
+        "mean_rew": 0.0035,
+        "win_rate": 0.0253
+      },
+      {
+        "update": 129.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.023,
+        "vf_loss": 0.037,
+        "mean_rew": 0.0036,
+        "win_rate": 0.063
+      },
+      {
+        "update": 130.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0065,
+        "vf_loss": 0.0401,
+        "mean_rew": 0.0036,
+        "win_rate": 0.0758
+      },
+      {
+        "update": 131.0,
+        "difficulty": 0.55,
+        "pg_loss": 0.0209,
+        "vf_loss": 0.0287,
+        "mean_rew": 0.0033,
+        "win_rate": 0.0275
+      },
+      {
+        "update": 132.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.0152,
+        "vf_loss": 0.0343,
+        "mean_rew": 0.0038,
+        "win_rate": 0.057
+      },
+      {
+        "update": 133.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.0033,
+        "vf_loss": 0.0242,
+        "mean_rew": 0.0034,
+        "win_rate": 0.0236
+      },
+      {
+        "update": 134.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0152,
+        "vf_loss": 0.0265,
+        "mean_rew": 0.0033,
+        "win_rate": 0.0338
+      },
+      {
+        "update": 135.0,
+        "difficulty": 1.15,
+        "pg_loss": 0.0298,
+        "vf_loss": 0.041,
+        "mean_rew": 0.0041,
+        "win_rate": 0.0916
+      },
+      {
+        "update": 136.0,
+        "difficulty": 0.55,
+        "pg_loss": -0.0151,
+        "vf_loss": 0.0308,
+        "mean_rew": 0.0034,
+        "win_rate": 0.0395
+      },
+      {
+        "update": 137.0,
+        "difficulty": 0.85,
+        "pg_loss": 0.0474,
+        "vf_loss": 0.0279,
+        "mean_rew": 0.0041,
+        "win_rate": 0.0726
+      },
+      {
+        "update": 138.0,
+        "difficulty": 0.85,
+        "pg_loss": 0.0146,
+        "vf_loss": 0.0265,
+        "mean_rew": 0.0034,
+        "win_rate": 0.0187
+      },
+      {
+        "update": 139.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0124,
+        "vf_loss": 0.0582,
+        "mean_rew": 0.0039,
+        "win_rate": 0.0759
+      },
+      {
+        "update": 140.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0133,
+        "vf_loss": 0.043,
+        "mean_rew": 0.0044,
+        "win_rate": 0.1155
+      },
+      {
+        "update": 141.0,
+        "difficulty": 0.55,
+        "pg_loss": 0.0244,
+        "vf_loss": 0.0389,
+        "mean_rew": 0.0032,
+        "win_rate": 0.0305
+      },
+      {
+        "update": 142.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.0048,
+        "vf_loss": 0.0397,
+        "mean_rew": 0.0038,
+        "win_rate": 0.0696
+      },
+      {
+        "update": 143.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.0049,
+        "vf_loss": 0.0339,
+        "mean_rew": 0.0036,
+        "win_rate": 0.0487
+      },
+      {
+        "update": 144.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0324,
+        "vf_loss": 0.042,
+        "mean_rew": 0.0038,
+        "win_rate": 0.0689
+      },
+      {
+        "update": 145.0,
+        "difficulty": 1.15,
+        "pg_loss": 0.0034,
+        "vf_loss": 0.0431,
+        "mean_rew": 0.0044,
+        "win_rate": 0.0977
+      },
+      {
+        "update": 146.0,
+        "difficulty": 0.55,
+        "pg_loss": -0.0172,
+        "vf_loss": 0.0323,
+        "mean_rew": 0.0035,
+        "win_rate": 0.0463
+      },
+      {
+        "update": 147.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.0031,
+        "vf_loss": 0.0375,
+        "mean_rew": 0.004,
+        "win_rate": 0.084
+      },
+      {
+        "update": 148.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.0135,
+        "vf_loss": 0.0277,
+        "mean_rew": 0.0035,
+        "win_rate": 0.0216
+      },
+      {
+        "update": 149.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0469,
+        "vf_loss": 0.0393,
+        "mean_rew": 0.004,
+        "win_rate": 0.0517
+      },
+      {
+        "update": 150.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0065,
+        "vf_loss": 0.0337,
+        "mean_rew": 0.004,
+        "win_rate": 0.0692
+      },
+      {
+        "update": 151.0,
+        "difficulty": 0.55,
+        "pg_loss": -0.0367,
+        "vf_loss": 0.0404,
+        "mean_rew": 0.0038,
+        "win_rate": 0.0673
+      },
+      {
+        "update": 152.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.0277,
+        "vf_loss": 0.0348,
+        "mean_rew": 0.0038,
+        "win_rate": 0.053
+      },
+      {
+        "update": 153.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.0092,
+        "vf_loss": 0.0237,
+        "mean_rew": 0.0033,
+        "win_rate": 0.0161
+      },
+      {
+        "update": 154.0,
+        "difficulty": 1.15,
+        "pg_loss": 0.0071,
+        "vf_loss": 0.0538,
+        "mean_rew": 0.004,
+        "win_rate": 0.0787
+      },
+      {
+        "update": 155.0,
+        "difficulty": 1.15,
+        "pg_loss": 0.0302,
+        "vf_loss": 0.04,
+        "mean_rew": 0.0039,
+        "win_rate": 0.083
+      },
+      {
+        "update": 156.0,
+        "difficulty": 0.55,
+        "pg_loss": -0.0227,
+        "vf_loss": 0.0337,
+        "mean_rew": 0.0038,
+        "win_rate": 0.0656
+      },
+      {
+        "update": 157.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.0047,
+        "vf_loss": 0.0302,
+        "mean_rew": 0.0034,
+        "win_rate": 0.0328
+      },
+      {
+        "update": 158.0,
+        "difficulty": 0.85,
+        "pg_loss": 0.002,
+        "vf_loss": 0.0257,
+        "mean_rew": 0.0032,
+        "win_rate": 0.0147
+      },
+      {
+        "update": 159.0,
+        "difficulty": 1.15,
+        "pg_loss": 0.0004,
+        "vf_loss": 0.0294,
+        "mean_rew": 0.0033,
+        "win_rate": 0.0368
+      },
+      {
+        "update": 160.0,
+        "difficulty": 1.15,
+        "pg_loss": 0.01,
+        "vf_loss": 0.044,
+        "mean_rew": 0.0036,
+        "win_rate": 0.0798
+      },
+      {
+        "update": 161.0,
+        "difficulty": 0.55,
+        "pg_loss": 0.0192,
+        "vf_loss": 0.0372,
+        "mean_rew": 0.0041,
+        "win_rate": 0.0899
+      },
+      {
+        "update": 162.0,
+        "difficulty": 0.85,
+        "pg_loss": 0.0347,
+        "vf_loss": 0.0384,
+        "mean_rew": 0.0038,
+        "win_rate": 0.0543
+      },
+      {
+        "update": 163.0,
+        "difficulty": 0.85,
+        "pg_loss": 0.0229,
+        "vf_loss": 0.0294,
+        "mean_rew": 0.0031,
+        "win_rate": 0.0098
+      },
+      {
+        "update": 164.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0088,
+        "vf_loss": 0.0452,
+        "mean_rew": 0.0037,
+        "win_rate": 0.0657
+      },
+      {
+        "update": 165.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.019,
+        "vf_loss": 0.0473,
+        "mean_rew": 0.0036,
+        "win_rate": 0.0582
+      },
+      {
+        "update": 166.0,
+        "difficulty": 0.55,
+        "pg_loss": -0.0197,
+        "vf_loss": 0.0391,
+        "mean_rew": 0.0035,
+        "win_rate": 0.0495
+      },
+      {
+        "update": 167.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.0422,
+        "vf_loss": 0.0369,
+        "mean_rew": 0.004,
+        "win_rate": 0.0841
+      },
+      {
+        "update": 168.0,
+        "difficulty": 0.85,
+        "pg_loss": 0.0226,
+        "vf_loss": 0.0289,
+        "mean_rew": 0.0037,
+        "win_rate": 0.0403
+      },
+      {
+        "update": 169.0,
+        "difficulty": 1.15,
+        "pg_loss": 0.0172,
+        "vf_loss": 0.0304,
+        "mean_rew": 0.0037,
+        "win_rate": 0.0574
+      },
+      {
+        "update": 170.0,
+        "difficulty": 1.15,
+        "pg_loss": 0.0178,
+        "vf_loss": 0.0374,
+        "mean_rew": 0.0034,
+        "win_rate": 0.0485
+      },
+      {
+        "update": 171.0,
+        "difficulty": 0.55,
+        "pg_loss": -0.0072,
+        "vf_loss": 0.0449,
+        "mean_rew": 0.0036,
+        "win_rate": 0.0566
+      },
+      {
+        "update": 172.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.032,
+        "vf_loss": 0.038,
+        "mean_rew": 0.0035,
+        "win_rate": 0.0525
+      },
+      {
+        "update": 173.0,
+        "difficulty": 0.85,
+        "pg_loss": 0.0409,
+        "vf_loss": 0.0276,
+        "mean_rew": 0.0033,
+        "win_rate": 0.0328
+      },
+      {
+        "update": 174.0,
+        "difficulty": 1.15,
+        "pg_loss": 0.0187,
+        "vf_loss": 0.0527,
+        "mean_rew": 0.0036,
+        "win_rate": 0.0619
+      },
+      {
+        "update": 175.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0311,
+        "vf_loss": 0.039,
+        "mean_rew": 0.0038,
+        "win_rate": 0.0706
+      },
+      {
+        "update": 176.0,
+        "difficulty": 0.55,
+        "pg_loss": -0.0163,
+        "vf_loss": 0.0369,
+        "mean_rew": 0.0031,
+        "win_rate": 0.0311
+      },
+      {
+        "update": 177.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.0166,
+        "vf_loss": 0.0311,
+        "mean_rew": 0.0038,
+        "win_rate": 0.0574
+      },
+      {
+        "update": 178.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.034,
+        "vf_loss": 0.0308,
+        "mean_rew": 0.0036,
+        "win_rate": 0.0371
+      },
+      {
+        "update": 179.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0479,
+        "vf_loss": 0.0523,
+        "mean_rew": 0.0038,
+        "win_rate": 0.0873
+      },
+      {
+        "update": 180.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0455,
+        "vf_loss": 0.0565,
+        "mean_rew": 0.004,
+        "win_rate": 0.0957
+      },
+      {
+        "update": 181.0,
+        "difficulty": 0.55,
+        "pg_loss": -0.0017,
+        "vf_loss": 0.0427,
+        "mean_rew": 0.0038,
+        "win_rate": 0.0743
+      },
+      {
+        "update": 182.0,
+        "difficulty": 0.85,
+        "pg_loss": 0.0161,
+        "vf_loss": 0.026,
+        "mean_rew": 0.0039,
+        "win_rate": 0.0628
+      },
+      {
+        "update": 183.0,
+        "difficulty": 0.85,
+        "pg_loss": 0.0058,
+        "vf_loss": 0.0312,
+        "mean_rew": 0.0033,
+        "win_rate": 0.0216
+      },
+      {
+        "update": 184.0,
+        "difficulty": 1.15,
+        "pg_loss": 0.0031,
+        "vf_loss": 0.0326,
+        "mean_rew": 0.0035,
+        "win_rate": 0.0573
+      },
+      {
+        "update": 185.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0139,
+        "vf_loss": 0.0409,
+        "mean_rew": 0.0044,
+        "win_rate": 0.0786
+      },
+      {
+        "update": 186.0,
+        "difficulty": 0.55,
+        "pg_loss": 0.0084,
+        "vf_loss": 0.0351,
+        "mean_rew": 0.0035,
+        "win_rate": 0.0383
+      },
+      {
+        "update": 187.0,
+        "difficulty": 0.85,
+        "pg_loss": 0.0399,
+        "vf_loss": 0.0289,
+        "mean_rew": 0.0037,
+        "win_rate": 0.0681
+      },
+      {
+        "update": 188.0,
+        "difficulty": 0.85,
+        "pg_loss": 0.044,
+        "vf_loss": 0.0275,
+        "mean_rew": 0.0036,
+        "win_rate": 0.0423
+      },
+      {
+        "update": 189.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0189,
+        "vf_loss": 0.0403,
+        "mean_rew": 0.0041,
+        "win_rate": 0.0745
+      },
+      {
+        "update": 190.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0277,
+        "vf_loss": 0.0371,
+        "mean_rew": 0.0035,
+        "win_rate": 0.0546
+      },
+      {
+        "update": 191.0,
+        "difficulty": 0.55,
+        "pg_loss": 0.0209,
+        "vf_loss": 0.0304,
+        "mean_rew": 0.0038,
+        "win_rate": 0.0697
+      },
+      {
+        "update": 192.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.0451,
+        "vf_loss": 0.0271,
+        "mean_rew": 0.0038,
+        "win_rate": 0.0467
+      },
+      {
+        "update": 193.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.0018,
+        "vf_loss": 0.0279,
+        "mean_rew": 0.0034,
+        "win_rate": 0.0261
+      },
+      {
+        "update": 194.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0047,
+        "vf_loss": 0.0401,
+        "mean_rew": 0.004,
+        "win_rate": 0.0931
+      },
+      {
+        "update": 195.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0189,
+        "vf_loss": 0.0407,
+        "mean_rew": 0.0038,
+        "win_rate": 0.067
+      },
+      {
+        "update": 196.0,
+        "difficulty": 0.55,
+        "pg_loss": -0.0104,
+        "vf_loss": 0.0332,
+        "mean_rew": 0.0035,
+        "win_rate": 0.0502
+      },
+      {
+        "update": 197.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.0256,
+        "vf_loss": 0.0418,
+        "mean_rew": 0.0037,
+        "win_rate": 0.0737
+      },
+      {
+        "update": 198.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.0354,
+        "vf_loss": 0.0252,
+        "mean_rew": 0.0035,
+        "win_rate": 0.0458
+      },
+      {
+        "update": 199.0,
+        "difficulty": 1.15,
+        "pg_loss": 0.0199,
+        "vf_loss": 0.0363,
+        "mean_rew": 0.0042,
+        "win_rate": 0.078
+      },
+      {
+        "update": 200.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0074,
+        "vf_loss": 0.0387,
+        "mean_rew": 0.0036,
+        "win_rate": 0.0675
+      },
+      {
+        "update": 201.0,
+        "difficulty": 0.55,
+        "pg_loss": -0.0048,
+        "vf_loss": 0.0397,
+        "mean_rew": 0.0035,
+        "win_rate": 0.042
+      },
+      {
+        "update": 202.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.0122,
+        "vf_loss": 0.0326,
+        "mean_rew": 0.0036,
+        "win_rate": 0.0529
+      },
+      {
+        "update": 203.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.0102,
+        "vf_loss": 0.0437,
+        "mean_rew": 0.0033,
+        "win_rate": 0.0583
+      },
+      {
+        "update": 204.0,
+        "difficulty": 1.15,
+        "pg_loss": 0.0213,
+        "vf_loss": 0.037,
+        "mean_rew": 0.0037,
+        "win_rate": 0.069
+      },
+      {
+        "update": 205.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0706,
+        "vf_loss": 0.0364,
+        "mean_rew": 0.0033,
+        "win_rate": 0.0417
+      },
+      {
+        "update": 206.0,
+        "difficulty": 0.55,
+        "pg_loss": -0.0257,
+        "vf_loss": 0.0389,
+        "mean_rew": 0.0034,
+        "win_rate": 0.0437
+      },
+      {
+        "update": 207.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.0119,
+        "vf_loss": 0.0348,
+        "mean_rew": 0.0036,
+        "win_rate": 0.0433
+      },
+      {
+        "update": 208.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.0378,
+        "vf_loss": 0.0301,
+        "mean_rew": 0.0031,
+        "win_rate": 0.0188
+      },
+      {
+        "update": 209.0,
+        "difficulty": 1.15,
+        "pg_loss": 0.0124,
+        "vf_loss": 0.0356,
+        "mean_rew": 0.0035,
+        "win_rate": 0.0522
+      },
+      {
+        "update": 210.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0028,
+        "vf_loss": 0.0346,
+        "mean_rew": 0.004,
+        "win_rate": 0.0651
+      },
+      {
+        "update": 211.0,
+        "difficulty": 0.55,
+        "pg_loss": 0.0179,
+        "vf_loss": 0.0316,
+        "mean_rew": 0.0035,
+        "win_rate": 0.0364
+      },
+      {
+        "update": 212.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.0381,
+        "vf_loss": 0.0271,
+        "mean_rew": 0.0038,
+        "win_rate": 0.0379
+      },
+      {
+        "update": 213.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.0375,
+        "vf_loss": 0.0358,
+        "mean_rew": 0.0038,
+        "win_rate": 0.0426
+      },
+      {
+        "update": 214.0,
+        "difficulty": 1.15,
+        "pg_loss": 0.0336,
+        "vf_loss": 0.0357,
+        "mean_rew": 0.0038,
+        "win_rate": 0.0703
+      },
+      {
+        "update": 215.0,
+        "difficulty": 1.15,
+        "pg_loss": 0.0019,
+        "vf_loss": 0.0477,
+        "mean_rew": 0.0039,
+        "win_rate": 0.0779
+      },
+      {
+        "update": 216.0,
+        "difficulty": 0.55,
+        "pg_loss": -0.0,
+        "vf_loss": 0.0331,
+        "mean_rew": 0.0036,
+        "win_rate": 0.0491
+      },
+      {
+        "update": 217.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.011,
+        "vf_loss": 0.0289,
+        "mean_rew": 0.0039,
+        "win_rate": 0.0404
+      },
+      {
+        "update": 218.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.0075,
+        "vf_loss": 0.0275,
+        "mean_rew": 0.0033,
+        "win_rate": 0.0144
+      },
+      {
+        "update": 219.0,
+        "difficulty": 1.15,
+        "pg_loss": 0.0013,
+        "vf_loss": 0.035,
+        "mean_rew": 0.0037,
+        "win_rate": 0.0597
+      },
+      {
+        "update": 220.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0036,
+        "vf_loss": 0.0476,
+        "mean_rew": 0.0041,
+        "win_rate": 0.0766
+      },
+      {
+        "update": 221.0,
+        "difficulty": 0.55,
+        "pg_loss": -0.0136,
+        "vf_loss": 0.0378,
+        "mean_rew": 0.0036,
+        "win_rate": 0.0585
+      },
+      {
+        "update": 222.0,
+        "difficulty": 0.85,
+        "pg_loss": 0.0181,
+        "vf_loss": 0.0326,
+        "mean_rew": 0.0038,
+        "win_rate": 0.0732
+      },
+      {
+        "update": 223.0,
+        "difficulty": 0.85,
+        "pg_loss": 0.0288,
+        "vf_loss": 0.0323,
+        "mean_rew": 0.0034,
+        "win_rate": 0.0406
+      },
+      {
+        "update": 224.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0319,
+        "vf_loss": 0.0529,
+        "mean_rew": 0.0037,
+        "win_rate": 0.0722
+      },
+      {
+        "update": 225.0,
+        "difficulty": 1.15,
+        "pg_loss": 0.0112,
+        "vf_loss": 0.0338,
+        "mean_rew": 0.0039,
+        "win_rate": 0.0648
+      },
+      {
+        "update": 226.0,
+        "difficulty": 0.55,
+        "pg_loss": -0.0105,
+        "vf_loss": 0.0315,
+        "mean_rew": 0.0038,
+        "win_rate": 0.0542
+      },
+      {
+        "update": 227.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.0103,
+        "vf_loss": 0.0468,
+        "mean_rew": 0.0038,
+        "win_rate": 0.0823
+      },
+      {
+        "update": 228.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.027,
+        "vf_loss": 0.0244,
+        "mean_rew": 0.0031,
+        "win_rate": 0.0341
+      },
+      {
+        "update": 229.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0235,
+        "vf_loss": 0.0432,
+        "mean_rew": 0.0034,
+        "win_rate": 0.0334
+      },
+      {
+        "update": 230.0,
+        "difficulty": 1.15,
+        "pg_loss": 0.0244,
+        "vf_loss": 0.0351,
+        "mean_rew": 0.0039,
+        "win_rate": 0.067
+      },
+      {
+        "update": 231.0,
+        "difficulty": 0.55,
+        "pg_loss": -0.0087,
+        "vf_loss": 0.0502,
+        "mean_rew": 0.0036,
+        "win_rate": 0.0474
+      },
+      {
+        "update": 232.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.0034,
+        "vf_loss": 0.0342,
+        "mean_rew": 0.0037,
+        "win_rate": 0.0586
+      },
+      {
+        "update": 233.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.0972,
+        "vf_loss": 0.0327,
+        "mean_rew": 0.0034,
+        "win_rate": 0.0438
+      },
+      {
+        "update": 234.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0207,
+        "vf_loss": 0.0454,
+        "mean_rew": 0.0039,
+        "win_rate": 0.0632
+      },
+      {
+        "update": 235.0,
+        "difficulty": 1.15,
+        "pg_loss": 0.012,
+        "vf_loss": 0.0522,
+        "mean_rew": 0.0038,
+        "win_rate": 0.0663
+      },
+      {
+        "update": 236.0,
+        "difficulty": 0.55,
+        "pg_loss": -0.0047,
+        "vf_loss": 0.0499,
+        "mean_rew": 0.0038,
+        "win_rate": 0.0678
+      },
+      {
+        "update": 237.0,
+        "difficulty": 0.85,
+        "pg_loss": 0.0226,
+        "vf_loss": 0.03,
+        "mean_rew": 0.004,
+        "win_rate": 0.0832
+      },
+      {
+        "update": 238.0,
+        "difficulty": 0.85,
+        "pg_loss": -0.0288,
+        "vf_loss": 0.0273,
+        "mean_rew": 0.0031,
+        "win_rate": 0.0367
+      },
+      {
+        "update": 239.0,
+        "difficulty": 1.15,
+        "pg_loss": 0.0064,
+        "vf_loss": 0.0485,
+        "mean_rew": 0.0035,
+        "win_rate": 0.0858
+      },
+      {
+        "update": 240.0,
+        "difficulty": 1.15,
+        "pg_loss": -0.0065,
+        "vf_loss": 0.0406,
+        "mean_rew": 0.0034,
+        "win_rate": 0.0437
+      }
+    ],
+    "wave_stage_transitions": [
+      {
+        "update": 120,
+        "from_stage": 2,
+        "to_stage": 3,
+        "reason": "BUDGET",
+        "stage_wr": 0.3711,
+        "stage_col": 323.2,
+        "refreshed_lr": 2.03e-05
+      }
+    ],
+    "ppo_last_update": {
+      "update": 240.0,
+      "difficulty": 1.15,
+      "pg_loss": -0.0065,
+      "vf_loss": 0.0406,
+      "mean_rew": 0.0034,
+      "win_rate": 0.0437
+    },
+    "eval_standard_diff": {
+      "evaluated_matches": 512.0,
+      "win_rate": 0.0176,
+      "mean_survival_ratio": 0.4423,
+      "mean_vanilla_score": 3414.6,
+      "mean_peak_colonists": 347.5,
+      "mean_colonists_end": 124.2,
+      "mean_s1_econ": 0.9397,
+      "mean_econ_g8h": 140.8,
+      "mean_wood_8h": 27.6,
+      "mean_stone_8h": 8.7,
+      "mean_fac_tier": 1.17,
+      "mean_econ_tech": 1.9,
+      "mean_barracks": 1.66,
+      "mean_army": 29.0,
+      "soft_lock_rate": 0.0,
+      "winners_mean_colonists": 1225.0,
+      "winners_mean_heavy_aoe": 0.75,
+      "mean_ally_saves": 2.3,
+      "mean_ally_revivals": 0.47,
+      "composite_rank_score": 0.0343
+    },
+    "pt_checkpoint": "D:\\ClaudeCodeProject\\TABCoopMod\\ai_trainer\\runs\\prod_vanilla_v11_long_polish\\tab_teammate_vanilla.pt",
+    "onnx_path": "D:\\ClaudeCodeProject\\TABCoopMod\\ai_trainer\\runs\\prod_vanilla_v11_long_polish\\tab_teammate_vanilla.onnx",
+    "onnx_size_bytes": 3257070,
+    "onnx_export_note": null,
+    "elapsed_sec": 10706.18
+  },
+  "sec_per_ppo_update": 44.61,
+  "onnx_runtime_cpu": {
+    "onnx_size_bytes": 3257070.0,
+    "onnx_size_mb": 3.106,
+    "max_abs_diff_action_logits": 1e-06,
+    "max_abs_diff_target_logits": 1.7e-05,
+    "max_abs_diff_value": 0.0,
+    "cpu_1thread_mean_ms": 0.882,
+    "cpu_1thread_p50_ms": 0.832,
+    "cpu_1thread_p95_ms": 1.088
+  },
+  "heldout_coop_and_solo_evaluation": {
+    "coop_difficulty_tiers": {
+      "standard_100_300pct": {
+        "trained_policy": {
+          "evaluated_matches": 512.0,
+          "win_rate": 0.1211,
+          "mean_survival_ratio": 0.583,
+          "mean_vanilla_score": 6421.4,
+          "mean_peak_colonists": 555.4,
+          "mean_colonists_end": 286.0,
+          "mean_s1_econ": 1.349,
+          "mean_econ_g8h": 352.4,
+          "mean_wood_8h": 28.1,
+          "mean_stone_8h": 9.4,
+          "mean_fac_tier": 1.42,
+          "mean_econ_tech": 2.41,
+          "mean_barracks": 2.27,
+          "mean_army": 83.8,
+          "soft_lock_rate": 0.0,
+          "winners_mean_colonists": 1527.2,
+          "winners_mean_heavy_aoe": 0.67,
+          "mean_ally_saves": 3.0,
+          "mean_ally_revivals": 0.54,
+          "composite_rank_score": 0.1757
+        },
+        "baseline_v2_policy": {
+          "evaluated_matches": 512.0,
+          "win_rate": 0.0781,
+          "mean_survival_ratio": 0.5789,
+          "mean_vanilla_score": 5179.8,
+          "mean_peak_colonists": 578.6,
+          "mean_colonists_end": 319.6,
+          "mean_s1_econ": 1.4978,
+          "mean_econ_g8h": 395.9,
+          "mean_wood_8h": 37.6,
+          "mean_stone_8h": 9.6,
+          "mean_fac_tier": 1.55,
+          "mean_econ_tech": 2.69,
+          "mean_barracks": 2.23,
+          "mean_army": 79.9,
+          "soft_lock_rate": 0.0,
+          "winners_mean_colonists": 1883.4,
+          "winners_mean_heavy_aoe": 4.85,
+          "mean_ally_saves": 2.99,
+          "mean_ally_revivals": 0.46,
+          "composite_rank_score": 0.1215
+        },
+        "heuristic_in_coop": {
+          "win_rate": 0.0215,
+          "mean_survival_ratio": 0.3606,
+          "mean_vanilla_score": 1812.3,
+          "mean_peak_colonists": 272.7
+        }
+      },
+      "hard_500_800pct": {
+        "trained_policy": {
+          "evaluated_matches": 512.0,
+          "win_rate": 0.0234,
+          "mean_survival_ratio": 0.4361,
+          "mean_vanilla_score": 3253.8,
+          "mean_peak_colonists": 344.8,
+          "mean_colonists_end": 158.4,
+          "mean_s1_econ": 0.9933,
+          "mean_econ_g8h": 224.4,
+          "mean_wood_8h": 26.6,
+          "mean_stone_8h": 9.3,
+          "mean_fac_tier": 1.13,
+          "mean_econ_tech": 1.84,
+          "mean_barracks": 1.58,
+          "mean_army": 35.6,
+          "soft_lock_rate": 0.0,
+          "winners_mean_colonists": 1643.3,
+          "winners_mean_heavy_aoe": 0.83,
+          "mean_ally_saves": 2.32,
+          "mean_ally_revivals": 0.39,
+          "composite_rank_score": 0.0389
+        },
+        "baseline_v2_policy": {
+          "evaluated_matches": 512.0,
+          "win_rate": 0.0293,
+          "mean_survival_ratio": 0.4453,
+          "mean_vanilla_score": 3197.5,
+          "mean_peak_colonists": 416.2,
+          "mean_colonists_end": 212.8,
+          "mean_s1_econ": 1.1379,
+          "mean_econ_g8h": 288.6,
+          "mean_wood_8h": 33.4,
+          "mean_stone_8h": 8.8,
+          "mean_fac_tier": 1.24,
+          "mean_econ_tech": 2.15,
+          "mean_barracks": 1.86,
+          "mean_army": 45.4,
+          "soft_lock_rate": 0.0,
+          "winners_mean_colonists": 2101.1,
+          "winners_mean_heavy_aoe": 0.35,
+          "mean_ally_saves": 2.18,
+          "mean_ally_revivals": 0.4,
+          "composite_rank_score": 0.0451
+        },
+        "heuristic_in_coop": {
+          "win_rate": 0.0137,
+          "mean_survival_ratio": 0.2905,
+          "mean_vanilla_score": 1503.6,
+          "mean_peak_colonists": 191.4
+        }
+      },
+      "extreme_900pct_plus": {
+        "trained_policy": {
+          "evaluated_matches": 512.0,
+          "win_rate": 0.0215,
+          "mean_survival_ratio": 0.378,
+          "mean_vanilla_score": 2698.0,
+          "mean_peak_colonists": 298.3,
+          "mean_colonists_end": 110.8,
+          "mean_s1_econ": 0.7989,
+          "mean_econ_g8h": 159.1,
+          "mean_wood_8h": 26.0,
+          "mean_stone_8h": 8.5,
+          "mean_fac_tier": 1.0,
+          "mean_econ_tech": 1.59,
+          "mean_barracks": 1.35,
+          "mean_army": 23.8,
+          "soft_lock_rate": 0.0,
+          "winners_mean_colonists": 1571.4,
+          "winners_mean_heavy_aoe": 0.35,
+          "mean_ally_saves": 1.84,
+          "mean_ally_revivals": 0.35,
+          "composite_rank_score": 0.0311
+        },
+        "baseline_v2_policy": {
+          "evaluated_matches": 512.0,
+          "win_rate": 0.0195,
+          "mean_survival_ratio": 0.344,
+          "mean_vanilla_score": 2545.5,
+          "mean_peak_colonists": 250.9,
+          "mean_colonists_end": 104.3,
+          "mean_s1_econ": 0.8046,
+          "mean_econ_g8h": 181.2,
+          "mean_wood_8h": 28.1,
+          "mean_stone_8h": 7.2,
+          "mean_fac_tier": 0.97,
+          "mean_econ_tech": 1.75,
+          "mean_barracks": 1.17,
+          "mean_army": 20.5,
+          "soft_lock_rate": 0.0,
+          "winners_mean_colonists": 1552.0,
+          "winners_mean_heavy_aoe": 0.04,
+          "mean_ally_saves": 1.59,
+          "mean_ally_revivals": 0.28,
+          "composite_rank_score": 0.0271
+        },
+        "heuristic_in_coop": {
+          "win_rate": 0.002,
+          "mean_survival_ratio": 0.2552,
+          "mean_vanilla_score": 1308.3,
+          "mean_peak_colonists": 126.3
+        }
+      }
+    },
+    "army_and_colonist_telemetry_hard_085": {
+      "trained_policy": {
+        "winners_mean_colonists": 1599.7,
+        "winners_max_colonists": 2582.0,
+        "winners_mean_army_R_So_Sn_Hv": [
+          184.6,
+          245.47,
+          24.94,
+          1.14
+        ]
+      },
+      "baseline_v2_policy": {
+        "winners_mean_colonists": 1778.2,
+        "winners_max_colonists": 2705.1,
+        "winners_mean_army_R_So_Sn_Hv": [
+          187.86,
+          208.09,
+          35.13,
+          5.96
+        ]
+      }
+    },
+    "coop_per_theme_hard_085": {
+      "AL": {
+        "trained_policy": {
+          "matches": 192,
+          "win_rate": 0.0156,
+          "mean_survival_ratio": 0.437,
+          "mean_vanilla_score": 3529.4,
+          "mean_peak_colonists": 407.6,
+          "winners_mean_colonists": 2134.7
+        },
+        "baseline_v2_policy": {
+          "matches": 213,
+          "win_rate": 0.0094,
+          "mean_survival_ratio": 0.3939,
+          "mean_vanilla_score": 2786.7,
+          "mean_peak_colonists": 365.1,
+          "winners_mean_colonists": 2594.0
+        }
+      },
+      "BR": {
+        "trained_policy": {
+          "matches": 84,
+          "win_rate": 0.0238,
+          "mean_survival_ratio": 0.5476,
+          "mean_vanilla_score": 2883.9,
+          "mean_peak_colonists": 587.8,
+          "winners_mean_colonists": 1418.6
+        },
+        "baseline_v2_policy": {
+          "matches": 70,
+          "win_rate": 0.0143,
+          "mean_survival_ratio": 0.5713,
+          "mean_vanilla_score": 2007.5,
+          "mean_peak_colonists": 602.1,
+          "winners_mean_colonists": 2705.1
+        }
+      },
+      "DS": {
+        "trained_policy": {
+          "matches": 180,
+          "win_rate": 0.0,
+          "mean_survival_ratio": 0.3637,
+          "mean_vanilla_score": 2439.1,
+          "mean_peak_colonists": 200.4,
+          "winners_mean_colonists": 0.0
+        },
+        "baseline_v2_policy": {
+          "matches": 179,
+          "win_rate": 0.0,
+          "mean_survival_ratio": 0.3308,
+          "mean_vanilla_score": 2169.9,
+          "mean_peak_colonists": 177.1,
+          "winners_mean_colonists": 0.0
+        }
+      },
+      "FA": {
+        "trained_policy": {
+          "matches": 92,
+          "win_rate": 0.25,
+          "mean_survival_ratio": 0.566,
+          "mean_vanilla_score": 1761.1,
+          "mean_peak_colonists": 590.8,
+          "winners_mean_colonists": 1545.6
+        },
+        "baseline_v2_policy": {
+          "matches": 72,
+          "win_rate": 0.2778,
+          "mean_survival_ratio": 0.5677,
+          "mean_vanilla_score": 1910.7,
+          "mean_peak_colonists": 662.2,
+          "winners_mean_colonists": 1650.3
+        }
+      },
+      "TM": {
+        "trained_policy": {
+          "matches": 48,
+          "win_rate": 0.0,
+          "mean_survival_ratio": 0.4064,
+          "mean_vanilla_score": 1621.5,
+          "mean_peak_colonists": 339.3,
+          "winners_mean_colonists": 0.0
+        },
+        "baseline_v2_policy": {
+          "matches": 58,
+          "win_rate": 0.0,
+          "mean_survival_ratio": 0.3335,
+          "mean_vanilla_score": 1119.3,
+          "mean_peak_colonists": 273.3,
+          "winners_mean_colonists": 0.0
+        }
+      },
+      "VO": {
+        "trained_policy": {
+          "matches": 172,
+          "win_rate": 0.0,
+          "mean_survival_ratio": 0.462,
+          "mean_vanilla_score": 5937.0,
+          "mean_peak_colonists": 352.3,
+          "winners_mean_colonists": 0.0
+        },
+        "baseline_v2_policy": {
+          "matches": 176,
+          "win_rate": 0.0,
+          "mean_survival_ratio": 0.4481,
+          "mean_vanilla_score": 5997.7,
+          "mean_peak_colonists": 343.5,
+          "winners_mean_colonists": 0.0
+        }
+      }
+    },
+    "per_persona_synergy_hard_085": {
+      "Steady_SelfPlay": {
+        "trained_policy": {
+          "matches": 241,
+          "win_rate": 0.0498,
+          "mean_survival_ratio": 0.5367,
+          "mean_vanilla_score": 4622.6,
+          "mean_peak_colonists": 488.3,
+          "winners_mean_colonists": 1618.5,
+          "mean_ally_saves": 1.33,
+          "mean_ally_revivals": 0.38
+        },
+        "baseline_v2_policy": {
+          "matches": 235,
+          "win_rate": 0.034,
+          "mean_survival_ratio": 0.4873,
+          "mean_vanilla_score": 3696.9,
+          "mean_peak_colonists": 442.3,
+          "winners_mean_colonists": 1485.7,
+          "mean_ally_saves": 1.4,
+          "mean_ally_revivals": 0.37
+        }
+      },
+      "Rookie_LowAPM": {
+        "trained_policy": {
+          "matches": 148,
+          "win_rate": 0.027,
+          "mean_survival_ratio": 0.4709,
+          "mean_vanilla_score": 3441.4,
+          "mean_peak_colonists": 358.8,
+          "winners_mean_colonists": 1127.9,
+          "mean_ally_saves": 7.38,
+          "mean_ally_revivals": 0.8
+        },
+        "baseline_v2_policy": {
+          "matches": 156,
+          "win_rate": 0.0705,
+          "mean_survival_ratio": 0.4766,
+          "mean_vanilla_score": 3555.6,
+          "mean_peak_colonists": 413.4,
+          "winners_mean_colonists": 1740.8,
+          "mean_ally_saves": 7.45,
+          "mean_ally_revivals": 0.84
+        }
+      },
+      "Greedy_Farmer": {
+        "trained_policy": {
+          "matches": 145,
+          "win_rate": 0.0,
+          "mean_survival_ratio": 0.2085,
+          "mean_vanilla_score": 1311.8,
+          "mean_peak_colonists": 137.7,
+          "winners_mean_colonists": 0.0,
+          "mean_ally_saves": 0.19,
+          "mean_ally_revivals": 0.0
+        },
+        "baseline_v2_policy": {
+          "matches": 148,
+          "win_rate": 0.0,
+          "mean_survival_ratio": 0.2227,
+          "mean_vanilla_score": 1500.1,
+          "mean_peak_colonists": 164.6,
+          "winners_mean_colonists": 0.0,
+          "mean_ally_saves": 0.2,
+          "mean_ally_revivals": 0.0
+        }
+      },
+      "Loud_Rusher": {
+        "trained_policy": {
+          "matches": 121,
+          "win_rate": 0.0744,
+          "mean_survival_ratio": 0.5747,
+          "mean_vanilla_score": 4378.4,
+          "mean_peak_colonists": 544.7,
+          "winners_mean_colonists": 1524.8,
+          "mean_ally_saves": 2.0,
+          "mean_ally_revivals": 0.66
+        },
+        "baseline_v2_policy": {
+          "matches": 120,
+          "win_rate": 0.0167,
+          "mean_survival_ratio": 0.4718,
+          "mean_vanilla_score": 3678.3,
+          "mean_peak_colonists": 432.6,
+          "winners_mean_colonists": 2430.6,
+          "mean_ally_saves": 1.4,
+          "mean_ally_revivals": 0.43
+        }
+      },
+      "Land_Grabber": {
+        "trained_policy": {
+          "matches": 113,
+          "win_rate": 0.0265,
+          "mean_survival_ratio": 0.4212,
+          "mean_vanilla_score": 2447.8,
+          "mean_peak_colonists": 338.7,
+          "winners_mean_colonists": 2378.0,
+          "mean_ally_saves": 0.87,
+          "mean_ally_revivals": 0.24
+        },
+        "baseline_v2_policy": {
+          "matches": 109,
+          "win_rate": 0.0183,
+          "mean_survival_ratio": 0.4014,
+          "mean_vanilla_score": 2695.0,
+          "mean_peak_colonists": 283.4,
+          "winners_mean_colonists": 2501.6,
+          "mean_ally_saves": 0.96,
+          "mean_ally_revivals": 0.23
+        }
+      }
+    },
+    "solo_no_interference_hard_088": {
+      "trained_in_solo_hard": {
+        "evaluated_matches": 512.0,
+        "win_rate": 0.0625,
+        "mean_survival_ratio": 0.5539,
+        "mean_vanilla_score": 5341.2,
+        "mean_peak_colonists": 523.1,
+        "mean_colonists_end": 256.2,
+        "mean_s1_econ": 1.287,
+        "mean_econ_g8h": 326.0,
+        "mean_wood_8h": 27.2,
+        "mean_stone_8h": 9.4,
+        "mean_fac_tier": 1.29,
+        "mean_econ_tech": 2.23,
+        "mean_barracks": 2.11,
+        "mean_army": 87.4,
+        "soft_lock_rate": 0.0,
+        "winners_mean_colonists": 1517.2,
+        "winners_mean_heavy_aoe": 0.58,
+        "mean_ally_saves": 0.0,
+        "mean_ally_revivals": 0.0,
+        "composite_rank_score": 0.1035
+      },
+      "baseline_v2_in_solo_hard": {
+        "evaluated_matches": 512.0,
+        "win_rate": 0.0508,
+        "mean_survival_ratio": 0.5453,
+        "mean_vanilla_score": 4613.0,
+        "mean_peak_colonists": 594.5,
+        "mean_colonists_end": 320.8,
+        "mean_s1_econ": 1.48,
+        "mean_econ_g8h": 435.2,
+        "mean_wood_8h": 34.7,
+        "mean_stone_8h": 9.8,
+        "mean_fac_tier": 1.41,
+        "mean_econ_tech": 2.43,
+        "mean_barracks": 2.13,
+        "mean_army": 75.5,
+        "soft_lock_rate": 0.0,
+        "winners_mean_colonists": 1984.6,
+        "winners_mean_heavy_aoe": 0.98,
+        "mean_ally_saves": 0.0,
+        "mean_ally_revivals": 0.0,
+        "composite_rank_score": 0.0851
+      }
+    }
+  },
+  "wall_sec": 11489.1
+}
