@@ -83,13 +83,14 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                         var wake = _wake;
                         if (wake != null)
                         {
-                            try { wake.Wait(5); } catch (ObjectDisposedException) { return; }
+                            try { wake.Wait(50); } catch (ObjectDisposedException) { return; }
+                            if (wake.IsSet)
+                                spin = 0;
                         }
                         else
                         {
                             Thread.Yield();
                         }
-                        spin = 0;
                     }
                 }
 

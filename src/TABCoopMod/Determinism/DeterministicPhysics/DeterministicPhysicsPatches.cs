@@ -138,6 +138,8 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
     [HarmonyPatch(typeof(DXPhysicWorld), nameof(DXPhysicWorld.Init), new[] { typeof(int) })]
     public static class DetPhys_WorldInitPatch
     {
+        private static int _deferredCreatePatchesApplied;
+
         [HarmonyPrefix]
         public static bool Prefix(int iterations)
         {
@@ -145,6 +147,59 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                 return true;
             DeterministicPhysicsWorld.InitWorld(iterations);
             return false;
+        }
+
+        /// <summary>
+        /// Defers patching static DXPhysicBody.Create* factory methods until after DXPhysicWorld.Init()
+        /// has allocated DXPhysicWorld.Bodies. Patching them at startup triggers DXPhysicBody..cctor()
+        /// (Empty = new DXPhysicBody()) while Bodies == null, permanently poisoning DXPhysicBody with
+        /// a cached TypeInitializationException (breaking SortEntitiesById and Empty access).
+        /// </summary>
+        [HarmonyPostfix]
+        public static void Postfix()
+        {
+            if (System.Threading.Interlocked.Exchange(ref _deferredCreatePatchesApplied, 1) != 0)
+                return;
+            var harmony = TABCoopMod.Bootstrap.ModEntry.HarmonyInstance;
+            if (harmony == null || DXPhysicWorld.Bodies == null)
+            {
+                System.Threading.Interlocked.Exchange(ref _deferredCreatePatchesApplied, 0);
+                return;
+            }
+
+            try
+            {
+                int patched = 0;
+                var mCreate = AccessTools.Method(typeof(DXPhysicBody), nameof(DXPhysicBody.Create),
+                    new[] { typeof(float), typeof(PointF), typeof(float), typeof(DXBodyType), typeof(object) });
+                if (mCreate != null)
+                {
+                    harmony.Patch(mCreate, prefix: new HarmonyMethod(typeof(DetPhys_BodyCreateNonePatch), nameof(DetPhys_BodyCreateNonePatch.Prefix)));
+                    patched++;
+                }
+
+                var mCreateCircle = AccessTools.Method(typeof(DXPhysicBody), nameof(DXPhysicBody.CreateCircle),
+                    new[] { typeof(float), typeof(PointF), typeof(float), typeof(DXBodyType), typeof(object) });
+                if (mCreateCircle != null)
+                {
+                    harmony.Patch(mCreateCircle, prefix: new HarmonyMethod(typeof(DetPhys_BodyCreateCirclePatch), nameof(DetPhys_BodyCreateCirclePatch.Prefix)));
+                    patched++;
+                }
+
+                var mCreateRect = AccessTools.Method(typeof(DXPhysicBody), nameof(DXPhysicBody.CreateRectangle),
+                    new[] { typeof(float), typeof(RectangleF), typeof(DXBodyType), typeof(object) });
+                if (mCreateRect != null)
+                {
+                    harmony.Patch(mCreateRect, prefix: new HarmonyMethod(typeof(DetPhys_BodyCreateRectanglePatch), nameof(DetPhys_BodyCreateRectanglePatch.Prefix)));
+                    patched++;
+                }
+
+                ModLogger.Info($"[DetPhys] Applied deferred DXPhysicBody.Create* patches ({patched}/3).");
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[DetPhys] Failed applying deferred DXPhysicBody.Create* patches: {ex.Message}");
+            }
         }
     }
 
@@ -165,12 +220,23 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
     public static class DetPhys_GetEntityInPathPatch
     {
         [HarmonyPrefix]
-        public static bool Prefix(PointF a, PointF b, uint mask, ref DXEntity __result)
+        public static bool Prefix(PointF a, PointF b, uint mask, ref DXEntity __result, out bool __state)
         {
+            __state = false;
             if (!DeterministicPhysicsWorld.IsActive)
+            {
+                if (LockstepClock.IsParallelLogicSubWorker)
+                    System.Threading.Monitor.Enter(DXPhysicWorld.Sync, ref __state);
                 return true;
+            }
             __result = DeterministicPhysicsWorld.RayCastEntity(a, b, mask);
             return false;
+        }
+
+        [HarmonyFinalizer]
+        public static void Finalizer(bool __state)
+        {
+            if (__state) System.Threading.Monitor.Exit(DXPhysicWorld.Sync);
         }
     }
 
@@ -178,12 +244,23 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
     public static class DetPhys_IsFreePathPatch
     {
         [HarmonyPrefix]
-        public static bool Prefix(PointF a, PointF b, uint mask, ref bool __result)
+        public static bool Prefix(PointF a, PointF b, uint mask, ref bool __result, out bool __state)
         {
+            __state = false;
             if (!DeterministicPhysicsWorld.IsActive)
+            {
+                if (LockstepClock.IsParallelLogicSubWorker)
+                    System.Threading.Monitor.Enter(DXPhysicWorld.Sync, ref __state);
                 return true;
+            }
             __result = DeterministicPhysicsWorld.IsFreePath(a, b, mask);
             return false;
+        }
+
+        [HarmonyFinalizer]
+        public static void Finalizer(bool __state)
+        {
+            if (__state) System.Threading.Monitor.Exit(DXPhysicWorld.Sync);
         }
     }
 
@@ -191,12 +268,23 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
     public static class DetPhys_AvailableSpacePatch
     {
         [HarmonyPrefix]
-        public static bool Prefix(PointF a, PointF b, float radius, uint mask, ref float __result)
+        public static bool Prefix(PointF a, PointF b, float radius, uint mask, ref float __result, out bool __state)
         {
+            __state = false;
             if (!DeterministicPhysicsWorld.IsActive)
+            {
+                if (LockstepClock.IsParallelLogicSubWorker)
+                    System.Threading.Monitor.Enter(DXPhysicWorld.Sync, ref __state);
                 return true;
+            }
             __result = DeterministicPhysicsWorld.GetAvailableSpace(a, b, radius, mask);
             return false;
+        }
+
+        [HarmonyFinalizer]
+        public static void Finalizer(bool __state)
+        {
+            if (__state) System.Threading.Monitor.Exit(DXPhysicWorld.Sync);
         }
     }
 
@@ -204,12 +292,23 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
     public static class DetPhys_GetNearestEntityPatch
     {
         [HarmonyPrefix]
-        public static bool Prefix(PointF p, float radius, uint mask, ref DXEntity __result)
+        public static bool Prefix(PointF p, float radius, uint mask, ref DXEntity __result, out bool __state)
         {
+            __state = false;
             if (!DeterministicPhysicsWorld.IsActive)
+            {
+                if (LockstepClock.IsParallelLogicSubWorker)
+                    System.Threading.Monitor.Enter(DXPhysicWorld.Sync, ref __state);
                 return true;
+            }
             __result = DeterministicPhysicsWorld.Engine.GetNearestEntity(p, radius, mask);
             return false;
+        }
+
+        [HarmonyFinalizer]
+        public static void Finalizer(bool __state)
+        {
+            if (__state) System.Threading.Monitor.Exit(DXPhysicWorld.Sync);
         }
     }
 
@@ -217,10 +316,15 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
     public static class DetPhys_EntitiesAtRadiusPatch
     {
         [HarmonyPrefix]
-        public static bool Prefix(PointF position, float radius, uint mask, List<DXEntity> l, ref List<DXEntity> __result)
+        public static bool Prefix(PointF position, float radius, uint mask, List<DXEntity> l, ref List<DXEntity> __result, out bool __state)
         {
+            __state = false;
             if (!DeterministicPhysicsWorld.IsActive)
+            {
+                if (LockstepClock.IsParallelLogicSubWorker)
+                    System.Threading.Monitor.Enter(DXPhysicWorld.Sync, ref __state);
                 return true;
+            }
             if (l == null)
                 l = DeterministicPhysicsBodyReflection.GetOrCreateThreadEntitiesAtRegion();
             else
@@ -229,16 +333,27 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
             __result = l;
             return false;
         }
+
+        [HarmonyFinalizer]
+        public static void Finalizer(bool __state)
+        {
+            if (__state) System.Threading.Monitor.Exit(DXPhysicWorld.Sync);
+        }
     }
 
     [HarmonyPatch(typeof(DXPhysicWorld), nameof(DXPhysicWorld.FastEntitiesAt), new[] { typeof(PointF), typeof(float), typeof(uint), typeof(List<DXEntity>) })]
     public static class DetPhys_FastEntitiesAtPatch
     {
         [HarmonyPrefix]
-        public static bool Prefix(PointF position, float radius, uint mask, List<DXEntity> l, ref List<DXEntity> __result)
+        public static bool Prefix(PointF position, float radius, uint mask, List<DXEntity> l, ref List<DXEntity> __result, out bool __state)
         {
+            __state = false;
             if (!DeterministicPhysicsWorld.IsActive)
+            {
+                if (LockstepClock.IsParallelLogicSubWorker)
+                    System.Threading.Monitor.Enter(DXPhysicWorld.Sync, ref __state);
                 return true;
+            }
             if (l == null)
                 l = DeterministicPhysicsBodyReflection.GetOrCreateThreadEntitiesAtRegion();
             else
@@ -247,16 +362,22 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
             __result = l;
             return false;
         }
+
+        [HarmonyFinalizer]
+        public static void Finalizer(bool __state)
+        {
+            if (__state) System.Threading.Monitor.Exit(DXPhysicWorld.Sync);
+        }
     }
 
     // =========================================================================
     // DXPhysicBody Creation & Disposal Patches
     // =========================================================================
 
-    [HarmonyPatch(typeof(DXPhysicBody), nameof(DXPhysicBody.Create), new[] { typeof(float), typeof(PointF), typeof(float), typeof(DXBodyType), typeof(object) })]
+    // Deferred to DetPhys_WorldInitPatch.Postfix() so DXPhysicBody..cctor() is never triggered
+    // before DXPhysicWorld.Init() allocates DXPhysicWorld.Bodies.
     public static class DetPhys_BodyCreateNonePatch
     {
-        [HarmonyPrefix]
         public static bool Prefix(float mass, PointF position, float radius, DXBodyType bodyType, object userData, ref DXPhysicBody __result)
         {
             if (!DeterministicPhysicsWorld.IsActive)
@@ -287,10 +408,9 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
         }
     }
 
-    [HarmonyPatch(typeof(DXPhysicBody), nameof(DXPhysicBody.CreateCircle), new[] { typeof(float), typeof(PointF), typeof(float), typeof(DXBodyType), typeof(object) })]
+    // Deferred to DetPhys_WorldInitPatch.Postfix() (see above).
     public static class DetPhys_BodyCreateCirclePatch
     {
-        [HarmonyPrefix]
         public static bool Prefix(float mass, PointF position, float radius, DXBodyType bodyType, object userData, ref DXPhysicBody __result)
         {
             if (!DeterministicPhysicsWorld.IsActive)
@@ -321,10 +441,9 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
         }
     }
 
-    [HarmonyPatch(typeof(DXPhysicBody), nameof(DXPhysicBody.CreateRectangle), new[] { typeof(float), typeof(RectangleF), typeof(DXBodyType), typeof(object) })]
+    // Deferred to DetPhys_WorldInitPatch.Postfix() (see above).
     public static class DetPhys_BodyCreateRectanglePatch
     {
-        [HarmonyPrefix]
         public static bool Prefix(float mass, RectangleF area, DXBodyType bodyType, object userData, ref DXPhysicBody __result)
         {
             if (!DeterministicPhysicsWorld.IsActive)

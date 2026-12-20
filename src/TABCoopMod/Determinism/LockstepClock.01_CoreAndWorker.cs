@@ -3237,7 +3237,7 @@ namespace TABCoopMod.Determinism
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
             internal static float ReadIdleTimeIfAwake(IntPtr handle)
             {
-                if (!_enabled || handle == IntPtr.Zero) return 0f;
+                if (!IsEnabled || handle == IntPtr.Zero || DeterministicPhysics.DeterministicPhysicsWorld.IsSyntheticBodyHandle(handle)) return 0f;
                 byte* b = (byte*)handle;
                 if (*(IntPtr*)(b + BodySleepingRootOffset) != IntPtr.Zero) return 0f;
                 float t = *(float*)(b + BodyIdleTimeOffset);
@@ -3247,7 +3247,7 @@ namespace TABCoopMod.Determinism
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
             internal static void WriteIdleTimeIfAwake(IntPtr handle, float idleTime)
             {
-                if (!_enabled || handle == IntPtr.Zero || idleTime <= 0f || float.IsNaN(idleTime) || float.IsInfinity(idleTime))
+                if (!IsEnabled || handle == IntPtr.Zero || DeterministicPhysics.DeterministicPhysicsWorld.IsSyntheticBodyHandle(handle) || idleTime <= 0f || float.IsNaN(idleTime) || float.IsInfinity(idleTime))
                     return;
                 byte* b = (byte*)handle;
                 if (*(IntPtr*)(b + BodySleepingRootOffset) != IntPtr.Zero) return;
@@ -3257,12 +3257,12 @@ namespace TABCoopMod.Determinism
 
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
             internal static bool HasActiveArbiter(IntPtr handle) =>
-                handle != IntPtr.Zero && *(IntPtr*)((byte*)handle + BodyArbiterListOffset) != IntPtr.Zero;
+                IsEnabled && handle != IntPtr.Zero && !DeterministicPhysics.DeterministicPhysicsWorld.IsSyntheticBodyHandle(handle) && *(IntPtr*)((byte*)handle + BodyArbiterListOffset) != IntPtr.Zero;
 
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
             internal static bool CanDirectWriteAwakeForce(IntPtr handle)
             {
-                if (!_enabled || handle == IntPtr.Zero) return false;
+                if (!IsEnabled || handle == IntPtr.Zero || DeterministicPhysics.DeterministicPhysicsWorld.IsSyntheticBodyHandle(handle)) return false;
                 byte* b = (byte*)handle;
                 if (*(IntPtr*)(b + BodySleepingRootOffset) != IntPtr.Zero) return false;
                 if (*(float*)(b + BodyMassOffset) >= float.PositiveInfinity) return false;
@@ -3305,7 +3305,7 @@ namespace TABCoopMod.Determinism
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
             internal static bool IsBodyAtRestZeroVelAndForce(IntPtr handle)
             {
-                if (!_enabled || handle == IntPtr.Zero) return false;
+                if (!IsEnabled || handle == IntPtr.Zero || DeterministicPhysics.DeterministicPhysicsWorld.IsSyntheticBodyHandle(handle)) return false;
                 byte* b = (byte*)handle;
                 float vx = *(float*)(b + BodyVelOffset);
                 float vy = *(float*)(b + BodyVelOffset + 4);

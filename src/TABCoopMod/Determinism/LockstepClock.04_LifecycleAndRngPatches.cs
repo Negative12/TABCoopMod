@@ -40,6 +40,8 @@ namespace TABCoopMod.Determinism
                 Sync.FactionOwnershipTracker.TryLoadLevelMetadataFromScriptVariables();
                 LockstepClock.CalibrateEntityIdCounterFromLoadedLevel(20261109);
             }
+            if (!Sync.CoopSessionManager.IsSessionActive && LockstepClock.IsDeterministicModeActive)
+                DeterministicPhysics.DeterministicPhysicsWorld.EnsureBackendMatchesPolicy();
             if (!Sync.CoopSessionManager.IsSessionActive)
                 Sync.CoopTechManager.RefreshSceneStateAfterLoad();
             LockstepClock.InvalidateAllStage4Caches();

@@ -73,7 +73,8 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                     : CoopSessionManager.SyncedDeterministicPhysics;
             }
 
-            return LockstepClock.IsDeterministicModeActive && TestHarnessConfig.DeterministicPhysics;
+            return (LockstepClock.IsDeterministicModeActive || TestHarnessConfig.SoloDeterministicMode)
+                && TestHarnessConfig.DeterministicPhysics;
         }
 
         /// <summary>

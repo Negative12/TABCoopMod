@@ -142,12 +142,26 @@ namespace TABCoopMod.Bootstrap
 
                 // Per-class patching: a single unpatcheable method (e.g. Eazfuscator-generated
                 // exception blocks that break MonoMod's IL rewriter) must NOT abort the whole mod.
-                int applied = 0, failed = 0;
+                // Apply DeterministicPhysics patches FIRST so MonoMod disables JIT inlining on tiny
+                // DXPhysicBody/DXPhysicWorld wrappers BEFORE any other Harmony patch compiles
+                // DynamicMethod wrappers (e.g. CMovable.#=zi4HgedM=_Patch1) that call them.
+                var patchTypes = new List<Type>();
                 foreach (var type in typeof(ModEntry).Assembly.GetTypes())
                 {
-                    if (type.GetCustomAttributes(typeof(HarmonyLib.HarmonyPatch), true).Length == 0)
-                        continue;
+                    if (type.GetCustomAttributes(typeof(HarmonyLib.HarmonyPatch), true).Length > 0)
+                        patchTypes.Add(type);
+                }
+                patchTypes.Sort((a, b) =>
+                {
+                    bool aDet = string.Equals(a.Namespace, "TABCoopMod.Determinism.DeterministicPhysics", StringComparison.Ordinal);
+                    bool bDet = string.Equals(b.Namespace, "TABCoopMod.Determinism.DeterministicPhysics", StringComparison.Ordinal);
+                    if (aDet != bDet) return aDet ? -1 : 1;
+                    return string.CompareOrdinal(a.FullName, b.FullName);
+                });
 
+                int applied = 0, failed = 0;
+                foreach (var type in patchTypes)
+                {
                     try
                     {
                         var processor = new HarmonyLib.PatchClassProcessor(HarmonyInstance, type);
