@@ -291,6 +291,8 @@ namespace TABCoopMod.Core
         private static FieldInfo _fieldMapLayersEnergySources;
         private static FieldInfo _fieldMapLayersEnergyLastIdx;
         private static MethodInfo _methodMapLayersRebuildEnergyGrid;
+        private static MethodInfo _methodMapLayersRepaintEntities;
+        internal static MethodInfo MethodMapLayersRepaintEntities => _methodMapLayersRepaintEntities;
         public static Type TypeCEnergyTransferer { get; private set; }
         public static Type TypeCNeutralJoinable { get; private set; }
         public static Type TypeCLife { get; private set; }
@@ -1148,6 +1150,7 @@ namespace TABCoopMod.Core
                     _methodMapLayersRebuildEnergyGrid = AccessTools.Method(_typeZXSystemMapLayers, ObfuscatedSymbols.Method_MapLayers_RebuildEnergyGrid, Type.EmptyTypes);
                     _methodMapLayersHasPathToAnyCC = AccessTools.Method(_typeZXSystemMapLayers, ObfuscatedSymbols.Method_MapLayers_HasPathToAnyCC, new[] { typeof(Point) });
                     _methodMapLayersHasPathBetween = AccessTools.Method(_typeZXSystemMapLayers, ObfuscatedSymbols.Method_MapLayers_HasPathBetween, new[] { typeof(Point), typeof(Point) });
+                    _methodMapLayersRepaintEntities = FindMapLayersRepaintEntitiesMethod(_typeZXSystemMapLayers);
                 }
                 TypeCEnergyTransferer = GameAssembly.GetType(ObfuscatedSymbols.Type_CEnergyTransferer);
                 _methodEnergyTransfererUpdateGrid = TypeCEnergyTransferer != null
@@ -1964,6 +1967,11 @@ namespace TABCoopMod.Core
                 Check(tMapLayersCheck != null
                     ? AccessTools.Method(tMapLayersCheck, ObfuscatedSymbols.Method_MapLayers_PaintEntityMinimap, new[] { typeof(Point), typeof(Color) })
                     : null, "ZXSystemMapLayers.PaintEntityMinimap(Point,Color)");
+                Check(_fEntityCachedColor, "ZXEntity.CachedMinimapColor");
+                Check(_fEntityBaseColor, "ZXEntity.BaseMinimapColor");
+                Check(FindMinimapColorGetter(TypeZXEntity), "ZXEntity.get_MinimapColor");
+                if (_methodMapLayersRepaintEntities == null)
+                    ModLogger.Warn("[GameBridge] ZXSystemMapLayers.RepaintEntities method not resolved by IL fingerprint; immediate minimap faction refresh skipped.");
 
                 // 17. Late-Game Swarm Algorithmic Optimization Suite Bindings (Section 28)
                 Type tMovSwarmCheck = GameAssembly.GetType("ZX.Components.CMovable");

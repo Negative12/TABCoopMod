@@ -2344,6 +2344,104 @@ namespace TABCoopMod.Core
             catch { }
         }
 
+        internal static MethodInfo FindMinimapColorGetter(Type entityType)
+        {
+            if (entityType == null) return null;
+            const BindingFlags BF = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+            PropertyInfo prop = entityType.GetProperty("MinimapColor", BF)
+                ?? entityType.GetProperty("MiniMapColor", BF)
+                ?? entityType.GetProperty("MinimapColor", BF | BindingFlags.IgnoreCase);
+            return prop != null && prop.PropertyType == typeof(Color?)
+                ? prop.GetGetMethod(nonPublic: true)
+                : null;
+        }
+
+        private static MethodInfo FindMapLayersRepaintEntitiesMethod(Type mapLayersType)
+        {
+            if (mapLayersType == null) return null;
+            const BindingFlags BF = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly;
+            string paintName = ObfuscatedSymbols.Method_MapLayers_PaintEntityMinimap;
+            MethodInfo setLayerEntities = mapLayersType.GetProperty("LayerEntitiesUpdated", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)?.GetSetMethod(nonPublic: true);
+            MethodInfo fallback = null;
+
+            foreach (MethodInfo method in mapLayersType.GetMethods(BF))
+            {
+                if (method.ReturnType != typeof(void) || method.GetParameters().Length != 0 || method.IsAbstract)
+                    continue;
+
+                bool callsPaint = false;
+                bool callsArrayClear = false;
+                bool setsLayerUpdated = false;
+                try
+                {
+                    foreach (HarmonyLib.CodeInstruction inst in HarmonyLib.PatchProcessor.GetOriginalInstructions(method))
+                    {
+                        if (inst.operand is MethodBase called)
+                        {
+                            if (called.DeclaringType == mapLayersType && string.Equals(called.Name, paintName, StringComparison.Ordinal))
+                                callsPaint = true;
+                            else if (called.DeclaringType == typeof(Array) && string.Equals(called.Name, nameof(Array.Clear), StringComparison.Ordinal))
+                                callsArrayClear = true;
+                            else if (setLayerEntities != null && Equals(called, setLayerEntities))
+                                setsLayerUpdated = true;
+                            else if (string.Equals(called.Name, "set_LayerEntitiesUpdated", StringComparison.Ordinal))
+                                setsLayerUpdated = true;
+                        }
+                    }
+                }
+                catch
+                {
+                    continue;
+                }
+
+                if (callsPaint && setsLayerUpdated)
+                {
+                    if (callsArrayClear)
+                        return method;
+                    if (fallback == null)
+                        fallback = method;
+                }
+            }
+
+            return fallback;
+        }
+
+        /// <summary>
+        /// Immediately rebuilds ZXSystemMapLayers' double-buffered entities minimap array from
+        /// each entity's current cached minimap color and sets LayerEntitiesUpdated = true so
+        /// OMiniMap uploads the faction colors on the next frame (even while paused at tick 0
+        /// or during ticks 1..60 before OnFinishUpdate allows buffer swaps).
+        /// </summary>
+        public static bool RefreshMinimapEntitiesLayer()
+        {
+            if (_methodMapLayersRepaintEntities == null) return false;
+            var game = DXGame.Current;
+            var level = DXLevel.Current;
+            if (game == null || level == null || level.Extension == null || CurrentLevelState == null)
+                return false;
+            object mapLayers = GetMapLayersInstance();
+            if (mapLayers == null) return false;
+
+            try
+            {
+                if (DXGame.SyncLogic != null)
+                {
+                    lock (DXGame.SyncLogic)
+                        _methodMapLayersRepaintEntities.Invoke(mapLayers, null);
+                }
+                else
+                {
+                    _methodMapLayersRepaintEntities.Invoke(mapLayers, null);
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[GameBridge] RefreshMinimapEntitiesLayer failed: {ex.Message}");
+                return false;
+            }
+        }
+
         public static void RefreshEntityFactionColor(DXEntity entity, Color c)
         {
             if (entity == null || _fEntityCachedColor == null || _fEntityBaseColor == null) return;

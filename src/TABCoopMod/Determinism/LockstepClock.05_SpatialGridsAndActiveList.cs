@@ -1361,7 +1361,7 @@ namespace TABCoopMod.Determinism
                     _hasEventOnUpdate = (Func<DXEntity, bool>)dm.CreateDelegate(typeof(Func<DXEntity, bool>));
                 }
 
-                var mGetMm = _tZXEntity?.GetProperty("MinimapColor", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)?.GetGetMethod(true);
+                var mGetMm = Core.GameBridge.FindMinimapColorGetter(_tZXEntity);
                 if (mGetMm != null && mGetMm.ReturnType == typeof(Color?))
                 {
                     var mHasVal = typeof(Color?).GetProperty("HasValue")?.GetGetMethod();

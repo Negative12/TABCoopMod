@@ -733,6 +733,7 @@ namespace TABCoopMod.Sync
                 ModLogger.Warn($"[FactionOwnership] Repaired alive CommandCenter ID={r.Cc.ID} at ({r.Cc.CellX},{r.Cc.CellY}): P{r.PrevOwner} -> P{r.NewOwner} (reason={reason}, match={r.MatchReason}, tick={tick}).");
             }
             GameBridge.InvalidateCommandCenterCache();
+            GameBridge.RefreshMinimapEntitiesLayer();
             if (FactionContextManager.IsInitialized && !TABCoopMod.Determinism.LockstepClock.LoadingLevel)
                 FactionContextManager.RecalculateAllFactions();
             return repaired.Count;
@@ -1779,6 +1780,8 @@ namespace TABCoopMod.Sync
                         GameBridge.EnsureCanonicalCommandableCacheForType(ent.GetType());
                 }
             }
+            if (snapshot.Count > 0)
+                GameBridge.RefreshMinimapEntitiesLayer();
         }
 
         private static void AssignEntityToNearestCcLocked(DXEntity entity, List<(DXEntity Cc, byte PlayerId)> ccOwners)
@@ -3126,8 +3129,12 @@ namespace TABCoopMod.Sync
             if (TryLoadFromLevelScriptVariables())
                 return true;
 
-            if (TryLoadOriginMetaFromScriptVariables(out _, out var originPreset))
+            if (TryLoadOriginMetaFromScriptVariables(out var originMode, out var originPreset))
             {
+                if (originMode == CoopGameMode.MultiFaction)
+                {
+                    ModLogger.Error($"[FactionOwnership] '{ScriptVarKey}' failed to load or was missing even though '{OriginMetaVarKey}' declares MultiFaction! Ownership will stay uninitialized and minimap colors may fall back to vanilla green.");
+                }
                 if (CoopSessionManager.IsSessionActive)
                 {
                     CoopSessionManager.ApplySyncedMultiFactionSettings(CoopGameMode.Archon, MultiFactionDefeatRule.AllBasesLost);

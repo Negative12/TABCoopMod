@@ -36,6 +36,31 @@ namespace TABCoopMod.Tests
             Assert.NotNull(GameBridge.TypePickableItem);
         }
 
+        private sealed class FakeMiniMapColorEntity
+        {
+            public System.Drawing.Color? MiniMapColor => System.Drawing.Color.DodgerBlue;
+        }
+
+        [Fact]
+        public void MultiFactionMinimapColorAndRepaintBindings_ResolveAcrossCasings()
+        {
+            TestRuntimeBootstrap.EnsureVanillaGameBridgeInitialized();
+
+            MethodInfo vanillaGetter = GameBridge.FindMinimapColorGetter(GameBridge.TypeZXEntity);
+            Assert.NotNull(vanillaGetter);
+            Assert.Equal(vanillaGetter, Patch_ZXEntity_MinimapColor_MultiFaction.TargetMethod());
+
+            MethodInfo modLoaderCasingGetter = GameBridge.FindMinimapColorGetter(typeof(FakeMiniMapColorEntity));
+            Assert.NotNull(modLoaderCasingGetter);
+            Assert.Equal("get_MiniMapColor", modLoaderCasingGetter.Name);
+
+            MethodInfo repaintMethod = GameBridge.MethodMapLayersRepaintEntities;
+            Assert.NotNull(repaintMethod);
+            Assert.Equal(typeof(void), repaintMethod.ReturnType);
+            Assert.Empty(repaintMethod.GetParameters());
+            Assert.False(repaintMethod.IsStatic);
+        }
+
         private static FieldInfo[] GetRuntimeSwitchableSymbolFields()
         {
             return typeof(ObfuscatedSymbols)

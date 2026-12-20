@@ -2272,9 +2272,7 @@ namespace TABCoopMod.Patches
     {
         public static MethodBase TargetMethod()
         {
-            return GameBridge.TypeZXEntity != null
-                ? AccessTools.PropertyGetter(GameBridge.TypeZXEntity, "MinimapColor")
-                : null;
+            return GameBridge.FindMinimapColorGetter(GameBridge.TypeZXEntity);
         }
 
         [HarmonyPostfix]

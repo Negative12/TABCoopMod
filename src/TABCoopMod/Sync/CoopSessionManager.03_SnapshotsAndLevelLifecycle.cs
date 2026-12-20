@@ -1078,9 +1078,21 @@ namespace TABCoopMod.Sync
 
             CurrentSessionSeed = seed;
             BalancePreset = balancePreset;
+            var prevGameMode = GameMode;
             if (hostGameMode.HasValue) GameMode = hostGameMode.Value;
             if (hostSpawnMode.HasValue) SpawnMode = hostSpawnMode.Value;
             if (hostDefeatRule.HasValue) DefeatRule = hostDefeatRule.Value;
+            if (GameMode == CoopGameMode.MultiFaction)
+            {
+                if (!FactionOwnershipTracker.IsInitialized)
+                {
+                    ModLogger.Error("[CoopSessionManager] SessionStart specifies MultiFaction mode, but FactionOwnershipTracker.IsInitialized is false! Minimap colors will fall back to vanilla green and ownership checks/hashes will diverge.");
+                }
+                else if (prevGameMode != CoopGameMode.MultiFaction)
+                {
+                    FactionOwnershipTracker.RefreshAllTrackedEntityColors();
+                }
+            }
             _useCompactWireProtocol = (protoFlags & SessionStartProtoFlag_CompactBinary) != 0;
             SyncedAdaptivePhysicsIterations = (protoFlags & SessionStartProtoFlag_AdaptivePhysIter) != 0;
             SyncedDeterministicPhysics = (protoFlags & SessionStartProtoFlag_DetPhysics) != 0;
