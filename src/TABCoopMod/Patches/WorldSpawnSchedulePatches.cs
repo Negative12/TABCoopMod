@@ -390,6 +390,61 @@ namespace TABCoopMod.Patches
             return res != 0 ? res : 1;
         }
 
+        private sealed class NestDefaultParamProps
+        {
+            public readonly PropertyInfo Size;
+            public readonly PropertyInfo MaxUnits;
+
+            public NestDefaultParamProps(PropertyInfo size, PropertyInfo maxUnits)
+            {
+                Size = size;
+                MaxUnits = maxUnits;
+            }
+        }
+
+        private static readonly object _nestDpCacheWriteLock = new object();
+        private static volatile Dictionary<Type, NestDefaultParamProps> _nestDpPropsCache =
+            new Dictionary<Type, NestDefaultParamProps>();
+
+        internal static void ResolveNestDefaultParamProps(Type dpType, out PropertyInfo pSize, out PropertyInfo pMax)
+        {
+            if (dpType == null)
+            {
+                pSize = null;
+                pMax = null;
+                return;
+            }
+
+            var cache = _nestDpPropsCache;
+            if (cache.TryGetValue(dpType, out NestDefaultParamProps cached))
+            {
+                pSize = cached.Size;
+                pMax = cached.MaxUnits;
+                return;
+            }
+
+            const BindingFlags Flags = BindingFlags.Public | BindingFlags.Instance;
+            var sizeProp = dpType.GetProperty("InfectionNestSize", Flags);
+            var maxProp = dpType.GetProperty("InfectionNestMaxUnits", Flags);
+            lock (_nestDpCacheWriteLock)
+            {
+                var current = _nestDpPropsCache;
+                if (current.TryGetValue(dpType, out NestDefaultParamProps existing))
+                {
+                    pSize = existing.Size;
+                    pMax = existing.MaxUnits;
+                    return;
+                }
+                var next = new Dictionary<Type, NestDefaultParamProps>(current.Count + 1);
+                foreach (var kv in current)
+                    next[kv.Key] = kv.Value;
+                next[dpType] = new NestDefaultParamProps(sizeProp, maxProp);
+                _nestDpPropsCache = next;
+            }
+            pSize = sizeProp;
+            pMax = maxProp;
+        }
+
         private static bool CanNestGenerateNow(DXComponent nestComp)
         {
             EnsureMeta();
@@ -416,8 +471,7 @@ namespace TABCoopMod.Patches
                 object dp = GameBridge.GetEntityDefaultParamsObject(nestComp.Entity);
                 if (dp != null)
                 {
-                    var pSize = dp.GetType().GetProperty("InfectionNestSize", BindingFlags.Public | BindingFlags.Instance);
-                    var pMax = dp.GetType().GetProperty("InfectionNestMaxUnits", BindingFlags.Public | BindingFlags.Instance);
+                    ResolveNestDefaultParamProps(dp.GetType(), out PropertyInfo pSize, out PropertyInfo pMax);
                     if (pSize != null && Convert.ToInt32(pSize.GetValue(dp, null)) == 0)
                         return false;
                     if (pMax != null)

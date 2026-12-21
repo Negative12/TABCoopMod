@@ -744,28 +744,70 @@ namespace TABCoopMod.Sync
         public static double LastAuditMaxMs;
         private static int _lastSlowAuditLogTick = int.MinValue / 2;
 
-        // Per-Type verdict cache: the audit walks every live entity (zombies, scenery, projectiles included),
-        // so the common case must be a single dictionary hit with no reflection or team lookup.
-        private static readonly Dictionary<Type, bool> _healableTypeCache = new Dictionary<Type, bool>();
+        public const int AuditShardCount = 4;
+        public const int AuditFullScanThreshold = 4096;
+        public const int AuditIntervalTicks = 30;
+
+        // Lock-free copy-on-write per-Type verdict cache: the audit walks thousands of live entities
+        // (zombies, scenery, projectiles included), so the hot path must avoid Monitor locks, reflection,
+        // and team lookups.
+        private static readonly object _healableTypeCacheWriteLock = new object();
+        private static volatile Dictionary<Type, bool> _healableTypeCache = new Dictionary<Type, bool>();
 
         private static bool IsHealableOwnerlessType(DXEntity ent)
         {
             Type t = ent.GetType();
-            lock (_healableTypeCache)
-            {
-                if (_healableTypeCache.TryGetValue(t, out bool cached))
-                    return cached;
-            }
-            bool result;
-            if (t == typeof(DXEntity) || GameBridge.IsColonistType(t) || GameBridge.IsZombieType(t))
-                result = false;
-            else
-                result = GameBridge.IsStructureType(t)
+            if (t == typeof(DXEntity))
+                return false;
+
+            var cache = _healableTypeCache;
+            if (cache.TryGetValue(t, out bool cached))
+                return cached;
+
+            bool result = !GameBridge.IsColonistType(t)
+                && !GameBridge.IsZombieType(t)
+                && (GameBridge.IsStructureType(t)
                     || (GameBridge.TypeBuilding != null && GameBridge.TypeBuilding.IsAssignableFrom(t))
-                    || GameBridge.IsUnitEntity(ent);
-            lock (_healableTypeCache)
-                _healableTypeCache[t] = result;
+                    || GameBridge.IsUnitEntity(ent));
+
+            lock (_healableTypeCacheWriteLock)
+            {
+                var current = _healableTypeCache;
+                if (current.TryGetValue(t, out bool existing))
+                    return existing;
+                var next = new Dictionary<Type, bool>(current.Count + 1);
+                foreach (var kv in current)
+                    next[kv.Key] = kv.Value;
+                next[t] = result;
+                _healableTypeCache = next;
+            }
             return result;
+        }
+
+        /// <summary>
+        /// Computes a stateless, deterministic contiguous slice [start, end) for the periodic
+        /// ownership audit so large late-game entity tables are spread across AuditShardCount
+        /// audit cycles identically on every peer (zero cursor drift across snapshot reloads).
+        /// Small tables (&lt;= AuditFullScanThreshold) scan in full in a single pass.
+        /// </summary>
+        internal static void ComputeAuditSlice(int tick, int entityCount, out int start, out int end)
+        {
+            if (entityCount <= 0)
+            {
+                start = 0;
+                end = 0;
+                return;
+            }
+            if (entityCount <= AuditFullScanThreshold)
+            {
+                start = 0;
+                end = entityCount;
+                return;
+            }
+            int bucket = tick / AuditIntervalTicks;
+            int shardIdx = ((bucket % AuditShardCount) + AuditShardCount) % AuditShardCount;
+            start = (int)(((long)entityCount * shardIdx) / AuditShardCount);
+            end = (int)(((long)entityCount * (shardIdx + 1)) / AuditShardCount);
         }
 
         /// <summary>
@@ -863,12 +905,14 @@ namespace TABCoopMod.Sync
             }
             if (ccOwners.Count == 0) return repairedCcs;
 
+            ComputeAuditSlice(tick, entities.Count, out int start, out int end);
             long auditStart = System.Diagnostics.Stopwatch.GetTimestamp();
             int healed = 0;
-            for (int i = 0; i < entities.Count; i++)
+            for (int i = start; i < end; i++)
             {
                 var ent = entities[i];
-                if (ent == null || ent.Disposed || ent.ID == 0UL) continue;
+                if (ent == null || ent.Disposed || ent.ID == 0UL || (ent.ID & 0x8000000000000000UL) != 0) continue;
+                if (!IsHealableOwnerlessType(ent)) continue;
                 byte assigned = TryHealUnownedEntity(ent, ccOwners);
                 if (assigned == 0) continue;
                 healed++;
@@ -881,7 +925,7 @@ namespace TABCoopMod.Sync
             if (auditMs >= 3.0 && tick - _lastSlowAuditLogTick >= 900)
             {
                 _lastSlowAuditLogTick = tick;
-                ModLogger.Warn($"[FactionOwnership] Ownership audit took {auditMs:F2}ms over {entities.Count} entities @tick {tick} (peak {LastAuditMaxMs:F2}ms).");
+                ModLogger.Warn($"[FactionOwnership] Ownership audit took {auditMs:F2}ms over slice [{start}..{end})/{entities.Count} entities @tick {tick} (peak {LastAuditMaxMs:F2}ms).");
             }
             if (healed > 0)
             {

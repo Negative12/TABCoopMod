@@ -692,5 +692,80 @@ namespace TABCoopMod.Tests
                 WorldSpawnScheduler.ResetSessionState();
             }
         }
+
+        private sealed class FakeNestDefaultParams
+        {
+            public int InfectionNestSize { get; set; }
+            public int InfectionNestMaxUnits { get; set; }
+        }
+
+        [Fact]
+        public void OwnershipAuditSlice_And_NestDefaultParamPropsCache_AreDeterministicAndComplete()
+        {
+            FieldInfo fInterval = typeof(CoopSessionManager).GetField("OwnershipAuditIntervalTicks", BindingFlags.NonPublic | BindingFlags.Static);
+            Assert.NotNull(fInterval);
+            Assert.Equal(FactionOwnershipTracker.AuditIntervalTicks, (int)fInterval.GetValue(null));
+
+            // Empty and small entity tables scan in full
+            FactionOwnershipTracker.ComputeAuditSlice(30, 0, out int s0, out int e0);
+            Assert.Equal(0, s0);
+            Assert.Equal(0, e0);
+
+            FactionOwnershipTracker.ComputeAuditSlice(60, FactionOwnershipTracker.AuditFullScanThreshold, out s0, out e0);
+            Assert.Equal(0, s0);
+            Assert.Equal(FactionOwnershipTracker.AuditFullScanThreshold, e0);
+
+            // Large entity table shards contiguously with zero gaps or overlaps across one full cycle
+            const int total = 130003;
+            int prevEnd = 0;
+            int interval = FactionOwnershipTracker.AuditIntervalTicks;
+            for (int k = 1; k <= FactionOwnershipTracker.AuditShardCount; k++)
+            {
+                int tick = k * interval;
+                FactionOwnershipTracker.ComputeAuditSlice(tick, total, out int start, out int end);
+                int expectIdx = k % FactionOwnershipTracker.AuditShardCount;
+                if (expectIdx == 1)
+                {
+                    Assert.Equal((int)(((long)total * 1) / FactionOwnershipTracker.AuditShardCount), start);
+                }
+                Assert.True(start >= 0 && end >= start && end <= total);
+
+                // Verify exact repeat one full cycle later (stateless across reloads)
+                FactionOwnershipTracker.ComputeAuditSlice(tick + interval * FactionOwnershipTracker.AuditShardCount, total, out int rStart, out int rEnd);
+                Assert.Equal(start, rStart);
+                Assert.Equal(end, rEnd);
+            }
+
+            for (int k = 0; k < FactionOwnershipTracker.AuditShardCount; k++)
+            {
+                FactionOwnershipTracker.ComputeAuditSlice(k * interval, total, out int start, out int end);
+                Assert.Equal(prevEnd, start);
+                Assert.True(end > start);
+                prevEnd = end;
+            }
+            Assert.Equal(total, prevEnd);
+
+            // Negative tick safety
+            FactionOwnershipTracker.ComputeAuditSlice(-interval, total, out int nStart, out int nEnd);
+            Assert.True(nStart >= 0 && nEnd > nStart && nEnd <= total);
+
+            // Nest default param PropertyInfo cache
+            WorldSpawnScheduler.ResolveNestDefaultParamProps(null, out PropertyInfo nullSize, out PropertyInfo nullMax);
+            Assert.Null(nullSize);
+            Assert.Null(nullMax);
+
+            WorldSpawnScheduler.ResolveNestDefaultParamProps(typeof(FakeNestDefaultParams), out PropertyInfo pSize1, out PropertyInfo pMax1);
+            WorldSpawnScheduler.ResolveNestDefaultParamProps(typeof(FakeNestDefaultParams), out PropertyInfo pSize2, out PropertyInfo pMax2);
+            Assert.NotNull(pSize1);
+            Assert.NotNull(pMax1);
+            Assert.Same(pSize1, pSize2);
+            Assert.Same(pMax1, pMax2);
+            Assert.Equal("InfectionNestSize", pSize1.Name);
+            Assert.Equal("InfectionNestMaxUnits", pMax1.Name);
+
+            WorldSpawnScheduler.ResolveNestDefaultParamProps(typeof(object), out PropertyInfo objSize, out PropertyInfo objMax);
+            Assert.Null(objSize);
+            Assert.Null(objMax);
+        }
     }
 }
