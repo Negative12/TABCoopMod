@@ -885,5 +885,199 @@ namespace TABCoopMod.Tests
             // 5) Sent 50s ago even with backlog -> allow fallback retransmit
             Assert.False(Sync.CoopSessionManager.ShouldSkipOrderedSnapshotRetransmit(10000.0, 60000.0, 128000, 1.0));
         }
+
+        private sealed class FakeHostSnapshotTransport : INetworkTransport, ITransportDiagnostics
+        {
+            public bool IsActive => true;
+            public bool IsHost => true;
+            public byte LocalPlayerId => 1;
+            public IReadOnlyList<PeerInfo> ConnectedPeers { get; } = new List<PeerInfo>
+            {
+                new PeerInfo { PlayerId = 1, FactionSlot = 1, PlayerName = "Host" },
+                new PeerInfo { PlayerId = 2, FactionSlot = 2, PlayerName = "P2Client" },
+                new PeerInfo { PlayerId = 3, FactionSlot = 3, PlayerName = "P3Client" }
+            };
+            public long PendingBulkBytesForPeer2;
+            public bool IsDirectConnected => false;
+            public string ActivePathSummary => "Fake";
+            public double ActiveDirectRttMs => 10.0;
+            public string GetDebugStatsLine() => "Fake";
+            public bool TryGetPeerDiagnostics(byte peerPlayerId, out PeerConnectionDiag diag)
+            {
+                diag = new PeerConnectionDiag { PlayerId = peerPlayerId, PathSummary = "Fake" };
+                return true;
+            }
+            public bool TryGetPeerOutboundBulkPendingBytes(byte peerPlayerId, out long pendingBytes)
+            {
+                pendingBytes = peerPlayerId == 2 ? PendingBulkBytesForPeer2 : 0L;
+                return true;
+            }
+            public bool IsSnapshotPeerOrderedStream(byte peerPlayerId) => true;
+            public event Action<byte, PacketType, System.IO.BinaryReader> OnPacketReceived { add { } remove { } }
+            public event Action<PeerInfo> OnPeerConnected { add { } remove { } }
+            public event Action<byte> OnPeerDisconnected { add { } remove { } }
+            public event Action<string, string, string> OnVersionMismatch { add { } remove { } }
+            public void StartHost(int maxPlayers = 3) { }
+            public void ConnectToHost(string targetAddressOrSteamId) { }
+            public void DisconnectPeer(byte playerId) { }
+            public void SendToPeer(byte targetPlayerId, SendChannel channel, PacketType type, Action<System.IO.BinaryWriter> writePayload) { }
+            public void Broadcast(SendChannel channel, PacketType type, Action<System.IO.BinaryWriter> writePayload) { }
+            public void PollEvents() { }
+            public void SyncPeers(IEnumerable<PeerInfo> authoritativePeers) { }
+            public void OnReturningToLobby() { }
+            public void Dispose() { }
+        }
+
+        [Fact]
+        public void CoopSessionManager_SnapshotChunk_MalformedLengthsAndSizeMismatchDoNotLockToken()
+        {
+            TestRuntimeBootstrap.EnsureVanillaGameBridgeInitialized();
+
+            const System.Reflection.BindingFlags StaticAll =
+                System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+            var mOnPacket = typeof(Sync.CoopSessionManager).GetMethod("OnPacketReceived", StaticAll);
+            var fIncoming = typeof(Sync.CoopSessionManager).GetField("_incomingChunks", StaticAll);
+            var fExpected = typeof(Sync.CoopSessionManager).GetField("_expectedChunks", StaticAll);
+            var fLastAssemToken = typeof(Sync.CoopSessionManager).GetField("_lastAssembledSnapshotToken", StaticAll);
+            var fIncomingToken = typeof(Sync.CoopSessionManager).GetField("_incomingSnapshotToken", StaticAll);
+
+            Sync.CoopSessionManager.StopSession();
+            try
+            {
+                void Deliver(PacketType pt, Action<System.IO.BinaryWriter> write)
+                {
+                    using (var ms = new System.IO.MemoryStream())
+                    using (var bw = new System.IO.BinaryWriter(ms))
+                    {
+                        write(bw);
+                        bw.Flush();
+                        ms.Position = 0;
+                        using (var br = new System.IO.BinaryReader(ms))
+                        {
+                            mOnPacket.Invoke(null, new object[] { (byte)1, pt, br });
+                        }
+                    }
+                }
+
+                // Malformed SnapshotChunk payloads (negative len, oversized len, truncated len) must be ignored cleanly.
+                Deliver(PacketType.SnapshotChunk, w => { w.Write(0); w.Write(-5); });
+                Deliver(PacketType.SnapshotChunk, w => { w.Write(0); w.Write(Sync.CoopSessionManager.ChunkSizeBytes + 1); });
+                Deliver(PacketType.SnapshotChunk, w => { w.Write(0); w.Write(100); w.Write(new byte[4]); });
+                Assert.Empty((System.Collections.IDictionary)fIncoming.GetValue(null));
+
+                // Size mismatch during TryAssembleSnapshot clears buffers and leaves _lastAssembledSnapshotToken unlocked.
+                Deliver(PacketType.SnapshotBegin, w =>
+                {
+                    w.Write(100); // expectedSaveBytes
+                    w.Write(1);   // expectedChunks
+                    w.Write("chk");
+                    w.Write(42);
+                    w.Write(1000L);
+                    w.Write("stem_bad");
+                    w.Write(11);
+                });
+                Deliver(PacketType.SnapshotChunk, w =>
+                {
+                    byte[] shortChunk = { 1, 2, 3, 4 };
+                    w.Write(0);
+                    w.Write(shortChunk.Length);
+                    w.Write(shortChunk);
+                    w.Write(11);
+                });
+                Assert.Empty((System.Collections.IDictionary)fIncoming.GetValue(null));
+                Assert.Equal(0, (int)fExpected.GetValue(null));
+                Assert.Equal(0, (int)fIncomingToken.GetValue(null));
+                Assert.Equal(0, (int)fLastAssemToken.GetValue(null));
+            }
+            finally
+            {
+                Sync.CoopSessionManager.StopSession();
+            }
+        }
+
+        [Fact]
+        public void CoopSessionManager_HostProgressUi_NeverRegressesAfterDrainOrLoadingStatus()
+        {
+            TestRuntimeBootstrap.EnsureVanillaGameBridgeInitialized();
+
+            const System.Reflection.BindingFlags StaticAll =
+                System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+            var tMgr = typeof(Sync.CoopSessionManager);
+            var pTransport = tMgr.GetProperty("Transport", StaticAll);
+            var pInSyncedLevel = tMgr.GetProperty("IsInSyncedLevel", StaticAll);
+            var fAwaitingAck = tMgr.GetField("_awaitingClientSnapshotAck", StaticAll);
+            var fActiveToken = tMgr.GetField("_activeSnapshotToken", StaticAll);
+            var fTotalBytes = tMgr.GetField("_snapshotTxTotalBytes", StaticAll);
+            var fAckPeers = tMgr.GetField("_clientSnapshotAckPeers", StaticAll);
+            var fInitialTxDone = tMgr.GetField("_hostPeerInitialTxDone", StaticAll);
+            var mOnPacket = tMgr.GetMethod("OnPacketReceived", StaticAll);
+            var roster = (System.Collections.IList)tMgr.GetField("_lobbyRoster", StaticAll).GetValue(null);
+
+            Sync.CoopSessionManager.StopSession();
+            var fake = new FakeHostSnapshotTransport { PendingBulkBytesForPeer2 = 0L };
+            try
+            {
+                pTransport.SetValue(null, fake, null);
+                pInSyncedLevel.SetValue(null, false, null);
+                roster.Add(new PeerInfo { PlayerId = 1, FactionSlot = 1, PlayerName = "Host" });
+                roster.Add(new PeerInfo { PlayerId = 2, FactionSlot = 2, PlayerName = "P2Client" });
+                roster.Add(new PeerInfo { PlayerId = 3, FactionSlot = 3, PlayerName = "P3Client" });
+                fAwaitingAck.SetValue(null, true);
+                fActiveToken.SetValue(null, 7);
+                fTotalBytes.SetValue(null, 5 * 1024 * 1024);
+                ((ICollection<byte>)fAckPeers.GetValue(null)).Add(3);
+                ((ICollection<byte>)fInitialTxDone.GetValue(null)).Add(2);
+
+                // Even if outbound bulk bytes spike back up after initial drain, UI must stay in post-transfer state.
+                fake.PendingBulkBytesForPeer2 = 256 * 1024;
+                using (TABCoopMod.Localization.Loc.BeginLanguageScopeForTest(true))
+                {
+                    Assert.True(Sync.CoopSessionManager.TryGetSnapshotProgressUiState(out var afterDrain));
+                    Assert.Contains("快照传输完成", afterDrain.Title);
+                    Assert.DoesNotContain("发送 ", afterDrain.Detail);
+
+                    void SendStatus(byte status, int rx, int exp)
+                    {
+                        using (var ms = new System.IO.MemoryStream())
+                        using (var bw = new System.IO.BinaryWriter(ms))
+                        {
+                            bw.Write(7);
+                            bw.Write(status);
+                            bw.Write(rx);
+                            bw.Write(exp);
+                            bw.Write(string.Empty);
+                            bw.Flush();
+                            ms.Position = 0;
+                            using (var br = new System.IO.BinaryReader(ms))
+                                mOnPacket.Invoke(null, new object[] { (byte)2, PacketType.SnapshotStatusReport, br });
+                        }
+                    }
+
+                    // Active retransmit status is shown clearly without reverting title back to "正在向队友传输".
+                    SendStatus(1 /* Receiving */, 140, 160);
+                    Assert.True(Sync.CoopSessionManager.TryGetSnapshotProgressUiState(out var retransUi));
+                    Assert.Contains("快照传输完成", retransUi.Title);
+                    Assert.Contains("等待补包 (140/160)", retransUi.Detail);
+
+                    // TransferComplete -> LoadingLevel -> stale Receiving must NOT regress!
+                    SendStatus(2 /* TransferComplete */, 160, 160);
+                    Assert.True(Sync.CoopSessionManager.TryGetSnapshotProgressUiState(out var writingUi));
+                    Assert.Contains("写入存档中", writingUi.Detail);
+
+                    SendStatus(3 /* LoadingLevel */, 160, 160);
+                    SendStatus(1 /* Receiving */, 120, 160);
+                    Assert.True(Sync.CoopSessionManager.TryGetSnapshotProgressUiState(out var afterLoading));
+                    Assert.Contains("快照传输完成", afterLoading.Title);
+                    Assert.Contains("客机载入中", afterLoading.Detail);
+                    Assert.DoesNotContain("等待补包", afterLoading.Detail);
+                    Assert.Contains("P3", afterLoading.Detail);
+                    Assert.Contains("已就绪", afterLoading.Detail);
+                }
+            }
+            finally
+            {
+                Sync.CoopSessionManager.StopSession();
+            }
+        }
     }
 }

@@ -275,6 +275,61 @@ namespace TABCoopMod.Core
             }
         }
 
+        private static MethodInfo _methodSaveTimeState;
+        private static MethodInfo _methodIsSaveLoadable;
+        private static FieldInfo _fieldLoadingFadeObj;
+        private static FieldInfo _fieldStartupFadeActive;
+        private static PropertyInfo _propCurrentGameSystem;
+        private static FieldInfo _fieldGameEntities;
+        private static FieldInfo _fieldGameEntitiesPerType;
+        private static FieldInfo _fieldGameDicBaseTypesPerEntity;
+        private static FieldInfo _fieldGameComponentsPerType;
+        private static FieldInfo _fieldEntityIndex;
+        private static FieldInfo _fieldBodyIndex;
+        private static MethodInfo _methodFinishPhysics;
+        private static Action<DXEntity, int> _fastSetEntityIndex;
+        private static Action<DXPhysicBody, int> _fastSetBodyIndex;
+        private static bool _sortFieldsBound;
+
+        private static Action<TTarget, int> CompileIntFieldSetter<TTarget>(FieldInfo fi)
+        {
+            if (fi == null) return null;
+            try
+            {
+                var dm = new DynamicMethod(
+                    $"FastSet_{typeof(TTarget).Name}_{fi.Name}",
+                    null,
+                    new[] { typeof(TTarget), typeof(int) },
+                    typeof(GameBridge),
+                    skipVisibility: true);
+                ILGenerator il = dm.GetILGenerator();
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Ldarg_1);
+                il.Emit(OpCodes.Stfld, fi);
+                il.Emit(OpCodes.Ret);
+                return (Action<TTarget, int>)dm.CreateDelegate(typeof(Action<TTarget, int>));
+            }
+            catch
+            {
+                return (target, value) => fi.SetValue(target, value);
+            }
+        }
+
+        private static void EnsureSortFieldsBound()
+        {
+            if (_sortFieldsBound) return;
+            _sortFieldsBound = true;
+            _fieldGameEntities = AccessTools.Field(typeof(DXGame), "_Entities");
+            _fieldGameEntitiesPerType = AccessTools.Field(typeof(DXGame), "_EntitiesPerType");
+            _fieldGameDicBaseTypesPerEntity = AccessTools.Field(typeof(DXGame), "_DicBaseTypesPerEntity");
+            _fieldGameComponentsPerType = AccessTools.Field(typeof(DXGame), "_ComponentsPerType");
+            _fieldEntityIndex = AccessTools.Field(typeof(DXEntity), "_Index");
+            _fieldBodyIndex = AccessTools.Field(typeof(DXPhysicBody), "_Index");
+            _methodFinishPhysics = AccessTools.Method(typeof(DXPhysicWorld), "FinishPhysics");
+            _fastSetEntityIndex = CompileIntFieldSetter<DXEntity>(_fieldEntityIndex);
+            _fastSetBodyIndex = CompileIntFieldSetter<DXPhysicBody>(_fieldBodyIndex);
+        }
+
         public static void WriteSaveFile(string fullFilePath)
         {
             Determinism.SwarmAlgorithmicOptManager.FlushAllKinematicBodiesToPhysics();
@@ -287,7 +342,9 @@ namespace TABCoopMod.Core
                     Sync.FactionOwnershipTracker.SaveToLevelScriptVariables();
                 else if (Sync.FactionOwnershipTracker.IsModCreatedLevel)
                     Sync.FactionOwnershipTracker.SaveOriginMetaToLevelScriptVariables();
-                AccessTools.Method(typeof(ZXLevelState), ObfuscatedSymbols.Method_ZXLevelState_SaveTimeState)?.Invoke(ls, null);
+                if (_methodSaveTimeState == null)
+                    _methodSaveTimeState = AccessTools.Method(typeof(ZXLevelState), ObfuscatedSymbols.Method_ZXLevelState_SaveTimeState);
+                _methodSaveTimeState?.Invoke(ls, null);
             }
             _methodWriteSaveFile.Invoke(game, new object[] { fullFilePath });
         }
@@ -352,9 +409,10 @@ namespace TABCoopMod.Core
         {
             try
             {
-                var m = AccessTools.Method(TypeZXGame, ObfuscatedSymbols.Method_ZXGame_IsSaveLoadable, new[] { typeof(string) });
-                if (m == null) return true; // cannot check; let the engine decide
-                return (bool)m.Invoke(null, new object[] { path });
+                if (_methodIsSaveLoadable == null)
+                    _methodIsSaveLoadable = AccessTools.Method(TypeZXGame, ObfuscatedSymbols.Method_ZXGame_IsSaveLoadable, new[] { typeof(string) });
+                if (_methodIsSaveLoadable == null) return true; // cannot check; let the engine decide
+                return (bool)_methodIsSaveLoadable.Invoke(null, new object[] { path });
             }
             catch (Exception ex)
             {
@@ -393,8 +451,9 @@ namespace TABCoopMod.Core
             {
                 var game = _mZXGameCurrent?.Invoke(null, null);
                 if (game == null) return;
-                var field = AccessTools.Field(TypeZXGame, ObfuscatedSymbols.Field_ZXGame_LoadingFadeObj);
-                if (!(field?.GetValue(game) is DXObject fade))
+                if (_fieldLoadingFadeObj == null)
+                    _fieldLoadingFadeObj = AccessTools.Field(TypeZXGame, ObfuscatedSymbols.Field_ZXGame_LoadingFadeObj);
+                if (!(_fieldLoadingFadeObj?.GetValue(game) is DXObject fade))
                 {
                     if (++_kickFadeDiag <= 5) ModLogger.Info("[GameBridge] KickLoadingFade: fade object is null.");
                     return;
@@ -427,8 +486,9 @@ namespace TABCoopMod.Core
                 if (IsGameLoading()) return;
                 var game = _mZXGameCurrent?.Invoke(null, null);
                 if (game == null) return;
-                var field = AccessTools.Field(TypeZXGame, ObfuscatedSymbols.Field_ZXGame_LoadingFadeObj);
-                if (field?.GetValue(game) is DXObject fade && fade.Scene != null)
+                if (_fieldLoadingFadeObj == null)
+                    _fieldLoadingFadeObj = AccessTools.Field(TypeZXGame, ObfuscatedSymbols.Field_ZXGame_LoadingFadeObj);
+                if (_fieldLoadingFadeObj?.GetValue(game) is DXObject fade && fade.Scene != null)
                 {
                     fade.Animation = null;
                     fade.Opacity = 0f;
@@ -438,9 +498,10 @@ namespace TABCoopMod.Core
                 }
                 // Removing the fade object aborts its fade-out animation callback that would otherwise clear
                 // StartupFadeActive (#=zTkvm$fc5hNvM); reset it explicitly so future resync loads are not gated.
-                var startupFadeField = AccessTools.Field(TypeZXGame, ObfuscatedSymbols.Field_ZXGame_StartupFadeActive);
-                if (startupFadeField?.GetValue(game) is bool sfa && sfa)
-                    startupFadeField.SetValue(game, false);
+                if (_fieldStartupFadeActive == null)
+                    _fieldStartupFadeActive = AccessTools.Field(TypeZXGame, ObfuscatedSymbols.Field_ZXGame_StartupFadeActive);
+                if (_fieldStartupFadeActive?.GetValue(game) is bool sfa && sfa)
+                    _fieldStartupFadeActive.SetValue(game, false);
             }
             catch (Exception ex)
             {
@@ -454,8 +515,9 @@ namespace TABCoopMod.Core
             {
                 var game = _mZXGameCurrent?.Invoke(null, null);
                 if (game == null) return false;
-                var field = AccessTools.Field(TypeZXGame, ObfuscatedSymbols.Field_ZXGame_LoadingFadeObj);
-                return field?.GetValue(game) is DXObject fade && fade.Scene != null;
+                if (_fieldLoadingFadeObj == null)
+                    _fieldLoadingFadeObj = AccessTools.Field(TypeZXGame, ObfuscatedSymbols.Field_ZXGame_LoadingFadeObj);
+                return _fieldLoadingFadeObj?.GetValue(game) is DXObject fade && fade.Scene != null;
             }
             catch { return false; }
         }
@@ -468,7 +530,9 @@ namespace TABCoopMod.Core
                 {
                     var game = _mZXGameCurrent?.Invoke(null, null);
                     if (game == null || TypeZXGame == null) return null;
-                    return AccessTools.Property(TypeZXGame, "CurrentGameSystem")?.GetValue(game) as DXSystem;
+                    if (_propCurrentGameSystem == null)
+                        _propCurrentGameSystem = AccessTools.Property(TypeZXGame, "CurrentGameSystem");
+                    return _propCurrentGameSystem?.GetValue(game) as DXSystem;
                 }
                 catch { return null; }
             }
@@ -492,8 +556,9 @@ namespace TABCoopMod.Core
             {
                 var game = _mZXGameCurrent?.Invoke(null, null);
                 if (game == null) return false;
-                var field = AccessTools.Field(TypeZXGame, ObfuscatedSymbols.Field_ZXGame_StartupFadeActive);
-                return field != null && (bool)field.GetValue(game);
+                if (_fieldStartupFadeActive == null)
+                    _fieldStartupFadeActive = AccessTools.Field(TypeZXGame, ObfuscatedSymbols.Field_ZXGame_StartupFadeActive);
+                return _fieldStartupFadeActive != null && (bool)_fieldStartupFadeActive.GetValue(game);
             }
             catch { return false; }
         }
@@ -522,14 +587,24 @@ namespace TABCoopMod.Core
                 Determinism.DeterministicSandboxPatches.FlushPendingAsyncTick(game);
                 Determinism.DeterministicSandboxPatches.ResetAsyncTickState();
 
-                var field = AccessTools.Field(TypeZXGame, ObfuscatedSymbols.Field_ZXGame_LoadingFadeObj);
-                if (field?.GetValue(game) is DXObject fade && fade.Scene != null)
+                if (_fieldLoadingFadeObj == null)
+                    _fieldLoadingFadeObj = AccessTools.Field(TypeZXGame, ObfuscatedSymbols.Field_ZXGame_LoadingFadeObj);
+                if (_fieldLoadingFadeObj?.GetValue(game) is DXObject fade && fade.Scene != null)
                 {
                     fade.RemoveFromScene();
                     ModLogger.Info("[GameBridge] Detached stale loading-fade object before programmatic load.");
                 }
+                if (_fieldStartupFadeActive == null)
+                    _fieldStartupFadeActive = AccessTools.Field(TypeZXGame, ObfuscatedSymbols.Field_ZXGame_StartupFadeActive);
+                if (_fieldStartupFadeActive?.GetValue(game) is bool staleStartupFade && staleStartupFade)
+                {
+                    _fieldStartupFadeActive.SetValue(game, false);
+                    ModLogger.Info("[GameBridge] Cleared stale StartupFadeActive flag before programmatic load.");
+                }
 
-                var sys = AccessTools.Property(TypeZXGame, "CurrentGameSystem")?.GetValue(game) as DXSystem;
+                if (_propCurrentGameSystem == null)
+                    _propCurrentGameSystem = AccessTools.Property(TypeZXGame, "CurrentGameSystem");
+                var sys = _propCurrentGameSystem?.GetValue(game) as DXSystem;
                 if (sys != null)
                 {
                     bool wasInLevel = TypeZXSystemGameLevel != null && TypeZXSystemGameLevel.IsInstanceOfType(sys);
@@ -1934,18 +2009,18 @@ namespace TABCoopMod.Core
                 var game = DXGame.Current;
                 if (game == null) return;
 
-                var entitiesField = AccessTools.Field(typeof(DXGame), "_Entities");
-                List<DXEntity> list = entitiesField?.GetValue(game) as List<DXEntity>;
+                EnsureSortFieldsBound();
+                List<DXEntity> list = _fieldGameEntities?.GetValue(game) as List<DXEntity>;
                 if (list != null && list.Count > 1)
                 {
                     list.Sort(CompareEntitiesDeterministically);
-                    var indexField = AccessTools.Field(typeof(DXEntity), "_Index");
-                    if (indexField != null)
+                    if (_fastSetEntityIndex != null)
                     {
                         for (int i = 0; i < list.Count; i++)
                         {
-                            if (list[i] != null)
-                                indexField.SetValue(list[i], i);
+                            var ent = list[i];
+                            if (ent != null)
+                                _fastSetEntityIndex(ent, i);
                         }
                     }
                     ModLogger.Info($"[GameBridge] Re-ordered {list.Count} entities deterministically.");
@@ -1954,10 +2029,8 @@ namespace TABCoopMod.Core
                     // in-level reload leaves larger _buckets arrays than a fresh MainMenu load and makes
                     // EntitiesOfType<T>() iterate in a different hash-collision order (e.g. SysColonists).
                     // Rebuild _EntitiesPerType and _DicBaseTypesPerEntity from fresh HashSets in sorted order.
-                    var perTypeField = AccessTools.Field(typeof(DXGame), "_EntitiesPerType");
-                    var baseTypesField = AccessTools.Field(typeof(DXGame), "_DicBaseTypesPerEntity");
-                    if (perTypeField?.GetValue(game) is Dictionary<Type, HashSet<DXEntity>> perType &&
-                        baseTypesField?.GetValue(null) is Dictionary<Type, List<HashSet<DXEntity>>> baseTypes)
+                    if (_fieldGameEntitiesPerType?.GetValue(game) is Dictionary<Type, HashSet<DXEntity>> perType &&
+                        _fieldGameDicBaseTypesPerEntity?.GetValue(null) is Dictionary<Type, List<HashSet<DXEntity>>> baseTypes)
                     {
                         int rebuiltSets = 0;
                         lock (DXGame.SyncLogic)
@@ -1996,8 +2069,7 @@ namespace TABCoopMod.Core
                     // Also rebuild _ComponentsPerType (Dictionary<Type, HashSet<DXComponent>>) in deterministic
                     // entity-ID order so ComponentsOfType<CInfectionNest>() / ComponentsOfType<CUnitGenerator>()
                     // iterate identically across fresh loads and mid-game reloads (prevents swapped DXGuid spawns).
-                    var compPerTypeField = AccessTools.Field(typeof(DXGame), "_ComponentsPerType");
-                    if (compPerTypeField?.GetValue(game) is Dictionary<Type, HashSet<DXComponent>> compPerType && compPerType.Count > 0)
+                    if (_fieldGameComponentsPerType?.GetValue(game) is Dictionary<Type, HashSet<DXComponent>> compPerType && compPerType.Count > 0)
                     {
                         int rebuiltCompSets = 0;
                         lock (DXGame.SyncLogic)
@@ -2046,8 +2118,7 @@ namespace TABCoopMod.Core
                 // DXPhysicWorld.Bodies in place WITHOUT calling Clear() — InitLevel also registers ~358
                 // static terrain/gate colliders directly via DXPhysicBody.CreateRectangle(userData:null
                 // or gate sub-bodies) that CreateBody() does not recreate.
-                var finishPhysics = AccessTools.Method(typeof(DXPhysicWorld), "FinishPhysics");
-                finishPhysics?.Invoke(null, null);
+                _methodFinishPhysics?.Invoke(null, null);
 
                 // Native Chipmunk2D cpSpace->dynamicShapes (cpBBTree) and cpShape->hashid depend on the
                 // exact order in which CreateBody() inserted dynamic shapes during async InitLevel — which
@@ -2094,7 +2165,7 @@ namespace TABCoopMod.Core
                                 rebuiltDyn++;
                             }
                         }
-                        finishPhysics?.Invoke(null, null);
+                        _methodFinishPhysics?.Invoke(null, null);
                         ModLogger.Info($"[GameBridge] Rebuilt {rebuiltDyn} dynamic cpSpace bodies in sorted entity-ID order.");
                     }
                 }
@@ -2104,13 +2175,13 @@ namespace TABCoopMod.Core
                 {
                     bodies.RemoveAll(b => b == null || b.Handle == IntPtr.Zero);
                     bodies.Sort(CompareBodiesDeterministically);
-                    var bodyIndexField = AccessTools.Field(typeof(DXPhysicBody), "_Index");
-                    if (bodyIndexField != null)
+                    if (_fastSetBodyIndex != null)
                     {
                         for (int i = 0; i < bodies.Count; i++)
                         {
-                            if (bodies[i] != null)
-                                bodyIndexField.SetValue(bodies[i], i);
+                            var b = bodies[i];
+                            if (b != null)
+                                _fastSetBodyIndex(b, i);
                         }
                     }
                     ModLogger.Info($"[GameBridge] Re-ordered {bodies.Count} physics bodies deterministically (preserved terrain/gate colliders).");

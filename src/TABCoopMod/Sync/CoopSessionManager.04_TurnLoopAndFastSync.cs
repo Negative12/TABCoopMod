@@ -122,14 +122,16 @@ namespace TABCoopMod.Sync
                         DXGame.Current.InputEnabled = false;
                 }
             }
+            DrainCompletedClientSnapshotWrites();
             if (_pendingClientSnapshotLoadPath != null
                 && GameBridge.CurrentGameSystem != null
                 && !GameBridge.IsGameLoading()
                 && (GameBridge.CurrentLevelState != null || !GameBridge.IsStartupFadeActive()))
             {
                 string path = _pendingClientSnapshotLoadPath;
+                int token = _clientLoadingSnapshotToken;
                 _pendingClientSnapshotLoadPath = null;
-                BeginClientSnapshotLoad(path);
+                BeginClientSnapshotLoad(path, token);
             }
 
             Transport?.PollEvents();
@@ -153,8 +155,11 @@ namespace TABCoopMod.Sync
                 if (DXGame.Current != null && DXGame.Current.InputEnabled) DXGame.Current.InputEnabled = false;
                 double nowBarrier = DXHelper_Environment.Ticks;
                 UpdateHostSnapshotBarrierProgress(nowBarrier);
-                if (!_hostWaitingOwnReload && _awaitingClientAckStartTicks > 0.0
-                    && nowBarrier - _awaitingClientAckStartTicks > SnapshotAckPostTransferTimeoutMs)
+                bool idleTimedOut = _awaitingClientAckStartTicks > 0.0
+                    && nowBarrier - _awaitingClientAckStartTicks > SnapshotAckPostTransferTimeoutMs;
+                bool absTimedOut = _hostSnapshotBarrierAbsoluteStartTicks > 0.0
+                    && nowBarrier - _hostSnapshotBarrierAbsoluteStartTicks > SnapshotAckAbsoluteMaxTimeoutMs;
+                if (!_hostWaitingOwnReload && (idleTimedOut || absTimedOut))
                 {
                     HandleHostSnapshotAckTimeout();
                 }

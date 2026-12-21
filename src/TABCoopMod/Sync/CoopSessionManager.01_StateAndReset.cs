@@ -698,6 +698,7 @@ namespace TABCoopMod.Sync
             _hostSnapshotReloadPending
             || _hostWaitingOwnReload
             || _awaitingSnapshotLoad
+            || _clientSnapshotWriteInFlight
             || _awaitingClientSnapshotAck
             || _clientWaitingSessionStartAfterAck
             || _pendingHostSnapshotExport
@@ -708,6 +709,7 @@ namespace TABCoopMod.Sync
             || GameBridge.IsGameLoading()
             || _pendingHostSnapshotExport
             || _awaitingClientSnapshotAck
+            || _clientSnapshotWriteInFlight
             || _hostSnapshotReloadPending
             || _hostWaitingOwnReload
             || _awaitingSnapshotLoad
@@ -782,13 +784,56 @@ namespace TABCoopMod.Sync
         private static int _activeSnapshotToken;
         private static int _incomingSnapshotToken;
         private static int _lastAssembledSnapshotToken;
+        private static int _clientWritingSnapshotToken;
+        private static int _clientLoadingSnapshotToken;
+        private static int _clientSnapshotWriteGen;
+        private static volatile bool _clientSnapshotWriteInFlight;
+        private static double _lastClientSnapshotStatusSentTicks = -100000.0;
+
+        internal enum SnapshotClientStatus : byte
+        {
+            None = 0,
+            Receiving = 1,
+            TransferComplete = 2,
+            LoadingLevel = 3,
+            Failed = 4
+        }
+
+        private sealed class HostPeerSnapshotStatus
+        {
+            public int Token;
+            public SnapshotClientStatus Status;
+            public int ReceivedChunks;
+            public int ExpectedChunks;
+            public double StageStartTicks;
+            public string ErrorDetail = string.Empty;
+        }
+
+        private struct ClientSnapshotWriteResult
+        {
+            public int Gen;
+            public int Token;
+            public string SavPath;
+            public int Seed;
+            public long IdCounter;
+            public bool Success;
+            public string Error;
+        }
+
+        private static readonly ConcurrentQueue<ClientSnapshotWriteResult> _clientSnapshotWriteResults =
+            new ConcurrentQueue<ClientSnapshotWriteResult>();
 
         private static double SnapshotAckPostTransferTimeoutMs => 90000.0 * Testing.TestHarnessConfig.TimeoutScale;
+        private static double SnapshotAckAbsoluteMaxTimeoutMs => 240000.0 * Testing.TestHarnessConfig.TimeoutScale;
+        private static double _hostSnapshotBarrierAbsoluteStartTicks = -1.0;
         private static int _snapshotTxTotalBytes;
         private static readonly Dictionary<byte, long> _hostPeerLastPendingBytes = new Dictionary<byte, long>();
         private static readonly Dictionary<byte, long> _hostPeerMinPendingBytes = new Dictionary<byte, long>();
         private static readonly Dictionary<byte, double> _hostPeerTxRateBps = new Dictionary<byte, double>();
         private static readonly Dictionary<byte, double> _hostPeerLastRateSampleTicks = new Dictionary<byte, double>();
+        private static readonly Dictionary<byte, HostPeerSnapshotStatus> _hostPeerSnapshotStatus = new Dictionary<byte, HostPeerSnapshotStatus>();
+        private static readonly HashSet<byte> _hostPeerInitialTxDone = new HashSet<byte>();
+        private static readonly HashSet<byte> _hostPeerRetransmitting = new HashSet<byte>();
         private static readonly Dictionary<ulong, double> _hostSnapshotChunkOrderedSentTicks = new Dictionary<ulong, double>();
         private static readonly Dictionary<byte, double> _hostSnapshotBeginOrderedSentTicks = new Dictionary<byte, double>();
 

@@ -47,6 +47,16 @@ namespace TABCoopMod.Tests
             typeof(CoopSessionManager).GetField("_clientSnapshotStallStreak", StaticAll).SetValue(null, 3);
             var orderedChunkMap = (IDictionary)typeof(CoopSessionManager).GetField("_hostSnapshotChunkOrderedSentTicks", StaticAll).GetValue(null);
             orderedChunkMap[123UL] = 9999.0;
+            typeof(CoopSessionManager).GetField("_clientWritingSnapshotToken", StaticAll).SetValue(null, 6);
+            typeof(CoopSessionManager).GetField("_clientLoadingSnapshotToken", StaticAll).SetValue(null, 6);
+            typeof(CoopSessionManager).GetField("_hostSnapshotBarrierAbsoluteStartTicks", StaticAll).SetValue(null, 42000.0);
+            var peerInitialTxDone = (ICollection<byte>)typeof(CoopSessionManager).GetField("_hostPeerInitialTxDone", StaticAll).GetValue(null);
+            peerInitialTxDone.Add(2);
+            var peerRetransmitting = (ICollection<byte>)typeof(CoopSessionManager).GetField("_hostPeerRetransmitting", StaticAll).GetValue(null);
+            peerRetransmitting.Add(2);
+            var peerSnapStatus = (IDictionary)typeof(CoopSessionManager).GetField("_hostPeerSnapshotStatus", StaticAll).GetValue(null);
+            var statusType = typeof(CoopSessionManager).GetNestedType("HostPeerSnapshotStatus", StaticAll);
+            peerSnapStatus[(byte)2] = Activator.CreateInstance(statusType, nonPublic: true);
 
             var stagedOccupants = (IDictionary)typeof(SwarmAlgorithmicOptManager).GetField("_stagedDesiredRawIdxOccupants", StaticAll).GetValue(null);
             stagedOccupants[42] = 2;
@@ -95,6 +105,12 @@ namespace TABCoopMod.Tests
             Assert.Equal(0, (int)typeof(CoopSessionManager).GetField("_lastAssembledSnapshotToken", StaticAll).GetValue(null));
             Assert.Equal(0, (int)typeof(CoopSessionManager).GetField("_clientSnapshotStallStreak", StaticAll).GetValue(null));
             Assert.Empty(orderedChunkMap);
+            Assert.Equal(0, (int)typeof(CoopSessionManager).GetField("_clientWritingSnapshotToken", StaticAll).GetValue(null));
+            Assert.Equal(0, (int)typeof(CoopSessionManager).GetField("_clientLoadingSnapshotToken", StaticAll).GetValue(null));
+            Assert.Equal(-1.0, (double)typeof(CoopSessionManager).GetField("_hostSnapshotBarrierAbsoluteStartTicks", StaticAll).GetValue(null));
+            Assert.Empty(peerInitialTxDone);
+            Assert.Empty(peerRetransmitting);
+            Assert.Empty(peerSnapStatus);
             Assert.Empty(stagedOccupants);
             Assert.Equal((byte)0, FactionOwnershipTracker.GetOwner(999123UL));
             Assert.Equal(0, FactionOwnershipTracker.TrackedInfectionZombieCount);

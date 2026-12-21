@@ -1359,9 +1359,11 @@ namespace TABCoopMod.Determinism
         /// </summary>
         public static void ApplyDeterministicLevelBaseline(int seed, long snapshotCounter = 0)
         {
-            // Restore exact Stage-C simulation tick BEFORE CalibrateEntityIdCounterFromLoadedLevel
-            // so birth tick bookkeeping matches the true saved IAIterationInt (no +11.1% SetGameTime jump).
-            TryRestoreClocksOnlyFromScriptVariables();
+            // Decode Stage-C script payload once and reuse it across pre-calibration clock restore
+            // and full post-sort deterministic state restore.
+            bool hasSavedPayload = TryReadSavedPayload(out var savedPayload);
+            if (hasSavedPayload)
+                ApplySavePayload(savedPayload, DXGame.Current, restoreSeed: false, restoreCountersFromMax: false, restoreClocksAndPhysics: true, restoreMtStates: false, restoreEntitiesAndPhysics: false);
             CalibrateEntityIdCounterFromLoadedLevel(seed);
 
             // A Client adopts the Host's snapshot-time counter so entities spawned on either side
@@ -1387,11 +1389,22 @@ namespace TABCoopMod.Determinism
                 AnchorLogicTimeOrigin(DXGame.Current.IAIteration, DXGame.Current.GameTime);
 
             bool inLiveSession = Sync.CoopSessionManager.IsSessionActive;
-            TryRestoreDeterministicStateFromLevelScriptVariables(
-                restoreSeed: !inLiveSession,
-                restoreCountersFromMax: !inLiveSession,
-                restoreClocksAndPhysics: true,
-                restoreMtStates: true);
+            if (Sync.OneSixTwoZeroZeroManager.IsActive)
+            {
+                Sync.OneSixTwoZeroZeroCoreInterop.RestoreBurstStatesFromScriptVariables();
+                Sync.OneSixTwoZeroZeroManager.RestoreMultiHeroStatesFromScriptVariables();
+            }
+            if (hasSavedPayload)
+            {
+                ApplySavePayload(
+                    savedPayload,
+                    DXGame.Current,
+                    restoreSeed: !inLiveSession,
+                    restoreCountersFromMax: !inLiveSession,
+                    restoreClocksAndPhysics: true,
+                    restoreMtStates: true,
+                    restoreEntitiesAndPhysics: true);
+            }
             SwarmAlgorithmicOptManager.ReconcilePostFinalSwarmOnLoad(DXGame.Current);
 
             // The 6s opening camera pan is wall-clock driven; on two processes it lands on
@@ -2656,17 +2669,30 @@ namespace TABCoopMod.Determinism
                             // the normal starting camera and never leaks intro state into the snapshot reload.
                             // Also restore Stage C clock/RNG metadata BEFORE snapshot export if loading an existing
                             // co-op save so the +11.1% SetGameTime jump never corrupts tick numbers.
-                            TryRestoreClocksOnlyFromScriptVariables();
+                            bool hasSavedPayload = TryReadSavedPayload(out var savedPayload);
+                            if (hasSavedPayload)
+                                ApplySavePayload(savedPayload, DXGame.Current, restoreSeed: false, restoreCountersFromMax: false, restoreClocksAndPhysics: true, restoreMtStates: false, restoreEntitiesAndPhysics: false);
                             CalibrateEntityIdCounterFromLoadedLevel(seed);
                             GameBridge.NormalizeBehaviourAndWatcherTargets(DXGame.Current);
                             GameBridge.AlignSimulationClocks();
                             if (DXGame.Current != null)
                                 AnchorLogicTimeOrigin(DXGame.Current.IAIteration, DXGame.Current.GameTime);
-                            TryRestoreDeterministicStateFromLevelScriptVariables(
-                                restoreSeed: false,
-                                restoreCountersFromMax: true,
-                                restoreClocksAndPhysics: true,
-                                restoreMtStates: true);
+                            if (Sync.OneSixTwoZeroZeroManager.IsActive)
+                            {
+                                Sync.OneSixTwoZeroZeroCoreInterop.RestoreBurstStatesFromScriptVariables();
+                                Sync.OneSixTwoZeroZeroManager.RestoreMultiHeroStatesFromScriptVariables();
+                            }
+                            if (hasSavedPayload)
+                            {
+                                ApplySavePayload(
+                                    savedPayload,
+                                    DXGame.Current,
+                                    restoreSeed: false,
+                                    restoreCountersFromMax: true,
+                                    restoreClocksAndPhysics: true,
+                                    restoreMtStates: true,
+                                    restoreEntitiesAndPhysics: true);
+                            }
                             SwarmAlgorithmicOptManager.ReconcilePostFinalSwarmOnLoad(DXGame.Current);
                             GameBridge.DisableCameraIntroAnimation();
                             LoadingLevel = false;

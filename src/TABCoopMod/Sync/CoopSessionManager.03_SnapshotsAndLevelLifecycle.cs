@@ -184,6 +184,7 @@ namespace TABCoopMod.Sync
             bool wasInterceptionEnabled = CommandInterceptor.IsInterceptionEnabled;
             bool enteredReloadTransition = false;
             bool reloadLaunchStarted = false;
+            string newlyAcquiredTempSavPath = null;
             try
             {
                 Determinism.DeterministicSandboxPatches.FlushPendingAsyncTick(DXGame.Current);
@@ -196,6 +197,7 @@ namespace TABCoopMod.Sync
                 string savStem = Path.GetFileNameWithoutExtension(savPath);
                 string chkPath = Path.ChangeExtension(savPath, ".zxcheck");
                 GameBridge.AcquireTempSnapshotUseMarker(savPath);
+                newlyAcquiredTempSavPath = savPath;
 
                 if (IsMultiFactionActive)
                 {
@@ -216,12 +218,6 @@ namespace TABCoopMod.Sync
                             BroadcastLobbyRoster();
                         }
                     }
-                    if (IsMultiFactionActive)
-                        FactionOwnershipTracker.SaveToLevelScriptVariables();
-                }
-                else if (FactionOwnershipTracker.IsModCreatedLevel)
-                {
-                    FactionOwnershipTracker.SaveOriginMetaToLevelScriptVariables();
                 }
 
                 string curSaveName = GameBridge.CurrentGameStateName;
@@ -254,6 +250,7 @@ namespace TABCoopMod.Sync
                 bool hasRemotePeers = Transport.ConnectedPeers != null && Transport.ConnectedPeers.Count > 1;
                 if (!hasRemotePeers)
                 {
+                    newlyAcquiredTempSavPath = null;
                     GameBridge.ReleaseAndDeleteTempSnapshot(savPath);
                     LockstepClock.ApplyDeterministicLevelBaseline(syncSeed, idCounter);
                     _syncedBarrierEpochTick = DXGame.Current?.IAIterationInt ?? 0;
@@ -306,6 +303,7 @@ namespace TABCoopMod.Sync
 
                 CleanupHostTempSnapshotPath();
                 _activeHostTempSnapshotPath = savPath;
+                newlyAcquiredTempSavPath = null;
                 _activeSnapshotFileStem = savStem;
                 LockstepClock.EnableDeterministicSandbox(syncSeed);
                 LockstepClock.RequestPostLoadCalibration(syncSeed, idCounter);
@@ -322,6 +320,11 @@ namespace TABCoopMod.Sync
             catch (Exception ex)
             {
                 ModLogger.Error("[CoopSessionManager] Failed to broadcast level snapshot", ex);
+                if (!string.IsNullOrEmpty(newlyAcquiredTempSavPath))
+                {
+                    GameBridge.ReleaseAndDeleteTempSnapshot(newlyAcquiredTempSavPath);
+                    newlyAcquiredTempSavPath = null;
+                }
                 _pendingBroadcastSavBytes = null;
                 _pendingBroadcastChkText = null;
                 _pendingBroadcastStem = string.Empty;
@@ -368,10 +371,14 @@ namespace TABCoopMod.Sync
             _activeSnapshotIdCounter = 0;
             _activeSnapshotToken = 0;
             _snapshotTxTotalBytes = 0;
+            _hostSnapshotBarrierAbsoluteStartTicks = -1.0;
             _hostPeerLastPendingBytes.Clear();
             _hostPeerMinPendingBytes.Clear();
             _hostPeerTxRateBps.Clear();
             _hostPeerLastRateSampleTicks.Clear();
+            _hostPeerSnapshotStatus.Clear();
+            _hostPeerInitialTxDone.Clear();
+            _hostPeerRetransmitting.Clear();
             _hostSnapshotChunkOrderedSentTicks.Clear();
             _hostSnapshotBeginOrderedSentTicks.Clear();
         }
@@ -396,6 +403,9 @@ namespace TABCoopMod.Sync
             _hostPeerMinPendingBytes.Clear();
             _hostPeerTxRateBps.Clear();
             _hostPeerLastRateSampleTicks.Clear();
+            _hostPeerSnapshotStatus.Clear();
+            _hostPeerInitialTxDone.Clear();
+            _hostPeerRetransmitting.Clear();
             _hostSnapshotChunkOrderedSentTicks.Clear();
             _hostSnapshotBeginOrderedSentTicks.Clear();
             _clientSnapshotAckReceived = false;
@@ -403,6 +413,7 @@ namespace TABCoopMod.Sync
             _awaitingClientSnapshotAck = true;
             double startTicks = DXHelper_Environment.Ticks;
             _awaitingClientAckStartTicks = startTicks;
+            _hostSnapshotBarrierAbsoluteStartTicks = startTicks;
             ModLogger.InfoImmediate($"[CoopSessionManager] Broadcasting Snapshot ({savBytes.Length:N0} bytes in {totalChunks} chunks, stem={_activeSnapshotFileStem}, seed={syncSeed}, idCounter={idCounter}, token={txToken})...");
             GameBridge.ShowTopBanner(Loc.T("sync.waiting_client_load"), Color.Cyan, 4000);
             string txStem = _activeSnapshotFileStem ?? string.Empty;
@@ -467,6 +478,11 @@ namespace TABCoopMod.Sync
                     continue;
 
                 long pending = Math.Max(0L, rawPending);
+                if (pending <= 0)
+                {
+                    _hostPeerInitialTxDone.Add(pid);
+                    _hostPeerRetransmitting.Remove(pid);
+                }
                 if (!_hostPeerLastPendingBytes.TryGetValue(pid, out long prevPending))
                 {
                     _hostPeerLastPendingBytes[pid] = pending;
@@ -475,12 +491,12 @@ namespace TABCoopMod.Sync
                     continue;
                 }
 
-                // Renew the post-transfer ack timeout ONLY when outbound snapshot bytes reach a strictly lower
-                // watermark (> 0 -> lower). Once a peer's snapshot queue hits 0, subsequent 0 -> X -> 0 fluctuations
-                // (e.g. background probes or small control frames) can never reset the barrier timeout forever.
+                // Renew the post-transfer ack timeout ONLY when initial outbound snapshot bytes reach a
+                // strictly lower watermark (> 0 -> lower). Once a peer's snapshot queue drains to 0,
+                // subsequent fluctuations can never reset the barrier timeout forever.
                 if (!_hostPeerMinPendingBytes.TryGetValue(pid, out long minPending))
                     minPending = prevPending;
-                if (!_clientSnapshotAckPeers.Contains(pid) && minPending > 0 && pending < minPending)
+                if (!_clientSnapshotAckPeers.Contains(pid) && !_hostPeerInitialTxDone.Contains(pid) && minPending > 0 && pending < minPending)
                 {
                     _hostPeerMinPendingBytes[pid] = pending;
                     _awaitingClientAckStartTicks = now;
@@ -568,6 +584,40 @@ namespace TABCoopMod.Sync
                         continue;
                     }
 
+                    HostPeerSnapshotStatus clientSt = null;
+                    if (_hostPeerSnapshotStatus.TryGetValue(p.PlayerId, out var rawSt)
+                        && rawSt != null
+                        && (rawSt.Token == 0 || _activeSnapshotToken == 0 || rawSt.Token == _activeSnapshotToken))
+                    {
+                        clientSt = rawSt;
+                    }
+
+                    if (clientSt != null && clientSt.Status == SnapshotClientStatus.Failed)
+                    {
+                        sumProgress += 1.0;
+                        peerParts.Add(Loc.F("snap.peer_failed", slot, shortName));
+                        continue;
+                    }
+
+                    if (clientSt != null && clientSt.Status == SnapshotClientStatus.LoadingLevel)
+                    {
+                        sumProgress += 0.98;
+                        int loadSec = clientSt.StageStartTicks > 0.0 && now >= clientSt.StageStartTicks
+                            ? (int)((now - clientSt.StageStartTicks) / 1000.0)
+                            : 0;
+                        peerParts.Add(loadSec > 0
+                            ? Loc.F("snap.peer_loading_sec", slot, shortName, loadSec)
+                            : Loc.F("snap.peer_loading", slot, shortName));
+                        continue;
+                    }
+
+                    if (clientSt != null && clientSt.Status == SnapshotClientStatus.TransferComplete)
+                    {
+                        sumProgress += 0.97;
+                        peerParts.Add(Loc.F("snap.peer_writing", slot, shortName));
+                        continue;
+                    }
+
                     long pending = 0;
                     string bulkRouteTag = string.Empty;
                     if (diag != null)
@@ -582,7 +632,11 @@ namespace TABCoopMod.Sync
                         }
                     }
 
-                    if (totalBytes > 0 && pending > 0)
+                    bool initialTxDone = _hostPeerInitialTxDone.Contains(p.PlayerId);
+                    bool clientReportedReceiving = clientSt != null && clientSt.Status == SnapshotClientStatus.Receiving;
+                    bool retransmitting = _hostPeerRetransmitting.Contains(p.PlayerId);
+
+                    if (totalBytes > 0 && pending > 0 && !initialTxDone)
                     {
                         anySending = true;
                         long sent = Math.Max(0L, totalBytes - Math.Min((long)totalBytes, pending));
@@ -590,6 +644,17 @@ namespace TABCoopMod.Sync
                         sumProgress += frac;
                         double rate = _hostPeerTxRateBps.TryGetValue(p.PlayerId, out double bps) ? bps : 0.0;
                         peerParts.Add(Loc.F("snap.peer_sending", slot, shortName, bulkRouteTag, (int)(frac * 100.0), FormatTransferRate(rate)));
+                    }
+                    else if (clientReportedReceiving && clientSt.ExpectedChunks > 0)
+                    {
+                        double frac = Math.Max(0.0, Math.Min(0.96, (double)clientSt.ReceivedChunks / clientSt.ExpectedChunks));
+                        sumProgress += frac;
+                        peerParts.Add(Loc.F("snap.peer_retransmit", slot, shortName, clientSt.ReceivedChunks, clientSt.ExpectedChunks));
+                    }
+                    else if (retransmitting)
+                    {
+                        sumProgress += 0.96;
+                        peerParts.Add(Loc.F("snap.peer_retransmit_unknown", slot, shortName));
                     }
                     else
                     {
@@ -669,6 +734,15 @@ namespace TABCoopMod.Sync
                     }
                 }
 
+                if (_clientSnapshotWriteInFlight)
+                {
+                    state.Active = true;
+                    state.Progress01 = 1f;
+                    state.Title = Loc.T("snap.client_writing_title");
+                    state.Detail = Loc.T("snap.client_writing_detail");
+                    return true;
+                }
+
                 if (_pendingClientSnapshotLoadPath != null || _awaitingSnapshotLoad)
                 {
                     state.Active = true;
@@ -693,7 +767,7 @@ namespace TABCoopMod.Sync
 
         private static void HandleHostSnapshotAckTimeout()
         {
-            ModLogger.Warn($"[CoopSessionManager] Timed out ({SnapshotAckPostTransferTimeoutMs / 1000.0:F0}s without transfer/ack progress) waiting for Client SnapshotLoadedAck; disconnecting timed-out peer(s) and completing barrier.");
+            ModLogger.Warn($"[CoopSessionManager] Timed out ({SnapshotAckPostTransferTimeoutMs / 1000.0:F0}s without transfer/ack progress, absCap={SnapshotAckAbsoluteMaxTimeoutMs / 1000.0:F0}s) waiting for Client SnapshotLoadedAck; disconnecting timed-out peer(s) and completing barrier.");
 
             var unackedPeers = new List<PeerInfo>();
             foreach (var p in GetEffectivePeers())
@@ -703,9 +777,52 @@ namespace TABCoopMod.Sync
                     unackedPeers.Add(p);
             }
 
-            bool timedOutLateJoin = _lateJoinInProgress && _lateJoinPeerId != 0 && !_clientSnapshotAckPeers.Contains(_lateJoinPeerId);
-            bool preservePauseOnResume = timedOutLateJoin && _lateJoinWasAlreadyPaused;
-            if (timedOutLateJoin)
+            DisconnectSnapshotFailedPeers(
+                unackedPeers,
+                Loc.Wire("sync.snap_timeout_kick"),
+                Loc.T("sync.snap_timeout_banner"),
+                logPrefix: $"SnapshotLoadedAck timeout ({SnapshotAckPostTransferTimeoutMs / 1000.0:F0}s)");
+        }
+
+        private static void HandleHostClientSnapshotFailed(byte senderId, string errorDetail)
+        {
+            PeerInfo failedPeer = null;
+            foreach (var p in GetEffectivePeers())
+            {
+                if (p != null && p.PlayerId == senderId)
+                {
+                    failedPeer = p;
+                    break;
+                }
+            }
+            if (failedPeer == null)
+                return;
+
+            string shortErr = string.IsNullOrWhiteSpace(errorDetail) ? "unknown" : errorDetail.Trim();
+            if (shortErr.Length > 48) shortErr = shortErr.Substring(0, 48);
+            byte slot = failedPeer.EffectiveFactionSlot;
+            DisconnectSnapshotFailedPeers(
+                new List<PeerInfo> { failedPeer },
+                Loc.Wire("sync.snap_failed_kick"),
+                Loc.F("sync.snap_failed_banner", slot, shortErr),
+                logPrefix: $"Client snapshot load failure ({shortErr})");
+        }
+
+        private static void DisconnectSnapshotFailedPeers(List<PeerInfo> targetPeers, string kickWireMsg, string bannerText, string logPrefix)
+        {
+            if (targetPeers == null) targetPeers = new List<PeerInfo>();
+
+            bool droppedLateJoin = false;
+            for (int i = 0; i < targetPeers.Count; i++)
+            {
+                if (_lateJoinInProgress && _lateJoinPeerId != 0 && targetPeers[i].PlayerId == _lateJoinPeerId)
+                {
+                    droppedLateJoin = true;
+                    break;
+                }
+            }
+            bool preservePauseOnResume = droppedLateJoin && _lateJoinWasAlreadyPaused;
+            if (droppedLateJoin)
             {
                 _lateJoinInProgress = false;
                 _lateJoinPeerId = 0;
@@ -715,9 +832,9 @@ namespace TABCoopMod.Sync
 
             bool anyReserved = false;
             bool inActiveMatch = _hasEnteredSyncedLevelInMatch && GameBridge.CurrentLevelState != null && !GameBridge.IsLevelEnded();
-            for (int i = 0; i < unackedPeers.Count; i++)
+            for (int i = 0; i < targetPeers.Count; i++)
             {
-                var peer = unackedPeers[i];
+                var peer = targetPeers[i];
                 byte playerId = peer.PlayerId;
                 byte slot = peer.EffectiveFactionSlot;
                 string name = !string.IsNullOrEmpty(peer.PlayerName) ? peer.PlayerName : $"Player {slot}";
@@ -726,7 +843,7 @@ namespace TABCoopMod.Sync
                 try
                 {
                     Transport?.SendToPeer(playerId, SendChannel.ReliableCommand, PacketType.JoinRejected,
-                        w => w.Write(Loc.Wire("sync.snap_timeout_kick")));
+                        w => w.Write(kickWireMsg));
                 }
                 catch { }
 
@@ -742,6 +859,9 @@ namespace TABCoopMod.Sync
                 _peerLastManualResyncRequestTicks.Remove(playerId);
                 _peerLastPosSyncSentTicks.Remove(playerId);
                 _peerLastFullPosAlignSentTicks.Remove(playerId);
+                _hostPeerSnapshotStatus.Remove(playerId);
+                _hostPeerInitialTxDone.Remove(playerId);
+                _hostPeerRetransmitting.Remove(playerId);
                 _lobbyRoster.RemoveAll(p => p.PlayerId == playerId);
 
                 if (inActiveMatch)
@@ -760,37 +880,41 @@ namespace TABCoopMod.Sync
                 }
 
                 try { Transport?.DisconnectPeer(playerId); } catch { }
-                ModLogger.Warn($"[CoopSessionManager] Disconnected timed-out Client({playerId}/P{slot}, {name}) after {SnapshotAckPostTransferTimeoutMs / 1000.0:F0}s SnapshotLoadedAck timeout.");
+                ModLogger.Warn($"[CoopSessionManager] Disconnected Client({playerId}/P{slot}, {name}) after {logPrefix}.");
             }
 
             if (anyReserved && UnwrapTransport() is SteamP2PTransport steamTrans)
                 steamTrans.SetLobbyJoinable(true);
 
-            if (unackedPeers.Count > 0)
+            if (targetPeers.Count > 0)
             {
                 UpdateAdaptiveInputDelay();
                 if (inActiveMatch)
                     EnsureDisconnectAlertUpdated(broadcastToClients: true);
                 BroadcastLobbyRoster();
                 LobbyStateChanged?.Invoke();
-                GameBridge.ShowTopBanner(Loc.T("sync.snap_timeout_banner"), Color.Orange, 4500);
+                GameBridge.ShowTopBanner(bannerText, Color.Orange, 4500);
             }
 
-            _clientSnapshotAckReceived = true;
-            TryCompleteHostSyncBarrier(preservePauseOnResume);
-
-            // Safety net: ensure barrier clears and already-acked peers receive SessionStart even if anything prevented TryCompleteHostSyncBarrier().
-            if (_hostSnapshotReloadPending || _awaitingClientSnapshotAck)
+            if (AreAllConnectedClientsSnapshotAcked())
             {
-                _hostSnapshotReloadPending = false;
-                _awaitingClientSnapshotAck = false;
-                _awaitingClientAckStartTicks = -1.0;
-                _clientSnapshotAckReceived = false;
-                _clientSnapshotAckPeers.Clear();
-                ClearActiveSnapshotCache();
-                ResetSyncTrackingState();
-                EnterSyncedLevel(preservePauseOnResume);
-                BroadcastSessionStartPacket(preservePauseOnResume);
+                _clientSnapshotAckReceived = true;
+                TryCompleteHostSyncBarrier(preservePauseOnResume);
+
+                // Safety net: ensure barrier clears and already-acked peers receive SessionStart even if anything prevented TryCompleteHostSyncBarrier().
+                if (!_hostWaitingOwnReload && (_hostSnapshotReloadPending || _awaitingClientSnapshotAck))
+                {
+                    _hostSnapshotReloadPending = false;
+                    _awaitingClientSnapshotAck = false;
+                    _awaitingClientAckStartTicks = -1.0;
+                    _hostSnapshotBarrierAbsoluteStartTicks = -1.0;
+                    _clientSnapshotAckReceived = false;
+                    _clientSnapshotAckPeers.Clear();
+                    ClearActiveSnapshotCache();
+                    ResetSyncTrackingState();
+                    EnterSyncedLevel(preservePauseOnResume);
+                    BroadcastSessionStartPacket(preservePauseOnResume);
+                }
             }
         }
 
@@ -2229,6 +2353,8 @@ namespace TABCoopMod.Sync
             _pendingResyncSelectionGroups = null;
             _clientSnapshotStallStreak = 0;
             _clientLastStallChunkCount = -1;
+            CancelPendingClientSnapshotWrite();
+            _lastClientSnapshotStatusSentTicks = -100000.0;
             ClearActiveSnapshotCache();
             _networkGate = new TurnInputTickGate();
             LockstepClock.TickGate = null;

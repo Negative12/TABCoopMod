@@ -342,6 +342,9 @@ namespace TABCoopMod.Networking
         // never wait in FIFO head-of-line queue behind large PosDrift / Snapshot transfers.
         private readonly Dictionary<ulong, Queue<PendingReliableFrame>> _reliableCmdSendQueues = new Dictionary<ulong, Queue<PendingReliableFrame>>();
         private readonly Dictionary<ulong, Queue<PendingReliableFrame>> _reliableBulkSendQueues = new Dictionary<ulong, Queue<PendingReliableFrame>>();
+        private readonly ConcurrentDictionary<byte, long> _pendingFallbackBulkBytes = new ConcurrentDictionary<byte, long>();
+        private readonly ConcurrentDictionary<ulong, long> _lastSteamOrderedEnqueueTs = new ConcurrentDictionary<ulong, long>();
+        private const double RecentSteamOrderedWindowMs = 15000.0;
         private readonly Dictionary<ulong, long> _lastSendFailWarnTs = new Dictionary<ulong, long>();
         private readonly Dictionary<byte, SteamPeerBwState> _peerLanTcpBw = new Dictionary<byte, SteamPeerBwState>();
         private readonly Dictionary<byte, SteamPeerBwState> _peerSteamBw = new Dictionary<byte, SteamPeerBwState>();
@@ -561,6 +564,11 @@ namespace TABCoopMod.Networking
                 pendingBytes += Math.Max(0L, directPending);
                 found = true;
             }
+            if (_pendingFallbackBulkBytes.TryGetValue(peerPlayerId, out long fallbackPending) && fallbackPending > 0)
+            {
+                pendingBytes += fallbackPending;
+                found = true;
+            }
 
             CSteamID steamId = CSteamID.Nil;
             if (IsHost)
@@ -589,9 +597,15 @@ namespace TABCoopMod.Networking
                 {
                     if (SteamNetworking.GetP2PSessionState(steamId, out P2PSessionState_t st) && st.m_nBytesQueuedForSend > 0)
                     {
-                        // Ignore tiny (< 2 KB) control/keepalive frames lingering in Steam's socket buffer once
-                        // ReliableOrdered snapshot frames have drained so Host progress UI never hangs at 99%.
-                        if (queuedOrderedFramesBytes > 0 || st.m_nBytesQueuedForSend >= 2048)
+                        // Ignore control/keepalive/probe bursts lingering in Steam's socket buffer when no
+                        // ReliableOrdered snapshot frames are queued or recently sent over Steam, so Host
+                        // progress UI never flips back from "sent" to "sending" on unrelated traffic.
+                        bool steamSnapshotRoute = _pinnedSnapshotRouteMode.TryGetValue(peerPlayerId, out byte routeMode)
+                            && routeMode == SnapshotRouteSteamP2P;
+                        bool recentSteamOrdered = _lastSteamOrderedEnqueueTs.TryGetValue(steamId.m_SteamID, out long lastOrdTs)
+                            && lastOrdTs > 0
+                            && (Stopwatch.GetTimestamp() - lastOrdTs) * 1000.0 / Stopwatch.Frequency <= RecentSteamOrderedWindowMs;
+                        if (queuedOrderedFramesBytes > 0 || (st.m_nBytesQueuedForSend >= 2048 && (steamSnapshotRoute || recentSteamOrdered)))
                             pendingBytes += st.m_nBytesQueuedForSend;
                     }
                 }
@@ -1370,6 +1384,8 @@ namespace TABCoopMod.Networking
             var sendType = channel != SendChannel.UnreliableSequenced
                 ? EP2PSend.k_EP2PSendReliable
                 : EP2PSend.k_EP2PSendUnreliableNoDelay;
+            if (channel == SendChannel.ReliableOrdered)
+                _lastSteamOrderedEnqueueTs[targetSteamId.m_SteamID] = Stopwatch.GetTimestamp();
             bool ok = SteamNetworking.SendP2PPacket(targetSteamId, frame, (uint)frame.Length, sendType, (int)channel);
             if (!ok && allowWarn)
             {
@@ -1455,6 +1471,8 @@ namespace TABCoopMod.Networking
 
         private void EnqueueReliableFrame(CSteamID targetSteamId, SendChannel channel, PacketType type, byte[] frame)
         {
+            if (channel == SendChannel.ReliableOrdered)
+                _lastSteamOrderedEnqueueTs[targetSteamId.m_SteamID] = Stopwatch.GetTimestamp();
             var map = GetReliableQueueMap(channel);
             if (!map.TryGetValue(targetSteamId.m_SteamID, out var q))
             {
@@ -1474,6 +1492,7 @@ namespace TABCoopMod.Networking
         {
             _reliableCmdSendQueues.Remove(steamId64);
             _reliableBulkSendQueues.Remove(steamId64);
+            _lastSteamOrderedEnqueueTs.TryRemove(steamId64, out _);
             _lastSendFailWarnTs.Remove(steamId64);
         }
 
@@ -1481,6 +1500,7 @@ namespace TABCoopMod.Networking
         {
             _reliableCmdSendQueues.Clear();
             _reliableBulkSendQueues.Clear();
+            _lastSteamOrderedEnqueueTs.Clear();
             _lastSendFailWarnTs.Clear();
         }
 
@@ -2803,11 +2823,32 @@ namespace TABCoopMod.Networking
                 _direct.PeerDirectCutoverNeeded = (peerId, _) =>
                     _mainThreadActions.Enqueue(() => SendCutoverBarrierToPeer(peerId));
                 _direct.PeerFallbackTriggered = (peerId, msgs) =>
+                {
+                    long bulkBytes = 0;
+                    if (msgs != null)
+                    {
+                        for (int i = 0; i < msgs.Count; i++)
+                        {
+                            if (msgs[i].Channel != SendChannel.ReliableCommand && msgs[i].Payload != null)
+                                bulkBytes += msgs[i].Payload.Length;
+                        }
+                    }
+                    if (bulkBytes > 0)
+                        _pendingFallbackBulkBytes.AddOrUpdate(peerId, bulkBytes, (_, cur) => cur + bulkBytes);
                     _mainThreadActions.Enqueue(() =>
                     {
-                        _peerRecentFallbackUntilTs[peerId] = Stopwatch.GetTimestamp() + (long)(30.0 * Stopwatch.Frequency);
-                        SendFallbackBatchViaSteam(peerId, msgs);
+                        try
+                        {
+                            _peerRecentFallbackUntilTs[peerId] = Stopwatch.GetTimestamp() + (long)(30.0 * Stopwatch.Frequency);
+                            SendFallbackBatchViaSteam(peerId, msgs);
+                        }
+                        finally
+                        {
+                            if (bulkBytes > 0)
+                                SubtractFallbackBulkPendingBytes(peerId, bulkBytes);
+                        }
                     });
+                };
             }
             catch (Exception ex)
             {
@@ -2816,10 +2857,17 @@ namespace TABCoopMod.Networking
             }
         }
 
+        private void SubtractFallbackBulkPendingBytes(byte peerId, long bytes)
+        {
+            if (bytes <= 0) return;
+            _pendingFallbackBulkBytes.AddOrUpdate(peerId, 0L, (_, cur) => cur > bytes ? cur - bytes : 0L);
+        }
+
         private void DisposeDirectOnly()
         {
             _cutoverPendingTs.Clear();
             _cutoverHoldQueue.Clear();
+            _pendingFallbackBulkBytes.Clear();
             _nextDirectRetryTs = 0;
             _nextLobbyStunKeepaliveTs = 0;
             while (_mainThreadActions.TryDequeue(out _)) { }

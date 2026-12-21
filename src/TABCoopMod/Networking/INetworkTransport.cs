@@ -72,6 +72,7 @@ namespace TABCoopMod.Networking
         HostBossFastSync = 0x3B,
         MultipathCmdEnvelope = 0x3C,
         WorldSpawnTriggerNotify = 0x3D,
+        SnapshotStatusReport = 0x3E,
         AllyCursorAndCamera = 0x40,
         TacticalPing = 0x41,
         RttPing = 0x42,
@@ -666,6 +667,7 @@ namespace TABCoopMod.Networking
         private readonly MultipathCmdSequencer _mpCmd = new MultipathCmdSequencer("LanSidecar");
         private readonly HashSet<byte> _peerSupportsMultipath = new HashSet<byte>();
         private readonly ConcurrentQueue<Action> _mainThreadActions = new ConcurrentQueue<Action>();
+        private readonly ConcurrentDictionary<byte, long> _pendingFallbackBulkBytes = new ConcurrentDictionary<byte, long>();
         private readonly Dictionary<byte, TcpPeerBwState> _tcpPeerBw = new Dictionary<byte, TcpPeerBwState>();
         private readonly Dictionary<byte, bool> _pinnedSnapshotUseSidecar = new Dictionary<byte, bool>();
         private long _nextDirectRetryTs;
@@ -798,6 +800,11 @@ namespace TABCoopMod.Networking
             if (_direct != null && _direct.TryGetPeerBulkPendingBytes(peerPlayerId, out long directPending))
             {
                 pendingBytes += Math.Max(0L, directPending);
+                found = true;
+            }
+            if (_pendingFallbackBulkBytes.TryGetValue(peerPlayerId, out long fallbackPending) && fallbackPending > 0)
+            {
+                pendingBytes += fallbackPending;
                 found = true;
             }
             if (IsHost)
@@ -1879,7 +1886,31 @@ namespace TABCoopMod.Networking
                 _direct.PeerDirectCutoverNeeded = (peerId, _) =>
                     _mainThreadActions.Enqueue(() => SendDirectCutoverOverTcp(peerId));
                 _direct.PeerFallbackTriggered = (peerId, msgs) =>
-                    _mainThreadActions.Enqueue(() => SendFallbackBatchOverTcp(peerId, msgs));
+                {
+                    long bulkBytes = 0;
+                    if (msgs != null)
+                    {
+                        for (int i = 0; i < msgs.Count; i++)
+                        {
+                            if (msgs[i].Channel != SendChannel.ReliableCommand && msgs[i].Payload != null)
+                                bulkBytes += msgs[i].Payload.Length;
+                        }
+                    }
+                    if (bulkBytes > 0)
+                        _pendingFallbackBulkBytes.AddOrUpdate(peerId, bulkBytes, (_, cur) => cur + bulkBytes);
+                    _mainThreadActions.Enqueue(() =>
+                    {
+                        try
+                        {
+                            SendFallbackBatchOverTcp(peerId, msgs);
+                        }
+                        finally
+                        {
+                            if (bulkBytes > 0)
+                                SubtractFallbackBulkPendingBytes(peerId, bulkBytes);
+                        }
+                    });
+                };
             }
             catch (Exception ex)
             {
@@ -1888,9 +1919,16 @@ namespace TABCoopMod.Networking
             }
         }
 
+        private void SubtractFallbackBulkPendingBytes(byte peerId, long bytes)
+        {
+            if (bytes <= 0) return;
+            _pendingFallbackBulkBytes.AddOrUpdate(peerId, 0L, (_, cur) => cur > bytes ? cur - bytes : 0L);
+        }
+
         private void DisposeDirectSidecar()
         {
             _nextDirectRetryTs = 0;
+            _pendingFallbackBulkBytes.Clear();
             while (_mainThreadActions.TryDequeue(out _)) { }
             try { _direct?.Dispose(); } catch { }
             _direct = null;

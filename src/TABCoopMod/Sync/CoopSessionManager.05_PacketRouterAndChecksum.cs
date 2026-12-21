@@ -217,8 +217,9 @@ namespace TABCoopMod.Sync
                     int newToken = r.BaseStream.Position + 4 <= r.BaseStream.Length ? r.ReadInt32() : 0;
 
                     bool tokenAlreadyAssembled = newToken != 0
-                        && _lastAssembledSnapshotToken != 0
-                        && newToken <= _lastAssembledSnapshotToken;
+                        && ((_lastAssembledSnapshotToken != 0 && newToken <= _lastAssembledSnapshotToken)
+                            || (_clientWritingSnapshotToken != 0 && newToken <= _clientWritingSnapshotToken)
+                            || (_clientLoadingSnapshotToken != 0 && newToken <= _clientLoadingSnapshotToken));
                     bool isDuplicateOfAssembled = tokenAlreadyAssembled || (_expectedChunks <= 0
                         && _lastAssembledChunks > 0
                         && _lastAssembledSaveBytes == newSaveBytes
@@ -228,6 +229,7 @@ namespace TABCoopMod.Sync
                         && string.Equals(_lastAssembledCheckContent, newCheckContent ?? string.Empty, StringComparison.Ordinal)
                         && string.Equals(_lastAssembledSnapshotStem, newStem ?? string.Empty, StringComparison.Ordinal)
                         && (_awaitingSnapshotLoad
+                            || _clientSnapshotWriteInFlight
                             || !string.IsNullOrEmpty(_pendingClientSnapshotLoadPath)
                             || _clientWaitingSessionStartAfterAck
                             || LockstepClock.LoadingLevel
@@ -246,12 +248,19 @@ namespace TABCoopMod.Sync
                         break;
                     }
 
+                    if (_clientSnapshotWriteInFlight && newToken != 0 && newToken > _clientWritingSnapshotToken)
+                    {
+                        CancelPendingClientSnapshotWrite(clearLastAssembled: false);
+                    }
+
                     bool tokenChanged = newToken != 0 && _incomingSnapshotToken != 0 && newToken != _incomingSnapshotToken;
                     bool isDuplicateOfActive = !tokenChanged && _expectedChunks > 0
                         && _expectedSaveBytes == newSaveBytes
                         && _expectedChunks == newExpectedChunks
                         && _incomingRandomSeed == newRandomSeed
-                        && _incomingEntityIdCounter == newEntityIdCounter;
+                        && _incomingEntityIdCounter == newEntityIdCounter
+                        && string.Equals(_incomingSnapshotStem ?? string.Empty, newStem ?? string.Empty, StringComparison.Ordinal)
+                        && string.Equals(_incomingCheckContent ?? string.Empty, newCheckContent ?? string.Empty, StringComparison.Ordinal);
                     if ((_expectedChunks > 0 && !isDuplicateOfActive) || (_expectedChunks <= 0 && tokenChanged))
                     {
                         _incomingChunks.Clear();
@@ -293,13 +302,24 @@ namespace TABCoopMod.Sync
 
                 case PacketType.SnapshotChunk:
                 {
+                    if (r.BaseStream.Position + 8 > r.BaseStream.Length)
+                        break;
                     int chunkIdx = r.ReadInt32();
                     int len = r.ReadInt32();
+                    if (len < 0 || len > ChunkSizeBytes || r.BaseStream.Position + len > r.BaseStream.Length)
+                    {
+                        ModLogger.Warn($"[CoopSessionManager] Ignored malformed SnapshotChunk (idx={chunkIdx}, len={len}, remain={r.BaseStream.Length - r.BaseStream.Position}).");
+                        break;
+                    }
                     byte[] data = r.ReadBytes(len);
                     int chunkToken = r.BaseStream.Position + 4 <= r.BaseStream.Length ? r.ReadInt32() : 0;
                     if (chunkToken != 0)
                     {
                         if (_lastAssembledSnapshotToken != 0 && chunkToken <= _lastAssembledSnapshotToken)
+                            break;
+                        if (_clientWritingSnapshotToken != 0 && chunkToken <= _clientWritingSnapshotToken)
+                            break;
+                        if (_clientLoadingSnapshotToken != 0 && chunkToken <= _clientLoadingSnapshotToken)
                             break;
                         if (_incomingSnapshotToken != 0 && chunkToken < _incomingSnapshotToken)
                             break;
@@ -316,6 +336,7 @@ namespace TABCoopMod.Sync
                     }
                     else if (_expectedChunks <= 0 && _lastAssembledChunks > 0 && chunkIdx >= 0 && chunkIdx < _lastAssembledChunks
                         && (_awaitingSnapshotLoad
+                            || _clientSnapshotWriteInFlight
                             || !string.IsNullOrEmpty(_pendingClientSnapshotLoadPath)
                             || _clientWaitingSessionStartAfterAck
                             || LockstepClock.LoadingLevel
@@ -344,6 +365,16 @@ namespace TABCoopMod.Sync
                     if (ModLogger.IsVerbose || chunkIdx == 0 || _incomingChunks.Count == _expectedChunks || (_incomingChunks.Count % 32) == 0)
                     {
                         ModLogger.Info($"[CoopSessionManager] Snapshot chunk {chunkIdx} received ({len:N0} bytes, buffered={_incomingChunks.Count}/{_expectedChunks}).");
+                    }
+                    if (_expectedChunks > 0 && _incomingChunks.Count < _expectedChunks)
+                    {
+                        double nowStatus = DXHelper_Environment.Ticks;
+                        if (_lastClientSnapshotStatusSentTicks < 0.0
+                            || nowStatus < _lastClientSnapshotStatusSentTicks
+                            || nowStatus - _lastClientSnapshotStatusSentTicks >= 2000.0)
+                        {
+                            SendClientSnapshotStatus(_incomingSnapshotToken, SnapshotClientStatus.Receiving, _incomingChunks.Count, _expectedChunks, string.Empty);
+                        }
                     }
                     TryAssembleSnapshot();
                     break;
@@ -417,11 +448,74 @@ namespace TABCoopMod.Sync
                         _hostSnapshotChunkOrderedSentTicks[chunkKey] = nowReqTicks;
                         sentChunkCount++;
                     }
-                    if ((sentBegin || sentChunkCount > 0) && _awaitingClientSnapshotAck)
-                        _awaitingClientAckStartTicks = nowReqTicks;
                     if (sentBegin || sentChunkCount > 0)
                     {
+                        _hostPeerRetransmitting.Add(senderId);
+                        if (_awaitingClientSnapshotAck
+                            && (_hostSnapshotBarrierAbsoluteStartTicks <= 0.0
+                                || nowReqTicks - _hostSnapshotBarrierAbsoluteStartTicks < SnapshotAckAbsoluteMaxTimeoutMs))
+                        {
+                            _awaitingClientAckStartTicks = nowReqTicks;
+                        }
                         ModLogger.Info($"[CoopSessionManager] Retransmitted {sentChunkCount}/{requested.Count} missing snapshot chunk(s) to Client({senderId}) (needBegin={needBegin}, sentBegin={sentBegin}, pendingBulk={pendingBulkBytes:N0}).");
+                    }
+                    break;
+                }
+
+                case PacketType.SnapshotStatusReport:
+                {
+                    if (!Transport.IsHost) break;
+                    if (r.BaseStream.Position + 13 > r.BaseStream.Length) break;
+                    int snapToken = r.ReadInt32();
+                    var status = (SnapshotClientStatus)r.ReadByte();
+                    int rxChunks = r.ReadInt32();
+                    int expChunks = r.ReadInt32();
+                    string errDetail = r.BaseStream.Position < r.BaseStream.Length ? r.ReadString() : string.Empty;
+
+                    if (snapToken != 0 && _activeSnapshotToken != 0 && snapToken != _activeSnapshotToken)
+                        break;
+                    if (!_awaitingClientSnapshotAck && !_hostSnapshotReloadPending)
+                        break;
+
+                    double nowStatusTicks = DXHelper_Environment.Ticks;
+                    if (!_hostPeerSnapshotStatus.TryGetValue(senderId, out var st) || st.Token != snapToken)
+                    {
+                        st = new HostPeerSnapshotStatus { Token = snapToken, StageStartTicks = nowStatusTicks };
+                        _hostPeerSnapshotStatus[senderId] = st;
+                    }
+
+                    bool enteredNewStage = st.Status != status;
+                    // Never allow late Receiving packets to regress a peer that already finished receiving or started loading.
+                    if (status == SnapshotClientStatus.Receiving
+                        && (st.Status == SnapshotClientStatus.TransferComplete || st.Status == SnapshotClientStatus.LoadingLevel || st.Status == SnapshotClientStatus.Failed))
+                    {
+                        break;
+                    }
+
+                    st.Status = status;
+                    st.ReceivedChunks = rxChunks;
+                    st.ExpectedChunks = expChunks;
+                    st.ErrorDetail = errDetail ?? string.Empty;
+                    if (enteredNewStage)
+                        st.StageStartTicks = nowStatusTicks;
+
+                    if (status == SnapshotClientStatus.TransferComplete || status == SnapshotClientStatus.LoadingLevel)
+                    {
+                        _hostPeerInitialTxDone.Add(senderId);
+                        _hostPeerRetransmitting.Remove(senderId);
+                        if (enteredNewStage && _awaitingClientSnapshotAck
+                            && (_hostSnapshotBarrierAbsoluteStartTicks <= 0.0
+                                || nowStatusTicks - _hostSnapshotBarrierAbsoluteStartTicks < SnapshotAckAbsoluteMaxTimeoutMs))
+                        {
+                            _awaitingClientAckStartTicks = nowStatusTicks;
+                        }
+                        if (enteredNewStage)
+                            ModLogger.Info($"[CoopSessionManager] Client({senderId}) reported snapshot status={status} (token={snapToken}).");
+                    }
+                    else if (status == SnapshotClientStatus.Failed)
+                    {
+                        ModLogger.Error($"[CoopSessionManager] Client({senderId}) reported snapshot load FAILED (token={snapToken}): {st.ErrorDetail}");
+                        HandleHostClientSnapshotFailed(senderId, st.ErrorDetail);
                     }
                     break;
                 }
@@ -517,7 +611,7 @@ namespace TABCoopMod.Sync
                     ulong hostConfigDigest = r.BaseStream.Position + 8 <= r.BaseStream.Length
                         ? r.ReadUInt64()
                         : 0UL;
-                    if (_awaitingSnapshotLoad || LockstepClock.LoadingLevel || !string.IsNullOrEmpty(_pendingClientSnapshotLoadPath))
+                    if (_awaitingSnapshotLoad || _clientSnapshotWriteInFlight || LockstepClock.LoadingLevel || !string.IsNullOrEmpty(_pendingClientSnapshotLoadPath))
                     {
                         _deferredSessionStartPending = true;
                         _deferredSessionStartTick = startTick;

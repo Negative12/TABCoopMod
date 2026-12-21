@@ -103,6 +103,8 @@ namespace TABCoopMod.Localization
             Add("sync.waiting_client_load", "正在等待客机加载完成...", "Waiting for Client to finish loading...");
             Add("sync.snap_timeout_kick", "快照同步等待超时，已自动断开，请重新加入", "Snapshot sync timed out; disconnected, please rejoin");
             Add("sync.snap_timeout_banner", "部分玩家同步快照超时已断开，战局继续（可重新加入）", "Peer(s) timed out during snapshot sync; match continues (rejoinable)");
+            Add("sync.snap_failed_kick", "快照写盘或载入失败，已自动断开，请重新加入", "Failed to write or load snapshot; disconnected, please rejoin");
+            Add("sync.snap_failed_banner", "P{0} 快照载入失败 ({1})，已断开（可重新加入）", "P{0} failed to load snapshot ({1}); disconnected (rejoinable)");
             Add("sync.peer_rejoined", "P{0} 已重连回到战局", "P{0} rejoined the match");
             Add("sync.peer_rejoined_paused", "P{0} 已重连回到战局（保持暂停中）", "P{0} rejoined the match (paused)");
             Add("sync.host_paused_dialog", "房主暂停中（菜单/弹窗打开）...", "Host paused (dialog/pause open)...");
@@ -119,9 +121,16 @@ namespace TABCoopMod.Localization
             Add("snap.eta_sec", "预计 ~{0}秒", "ETA ~{0}s");
             Add("snap.peer_ready", "P{0} {1}: 已就绪 ✓", "P{0} {1}: Ready");
             Add("snap.peer_sending", "P{0} {1}{2}: 发送 {3}% ({4})", "P{0} {1}{2}: Sending {3}% ({4})");
+            Add("snap.peer_retransmit", "P{0} {1}: 等待补包 ({2}/{3})", "P{0} {1}: Retransmitting ({2}/{3})");
+            Add("snap.peer_retransmit_unknown", "P{0} {1}: 补发分片中...", "P{0} {1}: Retransmitting chunks...");
+            Add("snap.peer_writing", "P{0} {1}: 收包完毕，写入存档中...", "P{0} {1}: Received, writing save...");
             Add("snap.peer_loading", "P{0} {1}: 传输完毕，客机载入中...", "P{0} {1}: Sent, client loading...");
+            Add("snap.peer_loading_sec", "P{0} {1}: 客机载入中 ({2}s)", "P{0} {1}: Client loading ({2}s)");
+            Add("snap.peer_failed", "P{0} {1}: 载入失败", "P{0} {1}: Load failed");
             Add("snap.host_sending_title", "正在向队友传输同步快照 ({0:F1} MB · {1}%)", "Sending Sync Snapshot ({0:F1} MB · {1}%)");
             Add("snap.host_waiting_title", "快照传输完成 ({0:F1} MB)，等待队友载入关卡...", "Snapshot Sent ({0:F1} MB), waiting for peer(s)...");
+            Add("snap.client_writing_title", "快照接收完毕 (100%)，正在写入临时存档...", "Snapshot Received (100%), writing temp save...");
+            Add("snap.client_writing_detail", "正在后台写入磁盘并校验完整性，请稍候...", "Writing snapshot file in background and verifying...");
             Add("snap.chunk_count", "{0}/{1} 块", "{0}/{1} chunks");
             Add("snap.client_rx_title", "正在接收关卡同步快照: {0}% ({1:F1} / {2:F1} MB)", "Receiving Sync Snapshot: {0}% ({1:F1} / {2:F1} MB)");
             Add("snap.client_rx_detail", "分片: {0}   ·   速率: {1}", "Chunks: {0}   ·   Speed: {1}");

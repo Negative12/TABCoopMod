@@ -1198,6 +1198,7 @@ namespace TABCoopMod.Sync
             _awaitingSnapshotLoad = false;
             _awaitingClientSnapshotAck = false;
             _awaitingClientAckStartTicks = -1.0;
+            _hostSnapshotBarrierAbsoluteStartTicks = -1.0;
             _hostSnapshotReloadPending = false;
             _hostWaitingOwnReload = false;
             _clientSnapshotAckReceived = false;
@@ -1241,6 +1242,8 @@ namespace TABCoopMod.Sync
             _hostSnapshotTokenSeq = 0;
             _incomingSnapshotToken = 0;
             _lastAssembledSnapshotToken = 0;
+            CancelPendingClientSnapshotWrite();
+            _lastClientSnapshotStatusSentTicks = -100000.0;
             _lastSnapshotRxTicks = -1.0;
             _lastSnapshotChunkRequestTicks = -1.0;
             _firstUnheadedChunkRxTicks = -1.0;
@@ -1349,6 +1352,7 @@ namespace TABCoopMod.Sync
             _awaitingSnapshotLoad = false;
             _awaitingClientSnapshotAck = false;
             _awaitingClientAckStartTicks = -1.0;
+            _hostSnapshotBarrierAbsoluteStartTicks = -1.0;
             _hostSnapshotReloadPending = false;
             _hostWaitingOwnReload = false;
             _clientSnapshotAckReceived = false;
@@ -1388,6 +1392,8 @@ namespace TABCoopMod.Sync
             _hostSnapshotTokenSeq = 0;
             _incomingSnapshotToken = 0;
             _lastAssembledSnapshotToken = 0;
+            CancelPendingClientSnapshotWrite();
+            _lastClientSnapshotStatusSentTicks = -100000.0;
             _lastSnapshotRxTicks = -1.0;
             _lastSnapshotChunkRequestTicks = -1.0;
             _firstUnheadedChunkRxTicks = -1.0;
@@ -1497,6 +1503,8 @@ namespace TABCoopMod.Sync
             _clientReceivedSnapshotBytes = 0;
             _incomingSnapshotToken = 0;
             _lastAssembledSnapshotToken = 0;
+            CancelPendingClientSnapshotWrite();
+            _lastClientSnapshotStatusSentTicks = -100000.0;
             _clientSnapshotStallStreak = 0;
             _clientLastStallChunkCount = -1;
             _levelEndedSynced = false;
@@ -1665,6 +1673,9 @@ namespace TABCoopMod.Sync
                 _peerLastPosSyncSentTicks.Remove(playerId);
                 _peerLastFullPosAlignSentTicks.Remove(playerId);
                 _clientSnapshotAckPeers.Remove(playerId);
+                _hostPeerSnapshotStatus.Remove(playerId);
+                _hostPeerInitialTxDone.Remove(playerId);
+                _hostPeerRetransmitting.Remove(playerId);
                 CustomLevelAssetSync.OnPeerDisconnected(playerId);
                 if (playerId == _lateJoinPeerId)
                 {

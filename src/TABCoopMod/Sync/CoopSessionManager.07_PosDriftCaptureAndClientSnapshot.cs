@@ -1873,6 +1873,80 @@ namespace TABCoopMod.Sync
             return false;
         }
 
+        private static void SendClientSnapshotStatus(
+            int snapshotToken,
+            SnapshotClientStatus status,
+            int receivedChunks = 0,
+            int expectedChunks = 0,
+            string errorDetail = null)
+        {
+            if (Transport == null || Transport.IsHost || !IsSessionActive) return;
+            _lastClientSnapshotStatusSentTicks = DXHelper_Environment.Ticks;
+            string safeErr = errorDetail ?? string.Empty;
+            if (safeErr.Length > 120) safeErr = safeErr.Substring(0, 120);
+            try
+            {
+                Transport.SendToPeer(1, SendChannel.ReliableCommand, PacketType.SnapshotStatusReport, w =>
+                {
+                    w.Write(snapshotToken);
+                    w.Write((byte)status);
+                    w.Write(receivedChunks);
+                    w.Write(expectedChunks);
+                    w.Write(safeErr);
+                });
+            }
+            catch { }
+        }
+
+        private static void CancelPendingClientSnapshotWrite(bool clearLastAssembled = false)
+        {
+            Interlocked.Increment(ref _clientSnapshotWriteGen);
+            _clientSnapshotWriteInFlight = false;
+            _clientWritingSnapshotToken = 0;
+            _clientLoadingSnapshotToken = 0;
+            if (clearLastAssembled)
+                _lastAssembledSnapshotToken = 0;
+            while (_clientSnapshotWriteResults.TryDequeue(out var stale))
+            {
+                if (!string.IsNullOrEmpty(stale.SavPath))
+                    CleanupClientTempSnapshotPath(stale.SavPath);
+            }
+        }
+
+        private static void DrainCompletedClientSnapshotWrites()
+        {
+            while (_clientSnapshotWriteResults.TryDequeue(out var res))
+            {
+                if (res.Gen != Volatile.Read(ref _clientSnapshotWriteGen))
+                {
+                    if (!string.IsNullOrEmpty(res.SavPath))
+                        CleanupClientTempSnapshotPath(res.SavPath);
+                    continue;
+                }
+
+                _clientSnapshotWriteInFlight = false;
+                _clientWritingSnapshotToken = 0;
+
+                if (!res.Success)
+                {
+                    ModLogger.Error($"[CoopSessionManager] Background snapshot write failed (token={res.Token}): {res.Error}");
+                    if (!string.IsNullOrEmpty(res.SavPath))
+                        CleanupClientTempSnapshotPath(res.SavPath);
+                    if (res.Token != 0 && _lastAssembledSnapshotToken == res.Token)
+                        _lastAssembledSnapshotToken = 0;
+                    SendClientSnapshotStatus(res.Token, SnapshotClientStatus.Failed, errorDetail: res.Error);
+                    GameBridge.ShowTopBanner(Loc.T("sync.bad_snap_check"), Color.OrangeRed, 4000);
+                    continue;
+                }
+
+                ModLogger.Info($"[CoopSessionManager] Saved received snapshot to {res.SavPath} (token={res.Token}). Deferring load to next frame...");
+                _incomingRandomSeed = res.Seed;
+                _incomingEntityIdCounter = res.IdCounter;
+                _clientLoadingSnapshotToken = res.Token;
+                _pendingClientSnapshotLoadPath = res.SavPath;
+            }
+        }
+
         private static void PumpClientSnapshotMissingCheck()
         {
             if (Transport == null || Transport.IsHost || !IsSessionActive) return;
@@ -1888,7 +1962,7 @@ namespace TABCoopMod.Sync
                 }
                 return;
             }
-            if (_awaitingSnapshotLoad || _pendingClientSnapshotLoadPath != null || LockstepClock.LoadingLevel) return;
+            if (_clientSnapshotWriteInFlight || _awaitingSnapshotLoad || _pendingClientSnapshotLoadPath != null || LockstepClock.LoadingLevel) return;
 
             // Case 1: SnapshotChunks arrived (or Host announced HostLoadingLevel) without SnapshotBegin.
             if (_expectedChunks <= 0)
@@ -1962,6 +2036,7 @@ namespace TABCoopMod.Sync
             if (missing.Count == 0) return;
 
             ModLogger.Warn($"[CoopSessionManager] Snapshot stalled ({_incomingChunks.Count}/{_expectedChunks}, wait={stallWaitMs:F0}ms, rx={_clientSmoothedRxBps / 1024.0:F1}KB/s); requesting {missing.Count} missing chunk(s) from Host...");
+            SendClientSnapshotStatus(_incomingSnapshotToken, SnapshotClientStatus.Receiving, _incomingChunks.Count, _expectedChunks, string.Empty);
             Transport.SendToPeer(1, SendChannel.ReliableCommand, PacketType.SnapshotChunkRequest, w =>
             {
                 w.Write(false);
@@ -1980,6 +2055,29 @@ namespace TABCoopMod.Sync
 
             int total = 0;
             for (int i = 0; i < _expectedChunks; i++) total += _incomingChunks[i].Length;
+            if (_expectedSaveBytes > 0 && total != _expectedSaveBytes)
+            {
+                int badToken = _incomingSnapshotToken;
+                string mismatchMsg = $"size mismatch {total}!={_expectedSaveBytes}";
+                ModLogger.Error($"[CoopSessionManager] Assembled snapshot {mismatchMsg} (token={badToken}).");
+                _incomingSnapshotToken = 0;
+                _incomingChunks.Clear();
+                _expectedChunks = 0;
+                _expectedSaveBytes = 0;
+                _clientReceivedSnapshotBytes = 0;
+                _clientRxLastSampleBytes = 0;
+                _clientRxLastSampleTicks = -1.0;
+                _clientSmoothedRxBps = 0.0;
+                _lastSnapshotRxTicks = -1.0;
+                _lastSnapshotChunkRequestTicks = -1.0;
+                _firstUnheadedChunkRxTicks = -1.0;
+                _clientHostLoadingPhaseSinceTicks = -1.0;
+                _clientSnapshotStallStreak = 0;
+                _clientLastStallChunkCount = -1;
+                SendClientSnapshotStatus(badToken, SnapshotClientStatus.Failed, errorDetail: mismatchMsg);
+                GameBridge.ShowTopBanner(Loc.T("sync.bad_snap_check"), Color.OrangeRed, 4000);
+                return;
+            }
             byte[] savBytes = new byte[total];
             int offset = 0;
             for (int i = 0; i < _expectedChunks; i++)
@@ -1988,14 +2086,18 @@ namespace TABCoopMod.Sync
                 Buffer.BlockCopy(part, 0, savBytes, offset, part.Length);
                 offset += part.Length;
             }
+            int assembledToken = _incomingSnapshotToken;
+            string checkContent = _incomingCheckContent ?? string.Empty;
+            string snapshotStem = _incomingSnapshotStem ?? string.Empty;
+            int randomSeed = _incomingRandomSeed;
+            long idCounter = _incomingEntityIdCounter;
             _lastAssembledSaveBytes = _expectedSaveBytes > 0 ? _expectedSaveBytes : total;
             _lastAssembledChunks = _expectedChunks;
-            _lastAssembledCheckContent = _incomingCheckContent ?? string.Empty;
-            _lastAssembledSnapshotStem = _incomingSnapshotStem ?? string.Empty;
-            _lastAssembledSeed = _incomingRandomSeed;
-            _lastAssembledIdCounter = _incomingEntityIdCounter;
+            _lastAssembledCheckContent = checkContent;
+            _lastAssembledSnapshotStem = snapshotStem;
+            _lastAssembledSeed = randomSeed;
+            _lastAssembledIdCounter = idCounter;
             _lastAssembledAtTicks = DXHelper_Environment.Ticks;
-            _lastAssembledSnapshotToken = _incomingSnapshotToken;
             _incomingSnapshotToken = 0;
             _incomingChunks.Clear();
             _expectedChunks = 0;
@@ -2011,11 +2113,11 @@ namespace TABCoopMod.Sync
             _clientSnapshotStallStreak = 0;
             _clientLastStallChunkCount = -1;
 
-            ApplyReceivedSnapshotOnClient(savBytes, _incomingCheckContent, _incomingRandomSeed, _incomingEntityIdCounter, _incomingSnapshotStem);
+            ApplyReceivedSnapshotOnClient(savBytes, checkContent, randomSeed, idCounter, snapshotStem, assembledToken);
         }
 
         private static void ApplyReceivedSnapshotOnClient(byte[] savBytes, string chkContent, int randomSeed,
-            long hostEntityIdCounter, string snapshotStem)
+            long hostEntityIdCounter, string snapshotStem, int snapshotToken)
         {
             string savPath = null;
             try
@@ -2026,23 +2128,50 @@ namespace TABCoopMod.Sync
                 GameBridge.AcquireTempSnapshotUseMarker(savPath);
                 _activeClientTempSnapshotPath = savPath;
 
-                WriteSnapshotFileSharedSafe(savPath, savBytes);
-                // ZXGame validates saves via Path.ChangeExtension(path, ".zxcheck") and the sidecar
-                // is bound to the save name, hence we reuse Host's unique temp stem above.
-                WriteSnapshotTextSharedSafe(chkPath, chkContent);
+                int writeGen = Interlocked.Increment(ref _clientSnapshotWriteGen);
+                _clientWritingSnapshotToken = snapshotToken;
+                _clientSnapshotWriteInFlight = true;
+                byte[] chkBytes = System.Text.Encoding.UTF8.GetBytes(chkContent ?? string.Empty);
 
-                ModLogger.Info($"[CoopSessionManager] Saved received snapshot to {savPath} ({savBytes.Length:N0} bytes, check={chkContent.Length} chars). Deferring load to next frame...");
+                SendClientSnapshotStatus(snapshotToken, SnapshotClientStatus.TransferComplete);
 
-                // Defer: this runs inside network packet delivery. Loading here re-enters the engine
-                // and previously blew the main-thread stack under Chaos.
-                _incomingRandomSeed = randomSeed;
-                _incomingEntityIdCounter = hostEntityIdCounter;
-                _pendingClientSnapshotLoadPath = savPath;
+                // Write multi-megabyte snapshots off the main thread so network polling and UI stay responsive.
+                Task.Run(() =>
+                {
+                    bool ok = false;
+                    string err = string.Empty;
+                    try
+                    {
+                        WriteSnapshotFileSharedSafe(savPath, savBytes);
+                        // ZXGame validates saves via Path.ChangeExtension(path, ".zxcheck") and the sidecar
+                        // is bound to the save name, hence we reuse Host's unique temp stem above.
+                        WriteSnapshotFileSharedSafe(chkPath, chkBytes);
+                        ok = true;
+                    }
+                    catch (Exception ex)
+                    {
+                        err = ex.Message;
+                        try { GameBridge.TryDeleteSnapshotPair(savPath); } catch { }
+                    }
+                    _clientSnapshotWriteResults.Enqueue(new ClientSnapshotWriteResult
+                    {
+                        Gen = writeGen,
+                        Token = snapshotToken,
+                        SavPath = savPath,
+                        Seed = randomSeed,
+                        IdCounter = hostEntityIdCounter,
+                        Success = ok,
+                        Error = err
+                    });
+                });
             }
             catch (Exception ex)
             {
+                _clientSnapshotWriteInFlight = false;
+                _clientWritingSnapshotToken = 0;
                 CleanupClientTempSnapshotPath(savPath);
-                ModLogger.Error("[CoopSessionManager] Failed to apply received snapshot on Client", ex);
+                ModLogger.Error("[CoopSessionManager] Failed to queue received snapshot write on Client", ex);
+                SendClientSnapshotStatus(snapshotToken, SnapshotClientStatus.Failed, errorDetail: ex.Message);
             }
         }
 
@@ -2080,25 +2209,32 @@ namespace TABCoopMod.Sync
         private static void WriteSnapshotFileSharedSafe(string path, byte[] data)
         {
             const int maxAttempts = 120;
+            IOException lastIoEx = null;
             for (int attempt = 0; attempt < maxAttempts; attempt++)
             {
-                if (SnapshotFileMatches(path, data))
+                if (File.Exists(path) && SnapshotFileMatches(path, data))
                     return;
 
                 try
                 {
-                    using (var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.ReadWrite))
+                    using (var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.ReadWrite, 81920))
                     {
                         fs.Write(data, 0, data.Length);
                         fs.Flush();
                     }
                     return;
                 }
-                catch (IOException) when (attempt < maxAttempts - 1)
+                catch (IOException ex) when (attempt < maxAttempts - 1)
                 {
+                    lastIoEx = ex;
                     Thread.Sleep(25);
                 }
+                catch (IOException ex)
+                {
+                    lastIoEx = ex;
+                }
             }
+            throw new IOException($"Failed to write snapshot file '{path}' after {maxAttempts} attempts.", lastIoEx);
         }
 
         private static void WriteSnapshotTextSharedSafe(string path, string content)
@@ -2108,7 +2244,7 @@ namespace TABCoopMod.Sync
         }
 
         /// <summary>Client-side snapshot load, executed from OnFrameTick before packet polling.</summary>
-        private static void BeginClientSnapshotLoad(string savPath)
+        private static void BeginClientSnapshotLoad(string savPath, int snapshotToken)
         {
             try
             {
@@ -2136,6 +2272,11 @@ namespace TABCoopMod.Sync
                 {
                     ModLogger.Error($"[CoopSessionManager] ZXGame rejected the received snapshot as unloadable: {savPath}");
                     CleanupClientTempSnapshotPath(savPath);
+                    _clientLoadingSnapshotToken = 0;
+                    _awaitingSnapshotLoad = false;
+                    if (snapshotToken != 0 && _lastAssembledSnapshotToken == snapshotToken)
+                        _lastAssembledSnapshotToken = 0;
+                    SendClientSnapshotStatus(snapshotToken, SnapshotClientStatus.Failed, errorDetail: "IsSaveLoadable=false");
                     GameBridge.ShowTopBanner(Loc.T("sync.bad_snap_check"), Color.OrangeRed, 4000);
                     return;
                 }
@@ -2145,8 +2286,12 @@ namespace TABCoopMod.Sync
                 RequestSnapshotCalibration(_incomingRandomSeed, _incomingEntityIdCounter);
                 GameBridge.PrepareForProgrammaticLoad();
 
-                ModLogger.Info($"[CoopSessionManager] Client calling LoadSaveFileAndEnter('{savPath}')...");
+                ModLogger.Info($"[CoopSessionManager] Client calling LoadSaveFileAndEnter('{savPath}', token={snapshotToken})...");
+                SendClientSnapshotStatus(snapshotToken, SnapshotClientStatus.LoadingLevel);
                 GameBridge.LoadSaveFileAndEnter(savPath);
+                if (snapshotToken != 0)
+                    _lastAssembledSnapshotToken = snapshotToken;
+                _clientLoadingSnapshotToken = 0;
                 ModLogger.Info("[CoopSessionManager] Client LoadSaveFileAndEnter returned; driving loader fades.");
 
                 _kickingLoadFade = true;
@@ -2157,6 +2302,11 @@ namespace TABCoopMod.Sync
             {
                 ModLogger.Error("[CoopSessionManager] Client snapshot load threw", ex);
                 CleanupClientTempSnapshotPath(savPath);
+                _clientLoadingSnapshotToken = 0;
+                _awaitingSnapshotLoad = false;
+                if (snapshotToken != 0 && _lastAssembledSnapshotToken == snapshotToken)
+                    _lastAssembledSnapshotToken = 0;
+                SendClientSnapshotStatus(snapshotToken, SnapshotClientStatus.Failed, errorDetail: ex.Message);
             }
         }
 
@@ -2188,7 +2338,13 @@ namespace TABCoopMod.Sync
             else if (now - _loadFadeKickStartTicks >= LoadFadeTimeoutMs)
             {
                 _kickingLoadFade = false;
-                ModLogger.Error("[CoopSessionManager] Client snapshot load did not complete within 30s of driving the loader fades.");
+                ModLogger.Error($"[CoopSessionManager] Snapshot load did not complete within {LoadFadeTimeoutMs / 1000.0:F0}s of driving the loader fades.");
+                if (Transport != null && !Transport.IsHost && _awaitingSnapshotLoad && !IsInSyncedLevel)
+                {
+                    int failedTok = _lastAssembledSnapshotToken;
+                    _awaitingSnapshotLoad = false;
+                    SendClientSnapshotStatus(failedTok, SnapshotClientStatus.Failed, errorDetail: "Load fade timeout");
+                }
                 return;
             }
 
