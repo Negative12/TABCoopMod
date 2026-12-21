@@ -505,17 +505,10 @@ namespace TABCoopMod.Commands
                 }
             }
 
-            // Save local Shift key state so we can simulate the sender's Shift modifier accurately
-            bool hadShiftKey = false;
+            // Save and normalize all Shift key variants because DXHelper_Keyboard.IsKeyPressed(DXKeys.Shift)
+            // falls through to ShiftKey / LShiftKey / RShiftKey when DXKeys.Shift itself is absent.
             var inputKeys = DXInputState.Current?.Keys;
-            if (inputKeys != null)
-            {
-                hadShiftKey = inputKeys.Contains(DXKeys.Shift);
-                if (netCmd.IsShiftQueued && !hadShiftKey)
-                    inputKeys.Add(DXKeys.Shift);
-                else if (!netCmd.IsShiftQueued && hadShiftKey)
-                    inputKeys.Remove(DXKeys.Shift);
-            }
+            ShiftModifierSnapshot shiftSnap = ApplyReplayShiftState(inputKeys, netCmd.IsShiftQueued);
 
             bool swappedContext = false;
             if (netCmd.Type != NetCommandType.CustomEventChoice
@@ -768,14 +761,8 @@ namespace TABCoopMod.Commands
                 if (swappedContext)
                     TABCoopMod.Sync.FactionContextManager.PopContext();
 
-                // Restore local Shift key state
-                if (inputKeys != null)
-                {
-                    if (hadShiftKey && !inputKeys.Contains(DXKeys.Shift))
-                        inputKeys.Add(DXKeys.Shift);
-                    else if (!hadShiftKey && inputKeys.Contains(DXKeys.Shift))
-                        inputKeys.Remove(DXKeys.Shift);
-                }
+                // Restore local Shift key variants
+                RestoreReplayShiftState(inputKeys, in shiftSnap);
 
                 if (swappedLevelStateCc)
                     GameBridge.RestoreLevelStateCachedCC(prevLevelStateCc, prevLevelStateCcCell);
@@ -795,6 +782,75 @@ namespace TABCoopMod.Commands
                 IsReplayingCommand = prevReplaying;
                 GameBridge.RestoreLocalBuildCursorEnergyPreview(suspendedBuildCursor);
             }
+        }
+
+        internal struct ShiftModifierSnapshot
+        {
+            public bool HadShift;
+            public bool HadShiftKey;
+            public bool HadLShiftKey;
+            public bool HadRShiftKey;
+            public bool AddedSyntheticShift;
+        }
+
+        internal static ShiftModifierSnapshot ApplyReplayShiftState(IList<DXKeys> inputKeys, bool isShiftQueued)
+        {
+            var snap = new ShiftModifierSnapshot();
+            if (inputKeys == null)
+                return snap;
+
+            for (int i = inputKeys.Count - 1; i >= 0; i--)
+            {
+                DXKeys k = inputKeys[i];
+                if (k == DXKeys.Shift)
+                {
+                    snap.HadShift = true;
+                    if (!isShiftQueued)
+                        inputKeys.RemoveAt(i);
+                }
+                else if (k == DXKeys.ShiftKey)
+                {
+                    snap.HadShiftKey = true;
+                    if (!isShiftQueued)
+                        inputKeys.RemoveAt(i);
+                }
+                else if (k == DXKeys.LShiftKey)
+                {
+                    snap.HadLShiftKey = true;
+                    if (!isShiftQueued)
+                        inputKeys.RemoveAt(i);
+                }
+                else if (k == DXKeys.RShiftKey)
+                {
+                    snap.HadRShiftKey = true;
+                    if (!isShiftQueued)
+                        inputKeys.RemoveAt(i);
+                }
+            }
+
+            if (isShiftQueued && !snap.HadShift)
+            {
+                inputKeys.Add(DXKeys.Shift);
+                snap.AddedSyntheticShift = true;
+            }
+            return snap;
+        }
+
+        internal static void RestoreReplayShiftState(IList<DXKeys> inputKeys, in ShiftModifierSnapshot snap)
+        {
+            if (inputKeys == null)
+                return;
+
+            if (snap.AddedSyntheticShift && !snap.HadShift)
+                inputKeys.Remove(DXKeys.Shift);
+            if (snap.HadShift && !inputKeys.Contains(DXKeys.Shift))
+                inputKeys.Add(DXKeys.Shift);
+            if (snap.HadShiftKey && !inputKeys.Contains(DXKeys.ShiftKey))
+                inputKeys.Add(DXKeys.ShiftKey);
+            if (snap.HadLShiftKey && !inputKeys.Contains(DXKeys.LShiftKey))
+                inputKeys.Add(DXKeys.LShiftKey);
+            if (snap.HadRShiftKey && !inputKeys.Contains(DXKeys.RShiftKey))
+                inputKeys.Add(DXKeys.RShiftKey);
         }
 
         private static void ExecuteSingleOrBatchCommand(NetCommand netCmd)

@@ -386,6 +386,8 @@ namespace TABCoopMod.Sync
                         if (e == null || e.Disposed || e.PhysicalType != DXBodyType.Dynamic) continue;
 
                         bool isZombie = GameBridge.IsZombieType(e.GetType());
+                        if (!isZombie && GameBridge.HasInsideBuildingComponent(e))
+                            continue;
                         int cooldownTicks = isZombie ? EntityPosRealignCooldownTicks : PlayerUnitPosRealignCooldownTicks;
                         if (IsEntityWithinPosRealignCooldown(d.Id, liveSimTick, cooldownTicks))
                             continue;
@@ -703,6 +705,8 @@ namespace TABCoopMod.Sync
                         if (e == null || e.Disposed || e.PhysicalType != DXBodyType.Dynamic) continue;
                         if (!GameBridge.IsZombieType(e.GetType()))
                         {
+                            if (GameBridge.HasInsideBuildingComponent(e))
+                                continue;
                             if (HasUnitOrderSinceTick(e.ID, item.Tick, liveSimTick))
                                 continue;
                             if (IsControllerUnitPosSyncActive)
@@ -1035,6 +1039,8 @@ namespace TABCoopMod.Sync
             bool resetPath,
             bool zeroVelocity)
         {
+            if (e == null || e.Disposed || GameBridge.HasInsideBuildingComponent(e))
+                return false;
             float nx = LockstepClock.QuantizeCoord(Math.Max(0.5f, Math.Min(maxCoord, e.Position.X + dx * damping)));
             float ny = LockstepClock.QuantizeCoord(Math.Max(0.5f, Math.Min(maxCoord, e.Position.Y + dy * damping)));
             if (float.IsNaN(nx) || float.IsInfinity(nx) || float.IsNaN(ny) || float.IsInfinity(ny))
@@ -1390,7 +1396,9 @@ namespace TABCoopMod.Sync
                 {
                     var u = pkt.Units[i];
                     DXEntity e = game.GetEntityByID(u.Id);
-                    if (e == null || e.Disposed || e.PhysicalType != DXBodyType.Dynamic || GameBridge.IsZombieType(e.GetType()))
+                    if (e == null || e.Disposed || e.PhysicalType != DXBodyType.Dynamic
+                        || GameBridge.IsZombieType(e.GetType())
+                        || GameBridge.HasInsideBuildingComponent(e))
                         continue;
 
                     byte curOwner = ResolveEffectiveControllerOwner(e, out int lastOrderTick);

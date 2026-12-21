@@ -515,5 +515,114 @@ namespace TABCoopMod.Tests
                 FactionOwnershipTracker.Reset();
             }
         }
+
+        [Fact]
+        public void CommandExecutor_ApplyAndRestoreReplayShiftState_HandlesAllShiftVariants()
+        {
+            DXGame prevGame = DXGame.Current;
+            var dummyGame = (DXGame)FormatterServices.GetUninitializedObject(typeof(DummyDXGame));
+            var input = new DXInputState();
+            var pInput = AccessTools.Property(typeof(DXGame), "InputState");
+            if (pInput != null && pInput.CanWrite)
+                pInput.SetValue(dummyGame, input);
+            else
+                AccessTools.Field(typeof(DXGame), "_InputState")?.SetValue(dummyGame, input);
+            DXGame.Current = dummyGame;
+            Assert.Same(input, DXInputState.Current);
+            try
+            {
+                // 1. Non-Shift replay while receiver physically holds LShiftKey / RShiftKey / ShiftKey / Shift (+ duplicate)
+                //    must make DXHelper_Keyboard.IsKeyPressed(DXKeys.Shift) return false, then restore every variant.
+                input.Keys.Clear();
+                input.Keys.Add(DXKeys.F);
+                input.Keys.Add(DXKeys.LShiftKey);
+                input.Keys.Add(DXKeys.RShiftKey);
+                input.Keys.Add(DXKeys.ShiftKey);
+                input.Keys.Add(DXKeys.Shift);
+                input.Keys.Add(DXKeys.LShiftKey);
+                Assert.True(DXHelper_Keyboard.IsKeyPressed(DXKeys.Shift));
+
+                var snap1 = CommandExecutor.ApplyReplayShiftState(input.Keys, isShiftQueued: false);
+                Assert.False(DXHelper_Keyboard.IsKeyPressed(DXKeys.Shift));
+                Assert.Contains(DXKeys.F, input.Keys);
+                Assert.DoesNotContain(DXKeys.Shift, input.Keys);
+                Assert.DoesNotContain(DXKeys.ShiftKey, input.Keys);
+                Assert.DoesNotContain(DXKeys.LShiftKey, input.Keys);
+                Assert.DoesNotContain(DXKeys.RShiftKey, input.Keys);
+
+                CommandExecutor.RestoreReplayShiftState(input.Keys, in snap1);
+                Assert.True(DXHelper_Keyboard.IsKeyPressed(DXKeys.Shift));
+                Assert.Contains(DXKeys.F, input.Keys);
+                Assert.Contains(DXKeys.Shift, input.Keys);
+                Assert.Contains(DXKeys.ShiftKey, input.Keys);
+                Assert.Contains(DXKeys.LShiftKey, input.Keys);
+                Assert.Contains(DXKeys.RShiftKey, input.Keys);
+
+                // 2. Shift-queued replay with no local keys held adds synthetic Shift and removes it cleanly.
+                input.Keys.Clear();
+                var snap2 = CommandExecutor.ApplyReplayShiftState(input.Keys, isShiftQueued: true);
+                Assert.True(DXHelper_Keyboard.IsKeyPressed(DXKeys.Shift));
+                CommandExecutor.RestoreReplayShiftState(input.Keys, in snap2);
+                Assert.Empty(input.Keys);
+                Assert.False(DXHelper_Keyboard.IsKeyPressed(DXKeys.Shift));
+
+                // 3. Shift-queued replay while local user holds LShiftKey preserves LShiftKey without leaving synthetic Shift.
+                input.Keys.Clear();
+                input.Keys.Add(DXKeys.LShiftKey);
+                var snap3 = CommandExecutor.ApplyReplayShiftState(input.Keys, isShiftQueued: true);
+                Assert.True(DXHelper_Keyboard.IsKeyPressed(DXKeys.Shift));
+                CommandExecutor.RestoreReplayShiftState(input.Keys, in snap3);
+                Assert.Single(input.Keys);
+                Assert.Contains(DXKeys.LShiftKey, input.Keys);
+            }
+            finally
+            {
+                DXGame.Current = prevGame;
+            }
+        }
+
+        [Fact]
+        public void CUnitsHolderEnterUnitDeterministicPatch_ResolvesAndTranspilesCallSiteCleanly()
+        {
+            TestRuntimeBootstrap.EnsureVanillaGameBridgeInitialized();
+
+            MethodInfo enterMethod = CUnitsHolderEnterUnitDeterministicPatch.ResolveEnterUnitMethod();
+            Assert.NotNull(enterMethod);
+            Assert.Equal("#=zv3e0YjU=", enterMethod.Name);
+            Assert.Equal(typeof(bool), enterMethod.ReturnType);
+            ParameterInfo[] ps = enterMethod.GetParameters();
+            Assert.Single(ps);
+            Assert.Equal(typeof(DXEntity), ps[0].ParameterType);
+
+            MethodInfo mLayout = AccessTools.Method(GameBridge.TypeCUnitsHolder, ObfuscatedSymbols.Method_CUnitsHolder_LayoutUnits, Type.EmptyTypes);
+            Assert.NotNull(mLayout);
+
+            Assert.NotNull(GameBridge.GameAssembly.GetType("ZX.Components.CInsideBuilding"));
+            Assert.False(GameBridge.HasInsideBuildingComponent(null));
+
+            var callSites = CUnitsHolderEnterUnitDeterministicPatch.TargetMethods().ToList();
+            Assert.Single(callSites);
+
+            MethodInfo wrapper = AccessTools.Method(
+                typeof(CUnitsHolderEnterUnitDeterministicPatch),
+                nameof(CUnitsHolderEnterUnitDeterministicPatch.EnterUnitWithDeterministicCleanup));
+            Assert.NotNull(wrapper);
+
+            var orig = PatchProcessor.GetOriginalInstructions(callSites[0]);
+            var rewritten = CUnitsHolderEnterUnitDeterministicPatch.Transpiler(orig).ToList();
+            Assert.Contains(rewritten, ci => ci.operand is MethodInfo mi && mi == wrapper);
+            Assert.DoesNotContain(rewritten, ci => ci.operand is MethodInfo mi && mi == enterMethod);
+
+            string harmonyId = "TABCoopMod.Tests.CUnitsHolderEnter." + Guid.NewGuid().ToString("N");
+            var harmony = new Harmony(harmonyId);
+            try
+            {
+                harmony.CreateClassProcessor(typeof(CUnitsHolderEnterUnitDeterministicPatch)).Patch();
+            }
+            finally
+            {
+                harmony.UnpatchAll(harmonyId);
+            }
+        }
     }
 }

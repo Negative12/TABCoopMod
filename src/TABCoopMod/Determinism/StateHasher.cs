@@ -388,7 +388,11 @@ namespace TABCoopMod.Determinism
             long cx = (long)Math.Floor(px * 0.5f);
             long cy = (long)Math.Floor(py * 0.5f);
             acc.CoarsePosChecksum += (long)entity.ID ^ (cx * 73856093L) ^ (cy * 19349663L);
-            long lifeMix = (long)entity.ID ^ (lifeValue * 83492791L) ^ (isInfected ? 0x517CC1B727220A95L : 0L);
+            bool isInsideBuilding = isDynamic && !isZombie && !isStructure && GameBridge.HasInsideBuildingComponent(entity);
+            long lifeMix = (long)entity.ID
+                ^ (lifeValue * 83492791L)
+                ^ (isInfected ? 0x517CC1B727220A95L : 0L)
+                ^ (isInsideBuilding ? 0x243F6A8885A308D3L : 0L);
             acc.LifeChecksum += lifeMix;
             if (acc.LifeBuckets != null)
                 acc.LifeBuckets[bucketIdx] += unchecked((ulong)lifeMix);

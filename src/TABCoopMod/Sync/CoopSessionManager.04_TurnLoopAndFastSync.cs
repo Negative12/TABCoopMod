@@ -1956,7 +1956,9 @@ namespace TABCoopMod.Sync
                 int idx = (startIdx + n) % totalTracked;
                 var kv = _scratchFactionOwners[idx];
                 DXEntity e = game.GetEntityByID(kv.Key);
-                if (e == null || e.Disposed || e.PhysicalType != DXBodyType.Dynamic || GameBridge.IsZombieType(e.GetType()))
+                if (e == null || e.Disposed || e.PhysicalType != DXBodyType.Dynamic
+                    || GameBridge.IsZombieType(e.GetType())
+                    || GameBridge.HasInsideBuildingComponent(e))
                     continue;
 
                 float qx = LockstepClock.QuantizeCoord(e.Position.X);

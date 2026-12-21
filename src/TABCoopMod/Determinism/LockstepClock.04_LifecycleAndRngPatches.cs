@@ -3297,4 +3297,164 @@ namespace TABCoopMod.Determinism
             return true;
         }
     }
+
+    /// <summary>
+    /// Transpiles ZXBehaviour's call site to CUnitsHolder.EnterUnit (since EnterUnit itself has an
+    /// Eazfuscator catch-when block that MonoMod cannot rewrite directly). When entering a tower in
+    /// deterministic mode, immediately sets PhysicsDisabled = true, disposes the dynamic body, and
+    /// runs LayoutUnits + LastPosition sync on the same logic tick rather than waiting for deferred
+    /// DXPhysicWorld.Invoke / InvokeOnStartFrame callbacks.
+    /// </summary>
+    [HarmonyPatch]
+    public static class CUnitsHolderEnterUnitDeterministicPatch
+    {
+        private static MethodInfo _mEnterUnit;
+        private static MethodInfo _mLayoutUnits;
+        private static bool _methodsResolved;
+
+        internal static MethodInfo ResolveEnterUnitMethod()
+        {
+            Type tHolder = GameBridge.TypeCUnitsHolder ?? GameBridge.GameAssembly?.GetType(ObfuscatedSymbols.Type_CUnitsHolder);
+            if (tHolder == null)
+                return null;
+
+            MethodInfo matched = null;
+            const BindingFlags Flags = BindingFlags.DeclaredOnly | BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+            foreach (MethodInfo m in tHolder.GetMethods(Flags))
+            {
+                if (m.ReturnType != typeof(bool))
+                    continue;
+                if (m.Name.StartsWith("<", StringComparison.Ordinal))
+                    continue;
+                ParameterInfo[] ps = m.GetParameters();
+                if (ps.Length != 1 || ps[0].ParameterType != typeof(DXEntity))
+                    continue;
+                if (matched != null)
+                    return null;
+                matched = m;
+            }
+            return matched;
+        }
+
+        private static void EnsureMethodsResolved()
+        {
+            if (_methodsResolved)
+                return;
+            _methodsResolved = true;
+            _mEnterUnit = ResolveEnterUnitMethod();
+            Type tHolder = GameBridge.TypeCUnitsHolder ?? _mEnterUnit?.DeclaringType;
+            if (tHolder != null)
+                _mLayoutUnits = AccessTools.Method(tHolder, ObfuscatedSymbols.Method_CUnitsHolder_LayoutUnits, Type.EmptyTypes);
+        }
+
+        public static IEnumerable<MethodBase> TargetMethods()
+        {
+            MethodInfo enterMethod = ResolveEnterUnitMethod();
+            if (enterMethod == null)
+                yield break;
+
+            Type tBehav = GameBridge.GameAssembly?.GetType("ZX.Behaviours.ZXBehaviour");
+            if (tBehav == null)
+                yield break;
+
+            var candidateTypes = new List<Type> { tBehav };
+            candidateTypes.AddRange(tBehav.GetNestedTypes(BindingFlags.Public | BindingFlags.NonPublic));
+
+            const BindingFlags Flags = BindingFlags.DeclaredOnly | BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+            foreach (Type ct in candidateTypes)
+            {
+                foreach (MethodInfo m in ct.GetMethods(Flags))
+                {
+                    if (m == null || m.IsAbstract || m.ContainsGenericParameters)
+                        continue;
+                    ParameterInfo[] ps = m.GetParameters();
+                    if (ps.Length != 1 || m.ReturnType.Name != "IARes")
+                        continue;
+
+                    List<CodeInstruction> ins;
+                    try { ins = PatchProcessor.GetOriginalInstructions(m); }
+                    catch { continue; }
+                    if (ins == null)
+                        continue;
+
+                    for (int i = 0; i < ins.Count; i++)
+                    {
+                        var ci = ins[i];
+                        if ((ci.opcode == OpCodes.Callvirt || ci.opcode == OpCodes.Call)
+                            && ci.operand is MethodInfo called
+                            && called == enterMethod)
+                        {
+                            yield return m;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        public static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
+        {
+            MethodInfo enterMethod = ResolveEnterUnitMethod();
+            MethodInfo wrapper = AccessTools.Method(typeof(CUnitsHolderEnterUnitDeterministicPatch), nameof(EnterUnitWithDeterministicCleanup));
+            if (enterMethod == null || wrapper == null)
+            {
+                foreach (var ci in instructions)
+                    yield return ci;
+                yield break;
+            }
+
+            foreach (var ci in instructions)
+            {
+                if ((ci.opcode == OpCodes.Callvirt || ci.opcode == OpCodes.Call)
+                    && ci.operand is MethodInfo called
+                    && called == enterMethod)
+                {
+                    var repl = new CodeInstruction(OpCodes.Call, wrapper);
+                    repl.labels.AddRange(ci.labels);
+                    repl.blocks.AddRange(ci.blocks);
+                    yield return repl;
+                }
+                else
+                {
+                    yield return ci;
+                }
+            }
+        }
+
+        public static bool EnterUnitWithDeterministicCleanup(DXComponent holder, DXEntity unit)
+        {
+            EnsureMethodsResolved();
+            if (holder == null || _mEnterUnit == null)
+                return false;
+
+            bool entered = (bool)_mEnterUnit.Invoke(holder, new object[] { unit });
+            if (!entered || !LockstepClock.IsDeterministicModeActive || unit == null || unit.Disposed)
+                return entered;
+
+            DXEntity tower = holder.Entity;
+            if (tower == null || tower.Disposed || !GameBridge.HasInsideBuildingComponent(unit))
+                return entered;
+
+            unit.PhysicsDisabled = true;
+            DXPhysicBody body = unit.Body;
+            if (body != null && body.Handle != IntPtr.Zero)
+            {
+                lock (DXPhysicWorld.Sync)
+                {
+                    body = unit.Body;
+                    if (body != null && body.Handle != IntPtr.Zero)
+                        body.Dispose();
+                }
+            }
+
+            if (_mLayoutUnits != null)
+            {
+                try { _mLayoutUnits.Invoke(holder, null); }
+                catch (Exception ex) { ModLogger.Warn($"[LockstepClock] CUnitsHolder immediate layout failed: {ex.Message}"); }
+            }
+
+            unit.LastPosition = unit.Position;
+            return true;
+        }
+    }
 }
