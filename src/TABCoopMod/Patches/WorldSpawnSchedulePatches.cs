@@ -202,6 +202,8 @@ namespace TABCoopMod.Patches
         {
             lock (_metaLock)
             {
+                _pendingHostNestComp = null;
+                _pendingHostNestFactor = 0f;
                 _scheduledBuildingBursts.Clear();
                 _clientNotifyCooldownByEntity.Clear();
                 _hostBossStates.Clear();
@@ -452,6 +454,25 @@ namespace TABCoopMod.Patches
             return false;
         }
 
+        /// <summary>
+        /// Filters empty SpawnToScene calls from CInfectionNest.OnMessage, which iterates over
+        /// overlapping nests (including itself, cooling-down, and exhausted neighbors) and passes
+        /// the returned empty list unconditionally without checking list.Count &gt; 0.
+        /// </summary>
+        internal static bool ShouldScheduleHostNestSpawnToScene(DXComponent nestComp, IList generatedUnits)
+        {
+            if (generatedUnits == null || generatedUnits.Count == 0)
+            {
+                if (ReferenceEquals(_pendingHostNestComp, nestComp))
+                {
+                    _pendingHostNestComp = null;
+                    _pendingHostNestFactor = 0f;
+                }
+                return false;
+            }
+            return true;
+        }
+
         internal static void ScheduleHostNestBatch(DXComponent nestComp, bool attackCc, Point? activityCell)
         {
             float factor = ReferenceEquals(_pendingHostNestComp, nestComp) && _pendingHostNestFactor > 0f
@@ -639,7 +660,10 @@ namespace TABCoopMod.Patches
                         catch { }
                     }
 
-                    // Fallback direct primary schedule if MsgEntityDamaged parameterless activation is unavailable
+                    // Fallback direct primary schedule if MsgEntityDamaged parameterless activation is unavailable.
+                    // Re-check cooldown so a mid-OnMessage exception cannot double-schedule the primary nest.
+                    if (!CanNestGenerateNow(nestComp))
+                        break;
                     int nowMs = game.GameTimeInt;
                     try { _pNestLastGenTime?.SetValue(nestComp, nowMs, null); } catch { }
                     _pendingHostNestComp = nestComp;
@@ -1248,11 +1272,11 @@ namespace TABCoopMod.Patches
         public static MethodBase TargetMethod() => WorldSpawnScheduler.ResolveInfectionNestSpawnToSceneMethod();
 
         [HarmonyPrefix]
-        public static bool Prefix(DXComponent __instance, bool __1, Point? __2)
+        public static bool Prefix(DXComponent __instance, IList __0, bool __1, Point? __2)
         {
             if (!WorldSpawnScheduler.IsInterceptActive || WorldSpawnScheduler.IsExecutingScheduledSpawn)
                 return true;
-            if (CoopSessionManager.Transport.IsHost)
+            if (CoopSessionManager.Transport.IsHost && WorldSpawnScheduler.ShouldScheduleHostNestSpawnToScene(__instance, __0))
                 WorldSpawnScheduler.ScheduleHostNestBatch(__instance, __1, __2);
             return false;
         }

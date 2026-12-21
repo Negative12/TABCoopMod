@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Imaging;
@@ -622,6 +623,73 @@ namespace TABCoopMod.Tests
             finally
             {
                 harmony.UnpatchAll(harmonyId);
+            }
+        }
+
+        [Fact]
+        public void InfectionNestSpawnToScenePatch_FiltersEmptyLists_AndBindsHarmonyCleanly()
+        {
+            TestRuntimeBootstrap.EnsureVanillaGameBridgeInitialized();
+
+            MethodInfo target = WorldSpawnScheduler.ResolveInfectionNestSpawnToSceneMethod();
+            Assert.NotNull(target);
+            Assert.Same(target, Patch_CInfectionNest_SpawnToScene_Scheduled.TargetMethod());
+
+            ParameterInfo[] targetParams = target.GetParameters();
+            Assert.Equal(3, targetParams.Length);
+            Assert.True(typeof(IList).IsAssignableFrom(targetParams[0].ParameterType));
+            Assert.Equal(typeof(bool), targetParams[1].ParameterType);
+            Assert.Equal(typeof(Point?), targetParams[2].ParameterType);
+
+            MethodInfo prefix = AccessTools.Method(typeof(Patch_CInfectionNest_SpawnToScene_Scheduled), "Prefix");
+            Assert.NotNull(prefix);
+            ParameterInfo listParam = prefix.GetParameters().FirstOrDefault(p => p.Name == "__0");
+            Assert.NotNull(listParam);
+            Assert.Equal(typeof(IList), listParam.ParameterType);
+
+            // Empty / null generated zombie lists (e.g. CInfectionNest.OnMessage passing self,
+            // cooling-down, or exhausted neighbors unconditionally) must never schedule a batch
+            // and must clear any matching stale pending Host nest state.
+            Type tNest = GameBridge.GameAssembly.GetType(ObfuscatedSymbols.Type_CInfectionNest);
+            Assert.NotNull(tNest);
+            var nestA = (DXComponent)Activator.CreateInstance(tNest, nonPublic: true);
+            var nestB = (DXComponent)Activator.CreateInstance(tNest, nonPublic: true);
+            FieldInfo fPendingComp = typeof(WorldSpawnScheduler).GetField("_pendingHostNestComp", BindingFlags.NonPublic | BindingFlags.Static);
+            FieldInfo fPendingFactor = typeof(WorldSpawnScheduler).GetField("_pendingHostNestFactor", BindingFlags.NonPublic | BindingFlags.Static);
+            Assert.NotNull(fPendingComp);
+            Assert.NotNull(fPendingFactor);
+
+            try
+            {
+                var emptyList = new ArrayList();
+                var nonEmptyList = new ArrayList { new object() };
+
+                fPendingComp.SetValue(null, nestA);
+                fPendingFactor.SetValue(null, 3.0f);
+                Assert.False(WorldSpawnScheduler.ShouldScheduleHostNestSpawnToScene(nestB, null));
+                Assert.False(WorldSpawnScheduler.ShouldScheduleHostNestSpawnToScene(nestB, emptyList));
+                Assert.Same(nestA, fPendingComp.GetValue(null));
+
+                Assert.False(WorldSpawnScheduler.ShouldScheduleHostNestSpawnToScene(nestA, emptyList));
+                Assert.Null(fPendingComp.GetValue(null));
+                Assert.Equal(0.0f, (float)fPendingFactor.GetValue(null));
+
+                Assert.True(WorldSpawnScheduler.ShouldScheduleHostNestSpawnToScene(nestA, nonEmptyList));
+
+                string harmonyId = "TABCoopMod.Tests.NestSpawnToScene." + Guid.NewGuid().ToString("N");
+                var harmony = new Harmony(harmonyId);
+                try
+                {
+                    harmony.CreateClassProcessor(typeof(Patch_CInfectionNest_SpawnToScene_Scheduled)).Patch();
+                }
+                finally
+                {
+                    harmony.UnpatchAll(harmonyId);
+                }
+            }
+            finally
+            {
+                WorldSpawnScheduler.ResetSessionState();
             }
         }
     }
