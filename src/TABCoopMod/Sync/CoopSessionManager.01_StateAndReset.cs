@@ -1196,6 +1196,9 @@ namespace TABCoopMod.Sync
                 return found;
             }
 
+            public const uint ZombieSolidTerrainAndWallMask = 0x7901u; // Geography | OutsideMap | Wall | Door | Building | Lava
+            public const uint ZombieSolidStructureMask = 0x3800u;      // Wall | Door | Building
+
             public static bool IsZombieFallbackCellWalkable(float x, float y, int nCells)
             {
                 if (float.IsNaN(x) || float.IsInfinity(x) || float.IsNaN(y) || float.IsInfinity(y))
@@ -1205,6 +1208,109 @@ namespace TABCoopMod.Sync
                 if (cx < 1 || cy < 1 || cx >= nCells - 1 || cy >= nCells - 1)
                     return false;
                 return DXWorldGrid.ExistCell(cx, cy) && DXWorldGrid.IsCellAvailable(cx, cy);
+            }
+
+            public static bool IsZombieSnapSegmentClear(
+                float startX,
+                float startY,
+                float endX,
+                float endY,
+                int nCells,
+                uint blockMask = ZombieSolidTerrainAndWallMask)
+            {
+                return IsZombieSnapSegmentClear(
+                    startX, startY, endX, endY, nCells, blockMask,
+                    (x, y, mask) => DXWorldGrid.ExistCell(x, y) && DXWorldGrid.IsCellAvailable(x, y, mask));
+            }
+
+            internal static bool IsZombieSnapSegmentClear(
+                float startX,
+                float startY,
+                float endX,
+                float endY,
+                int nCells,
+                uint blockMask,
+                Func<int, int, uint, bool> isCellAvailable)
+            {
+                if (isCellAvailable == null || nCells <= 1)
+                    return false;
+                if (float.IsNaN(startX) || float.IsInfinity(startX)
+                    || float.IsNaN(startY) || float.IsInfinity(startY)
+                    || float.IsNaN(endX) || float.IsInfinity(endX)
+                    || float.IsNaN(endY) || float.IsInfinity(endY))
+                {
+                    return false;
+                }
+                if (startX < 0f || startY < 0f || endX < 0f || endY < 0f
+                    || startX >= nCells || startY >= nCells || endX >= nCells || endY >= nCells)
+                {
+                    return false;
+                }
+
+                int x = (int)Math.Floor(startX);
+                int y = (int)Math.Floor(startY);
+                int ex = (int)Math.Floor(endX);
+                int ey = (int)Math.Floor(endY);
+                if (x == ex && y == ey)
+                    return true;
+
+                // Supercover Amanatides-Woo DDA: skip the start cell (zombie may graze a wall edge)
+                // and require every entered cell plus diagonal-corner flank cells to be clear of blockMask.
+                double dx = (double)endX - startX;
+                double dy = (double)endY - startY;
+                int stepX = dx > 0.0 ? 1 : (dx < 0.0 ? -1 : 0);
+                int stepY = dy > 0.0 ? 1 : (dy < 0.0 ? -1 : 0);
+                double tDeltaX = stepX != 0 ? Math.Abs(1.0 / dx) : 1e30;
+                double tDeltaY = stepY != 0 ? Math.Abs(1.0 / dy) : 1e30;
+                double tMaxX = stepX > 0 ? ((x + 1.0 - startX) * tDeltaX) : (stepX < 0 ? ((startX - x) * tDeltaX) : 1e30);
+                double tMaxY = stepY > 0 ? ((y + 1.0 - startY) * tDeltaY) : (stepY < 0 ? ((startY - y) * tDeltaY) : 1e30);
+
+                int maxSteps = Math.Abs(ex - x) + Math.Abs(ey - y) + 4;
+                while ((x != ex || y != ey) && maxSteps-- > 0)
+                {
+                    if (x != ex && y != ey)
+                    {
+                        double diff = tMaxX - tMaxY;
+                        if (Math.Abs(diff) < 1e-5)
+                        {
+                            int nx = x + stepX;
+                            int ny = y + stepY;
+                            if ((uint)nx >= (uint)nCells || (uint)ny >= (uint)nCells)
+                                return false;
+                            if (!isCellAvailable(nx, y, blockMask) || !isCellAvailable(x, ny, blockMask))
+                                return false;
+                            x = nx;
+                            y = ny;
+                            tMaxX += tDeltaX;
+                            tMaxY += tDeltaY;
+                        }
+                        else if (diff < 0.0)
+                        {
+                            x += stepX;
+                            tMaxX += tDeltaX;
+                        }
+                        else
+                        {
+                            y += stepY;
+                            tMaxY += tDeltaY;
+                        }
+                    }
+                    else if (x != ex)
+                    {
+                        x += stepX;
+                        tMaxX += tDeltaX;
+                    }
+                    else
+                    {
+                        y += stepY;
+                        tMaxY += tDeltaY;
+                    }
+
+                    if ((uint)x >= (uint)nCells || (uint)y >= (uint)nCells || !isCellAvailable(x, y, blockMask))
+                        return false;
+                }
+
+                return x == ex && y == ey;
             }
         }
 

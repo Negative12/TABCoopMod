@@ -820,5 +820,81 @@ namespace TABCoopMod.Tests
             Assert.Equal(h1, h2);
             Assert.Equal(h1, h4);
         }
+
+        [Fact]
+        public void StaticEntityWithZeroCollisionMask_BlocksNormalAndLargeZombies_AllowsJumpAndCustomFilters()
+        {
+            using (var eng = new DeterministicPhysicsEngine { ConfiguredWorkers = 1 })
+            {
+                // Real ZXEntity.BodyCollisionMask returns 0u for ALL Static walls/gates/buildings,
+                // while setting CategoryMask to Structure(2048) | DeffensiveStructure(8192).
+                var wallEnt = MakeStubEntity(7001UL);
+                var wallBody = MakeStubBody(wallEnt, DXPhysicalShape.Rectangle);
+                IntPtr wall = eng.CreateBody(DXPhysicalShape.Rectangle, 1f, 50.5f, 50.0f, 1f, 12f, DXBodyType.Static, wallBody, wallEnt);
+                eng.SetCategoryMask(wall, 32u | 2048u | 8192u);
+                eng.SetCollisionMask(wall, 0u);
+
+                // Destroyed/inside-building static body clears CategoryMask to 0u or 8u -> must NOT block.
+                var ghostWall = eng.CreateBody(DXPhysicalShape.Rectangle, 1f, 50.5f, 70.0f, 1f, 12f, DXBodyType.Static, null, null);
+                eng.SetCategoryMask(ghostWall, 8u);
+                eng.SetCollisionMask(ghostWall, 0u);
+
+                // Custom static body with explicit non-zero CollisionMask (Unit=1024 only) -> must NOT block Zombie.
+                var unitOnly = eng.CreateBody(DXPhysicalShape.Rectangle, 1f, 50.5f, 90.0f, 1f, 12f, DXBodyType.Static, null, null);
+                eng.SetCategoryMask(unitOnly, 8192u);
+                eng.SetCollisionMask(unitOnly, 1024u);
+
+                // Normal zombie (r=0.30, dynCat = 2|2097152, dynCol = 14339) -> blocked by static wall with col=0u.
+                var zEnt = MakeStubEntity(7002UL);
+                var zBody = MakeStubBody(zEnt, DXPhysicalShape.Circle);
+                IntPtr zNorm = eng.CreateBody(DXPhysicalShape.Circle, 1f, 48.5f, 50.0f, 0.30f, 0f, DXBodyType.Dynamic, zBody, zEnt);
+                eng.SetCategoryMask(zNorm, 2u | 2097152u);
+                eng.SetCollisionMask(zNorm, 14339u);
+
+                // Large boss zombie (r=0.72, SolveStaticFused + SweptClampStatics) -> also blocked.
+                var bEnt = MakeStubEntity(7003UL);
+                var bBody = MakeStubBody(bEnt, DXPhysicalShape.Circle);
+                IntPtr zBoss = eng.CreateBody(DXPhysicalShape.Circle, 25f, 48.0f, 52.5f, 0.72f, 0f, DXBodyType.Dynamic, bBody, bEnt);
+                eng.SetCategoryMask(zBoss, 2u | 2097152u);
+                eng.SetCollisionMask(zBoss, 14339u);
+
+                // Jumping Harpy (dynCol = 0u) -> must fly straight over the wall.
+                var hEnt = MakeStubEntity(7004UL);
+                var hBody = MakeStubBody(hEnt, DXPhysicalShape.Circle);
+                IntPtr zHarpy = eng.CreateBody(DXPhysicalShape.Circle, 1f, 48.5f, 47.5f, 0.30f, 0f, DXBodyType.Dynamic, hBody, hEnt);
+                eng.SetCategoryMask(zHarpy, 2u | 2097152u);
+                eng.SetCollisionMask(zHarpy, 0u);
+
+                // Zombie against CategoryMask=8u body -> passes through.
+                var gEnt = MakeStubEntity(7005UL);
+                var gBody = MakeStubBody(gEnt, DXPhysicalShape.Circle);
+                IntPtr zGhost = eng.CreateBody(DXPhysicalShape.Circle, 1f, 48.5f, 70.0f, 0.30f, 0f, DXBodyType.Dynamic, gBody, gEnt);
+                eng.SetCategoryMask(zGhost, 2u | 2097152u);
+                eng.SetCollisionMask(zGhost, 14339u);
+
+                // Zombie against explicit Unit-only static filter (col=1024u) -> passes through.
+                var uEnt = MakeStubEntity(7006UL);
+                var uBody = MakeStubBody(uEnt, DXPhysicalShape.Circle);
+                IntPtr zFilter = eng.CreateBody(DXPhysicalShape.Circle, 1f, 48.5f, 90.0f, 0.30f, 0f, DXBodyType.Dynamic, uBody, uEnt);
+                eng.SetCategoryMask(zFilter, 2u | 2097152u);
+                eng.SetCollisionMask(zFilter, 14339u);
+
+                for (int s = 0; s < 35; s++)
+                {
+                    ApplyMovableForce(eng, zNorm, 56f, 50.0f, 3.0f, 1f);
+                    ApplyMovableForce(eng, zBoss, 56f, 52.5f, 4.0f, 25f);
+                    ApplyMovableForce(eng, zHarpy, 56f, 47.5f, 5.0f, 1f);
+                    ApplyMovableForce(eng, zGhost, 56f, 70.0f, 3.0f, 1f);
+                    ApplyMovableForce(eng, zFilter, 56f, 90.0f, 3.0f, 1f);
+                    eng.Step(1f / 12f);
+                }
+
+                Assert.True(eng.GetPosition(zNorm).X <= 50.0f, $"Normal zombie walked through static wall (col=0u) to X={eng.GetPosition(zNorm).X:F3}");
+                Assert.True(eng.GetPosition(zBoss).X <= 50.0f, $"Boss zombie walked through static wall (col=0u) to X={eng.GetPosition(zBoss).X:F3}");
+                Assert.True(eng.GetPosition(zHarpy).X > 52.0f, $"Jumping Harpy (dynCol=0u) was blocked at X={eng.GetPosition(zHarpy).X:F3}");
+                Assert.True(eng.GetPosition(zGhost).X > 52.0f, $"Zombie was blocked by CategoryMask=8u body at X={eng.GetPosition(zGhost).X:F3}");
+                Assert.True(eng.GetPosition(zFilter).X > 52.0f, $"Zombie bypassed explicit non-zero static CollisionMask filter at X={eng.GetPosition(zFilter).X:F3}");
+            }
+        }
     }
 }

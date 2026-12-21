@@ -482,6 +482,7 @@ namespace TABCoopMod.Sync
                             bool targetNearPlayer = defenseGrid.TryGetMinDistSqToPlayer(nx, ny, out float distSqH)
                                 && distSqH <= PlayerDefenseCoarseGrid.MaxSafeRadiusSq;
                             float distSqC = float.MaxValue;
+                            bool allowCrossWallOutward = false;
                             bool hasCurDist = (targetNearPlayer || dist > MaxAsyncZombieSnapCells)
                                 && defenseGrid.TryGetMinDistSqToPlayer(curPos.X, curPos.Y, out distSqC);
 
@@ -490,8 +491,11 @@ namespace TABCoopMod.Sync
                                 bool curInsideDefense = hasCurDist && distSqC <= PlayerDefenseCoarseGrid.MaxSafeRadiusSq;
                                 bool hostMuchSaferOutside = !targetNearPlayer
                                     || (distSqH > distSqC && (Math.Sqrt(distSqH) - Math.Sqrt(distSqC)) >= 4.0);
-                                bool safeWildernessRealign = idNotShifted && !targetNearPlayer && !curInsideDefense;
-                                if ((!safeWildernessRealign && (!curInsideDefense || !hostMuchSaferOutside))
+                                bool safeWildernessRealign = idNotShifted && !targetNearPlayer && !curInsideDefense
+                                    && PlayerDefenseCoarseGrid.IsZombieSnapSegmentClear(
+                                        curPos.X, curPos.Y, nx, ny, nCells, PlayerDefenseCoarseGrid.ZombieSolidStructureMask);
+                                bool outwardSnap = curInsideDefense && hostMuchSaferOutside;
+                                if ((!safeWildernessRealign && !outwardSnap)
                                     || !PlayerDefenseCoarseGrid.IsZombieFallbackCellWalkable(nx, ny, nCells))
                                 {
                                     // Close the >16-cell defense dead-zone ("invisible Harpy"): if Host's copy of the
@@ -531,6 +535,7 @@ namespace TABCoopMod.Sync
                                     }
                                     continue;
                                 }
+                                allowCrossWallOutward = outwardSnap;
                             }
 
                             if (targetNearPlayer)
@@ -574,6 +579,7 @@ namespace TABCoopMod.Sync
                                         }
                                         continue;
                                     }
+                                    allowCrossWallOutward = true;
                                 }
                                 else
                                 {
@@ -606,6 +612,38 @@ namespace TABCoopMod.Sync
                                         }
                                         continue;
                                     }
+                                    if (hasCurDist && distSqC < distSqH && (Math.Sqrt(distSqH) - Math.Sqrt(distSqC)) >= 4.0
+                                        && PlayerDefenseCoarseGrid.IsZombieFallbackCellWalkable(nx, ny, nCells))
+                                    {
+                                        allowCrossWallOutward = true;
+                                    }
+                                }
+                            }
+
+                            // Guard all non-outward cross-cell zombie snaps (including dist <= MaxAsyncNudgeCells)
+                            // so async alignment never drops zombies into or teleports them across walls/buildings/terrain.
+                            if (!allowCrossWallOutward && dist <= MaxAsyncZombieSnapCells)
+                            {
+                                bool sameCell = (int)Math.Floor(curPos.X) == (int)Math.Floor(nx)
+                                    && (int)Math.Floor(curPos.Y) == (int)Math.Floor(ny);
+                                if (!sameCell && (!PlayerDefenseCoarseGrid.IsZombieFallbackCellWalkable(nx, ny, nCells)
+                                    || !PlayerDefenseCoarseGrid.IsZombieSnapSegmentClear(
+                                        curPos.X, curPos.Y, nx, ny, nCells, PlayerDefenseCoarseGrid.ZombieSolidTerrainAndWallMask)))
+                                {
+                                    if (dist > 1.5f && targetNearPlayer && idNotShifted && item.ApplyCorrection
+                                        && (!hasCurDist || distSqC > distSqH)
+                                        && PlayerDefenseCoarseGrid.IsZombieFallbackCellWalkable(curPos.X, curPos.Y, nCells))
+                                    {
+                                        float safeX = LockstepClock.QuantizeCoord(Math.Max(0.5f, Math.Min(maxCoord, curPos.X)));
+                                        float safeY = LockstepClock.QuantizeCoord(Math.Max(0.5f, Math.Min(maxCoord, curPos.Y)));
+                                        _lastEntityPosCorrectedTick[e.ID] = item.Tick;
+                                        if (favorKeepFarFixes == null)
+                                            favorKeepFarFixes = new List<ZombieFavorKeepFarFix>(16);
+                                        if (favorKeepFarFixes.Count < MaxFavorKeepFarPerEpoch)
+                                            favorKeepFarFixes.Add(new ZombieFavorKeepFarFix { Id = e.ID, X = safeX, Y = safeY });
+                                        favorFarKept++;
+                                    }
+                                    continue;
                                 }
                             }
                         }
@@ -1203,22 +1241,54 @@ namespace TABCoopMod.Sync
                 // Block >8-cell cross-map sudden teleports straight into the 18.5-cell defense zone, while allowing
                 // continuous <=8-cell inward crowd-barge tracking for Bosses already near the battlefront so Giants/Mutants
                 // never stall behind a small-zombie crowd while Host's Boss is already smashing the wall.
+                // Always prevent cross-cell snaps from landing in or leaping straight through walls/buildings/terrain
+                // unless strictly pulling a falsely-inside Boss back outward away from the base.
+                PointF curBossPos = e.Position;
+                bool bossSameCell = (int)Math.Floor(curBossPos.X) == (int)Math.Floor(nx)
+                    && (int)Math.Floor(curBossPos.Y) == (int)Math.Floor(ny);
+                bool bossOutwardPull = false;
                 if (dist > MaxAsyncNudgeCells)
                 {
                     if (defenseGrid == null)
                         defenseGrid = new PlayerDefenseCoarseGrid(game, nCells);
                     bool tgtNear = defenseGrid.TryGetMinDistSqToPlayer(nx, ny, out float dSqH)
                         && dSqH <= PlayerDefenseCoarseGrid.MaxSafeRadiusSq;
+                    float dSqC = float.MaxValue;
+                    bool curNear = tgtNear
+                        && defenseGrid.TryGetMinDistSqToPlayer(curBossPos.X, curBossPos.Y, out dSqC)
+                        && dSqC <= PlayerDefenseCoarseGrid.MaxSafeRadiusSq;
                     if (tgtNear)
                     {
-                        bool curNear = defenseGrid.TryGetMinDistSqToPlayer(e.Position.X, e.Position.Y, out float dSqC)
-                            && dSqC <= PlayerDefenseCoarseGrid.MaxSafeRadiusSq;
                         bool allowInwardCrowdBarge = curNear && dist <= Patches.WorldSpawnScheduler.MaxBossMeleeBargeCells;
                         if (!allowInwardCrowdBarge && (!curNear || dSqH < dSqC))
                             continue;
+                        if (curNear && dSqH > dSqC)
+                            bossOutwardPull = true;
                     }
                     if (!PlayerDefenseCoarseGrid.IsZombieFallbackCellWalkable(nx, ny, nCells))
                         continue;
+                }
+                else if (!bossSameCell)
+                {
+                    if (defenseGrid == null)
+                        defenseGrid = new PlayerDefenseCoarseGrid(game, nCells);
+                    if (defenseGrid.TryGetMinDistSqToPlayer(nx, ny, out float dSqH)
+                        && defenseGrid.TryGetMinDistSqToPlayer(curBossPos.X, curBossPos.Y, out float dSqC)
+                        && dSqC <= PlayerDefenseCoarseGrid.MaxSafeRadiusSq
+                        && dSqH > dSqC
+                        && (Math.Sqrt(dSqH) - Math.Sqrt(dSqC)) >= 4.0)
+                    {
+                        bossOutwardPull = true;
+                    }
+                    if (!PlayerDefenseCoarseGrid.IsZombieFallbackCellWalkable(nx, ny, nCells))
+                        continue;
+                }
+
+                if (!bossSameCell && !bossOutwardPull
+                    && !PlayerDefenseCoarseGrid.IsZombieSnapSegmentClear(
+                        curBossPos.X, curBossPos.Y, nx, ny, nCells, PlayerDefenseCoarseGrid.ZombieSolidTerrainAndWallMask))
+                {
+                    continue;
                 }
 
                 float actualDx = nx - e.Position.X;

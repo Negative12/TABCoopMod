@@ -767,5 +767,57 @@ namespace TABCoopMod.Tests
             Assert.Null(objSize);
             Assert.Null(objMax);
         }
+
+        [Fact]
+        public void AsyncAlign_ZombieSnapSegmentClear_BlocksWallsTerrainAndDiagonalCorners()
+        {
+            Type gridType = typeof(CoopSessionManager).GetNestedType("PlayerDefenseCoarseGrid", BindingFlags.NonPublic);
+            Assert.NotNull(gridType);
+
+            uint terrainAndWallMask = (uint)gridType.GetField("ZombieSolidTerrainAndWallMask", BindingFlags.Public | BindingFlags.Static).GetRawConstantValue();
+            uint structureMask = (uint)gridType.GetField("ZombieSolidStructureMask", BindingFlags.Public | BindingFlags.Static).GetRawConstantValue();
+            MethodInfo mClear = gridType.GetMethod(
+                "IsZombieSnapSegmentClear",
+                BindingFlags.NonPublic | BindingFlags.Static,
+                null,
+                new[] { typeof(float), typeof(float), typeof(float), typeof(float), typeof(int), typeof(uint), typeof(Func<int, int, uint, bool>) },
+                null);
+            Assert.NotNull(mClear);
+
+            uint[,] map = new uint[32, 32];
+            Func<int, int, uint, bool> avail = (x, y, mask) => (uint)x < 32u && (uint)y < 32u && (map[x, y] & mask) == 0u;
+            bool Check(float sx, float sy, float ex, float ey, uint mask) =>
+                (bool)mClear.Invoke(null, new object[] { sx, sy, ex, ey, 32, mask, avail });
+
+            // Open ground & same-cell micro-nudges pass
+            Assert.True(Check(5.2f, 5.2f, 5.8f, 5.9f, terrainAndWallMask));
+            Assert.True(Check(2.5f, 2.5f, 8.5f, 4.5f, terrainAndWallMask));
+
+            // 1-cell wooden/stone wall (0x800), closed door (0x1000), building (0x2000), mountain (1u)
+            map[10, 5] = 0x800u;
+            Assert.False(Check(9.5f, 5.5f, 12.5f, 5.5f, terrainAndWallMask));
+            Assert.False(Check(9.5f, 5.5f, 10.5f, 5.5f, terrainAndWallMask)); // landing inside wall cell
+            Assert.True(Check(10.5f, 5.5f, 9.5f, 5.5f, terrainAndWallMask));  // exiting start cell onto open cell
+            Assert.False(Check(9.5f, 5.5f, 12.5f, 5.5f, structureMask));
+
+            map[10, 8] = 0x1000u;
+            Assert.False(Check(9.5f, 8.5f, 11.5f, 8.5f, terrainAndWallMask));
+            map[10, 11] = 0x2000u;
+            Assert.False(Check(9.5f, 11.5f, 11.5f, 11.5f, terrainAndWallMask));
+
+            // Rock/Geography (1u) blocked by terrainAndWallMask, allowed by structure-only wilderness mask
+            map[10, 14] = 1u;
+            Assert.False(Check(9.5f, 14.5f, 12.5f, 14.5f, terrainAndWallMask));
+            Assert.True(Check(9.5f, 14.5f, 12.5f, 14.5f, structureMask));
+
+            // Diagonal corner pinch sealed by (16, 15) and (15, 16)
+            map[16, 15] = 0x800u;
+            map[15, 16] = 0x800u;
+            Assert.False(Check(15.5f, 15.5f, 16.5f, 16.5f, terrainAndWallMask));
+
+            // Out-of-bounds / NaN rejected
+            Assert.False(Check(float.NaN, 5f, 6f, 5f, terrainAndWallMask));
+            Assert.False(Check(1f, 1f, 35f, 1f, terrainAndWallMask));
+        }
     }
 }

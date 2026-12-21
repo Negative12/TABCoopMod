@@ -1191,7 +1191,7 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                             for (int k = st0; k < st1; k++)
                             {
                                 StaticGeom* g = pStats + pStatIdx[k];
-                                if ((dCat & g->CollisionMask) == 0u || (g->CategoryMask & dCol) == 0u) continue;
+                                if (!CanCollideWithStatic(dCat, dCol, g)) continue;
                                 if (px + effR <= g->MinX || px - effR >= g->MaxX || py + effR <= g->MinY || py - effR >= g->MaxY) continue;
                                 if (IsNearStatic(px, py, effR, effR2, g))
                                 {
@@ -1259,7 +1259,7 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                                         for (int sk = st0; sk < st1; sk++)
                                         {
                                             StaticGeom* g = pStats + pStatIdx[sk];
-                                            if ((dCat & g->CollisionMask) == 0u || (g->CategoryMask & dCol) == 0u) continue;
+                                            if (!CanCollideWithStatic(dCat, dCol, g)) continue;
                                             if (!ComputeStaticContact(px, py, rad, margin, g, out long nx, out long ny, out long gap))
                                                 continue;
                                             if (statCnt >= statCap)
@@ -1641,6 +1641,19 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
         // =========================================================================
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static bool CanCollideWithStatic(uint dynCat, uint dynCol, StaticGeom* g)
+        {
+            // ZXEntity.BodyCollisionMask returns 0u for ALL Static entities (walls, gates, buildings),
+            // while native DXPhysicsNative still blocks dynamic bodies whose CollisionMask intersects
+            // the static body's CategoryMask. Treating g->CollisionMask == 0u as unconstrained preserves
+            // vanilla wall blocking, Harpy jump-over (dynCol == 0u), StuckOnBuildings/M6/dormancy escape
+            // (dynCol == 0u), destroyed/inside-building bypass (CategoryMask == 0u or 8u), and custom
+            // non-zero static CollisionMask filters.
+            if ((g->CategoryMask & dynCol) == 0u) return false;
+            return g->CollisionMask == 0u || (dynCat & g->CollisionMask) != 0u;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static bool IsNearStatic(long px, long py, long effR, long effR2, StaticGeom* g)
         {
             if (g->Shape == DXPhysicalShape.Circle)
@@ -1771,7 +1784,7 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
             for (int k = s0; k < s1; k++)
             {
                 StaticGeom* g = pStats + pStatIdx[k];
-                if ((dynCat & g->CollisionMask) == 0u || (g->CategoryMask & dynCol) == 0u) continue;
+                if (!CanCollideWithStatic(dynCat, dynCol, g)) continue;
                 if (!ComputeStaticContact(px, py, rad, margin, g, out long nx, out long ny, out long gap))
                     continue;
 
@@ -1814,7 +1827,7 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                 for (int k = s0; k < s1; k++)
                 {
                     StaticGeom* g = pStats + pStatIdx[k];
-                    if ((dynCat & g->CollisionMask) == 0u || (g->CategoryMask & dynCol) == 0u) continue;
+                    if (!CanCollideWithStatic(dynCat, dynCol, g)) continue;
 
                     if (g->Shape == DXPhysicalShape.Rectangle && g->AngleDegQ16 == 0)
                     {
