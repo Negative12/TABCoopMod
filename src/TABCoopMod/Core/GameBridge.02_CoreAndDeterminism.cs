@@ -125,6 +125,20 @@ namespace TABCoopMod.Core
         /// <summary>Toggles ZXSystemMapLayers.FogEnabled (the global fog-of-war switch).</summary>
         public static bool SetFogEnabled(bool on) => SetMapLayersBoolProperty(ref _fogEnabledProp, "FogEnabled", on);
 
+        /// <summary>Reads ZXSystemMapLayers.FogEnabled (defaults to true if unavailable).</summary>
+        public static bool GetFogEnabled()
+        {
+            object inst = GetMapLayersInstance();
+            if (inst == null) return true;
+            if (_fogEnabledProp == null)
+                _fogEnabledProp = _mapLayersType?.GetProperty("FogEnabled", BindingFlags.Public | BindingFlags.Instance);
+            if (_fogEnabledProp == null || !_fogEnabledProp.CanRead) return true;
+            try { return (bool)_fogEnabledProp.GetValue(inst); } catch { return true; }
+        }
+
+        /// <summary>Returns true when either ZXLevelState.ShowFullMap (e.g. TheGreatTelescope / Final Swarm) or !FogEnabled reveals the whole map.</summary>
+        public static bool IsFullMapRevealed() => GetLevelStateShowFullMap() || !GetFogEnabled();
+
         /// <summary>Toggles ZXSystemMapLayers.ShadowEnabled (the global dynamic shadow-of-war switch).</summary>
         public static bool SetShadowEnabled(bool on) => SetMapLayersBoolProperty(ref _shadowEnabledProp, "ShadowEnabled", on);
 
