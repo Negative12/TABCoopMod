@@ -16,13 +16,13 @@ namespace TABCoopMod.Tests
             string dir = AppDomain.CurrentDomain.BaseDirectory;
             for (int depth = 0; depth < 7 && !string.IsNullOrEmpty(dir); depth++)
             {
-                string cand = Path.Combine(dir, "tests", "TABCoopMod.Tests", "Fixtures", "micro_v2_10_golden.bin");
+                string cand = Path.Combine(dir, "tests", "TABCoopMod.Tests", "Fixtures", "micro_v2_12_golden.bin");
                 if (File.Exists(cand)) return cand;
-                string candLocal = Path.Combine(dir, "Fixtures", "micro_v2_10_golden.bin");
+                string candLocal = Path.Combine(dir, "Fixtures", "micro_v2_12_golden.bin");
                 if (File.Exists(candLocal)) return candLocal;
                 dir = Path.GetDirectoryName(dir);
             }
-            throw new FileNotFoundException("Could not locate Fixtures/micro_v2_10_golden.bin");
+            throw new FileNotFoundException("Could not locate Fixtures/micro_v2_12_golden.bin");
         }
 
         [Fact]
@@ -109,6 +109,21 @@ namespace TABCoopMod.Tests
 
             TacticalAdjutantManager.CycleSquadMode(1);
             Assert.Equal(AdjutantSquadMode.SemiAuto, sq1.Mode);
+
+            // Tower garrison notification suspends squad unit en route without detaching (even when permanent RMB release is enabled)
+            bool prevPermPref = TABCoopMod.Core.LocalPreferencesStore.AdjutantPermanentReleaseOnRightClick;
+            try
+            {
+                TABCoopMod.Core.LocalPreferencesStore.SetAdjutantPermanentReleaseOnRightClick(true, persist: false);
+                TacticalAdjutantManager.NotifyLocalPlayerTowerGarrisonOrder(new[] { 1001UL });
+                Assert.True(TacticalAdjutantManager.TryGetUnitSquad(1001UL, out var stillSq, out bool suspended));
+                Assert.Same(sq1, stillSq);
+                Assert.True(suspended);
+            }
+            finally
+            {
+                TABCoopMod.Core.LocalPreferencesStore.SetAdjutantPermanentReleaseOnRightClick(prevPermPref, persist: false);
+            }
 
             // StopSession wipes all squads, mappings, and panel state
             CoopSessionManager.StopSession();

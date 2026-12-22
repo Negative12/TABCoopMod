@@ -332,12 +332,12 @@ namespace TABCoopMod.Core
             return next;
         }
 
-        public static void SetAdjutantPermanentReleaseOnRightClick(bool permanentRelease)
+        public static void SetAdjutantPermanentReleaseOnRightClick(bool permanentRelease, bool persist = true)
         {
             EnsureLoaded();
             if (_adjutantPermanentReleaseOnRightClick == permanentRelease) return;
             _adjutantPermanentReleaseOnRightClick = permanentRelease;
-            Save();
+            if (persist) Save();
             ModLogger.Info($"[LocalPreferencesStore] AdjutantPermanentReleaseOnRightClick set to {permanentRelease}.");
         }
 

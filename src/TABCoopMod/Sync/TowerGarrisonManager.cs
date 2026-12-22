@@ -4,6 +4,7 @@ using System.Drawing;
 using System.Globalization;
 using DXVision;
 using DXVision.GUI;
+using TABCoopMod.AI;
 using TABCoopMod.Commands;
 using TABCoopMod.Core;
 using TABCoopMod.Determinism;
@@ -34,6 +35,7 @@ namespace TABCoopMod.Sync
             public int AssignedOwnTowers;
             public int AssignedAllyTowers;
             public int CommandsDispatched;
+            public List<ulong> AssignedUnitIds;
             public int TotalAssigned => AssignedOwnTowers + AssignedAllyTowers;
         }
 
@@ -208,7 +210,8 @@ namespace TABCoopMod.Sync
             bool shiftQueue = false,
             float? radiusOverride = null,
             ulong[] explicitUnitIds = null,
-            ulong[] explicitTowerIds = null)
+            ulong[] explicitTowerIds = null,
+            bool ignoreRadiusForPair = true)
         {
             if (DXGame.Current == null)
                 return new GarrisonResult { Handled = false, Mode = "no_game" };
@@ -256,7 +259,7 @@ namespace TABCoopMod.Sync
                 onePerEmptyTower,
                 shiftQueue,
                 radius,
-                ignoreRadiusForPair: true);
+                ignoreRadiusForPair: ignoreRadiusForPair);
         }
 
         /// <summary>
@@ -409,6 +412,8 @@ namespace TABCoopMod.Sync
                 if (firstTower == null) firstTower = entry.Tower;
                 if (entry.IsOwnTower) result.AssignedOwnTowers++;
                 else result.AssignedAllyTowers++;
+                if (result.AssignedUnitIds == null) result.AssignedUnitIds = new List<ulong>(assignments.Count);
+                result.AssignedUnitIds.Add(entry.Unit.ID);
 
                 PointF targetPos = DXWorldGrid.GetNearestAvailablePositionNearToDestiny(1, entry.Unit.Cell, entry.Tower.Position, 10)
                     ?? entry.Tower.Position;
@@ -448,6 +453,9 @@ namespace TABCoopMod.Sync
                 CommandInterceptor.Dispatch(netCmd);
                 result.CommandsDispatched++;
             }
+
+            if (result.AssignedUnitIds != null && result.AssignedUnitIds.Count > 0)
+                TacticalAdjutantManager.NotifyLocalPlayerTowerGarrisonOrder(result.AssignedUnitIds);
 
             if (firstTower != null)
                 GameBridge.ShowGroundIndicatorForCommand(travelCmd, firstTower.Position, 0.6f);

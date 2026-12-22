@@ -10,10 +10,10 @@ using TABCoopMod.Core;
 namespace TABCoopMod.AI
 {
     /// <summary>
-    /// Zero-dependency pure C# float32 inference engine for TacticalMicroPolicyNet v2 (tab_exp_micro_v2_10.onnx).
+    /// Zero-dependency pure C# float32 inference engine for TacticalMicroPolicyNet v2 (tab_exp_micro_v2_12.onnx).
     /// Evaluates dynamic-N decentralized unit observations (self_feat [38], enemy_tokens [16, 12],
     /// ally_tokens [8, 8], bldg_tokens [8, 8]) into masked 37-way action_logits with zero steady-state
-    /// GC allocations and &lt; 2e-6 numerical parity against ONNX Runtime.
+    /// GC allocations and &lt; 5e-6 numerical parity against ONNX Runtime.
     /// </summary>
     public sealed class TacticalMicroPolicyNet
     {
@@ -50,7 +50,7 @@ namespace TABCoopMod.AI
         private static readonly float AttnScale = (float)(1.0 / Math.Sqrt(DHead));
         private static readonly float PtrScale = (float)(1.0 / Math.Sqrt(DModel));
 
-        public const string EmbeddedResourceName = "TABCoopMod.Resources.tab_exp_micro_v2_10.tbm";
+        public const string EmbeddedResourceName = "TABCoopMod.Resources.tab_exp_micro_v2_12.tbm";
 
         private static readonly object _singletonLock = new object();
         private static TacticalMicroPolicyNet _defaultInstance;
@@ -215,7 +215,7 @@ namespace TABCoopMod.AI
             {
                 foreach (string rn in asm.GetManifestResourceNames())
                 {
-                    if (rn.EndsWith("tab_exp_micro_v2_10.tbm", StringComparison.OrdinalIgnoreCase))
+                    if (rn.EndsWith("tab_exp_micro_v2_12.tbm", StringComparison.OrdinalIgnoreCase))
                     {
                         raw = asm.GetManifestResourceStream(rn);
                         break;

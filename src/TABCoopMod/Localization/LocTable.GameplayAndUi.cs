@@ -270,7 +270,7 @@ namespace TABCoopMod.Localization
 
             Add("adj.hm_r2c0", "半托管 · 全基地", "Semi · All Base");
             Add("adj.hm_r2c1", "设[半托管]+[全基地]", "[Semi] + [All Base]");
-            Add("adj.hm_r2c2", "自动分散站到最外围7栋无墙建筑外5格撑视野；哪边受袭就近派兵跨区拦截", "Spread 5c outside 7 outer buildings for vision; dispatch closest guards to attacks");
+            Add("adj.hm_r2c2", "自动分散至外围建筑撑视野，依托木地刺/弩车向内风筝，哪边受袭就近拦截", "Spread outside outer buildings, kite across Traps/Ballistas, intercept attacks");
             Add("adj.hm_r2c3", "禁入黑雾/恶魔村", "No black-fog/Doom");
 
             Add("adj.hm_r3c0", "半托管 · 专属防区", "Semi · Sector");
