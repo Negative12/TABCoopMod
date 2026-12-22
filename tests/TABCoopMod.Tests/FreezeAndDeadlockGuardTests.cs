@@ -14,6 +14,7 @@ using TABCoopMod.Core;
 using TABCoopMod.Determinism;
 using TABCoopMod.Networking;
 using TABCoopMod.Patches;
+using TABCoopMod.Sync;
 using Xunit;
 
 namespace TABCoopMod.Tests
@@ -283,6 +284,180 @@ namespace TABCoopMod.Tests
             Assert.Same(simulatedEx, propagated);
             Assert.False(energyLock.Available);
             energyLock.Exit();
+        }
+
+        [Fact]
+        public void MiniMapTextureReloadQueue_DefersOffThreadLoadAndUnload_PreservesDisposesAcrossClear_AndSkipsDisposedImages()
+        {
+            int prevMainTid = LockstepClock.MainThreadId;
+            DXGame prevGame = DXGame.Current;
+            MethodInfo mainTidSetter = AccessTools.PropertySetter(typeof(LockstepClock), nameof(LockstepClock.MainThreadId));
+            FieldInfo removeFlagField = AccessTools.Field(typeof(DXImage), "_RemoveFromInstances");
+            Assert.NotNull(mainTidSetter);
+            Assert.NotNull(removeFlagField);
+
+            var dummyGame = (DXGame)FormatterServices.GetUninitializedObject(typeof(DummyDXGame));
+            var imgLoad = (DXImage)FormatterServices.GetUninitializedObject(typeof(DXImageBitmap));
+            var imgDisposed = (DXImage)FormatterServices.GetUninitializedObject(typeof(DXImageBitmap));
+            var imgUnload = (DXImage)FormatterServices.GetUninitializedObject(typeof(DXImageBitmap));
+            var imgNative = (DXImage)FormatterServices.GetUninitializedObject(typeof(DXImageNativeTexture));
+            var fakeTex = new object();
+
+            MiniMapTextureReloadQueue.ResetCountersForTests();
+            try
+            {
+                Assert.NotNull(DxImageLoadInGpuDeferPatch.TargetMethod());
+                Assert.NotNull(DxImageUnloadFromGpuDeferPatch.TargetMethod());
+                Assert.NotNull(DxImageClearGpuFlushPatch.TargetMethod());
+
+                int mainTid = Thread.CurrentThread.ManagedThreadId;
+                int workerTid = mainTid + 1;
+                DXGame.Current = dummyGame;
+
+                // On main thread: LoadInGPU and UnloadFromGPU run immediately.
+                mainTidSetter.Invoke(null, new object[] { mainTid });
+                imgUnload.GPUTexture = fakeTex;
+                Assert.True(DxImageLoadInGpuDeferPatch.Prefix(imgLoad));
+                Assert.True(DxImageUnloadFromGpuDeferPatch.Prefix(imgUnload));
+                Assert.Same(fakeTex, imgUnload.GPUTexture);
+                Assert.Equal(0, MiniMapTextureReloadQueue.PendingCount);
+                Assert.Equal(0, MiniMapTextureReloadQueue.PendingDisposeCount);
+
+                // On worker thread: native textures and already-loaded images pass straight through.
+                mainTidSetter.Invoke(null, new object[] { workerTid });
+                Assert.True(DxImageLoadInGpuDeferPatch.Prefix(imgNative));
+                Assert.True(DxImageLoadInGpuDeferPatch.Prefix(imgUnload));
+                Assert.Equal(0, MiniMapTextureReloadQueue.PendingCount);
+
+                // Unloaded image on worker thread is deferred with IsUsedInGPU set; Load->Reload upgrades cleanly.
+                Assert.False(DxImageLoadInGpuDeferPatch.Prefix(imgLoad));
+                Assert.True(imgLoad.IsUsedInGPU);
+                Assert.False(DxImageReLoadInGpuDeferPatch.Prefix(imgLoad));
+                Assert.False(DxImageLoadInGpuDeferPatch.Prefix(imgLoad));
+                Assert.Equal(1, MiniMapTextureReloadQueue.PendingCount);
+
+                // Already-disposed image is skipped when flushed.
+                Assert.False(DxImageLoadInGpuDeferPatch.Prefix(imgDisposed));
+                removeFlagField.SetValue(imgDisposed, true);
+                Assert.Equal(2, MiniMapTextureReloadQueue.PendingCount);
+
+                // UnloadFromGPU on worker thread detaches GPUTexture immediately and enqueues raw handle.
+                Assert.False(DxImageUnloadFromGpuDeferPatch.Prefix(imgUnload));
+                Assert.Null(imgUnload.GPUTexture);
+                Assert.Equal(1, MiniMapTextureReloadQueue.PendingDisposeCount);
+                Assert.Equal(1, MiniMapTextureReloadQueue.TotalDeferredDisposeCount);
+
+                // Clear() drops pending image loads/reloads but retains detached GPU texture disposals.
+                MiniMapTextureReloadQueue.Clear();
+                Assert.Equal(0, MiniMapTextureReloadQueue.PendingCount);
+                Assert.Equal(1, MiniMapTextureReloadQueue.PendingDisposeCount);
+
+                // Re-enqueue imgLoad and imgDisposed, then verify disposes flush BEFORE loads and disposed images are skipped.
+                Assert.False(DxImageLoadInGpuDeferPatch.Prefix(imgLoad));
+                Assert.False(DxImageLoadInGpuDeferPatch.Prefix(imgDisposed));
+                var events = new List<string>();
+                int flushedLoads = MiniMapTextureReloadQueue.FlushPendingOnMainThread(
+                    img => events.Add(ReferenceEquals(img, imgLoad) ? "load:imgLoad" : "load:other"),
+                    tex =>
+                    {
+                        Assert.Same(fakeTex, tex);
+                        events.Add("dispose:fakeTex");
+                    });
+
+                Assert.Equal(1, flushedLoads);
+                Assert.Equal(0, MiniMapTextureReloadQueue.PendingCount);
+                Assert.Equal(0, MiniMapTextureReloadQueue.PendingDisposeCount);
+                Assert.Equal(1, MiniMapTextureReloadQueue.TotalFlushedDisposeCount);
+                Assert.Equal(new[] { "dispose:fakeTex", "load:imgLoad" }, events);
+
+                // Main-thread ClearGPU flush guard drains any pending dispose cleanly (tested with direct flush).
+                imgUnload.GPUTexture = fakeTex;
+                Assert.False(DxImageUnloadFromGpuDeferPatch.Prefix(imgUnload));
+                Assert.Equal(1, MiniMapTextureReloadQueue.PendingDisposeCount);
+                var drained = new List<object>();
+                Assert.Equal(1, MiniMapTextureReloadQueue.FlushPendingDisposesOnMainThread(t => drained.Add(t)));
+                Assert.Single(drained);
+                Assert.Same(fakeTex, drained[0]);
+                Assert.Equal(0, MiniMapTextureReloadQueue.PendingDisposeCount);
+            }
+            finally
+            {
+                MiniMapTextureReloadQueue.ResetCountersForTests();
+                mainTidSetter.Invoke(null, new object[] { prevMainTid });
+                DXGame.Current = prevGame;
+            }
+        }
+
+        [Fact]
+        public void CoopSessionManager_AllyStates_HandlesConcurrentReadWriteAndClearWithoutException()
+        {
+            CoopSessionManager.AllyStates.Clear();
+            Exception writerEx = null;
+            Exception readerEx = null;
+            int stop = 0;
+
+            try
+            {
+                var writer = new Thread(() =>
+                {
+                    try
+                    {
+                        for (int i = 0; i < 4000; i++)
+                        {
+                            byte pid = (byte)((i % 3) + 1);
+                            CoopSessionManager.AllyStates[pid] = new CoopSessionManager.AllyVisualState
+                            {
+                                PlayerId = pid,
+                                LastUpdatedUtc = DateTime.UtcNow
+                            };
+                            if ((i & 7) == 0)
+                                CoopSessionManager.AllyStates.TryRemove(pid, out _);
+                            if ((i & 63) == 0)
+                                CoopSessionManager.AllyStates.Clear();
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        writerEx = ex;
+                    }
+                    finally
+                    {
+                        Volatile.Write(ref stop, 1);
+                    }
+                });
+
+                var reader = new Thread(() =>
+                {
+                    try
+                    {
+                        while (Volatile.Read(ref stop) == 0)
+                        {
+                            _ = CoopSessionManager.AllyStates.ContainsKey(2);
+                            foreach (var kv in CoopSessionManager.AllyStates)
+                            {
+                                _ = kv.Key;
+                                _ = kv.Value?.PlayerId;
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        readerEx = ex;
+                    }
+                });
+
+                writer.Start();
+                reader.Start();
+                writer.Join();
+                reader.Join();
+
+                Assert.Null(writerEx);
+                Assert.Null(readerEx);
+            }
+            finally
+            {
+                CoopSessionManager.AllyStates.Clear();
+            }
         }
     }
 }

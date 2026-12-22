@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Imaging;
@@ -395,19 +396,33 @@ namespace TABCoopMod.Patches
     }
 
     /// <summary>
-    /// Thread-safe deduplicated queue of DXImage instances whose ReLoadInGPU() was invoked from
-    /// a background thread (e.g., RenderRootChildren TPL workers updating OMiniMap layers).
-    /// SlimDX Direct3D9 devices created without CreateFlags.Multithreaded can deadlock internally
-    /// on off-thread GPU resource destroy/create calls; deferring them until DXScene.DrawScene
-    /// executes on the main thread preserves same-frame rendering without off-thread D3D9 calls.
+    /// Thread-safe deduplicated queue of DXImage GPU operations invoked from background threads
+    /// (e.g., RenderRootChildren TPL workers updating OMiniMap layers, calling LoadObjectImages,
+    /// or ~DXImage() running on the GC finalizer thread). SlimDX Direct3D9 devices created without
+    /// CreateFlags.Multithreaded can deadlock or crash on off-thread GPU resource destroy/create calls;
+    /// deferring them until main-thread DXScene.RenderObject(RootObject) Postfix (or DXImage.ClearGPU()
+    /// Prefix) keeps all D3D9 resource operations on the device-owning main thread.
     /// </summary>
     public static class MiniMapTextureReloadQueue
     {
+        private struct PendingEntry
+        {
+            public DXImage Image;
+            public bool NeedsReload;
+        }
+
         private static readonly object _queueLock = new object();
-        private static readonly List<DXImage> _pending = new List<DXImage>(8);
+        private static readonly object _gpuTexExchangeLock = new object();
+        private static readonly List<PendingEntry> _pending = new List<PendingEntry>(8);
+        private static readonly ConcurrentQueue<object> _pendingDisposes = new ConcurrentQueue<object>();
+        private static readonly FieldInfo FieldRemoveFromInstances =
+            AccessTools.Field(typeof(DXImage), "_RemoveFromInstances");
         private static int _hasPending;
+        private static int _hasPendingDisposes;
         private static int _totalDeferredCount;
         private static int _totalFlushedCount;
+        private static int _totalDeferredDisposeCount;
+        private static int _totalFlushedDisposeCount;
         private static long _lastErrorLogTs;
 
         [ThreadStatic]
@@ -422,8 +437,11 @@ namespace TABCoopMod.Patches
             }
         }
 
+        public static int PendingDisposeCount => _pendingDisposes.Count;
         public static int TotalDeferredCount => System.Threading.Volatile.Read(ref _totalDeferredCount);
         public static int TotalFlushedCount => System.Threading.Volatile.Read(ref _totalFlushedCount);
+        public static int TotalDeferredDisposeCount => System.Threading.Volatile.Read(ref _totalDeferredDisposeCount);
+        public static int TotalFlushedDisposeCount => System.Threading.Volatile.Read(ref _totalFlushedDisposeCount);
         internal static bool IsFlushingOnCurrentThread => _inFlushOnCurrentThread;
 
         public static bool ShouldDeferCurrentThread(int mainThreadId, int currentThreadId, DXGame game)
@@ -437,6 +455,16 @@ namespace TABCoopMod.Patches
 
         public static void Enqueue(DXImage image)
         {
+            EnqueueInternal(image, needsReload: true);
+        }
+
+        public static void EnqueueLoad(DXImage image)
+        {
+            EnqueueInternal(image, needsReload: false);
+        }
+
+        private static void EnqueueInternal(DXImage image, bool needsReload)
+        {
             if (image == null)
                 return;
 
@@ -444,22 +472,120 @@ namespace TABCoopMod.Patches
             {
                 for (int i = 0; i < _pending.Count; i++)
                 {
-                    if (ReferenceEquals(_pending[i], image))
+                    if (ReferenceEquals(_pending[i].Image, image))
+                    {
+                        // Never downgrade a queued ReLoadInGPU() back to a plain LoadInGPU().
+                        if (needsReload && !_pending[i].NeedsReload)
+                        {
+                            PendingEntry upgraded = _pending[i];
+                            upgraded.NeedsReload = true;
+                            _pending[i] = upgraded;
+                        }
                         return;
+                    }
                 }
 
-                _pending.Add(image);
+                _pending.Add(new PendingEntry { Image = image, NeedsReload = needsReload });
                 System.Threading.Volatile.Write(ref _hasPending, 1);
                 Interlocked.Increment(ref _totalDeferredCount);
             }
         }
 
+        public static object DetachGpuTextureForDeferredDispose(DXImage image)
+        {
+            if (image == null)
+                return null;
+
+            lock (_gpuTexExchangeLock)
+            {
+                object gpuTexture = image.GPUTexture;
+                if (gpuTexture == null)
+                    return null;
+                image.GPUTexture = null;
+                return gpuTexture;
+            }
+        }
+
+        public static void EnqueueDispose(object gpuTexture)
+        {
+            if (gpuTexture == null)
+                return;
+
+            _pendingDisposes.Enqueue(gpuTexture);
+            System.Threading.Volatile.Write(ref _hasPendingDisposes, 1);
+            Interlocked.Increment(ref _totalDeferredDisposeCount);
+        }
+
+        public static int FlushPendingDisposesOnMainThread(Action<object> unloadAction = null)
+        {
+            if (System.Threading.Volatile.Read(ref _hasPendingDisposes) == 0)
+                return 0;
+
+            int flushed = 0;
+            while (_pendingDisposes.TryDequeue(out object tex))
+            {
+                if (tex == null)
+                    continue;
+
+                try
+                {
+                    if (unloadAction != null)
+                    {
+                        unloadAction(tex);
+                    }
+                    else
+                    {
+                        var renderer = DXPlatform.Current?.GetRenderer();
+                        if (renderer != null)
+                        {
+                            if (DXGame.SyncDrawing != null)
+                            {
+                                lock (DXGame.SyncDrawing)
+                                {
+                                    renderer.UnloadImage(tex);
+                                }
+                            }
+                            else
+                            {
+                                renderer.UnloadImage(tex);
+                            }
+                        }
+                    }
+
+                    flushed++;
+                    Interlocked.Increment(ref _totalFlushedDisposeCount);
+                }
+                catch (Exception ex)
+                {
+                    LogThrottledFlushError("Deferred UnloadImage", ex);
+                }
+            }
+
+            if (_pendingDisposes.IsEmpty)
+            {
+                System.Threading.Volatile.Write(ref _hasPendingDisposes, 0);
+                // Guard against a concurrent enqueue racing between TryDequeue returning false and Write(0).
+                if (!_pendingDisposes.IsEmpty)
+                    System.Threading.Volatile.Write(ref _hasPendingDisposes, 1);
+            }
+
+            return flushed;
+        }
+
         public static int FlushPendingOnMainThread(Action<DXImage> reloadAction = null)
         {
+            return FlushPendingOnMainThread(reloadAction, null);
+        }
+
+        public static int FlushPendingOnMainThread(Action<DXImage> reloadAction, Action<object> unloadAction)
+        {
+            // Release detached GPU textures first so VRAM is reclaimed before uploading new/reloaded ones.
+            FlushPendingDisposesOnMainThread(unloadAction);
+
             if (System.Threading.Volatile.Read(ref _hasPending) == 0)
                 return 0;
 
-            DXImage[] batch;
+            PendingEntry[] batch;
             lock (_queueLock)
             {
                 if (_pending.Count == 0)
@@ -480,23 +606,26 @@ namespace TABCoopMod.Patches
             {
                 for (int i = 0; i < batch.Length; i++)
                 {
-                    DXImage img = batch[i];
-                    if (img == null)
+                    PendingEntry entry = batch[i];
+                    DXImage img = entry.Image;
+                    if (img == null || IsImageDisposed(img))
                         continue;
 
                     try
                     {
                         if (reloadAction != null)
                             reloadAction(img);
-                        else
+                        else if (entry.NeedsReload)
                             img.ReLoadInGPU();
+                        else if (!img.InGPU)
+                            img.LoadInGPU();
 
                         flushed++;
                         Interlocked.Increment(ref _totalFlushedCount);
                     }
                     catch (Exception ex)
                     {
-                        LogThrottledFlushError(ex);
+                        LogThrottledFlushError(entry.NeedsReload ? "Deferred ReLoadInGPU" : "Deferred LoadInGPU", ex);
                     }
                 }
             }
@@ -510,6 +639,8 @@ namespace TABCoopMod.Patches
 
         public static void Clear()
         {
+            // Only clear pending load/reload image references; intentionally retain detached GPU textures
+            // in _pendingDisposes so they are released on the main thread rather than leaking back to the GC finalizer.
             lock (_queueLock)
             {
                 _pending.Clear();
@@ -520,17 +651,35 @@ namespace TABCoopMod.Patches
         internal static void ResetCountersForTests()
         {
             Clear();
+            while (_pendingDisposes.TryDequeue(out _)) { }
+            System.Threading.Volatile.Write(ref _hasPendingDisposes, 0);
             Interlocked.Exchange(ref _totalDeferredCount, 0);
             Interlocked.Exchange(ref _totalFlushedCount, 0);
+            Interlocked.Exchange(ref _totalDeferredDisposeCount, 0);
+            Interlocked.Exchange(ref _totalFlushedDisposeCount, 0);
             Interlocked.Exchange(ref _lastErrorLogTs, 0);
         }
 
-        private static void LogThrottledFlushError(Exception ex)
+        private static bool IsImageDisposed(DXImage img)
+        {
+            if (FieldRemoveFromInstances == null)
+                return false;
+            try
+            {
+                return (bool)FieldRemoveFromInstances.GetValue(img);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static void LogThrottledFlushError(string phase, Exception ex)
         {
             ModLogger.WarnThrottled(
                 ref _lastErrorLogTs,
                 5000.0,
-                $"[MiniMapTextureReloadQueue] Deferred ReLoadInGPU failed on main thread: {ex.GetType().Name}: {ex.Message}");
+                $"[MiniMapTextureReloadQueue] {phase} failed on main thread: {ex.GetType().Name}: {ex.Message}");
         }
     }
 
@@ -567,8 +716,107 @@ namespace TABCoopMod.Patches
     }
 
     /// <summary>
-    /// Drains any deferred DXImage GPU texture reloads on the main thread right when
-    /// DXScene.RenderObject(RootObject) finishes (after all RenderRootChildren workers have
+    /// Redirects off-thread DXImage.LoadInGPU() calls when !InGPU (e.g., DXScene.LoadObjectImages
+    /// on RenderRootChildren workers after ClearGPU()/device reset) onto MiniMapTextureReloadQueue
+    /// so D3D9 texture creation executes on the device-owning main thread before DrawScene.
+    /// </summary>
+    [HarmonyPatch]
+    public static class DxImageLoadInGpuDeferPatch
+    {
+        public static MethodBase TargetMethod()
+        {
+            return AccessTools.Method(typeof(DXImage), nameof(DXImage.LoadInGPU), Type.EmptyTypes);
+        }
+
+        [HarmonyPrefix]
+        public static bool Prefix(DXImage __instance)
+        {
+            if (__instance == null || __instance.InGPU || __instance is DXImageNativeTexture)
+                return true;
+
+            if (!MiniMapTextureReloadQueue.ShouldDeferCurrentThread(
+                    Determinism.LockstepClock.MainThreadId,
+                    Thread.CurrentThread.ManagedThreadId,
+                    DXGame.Current))
+            {
+                return true;
+            }
+
+            var scene = DXScene.Current;
+            if (scene != null)
+                __instance.LastTimeAccess = scene.VirtualTimeInt;
+            __instance.IsUsedInGPU = true;
+            MiniMapTextureReloadQueue.EnqueueLoad(__instance);
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Detaches GPUTexture on off-thread DXImage.UnloadFromGPU() calls (especially ~DXImage() on
+    /// the GC finalizer thread) and queues the raw texture handle for release on the main thread,
+    /// avoiding finalizer vs SyncDrawing deadlocks and off-thread D3D9 Texture.Dispose() calls.
+    /// </summary>
+    [HarmonyPatch]
+    public static class DxImageUnloadFromGpuDeferPatch
+    {
+        public static MethodBase TargetMethod()
+        {
+            return AccessTools.Method(typeof(DXImage), nameof(DXImage.UnloadFromGPU), Type.EmptyTypes);
+        }
+
+        [HarmonyPrefix]
+        public static bool Prefix(DXImage __instance)
+        {
+            if (__instance == null || !__instance.InGPU)
+                return true;
+
+            if (!MiniMapTextureReloadQueue.ShouldDeferCurrentThread(
+                    Determinism.LockstepClock.MainThreadId,
+                    Thread.CurrentThread.ManagedThreadId,
+                    DXGame.Current))
+            {
+                return true;
+            }
+
+            object detachedTex = MiniMapTextureReloadQueue.DetachGpuTextureForDeferredDispose(__instance);
+            if (detachedTex != null)
+                MiniMapTextureReloadQueue.EnqueueDispose(detachedTex);
+
+            if (__instance.HasBitmap && __instance.InMemory && __instance.BitmapLife == DXImage.TBitmapLife.DisposeWhenUnloadFromGPU)
+                __instance.UnloadBitmap();
+
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Flushes deferred GPU texture disposals on the main thread before DXImage.ClearGPU() runs
+    /// (before entering DXImage.Sync), ensuring no detached Pool.Default textures remain alive
+    /// across D3D9 device reset.
+    /// </summary>
+    [HarmonyPatch]
+    public static class DxImageClearGpuFlushPatch
+    {
+        public static MethodBase TargetMethod()
+        {
+            return AccessTools.Method(typeof(DXImage), nameof(DXImage.ClearGPU), Type.EmptyTypes);
+        }
+
+        [HarmonyPrefix]
+        public static void Prefix()
+        {
+            int mainId = Determinism.LockstepClock.MainThreadId;
+            bool onMainThread = mainId != 0
+                ? Thread.CurrentThread.ManagedThreadId == mainId
+                : (DXGame.Current == null || DXGame.Current.IsDrawingThread);
+            if (onMainThread)
+                MiniMapTextureReloadQueue.FlushPendingDisposesOnMainThread();
+        }
+    }
+
+    /// <summary>
+    /// Drains any deferred DXImage GPU texture disposals and loads/reloads on the main thread right
+    /// when DXScene.RenderObject(RootObject) finishes (after all RenderRootChildren workers have
     /// joined and right before DXScene.DrawScene() draws the current frame).
     /// Hooked on RenderObject instead of DrawScene because DrawScene contains C# exception
     /// filters that MonoMod cannot rewrite.

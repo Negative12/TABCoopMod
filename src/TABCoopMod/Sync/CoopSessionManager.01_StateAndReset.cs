@@ -1377,7 +1377,7 @@ namespace TABCoopMod.Sync
             public bool SkipApplyBaselineOnly;
         }
 
-        public static readonly Dictionary<byte, AllyVisualState> AllyStates = new Dictionary<byte, AllyVisualState>();
+        public static readonly ConcurrentDictionary<byte, AllyVisualState> AllyStates = new ConcurrentDictionary<byte, AllyVisualState>();
         private static readonly StateHasher.IncrementalEpochHasher _epochHasher = new StateHasher.IncrementalEpochHasher();
         private static readonly ConcurrentQueue<OutgoingPosSyncBatch> _outgoingPosSyncQueue =
             new ConcurrentQueue<OutgoingPosSyncBatch>();

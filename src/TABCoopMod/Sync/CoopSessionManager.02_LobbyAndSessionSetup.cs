@@ -1662,7 +1662,7 @@ namespace TABCoopMod.Sync
                 string deadName = !string.IsNullOrEmpty(deadPeer?.PlayerName) ? deadPeer.PlayerName : $"Player {deadSlot}";
                 ulong deadSteamId = deadPeer?.SteamId64 ?? 0UL;
 
-                AllyStates.Remove(deadSlot);
+                AllyStates.TryRemove(deadSlot, out _);
                 _peerSmoothedRttMs.Remove(playerId);
                 _peerRttSampleTicks.Remove(playerId);
                 _syncedRoomPeerLinks.Remove(playerId);

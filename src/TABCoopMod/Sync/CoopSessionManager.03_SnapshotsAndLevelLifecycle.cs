@@ -847,7 +847,7 @@ namespace TABCoopMod.Sync
                 }
                 catch { }
 
-                AllyStates.Remove(slot);
+                AllyStates.TryRemove(slot, out _);
                 _peerSmoothedRttMs.Remove(playerId);
                 _peerRttSampleTicks.Remove(playerId);
                 _syncedRoomPeerLinks.Remove(playerId);
