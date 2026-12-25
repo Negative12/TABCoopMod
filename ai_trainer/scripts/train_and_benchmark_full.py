@@ -27,7 +27,15 @@ if str(ROOT) not in sys.path:
 from tab_ai_prep.coldstart_synthesizer import heuristic_utility_policy
 from tab_ai_prep.map_schema import THEME_NAMES, read_tabmap_bin
 from tab_ai_prep.model_gat import VanillaCoopGraphPolicy, export_policy_to_onnx, load_macro_weights_compat
-from tab_ai_prep.surrogate_env import GLOBAL_FEAT_DIM, REGION_FEAT_DIM, BatchVanillaCoopEnv
+from tab_ai_prep.surrogate_env import (
+    CHOKE_FEAT_DIM,
+    GLOBAL_FEAT_DIM,
+    MAP_GRID_CHANNELS,
+    MAP_GRID_RES,
+    NUM_MACRO_ACTIONS,
+    REGION_FEAT_DIM,
+    BatchVanillaCoopEnv,
+)
 from tab_ai_prep.topology_preprocess import ExtractedMapGraph, extract_map_graph, pack_graphs_to_npz
 from tab_ai_prep.train_pipeline import TrainConfig, evaluate_policy, run_training_pipeline
 
@@ -111,14 +119,16 @@ def benchmark_onnx_runtime_cpu(policy: VanillaCoopGraphPolicy, onnx_path: Path) 
     g = torch.randn(1, GLOBAL_FEAT_DIM, dtype=torch.float32)
     r = torch.randn(1, 36, REGION_FEAT_DIM, dtype=torch.float32)
     r[:, :, 27] = 1.0
-    c = torch.randn(1, 64, 18, dtype=torch.float32)
+    c = torch.randn(1, 64, CHOKE_FEAT_DIM, dtype=torch.float32)
     c[:, :, 17] = 1.0
     e = torch.zeros(1, 64, 2, dtype=torch.long)
-    am = torch.ones(1, 30, dtype=torch.bool)
-    tm = torch.ones(1, 30, 100, dtype=torch.bool)
+    am = torch.ones(1, NUM_MACRO_ACTIONS, dtype=torch.bool)
+    tm = torch.ones(1, NUM_MACRO_ACTIONS, 100, dtype=torch.bool)
+    mg = torch.rand(1, MAP_GRID_CHANNELS, MAP_GRID_RES, MAP_GRID_RES, dtype=torch.float32)
 
+    in_names = {inp.name for inp in sess.get_inputs()}
     with torch.no_grad():
-        pt_a, pt_t, pt_v = cpu_pol(g, r, c, e, am, tm)
+        pt_a, pt_t, pt_v = cpu_pol(g, r, c, e, am, tm, mg if "map_grid" in in_names else None)
 
     ort_inputs = {
         "global_feat": g.numpy(),
@@ -128,6 +138,8 @@ def benchmark_onnx_runtime_cpu(policy: VanillaCoopGraphPolicy, onnx_path: Path) 
         "action_mask": am.numpy(),
         "target_mask": tm.numpy(),
     }
+    if "map_grid" in in_names:
+        ort_inputs["map_grid"] = mg.numpy()
     ort_a, ort_t, ort_v = sess.run(None, ort_inputs)
     max_diff_a = float(np.max(np.abs(pt_a.numpy() - ort_a)))
     max_diff_t = float(np.max(np.abs(pt_t.numpy() - ort_t)))

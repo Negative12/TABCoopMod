@@ -124,8 +124,9 @@ class TestOracleBlueprint(unittest.TestCase):
                 self.assertTrue(walk[cy - 1 : cy + 2, cx - 1 : cx + 2].all())
                 self.assertFalse(res_mask[max(0, cy - 2) : min(gn, cy + 3), max(0, cx - 2) : min(gn, cx + 3)].any())
                 res_mask[cy - 1 : cy + 2, cx - 1 : cx + 2] = True
-            in_m = ((xx - ch.market_xy[0]) ** 2 + (yy - ch.market_xy[1]) ** 2) <= r2
-            in_b = ((xx - ch.bank_xy[0]) ** 2 + (yy - ch.bank_xy[1]) ** 2) <= r2
+            ar_sq = float(int(round(AURA_RADIUS)))
+            in_m = (np.abs(xx - ch.market_xy[0]) <= ar_sq) & (np.abs(yy - ch.market_xy[1]) <= ar_sq)
+            in_b = (np.abs(xx - ch.bank_xy[0]) <= ar_sq) & (np.abs(yy - ch.bank_xy[1]) <= ar_sq)
             dual_mask |= in_m & in_b
             self.assertEqual(ch.est_houses, len(ch.house_anchors))
             for hx, hy in ch.house_anchors:
@@ -134,11 +135,11 @@ class TestOracleBlueprint(unittest.TestCase):
                 # Exact vanilla BuildingMargin=1: houses must leave a 1-tile street around CC/Market/Bank (5-tile-wide M/B plaza!)
                 self.assertFalse(res_mask[max(0, hy - 1) : min(gn, hy + 3), max(0, hx - 1) : min(gn, hx + 3)].any())
                 all_houses[hy : hy + 2, hx : hx + 2] = True
-                # House center (hx+0.5, hy+0.5) must lie inside M ∩ B
-                dm = (hx + 0.5 - ch.market_xy[0]) ** 2 + (hy + 0.5 - ch.market_xy[1]) ** 2
-                db = (hx + 0.5 - ch.bank_xy[0]) ** 2 + (hy + 0.5 - ch.bank_xy[1]) ** 2
-                self.assertLessEqual(dm, r2 + 1e-6)
-                self.assertLessEqual(db, r2 + 1e-6)
+                # House center (hx+0.5, hy+0.5) must lie inside exact 27x27 square M ∩ B (`EnhancerCellArea`)
+                dm = max(abs(hx + 0.5 - ch.market_xy[0]), abs(hy + 0.5 - ch.market_xy[1]))
+                db = max(abs(hx + 0.5 - ch.bank_xy[0]), abs(hy + 0.5 - ch.bank_xy[1]))
+                self.assertLessEqual(dm, ar_sq + 1e-6)
+                self.assertLessEqual(db, ar_sq + 1e-6)
 
         for wh in bp.warehouse_hubs:
             ux, uy = wh.xy
@@ -175,8 +176,9 @@ class TestOracleBlueprint(unittest.TestCase):
         t1_dual = np.zeros((gn, gn), dtype=bool)
         t2_dual = np.zeros((gn, gn), dtype=bool)
         for ch in bp.city_hubs:
-            in_m = ((xx - ch.market_xy[0]) ** 2 + (yy - ch.market_xy[1]) ** 2) <= r2
-            in_b = ((xx - ch.bank_xy[0]) ** 2 + (yy - ch.bank_xy[1]) ** 2) <= r2
+            ar_sq = float(int(round(AURA_RADIUS)))
+            in_m = (np.abs(xx - ch.market_xy[0]) <= ar_sq) & (np.abs(yy - ch.market_xy[1]) <= ar_sq)
+            in_b = (np.abs(xx - ch.bank_xy[0]) <= ar_sq) & (np.abs(yy - ch.bank_xy[1]) <= ar_sq)
             if ch.tier == 1:
                 t1_dual |= in_m & in_b
             elif ch.tier == 2:

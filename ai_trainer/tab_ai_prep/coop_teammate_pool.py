@@ -24,6 +24,7 @@ import torch.nn.functional as F
 
 from .coldstart_synthesizer import heuristic_utility_policy
 from .model_gat import NEG_INF_MASK, VanillaCoopGraphPolicy, load_macro_weights_compat
+from .surrogate_env import NUM_MACRO_ACTIONS
 
 PERSONA_STEADY_SELFPLAY = 0
 PERSONA_ROOKIE = 1
@@ -45,8 +46,8 @@ DEFAULT_PERSONA_PROBS: Tuple[float, ...] = (0.30, 0.20, 0.20, 0.15, 0.15)
 
 
 def build_persona_logit_biases(device: torch.device) -> torch.Tensor:
-    """Returns `[NUM_PERSONAS, 30]` additive action logit biases matching the 30 macro-actions."""
-    bias = torch.zeros((NUM_PERSONAS, 30), dtype=torch.float32, device=device)
+    """Returns `[NUM_PERSONAS, NUM_MACRO_ACTIONS]` additive action logit biases."""
+    bias = torch.zeros((NUM_PERSONAS, NUM_MACRO_ACTIONS), dtype=torch.float32, device=device)
 
     # 1. Rookie: hesitant tech & fortification, slight tendency to idle or train basic rangers
     bias[PERSONA_ROOKIE, 2] = 1.2    # Wait_SaveGold

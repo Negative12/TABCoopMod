@@ -323,7 +323,8 @@ namespace TABCoopMod.Determinism
             // trap Host in an 8-tick catchup death spiral (4 FPS).
             if (_nextHostRealTickMs <= 0.0 || nowMs - _nextHostRealTickMs > Math.Max(120.0, stepMs * 3.0))
             {
-                _nextHostRealTickMs = _nextHostRealTickMs <= 0.0 ? nowMs : nowMs - stepMs * 1.5;
+                double resetBacklogTicks = maxTicks > 3 ? Math.Min(maxTicks, 6) : 1.5;
+                _nextHostRealTickMs = _nextHostRealTickMs <= 0.0 ? nowMs : nowMs - stepMs * resetBacklogTicks;
             }
 
             int count = 0;

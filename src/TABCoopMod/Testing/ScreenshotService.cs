@@ -68,6 +68,19 @@ namespace TABCoopMod.Testing
 
         public static bool Enabled => TestHarnessConfig.AutoShot;
 
+        internal static bool HasPendingWork
+        {
+            get
+            {
+                if (_recording) return true;
+                if (!Enabled) return false;
+                lock (_lock)
+                {
+                    return _pending.Count > 0;
+                }
+            }
+        }
+
         public static string Directory_
         {
             get

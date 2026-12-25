@@ -34,6 +34,8 @@ ai_trainer/
     03_NEURAL_SPATIAL_PLACEMENT_DESIGN.md           神经空间选址与全局蓝图设计
     04_VANILLA_LEDGER_AUDIT.md                      原版内存数值与经济账本零误差审计表
     05_MICRO_COOPT_AND_LONG_HORIZON_PLAN.md         微操/宏观/选址融合长程计划与 Run 44 实机记录
+    06_PHASE2_EXACT_ENDGAME_AND_PURE_SCORE_PLAN.md  阶段一实机四卡点修复与阶段二终波/纯官方分细化方案
+    07_HUMAN_DOCTRINE_TRAPS_OUTPOSTS_AND_WAVE_ALERT_PLAN.md 阶段三人类高玩纪律、真实感染惩罚、诚实波次预警与地刺/哨塔方案
   models/
     benchmark_*.json                    48 张未见实机测试集各版本分层评测 JSON（入库）
     *.onnx / *.pt                       本地二进制模型权重（已 .gitignore，不入库）

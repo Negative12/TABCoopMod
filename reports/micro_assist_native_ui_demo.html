@@ -1,0 +1,1173 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TABCoopMod — 原版蒸汽朋克 UI：单行直控无上限编队列表演示</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    :root {
+      --background: #0b0e11;
+      --card: #12171c;
+      --border: #2b3842;
+      --foreground: #f2ebd9;
+      --muted-foreground: #9ab0be;
+      --primary: #5ad4e6;
+      --success: #5dd88b;
+      --warning: #f3d88c;
+      --error: #e45e5e;
+    }
+    body {
+      background: radial-gradient(circle at 50% 0%, #16221e 0%, var(--background) 58%);
+      color: var(--foreground);
+      font-family: "Microsoft YaHei", "PingFang SC", "Segoe UI", sans-serif;
+    }
+    .tab-game-stage {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      min-height: 560px;
+      background-color: #050a08;
+      overflow: hidden;
+      user-select: none;
+      font-family: "Microsoft YaHei", "SimHei", "Segoe UI", sans-serif;
+    }
+    .tab-stage-bg {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      pointer-events: none;
+    }
+    .tab-stage-top-vignette {
+      position: absolute;
+      left: 0;
+      right: 0;
+      top: 0;
+      height: 21%;
+      background: linear-gradient(180deg, rgba(3, 7, 6, 0.94) 0%, rgba(4, 10, 8, 0.82) 68%, rgba(4, 10, 8, 0) 100%);
+      pointer-events: none;
+    }
+    .nat-crystal-window {
+      position: relative;
+      background:
+        radial-gradient(ellipse at 50% 28%, rgba(16, 44, 33, 0.96) 0%, rgba(7, 17, 14, 0.98) 88%),
+        url('native_ui_assets/tiles/SF_GreenCristal.png') center / cover;
+      border-left: 2.5px solid #8a642c;
+      border-right: 2.5px solid #8a642c;
+      border-bottom: 2.5px solid #8a642c;
+      box-shadow:
+        inset 0 0 0 1px rgba(228, 185, 102, 0.26),
+        inset 0 0 26px rgba(28, 112, 72, 0.24),
+        0 16px 42px rgba(0, 0, 0, 0.92);
+      border-radius: 4px;
+      color: #f2ebd9;
+      transition: width 0.14s ease;
+    }
+    .nat-crystal-window::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background: url('native_ui_assets/tiles/Scanlines.png') repeat;
+      opacity: 0.16;
+      pointer-events: none;
+    }
+    .nat-border-bottom-cap {
+      position: absolute;
+      left: -4px;
+      right: -4px;
+      bottom: -7px;
+      height: 13px;
+      background: url('native_ui_assets/interface/WindowSmallBorderBottom.png') center bottom / 100% 100% no-repeat;
+      pointer-events: none;
+    }
+    .nat-window-bigbar {
+      position: relative;
+      height: 46px;
+      margin: -6px -14px 7px;
+      background:
+        url('native_ui_assets/interface/WindowBigBar.png') center / 100% 100% no-repeat,
+        linear-gradient(180deg, #5b411d 0%, #2c1e0c 100%);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      z-index: 2;
+    }
+    .nat-squad-list-box {
+      border: 1.5px solid #7d5b29;
+      border-radius: 3px;
+      background: rgba(5, 13, 10, 0.78);
+      box-shadow: inset 0 0 10px rgba(0, 0, 0, 0.65);
+      overflow: hidden;
+    }
+    .nat-squad-list-hdr {
+      display: grid;
+      grid-template-columns: 1.65fr 88px 74px 82px 58px 74px;
+      gap: 4px;
+      align-items: center;
+      padding: 3px 7px;
+      background: linear-gradient(180deg, rgba(60, 43, 19, 0.9) 0%, rgba(32, 23, 10, 0.94) 100%);
+      border-bottom: 1px solid #a87e39;
+      font-size: 12px;
+      font-weight: 700;
+      color: #e6cf8e;
+      text-shadow: 0 1px 2px #000;
+    }
+    .nat-squad-row {
+      display: grid;
+      grid-template-columns: 1.65fr 88px 74px 82px 58px 74px;
+      gap: 4px;
+      align-items: center;
+      height: 33px;
+      padding: 0 7px;
+      border-bottom: 1px solid rgba(134, 99, 45, 0.3);
+      transition: background 0.1s ease;
+    }
+    .nat-squad-row:last-child { border-bottom: none; }
+    .nat-squad-row:nth-child(odd) {
+      background:
+        linear-gradient(90deg, rgba(15, 39, 30, 0.88) 0%, rgba(9, 23, 18, 0.88) 100%),
+        url('native_ui_assets/interface/PanelCrystalBackground.png') center / cover;
+    }
+    .nat-squad-row:nth-child(even) {
+      background: rgba(8, 19, 15, 0.92);
+    }
+    .nat-squad-row.is-selected {
+      background:
+        linear-gradient(90deg, rgba(46, 68, 34, 0.92) 0%, rgba(22, 44, 29, 0.92) 100%),
+        url('native_ui_assets/interface/PanelCrystalBackground.png') center / cover;
+      box-shadow: inset 3px 0 0 #f6e098, inset 0 0 0 1px rgba(246, 224, 152, 0.35);
+    }
+    .nat-grid-table {
+      border: 1.5px solid #86632d;
+      border-radius: 3px;
+      overflow: hidden;
+      box-shadow: inset 0 0 12px rgba(0, 0, 0, 0.65);
+    }
+    .nat-grid-thead {
+      display: grid;
+      background: linear-gradient(180deg, rgba(64, 46, 20, 0.92) 0%, rgba(36, 26, 12, 0.95) 100%);
+      border-bottom: 1.5px solid #b5883e;
+      color: #f6e098;
+      font-size: 12px;
+      font-weight: 700;
+      text-shadow: 0 1px 2px #000;
+    }
+    .nat-grid-row {
+      display: grid;
+      font-size: 12px;
+      line-height: 1.38;
+      border-bottom: 1px solid rgba(134, 99, 45, 0.36);
+      text-shadow: 0 1px 2px #000;
+    }
+    .nat-grid-row:last-child { border-bottom: none; }
+    .nat-grid-row:nth-child(odd) {
+      background:
+        linear-gradient(90deg, rgba(16, 42, 32, 0.88) 0%, rgba(10, 26, 20, 0.88) 100%),
+        url('native_ui_assets/interface/PanelCrystalBackground.png') center / cover;
+    }
+    .nat-grid-row:nth-child(even) { background: rgba(7, 17, 14, 0.92); }
+    .nat-grid-cell {
+      padding: 5px 7px;
+      border-right: 1px solid rgba(134, 99, 45, 0.28);
+      display: flex;
+      align-items: center;
+      min-width: 0;
+    }
+    .nat-grid-cell:last-child { border-right: none; }
+
+    .nat-perf-bar {
+      height: 28px;
+      padding: 0 11px;
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      background:
+        linear-gradient(90deg, rgba(12, 34, 25, 0.94) 0%, rgba(9, 21, 18, 0.95) 100%),
+        url('native_ui_assets/interface/PanelCrystalBackground.png') center / cover;
+      border: 1.5px solid #8c6630;
+      box-shadow: inset 0 0 0 1px rgba(226, 184, 102, 0.32), 0 3px 10px rgba(0, 0, 0, 0.78);
+      border-radius: 3px;
+      color: #f4e8ca;
+      text-shadow: 0 1px 2px #000;
+      font-size: 12px;
+      font-weight: 700;
+    }
+    .nat-bar-bg-badge {
+      height: 31px;
+      padding: 0 18px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      background:
+        url('native_ui_assets/interface/ButtonBarBackground.png') center / 100% 100% no-repeat,
+        linear-gradient(180deg, #3c2b14 0%, #1f160a 100%);
+      color: #ffe49c;
+      font-size: 12px;
+      font-weight: 700;
+      text-shadow: 0 1px 2px #000;
+    }
+    .nat-btn-barsmall {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      border: none;
+      height: 28px;
+      padding: 2px 10px 0;
+      background:
+        url('native_ui_assets/interface/ButtonBarSmall.png') center / 100% 100% no-repeat,
+        linear-gradient(180deg, #274c39 0%, #142a1f 100%);
+      color: #f6e7c1;
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 700;
+      text-shadow: 0 1px 2px #000, 0 0 5px rgba(0, 0, 0, 0.9);
+      cursor: pointer;
+      transition: filter 0.12s ease, transform 0.08s ease;
+    }
+    .nat-btn-barsmall:hover:not(:disabled) { filter: brightness(1.16) contrast(1.08); }
+    .nat-btn-barsmall:active:not(:disabled) { transform: translateY(1px); }
+    .nat-btn-barsmall:disabled {
+      filter: saturate(0.25) contrast(0.82) brightness(0.78);
+      color: rgba(242, 235, 217, 0.55);
+      cursor: not-allowed;
+    }
+    .nat-hue-blue { filter: sepia(0.75) saturate(2.1) hue-rotate(128deg) brightness(0.96); color: #e8f7ff; }
+    .nat-hue-blue:hover:not(:disabled) { filter: sepia(0.75) saturate(2.3) hue-rotate(128deg) brightness(1.1); }
+    .nat-hue-red { filter: sepia(0.88) saturate(3.1) hue-rotate(-48deg) brightness(0.86); color: #ffe2e2; }
+    .nat-hue-red:hover:not(:disabled) { filter: sepia(0.88) saturate(3.3) hue-rotate(-48deg) brightness(1.0); }
+    .nat-hue-dim { filter: saturate(0.35) brightness(0.74); color: #c7bda6; }
+    .nat-hue-dim:hover:not(:disabled) { filter: saturate(0.65) brightness(0.94); color: #f6e7c1; }
+
+    .nat-btn-rect {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 3px;
+      border: none;
+      height: 25px;
+      padding: 0 7px;
+      background:
+        url('native_ui_assets/interface/ButtonRectangularSmall.png') center / 100% 100% no-repeat,
+        linear-gradient(180deg, #543d1d 0%, #2f210e 100%);
+      color: #fae6ac;
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 700;
+      text-shadow: 0 1px 2px #000;
+      cursor: pointer;
+      transition: filter 0.12s ease, transform 0.08s ease;
+    }
+    .nat-btn-rect:hover:not(:disabled) { filter: brightness(1.18); }
+    .nat-btn-rect:active:not(:disabled) { transform: translateY(1px); }
+    .nat-btn-rect:disabled {
+      filter: saturate(0.22) brightness(0.72);
+      color: rgba(242, 235, 217, 0.45);
+      cursor: not-allowed;
+    }
+    .nat-btn-rect.is-lit-emerald {
+      background-image: url('native_ui_assets/interface/ButtonBarSmall.png');
+      padding-top: 2px;
+      color: #dcffd0;
+    }
+    .nat-btn-sq {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border: none;
+      width: 25px;
+      height: 25px;
+      padding: 0;
+      background:
+        url('native_ui_assets/interface/ButtonSquareSmall.png') center / 100% 100% no-repeat,
+        linear-gradient(180deg, #583f1e 0%, #30210e 100%);
+      color: #ffe29e;
+      font-weight: 700;
+      font-size: 12px;
+      text-shadow: 0 1px 2px #000;
+      cursor: pointer;
+      transition: filter 0.12s ease, transform 0.08s ease;
+    }
+    .nat-btn-sq:hover:not(:disabled) { filter: brightness(1.18); }
+    .nat-btn-sq:disabled { filter: saturate(0.2) brightness(0.68); opacity: 0.5; cursor: not-allowed; }
+    .nat-btn-sq.is-active-help { outline: 1.5px solid #d6ffc6; filter: brightness(1.22); color: #d6ffc6; }
+
+    .nat-cap-track {
+      position: relative;
+      height: 21px;
+      width: 118px;
+      padding: 4px 8px;
+      background:
+        url('native_ui_assets/interface/ResearchBar.png') center / 100% 100% no-repeat,
+        #0b1512;
+      display: inline-flex;
+      align-items: center;
+    }
+    .nat-cap-fill-emerald {
+      height: 100%;
+      background: linear-gradient(90deg, #23793f 0%, #5ce87d 55%, #319c4e 100%);
+      box-shadow: 0 0 8px rgba(92, 232, 125, 0.5);
+      border-radius: 2px;
+      transition: width 0.2s ease;
+    }
+    .nat-checkbox-box {
+      position: relative;
+      width: 19px;
+      height: 19px;
+      background:
+        url('native_ui_assets/interface/MarkerSquare.png') center / 100% 100% no-repeat,
+        #151f1b;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    .nat-icon-sm {
+      width: 13px;
+      height: 13px;
+      object-fit: contain;
+      filter: drop-shadow(0 1px 1px rgba(0, 0, 0, 0.85));
+      flex-shrink: 0;
+    }
+    .nat-tooltip {
+      position: absolute;
+      z-index: 80;
+      max-width: 315px;
+      padding: 6px 10px;
+      background:
+        linear-gradient(180deg, rgba(13, 34, 26, 0.97) 0%, rgba(6, 15, 12, 0.98) 100%),
+        url('native_ui_assets/tiles/SF_GreenCristal.png') center / cover;
+      border: 1.5px solid #cfa04e;
+      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.9);
+      border-radius: 3px;
+      color: #f2ebd9;
+      font-size: 12px;
+      line-height: 1.4;
+      text-shadow: 0 1px 2px #000;
+      pointer-events: none;
+      display: none;
+    }
+    .nat-toast {
+      position: absolute;
+      left: 50%;
+      bottom: 22%;
+      transform: translateX(-50%);
+      z-index: 70;
+      padding: 6px 18px;
+      background:
+        linear-gradient(180deg, rgba(16, 42, 31, 0.95) 0%, rgba(8, 19, 15, 0.97) 100%),
+        url('native_ui_assets/tiles/SF_GreenCristal.png') center / cover;
+      border: 1.5px solid #cfa04e;
+      box-shadow: inset 0 0 0 1px rgba(255, 228, 150, 0.28), 0 6px 20px rgba(0, 0, 0, 0.85);
+      border-radius: 3px;
+      color: #f6e098;
+      font-size: 12px;
+      font-weight: 700;
+      text-shadow: 0 1px 2px #000;
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 0.22s ease;
+      white-space: nowrap;
+    }
+    .nat-toast.show { opacity: 1; }
+  </style>
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] antialiased m-0 p-3 sm:p-4">
+  <div class="max-w-7xl mx-auto space-y-3 min-w-0">
+
+    <div class="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-[var(--border)]">
+      <div class="min-w-0">
+        <h1 class="text-base font-bold tracking-tight text-[var(--foreground)]">原版蒸汽朋克 UI — 单行直控无上限编队列表（1~8 队自适应免滚，9+ 队滚轮翻窗）</h1>
+        <p class="text-xs text-[var(--muted-foreground)] mt-0.5">
+          顶栏仅保留一枚<b>总开关胶囊 + `[▾]` 展开键</b>（彻底砍掉外置分队小牌子，绝不撞顶栏 `[F7]` 与中央暂停横幅）；列表内 1~8 队自适应行高、9+ 队滚轮翻窗，所有开关 1 下直点
+        </p>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-1.5 text-xs">
+        <button id="preset2" class="px-2.5 py-1.5 rounded bg-[var(--card)] hover:opacity-90 border border-[var(--border)] font-medium cursor-pointer">预设①: 2队开局 (极小巧)</button>
+        <button id="preset6" class="px-2.5 py-1.5 rounded bg-[var(--card)] hover:opacity-90 border border-[var(--border)] font-medium cursor-pointer">预设②: 6队中期 (同屏免滚)</button>
+        <button id="preset11" class="px-2.5 py-1.5 rounded bg-[var(--card)] hover:opacity-90 border border-[var(--border)] font-semibold text-[var(--warning)] cursor-pointer">预设③: 11队后期 (测滚轮翻窗)</button>
+        <button id="simAddOne" class="px-2.5 py-1.5 rounded bg-[var(--card)] hover:opacity-90 border border-[var(--border)] font-semibold text-[var(--success)] cursor-pointer">+ 无限新建编队</button>
+        <button id="simOpenHelp" class="px-2.5 py-1.5 rounded bg-[var(--card)] hover:opacity-90 border border-[var(--border)] font-medium cursor-pointer">📖 [?] 手册</button>
+      </div>
+    </div>
+
+    <div class="rounded-lg p-1.5 bg-[#070a09] border-2 border-[#4d391c] shadow-2xl overflow-x-auto">
+      <div id="gameStage" class="tab-game-stage min-w-[850px] rounded">
+        <img class="tab-stage-bg" src="native_ui_assets/screenshots/current_hud_countdown.png" alt="They Are Billions In-Game HUD Stage" />
+        <div class="tab-stage-top-vignette"></div>
+
+        <canvas id="sectorCanvas" width="1280" height="720" style="position:absolute; inset:0; width:100%; height:100%; z-index:18; pointer-events:none;"></canvas>
+
+        <div style="position:absolute; left:0.8%; top:1.0%; z-index:25;" class="nat-perf-bar">
+          <img class="nat-icon-sm" src="native_ui_assets/icons/IconFSpeed.png" alt="" />
+          <span>FPS <b style="color:#d6ffc6">60</b></span>
+          <span style="opacity:0.45">|</span>
+          <span>TPS <b style="color:#d6ffc6">30.0</b> (1.00x)</span>
+          <span style="opacity:0.45">|</span>
+          <span>MSPT <b style="color:#f6e098">7.4ms</b></span>
+          <span style="opacity:0.45">|</span>
+          <span>RTT <b style="color:#d6ffc6">11ms</b> (LAN)</span>
+        </div>
+
+        <div style="position:absolute; left:50%; top:1.0%; transform:translateX(-50%); z-index:25;" class="nat-bar-bg-badge">
+          <img class="nat-icon-sm" src="native_ui_assets/icons/IconGold.png" alt="" />
+          <span>[F7] 盟友贸易 &amp; 奇观众筹</span>
+        </div>
+
+        <div style="position:absolute; left:0.8%; top:5.6%; z-index:30; display:flex; align-items:center; gap:5px;">
+          <button class="nat-btn-barsmall nat-hue-blue" data-tip="联机手动对齐按钮（现有组件参照）">
+            <img class="nat-icon-sm" src="native_ui_assets/icons/IconFWatchRange.png" alt="" />
+            <span>[F9] 手动同步</span>
+          </button>
+          <button class="nat-btn-barsmall" data-tip="恢复游戏 3 秒倒计时开关（现有组件参照）">
+            <img class="nat-icon-sm" src="native_ui_assets/icons/IconPlay.png" alt="" />
+            <span style="color:#d6ffc6">暂停倒计时: 开</span>
+          </button>
+          <button class="nat-btn-barsmall" data-tip="队友受袭告警隔离（现有组件参照）">
+            <img class="nat-icon-sm" src="native_ui_assets/icons/EventWarning.png" alt="" />
+            <span style="color:#d6ffc6">队友告警: 屏蔽</span>
+          </button>
+
+          <div style="width:2px; height:20px; background:linear-gradient(180deg,transparent,#cfa04e,transparent); margin:0 2px;"></div>
+
+          <div style="display:inline-flex; align-items:center; gap:2px;">
+            <button id="natMasterCapsule" class="nat-btn-barsmall" style="min-width:172px;"
+              data-tip="【战术副官总开关】左键一键总暂停/恢复所有托管编队；右键展开或收起下方编队列表（若有编队全灭变0人会自动琥珀色提示）。">
+              <img class="nat-icon-sm" src="native_ui_assets/icons/CustomCommandGear.png" alt="" />
+              <span id="natCapsuleText" style="color:#d6ffc6">副官: 2队运行 (9兵)</span>
+            </button>
+            <button id="natDrawerBtn" class="nat-btn-sq" style="height:28px; width:27px;" data-tip="展开 / 收起战术副官编队列表 (F8)">
+              <span id="natDrawerArrow">▴</span>
+            </button>
+          </div>
+        </div>
+
+        <div id="natSquadWindow" class="nat-crystal-window" style="position:absolute; left:0.8%; top:11.2%; width:626px; z-index:40; padding:0 12px 12px;">
+
+          <div class="nat-window-bigbar">
+            <div style="display:flex; align-items:center; gap:8px;">
+              <img style="width:18px; height:18px; object-fit:contain;" src="native_ui_assets/icons/IconMilitary.png" alt="" />
+              <span id="hdrTitle" style="color:#f6e098; font-size:14px; font-weight:700; letter-spacing:0.5px; text-shadow:0 2px 3px #000;">
+                战术副官 · 托管编队列表
+              </span>
+              <span id="natCountBadge" style="background:rgba(8,20,15,0.88); border:1px solid #9c7438; padding:1px 8px; border-radius:2px; font-size:12px; color:#d6ffc6; font-weight:700;">
+                共 2 队 · 无上限
+              </span>
+            </div>
+
+            <div style="position:absolute; right:14px; top:9px; display:flex; align-items:center; gap:4px;">
+              <button id="natHelpToggleBtn" class="nat-btn-sq" style="width:26px; height:26px; font-size:13px;"
+                data-tip="打开 / 关闭《战术副官说明手册》（三标签原版网格表格，联机查阅绝不暂停队友）">?</button>
+              <button id="natClosePanelX" class="nat-btn-sq" style="width:26px; height:26px;"
+                data-tip="收起面板到顶栏（后台托管继续运行）">✕</button>
+            </div>
+          </div>
+
+          <div id="viewSquadManager" style="position:relative; z-index:2;">
+
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:6px; margin-bottom:6px;">
+              <div style="display:flex; align-items:center; gap:5px;">
+                <button id="btnNatCreate" class="nat-btn-barsmall" data-tip="将当前框选单位创建为新托管编队（不设数量上限；新建第2+队默认关闭收新兵防抢兵）">
+                  <img class="nat-icon-sm" src="native_ui_assets/icons/IconPlus.png" alt="" />
+                  <span id="lblNatCreate">+ 新建托管队 (选3兵)</span>
+                </button>
+                <button id="btnNatEject" class="nat-btn-rect" data-tip="将当前选中编队/单位移出托管，恢复自由手操身">
+                  <img class="nat-icon-sm" src="native_ui_assets/icons/IconMinus.png" alt="" />
+                  <span>移出托管</span>
+                </button>
+                <button id="btnSimBarracks" class="nat-btn-rect" data-tip="演示按钮：模拟兵营刚训出 1 名新游侠，测试 [收兵✓] 自动补员与满编溢出留集结点">
+                  <img class="nat-icon-sm" src="native_ui_assets/icons/FlagGold.png" alt="" />
+                  <span>模拟产1兵</span>
+                </button>
+              </div>
+
+              <div id="scrollPagerWrap" style="display:none; align-items:center; gap:4px; font-size:12px;">
+                <span id="scrollRangeText" style="color:#f6e098; font-family:Consolas,monospace; text-shadow:0 1px 2px #000;">1-8 / 11</span>
+                <button id="btnScrollUp" class="nat-btn-sq" style="width:23px; height:23px;" data-tip="向上滚动列表（也可直接在列表上滚鼠标滚轮）">▲</button>
+                <button id="btnScrollDown" class="nat-btn-sq" style="width:23px; height:23px;" data-tip="向下滚动列表（也可直接在列表上滚鼠标滚轮）">▼</button>
+              </div>
+            </div>
+
+            <div id="squadListContainer" class="nat-squad-list-box">
+              <div class="nat-squad-list-hdr">
+                <div>编队名称 / 人数 (单击选队)</div>
+                <div style="text-align:center;">托管模式</div>
+                <div style="text-align:center;">交战纪律</div>
+                <div style="text-align:center;">巡防范围</div>
+                <div style="text-align:center;">收新兵</div>
+                <div style="text-align:right; padding-right:4px;">并入/解散</div>
+              </div>
+              <div id="squadRowsBody"></div>
+            </div>
+
+            <div style="margin-top:7px; padding-top:6px; border-top:1px solid rgba(156,116,56,0.42); display:flex; align-items:center; justify-content:space-between; gap:6px; flex-wrap:wrap; font-size:12px;">
+              <div id="selectedContextBar" style="display:flex; align-items:center; gap:5px; min-width:0;"></div>
+
+              <div style="display:flex; align-items:center; gap:6px;">
+                <button id="btnNatHold" class="nat-btn-rect" style="height:24px;" data-tip="令当前选中部队原地挂 6 格牵引绳驻防 (快捷键 H)">
+                  <img class="nat-icon-sm" src="native_ui_assets/icons/IconHold.png" alt="" />
+                  <span>驻防(H)</span>
+                </button>
+                <button id="btnNatRetreat" class="nat-btn-rect" style="height:24px;" data-tip="令当前选中部队强制停火闭嘴退回主基地">
+                  <img class="nat-icon-sm" src="native_ui_assets/icons/IconBack.png" alt="" />
+                  <span>消音撤</span>
+                </button>
+                <div id="natChkPermanentWrap" style="display:inline-flex; align-items:center; gap:5px; cursor:pointer;"
+                  data-tip="不勾选(默认)：右键拉走仅暂挂托管，脱战停稳 6 秒自动归队；勾选：右键拉走立即永久移出编队。">
+                  <span class="nat-checkbox-box">
+                    <img id="natChkMarkImg" src="native_ui_assets/interface/CheckMark.png" alt="✓" style="width:14px; height:14px; object-fit:contain; display:none;" />
+                  </span>
+                  <span style="color:#d8d0be; text-shadow:0 1px 2px #000;">右键永久退队</span>
+                </div>
+              </div>
+            </div>
+
+          </div>
+
+          <div id="viewHelpHandbook" style="position:relative; z-index:2; display:none;">
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:6px; margin-bottom:8px;">
+              <div style="display:flex; align-items:center; gap:5px; flex:1;">
+                <button data-htab="modes" class="help-tab-btn nat-btn-barsmall" style="flex:1; height:28px;">
+                  <img class="nat-icon-sm" src="native_ui_assets/icons/IconPatrol.png" alt="" />
+                  <span>① 模式与状态表</span>
+                </button>
+                <button data-htab="units" class="help-tab-btn nat-btn-barsmall nat-hue-dim" style="flex:1; height:28px;">
+                  <img class="nat-icon-sm" src="native_ui_assets/icons/IconTargetPriorityStrongest.png" alt="" />
+                  <span>② 兵种控噪差异表</span>
+                </button>
+                <button data-htab="rules" class="help-tab-btn nat-btn-barsmall nat-hue-dim" style="flex:1; height:28px;">
+                  <img class="nat-icon-sm" src="native_ui_assets/icons/FlagGold.png" alt="" />
+                  <span>③ 无上限列表规则</span>
+                </button>
+              </div>
+              <button id="btnBackToSquads" class="nat-btn-rect" style="height:28px; padding:0 10px;">
+                <img class="nat-icon-sm" src="native_ui_assets/icons/IconBack.png" alt="" />
+                <span>返回列表</span>
+              </button>
+            </div>
+
+            <div id="helpTableContainer" class="nat-grid-table"></div>
+
+            <div style="display:flex; align-items:center; justify-content:space-between; margin-top:7px; font-size:12px; color:#b2b8ae; text-shadow:0 1px 2px #000;">
+              <span>✦ 纯本地非模态浮层，联机查阅<b style="color:#d6ffc6;">绝不暂停队友</b></span>
+              <span>提示: 列表超 8 行时直接滚轮滑动，所有高频开关保持 1 下直点</span>
+            </div>
+          </div>
+
+          <div class="nat-border-bottom-cap"></div>
+        </div>
+
+        <div id="natTooltip" class="nat-tooltip"></div>
+        <div id="natToast" class="nat-toast">提示信息</div>
+      </div>
+    </div>
+
+  </div>
+
+  <script>
+    (() => {
+      const MAX_VISIBLE_ROWS = 8;
+      const MIN_SECTOR_R = 12;
+      const MAX_SECTOR_R = 36;
+      const DEFAULT_SECTOR_R = 22;
+
+      const COLORS = ['#5ce88b', '#63d8f2', '#f5c451', '#d494ff', '#ff9478', '#7af0c8', '#a6c8ff', '#ffd175'];
+
+      const HELP_TABLES = {
+        modes: {
+          cols: '1.15fr 1.05fr 2.05fr 1.15fr',
+          headers: ['托管模式 / 状态', '触发方式', '闲时走位与接敌微操表现', '边界与脚底标记'],
+          rows: [
+            ['<b style="color:#63d8f2">局部 · 控噪推进</b>', '设 <span style="color:#e8f7ff">[局部]</span> + 按 <b style="color:#f6e098">A/Q</b> 点地', '沿点击方向推进；残血(&lt;55%)单兵后拉风筝、遇胖子/女妖切最强、枪声近红线自动点刹消音', '屏蔽跨区，绝不乱跑回防；实线色环'],
+            ['<b style="color:#63d8f2">局部 · 就地驻防</b>', '设 <span style="color:#e8f7ff">[局部]</span> + 按 <b style="color:#f6e098">H / P</b>', '锁定当前位置为锚点；口内微退半步拉扯+切特感；城墙后纯站桩隔墙输出', '硬锁 <b style="color:#f6e098">6格</b> 牵引绳，禁绕出墙外'],
+            ['<b style="color:#5ce88b">半托管 · 全基地</b>', '设 <span style="color:#d6ffc6">[半托管]</span> + <span style="color:#fae6ac">[全基地]</span>', '自动按36°分散站到最外围7栋无墙建筑外5格撑视野；哪边掉血就近派1~2兵跨区拦截', '禁入黑雾深处与恶魔村；实线色环'],
+            ['<b style="color:#5ce88b">半托管 · 专属防区</b>', '点 <span style="color:#fae6ac">[防区]</span> 拖拽或 <b style="color:#f6e098">Alt+右</b>', '仅认领并护卫所划圆形防区 (<b style="color:#d6ffc6">12~36格</b>) 内的建筑与敌军，适合分矿划片值守', '死守本圆，对面天塌也不跨区乱跑'],
+            ['<b style="color:#f6e098">一键消音回撤</b>', '点击底栏 <span style="color:#fae6ac">[消音撤]</span>', '立即中断射击前摇，全程强制闭嘴不开一枪，纯移动退回主基地安全圈后转入驻防', '防边退边开枪把高达一路拉进家'],
+            ['<b style="color:#ffd4a0">手操右键 / 进塔</b>', '直接点 <b style="color:#f6e098">右键移动</b> 或 <b style="color:#f6e098">F</b> 进塔', '右键0ms最高优抢占纯赶路（默认停稳6s自动归队）；按F进塔挂起、按V出塔恢复原编队', '暂挂期为<b style="color:#f6e098">虚线色环</b>；退队色环消失']
+          ]
+        },
+        units: {
+          cols: '1.05fr 1.65fr 1.45fr 1.25fr',
+          headers: ['兵种类型', '🔇 控噪优先 (默认 is_wave=0)', '🔥 火力全开 (is_wave=1 / 尸潮)', '专属微操细节'],
+          rows: [
+            ['<b style="color:#d6ffc6">游侠 (Ranger)</b><br><span style="color:#b2b8ae">单发噪音 1</span>', '主力静音哨兵：唯一允许主动外推5格无声清内圈挡路慢尸与抓墙怪的兵种', '全速走射风筝，优先替后排枪兵/狙击拉扯近身跑尸', '移速4.0最快，残血&lt;55%边退边射无损拉扯'],
+            ['<b style="color:#9ad8ff">士兵 (Soldier)</b><br><span style="color:#b2b8ae">单发噪音 3·高频</span>', '严格控枪：禁追外圈睡怪；脚下4×4宏格噪音逼近高达唤醒线时自动停火内退消音', '解除枪声刹车，顶在狙击前方倾泻火力并转火特感', '护甲高射程短，近身&lt;=3.6格才触发微退'],
+            ['<b style="color:#ffe29e">狙击手 (Sniper)</b><br><span style="color:#b2b8ae">噪音 10·前摇1.66s</span>', '控制推进节奏防多狙齐射爆表；进射程优先一枪点杀高危目标', '视野出现胖子/毒液/女妖/巨人秒切 <b style="color:#f6e098">Strongest</b>，清完切回最近', '<b style="color:#d6ffc6">前摇保护</b>：射程内绝不乱发指令吞1.66s读条'],
+            ['<b style="color:#ffcca0">死神 / 泰坦</b><br><span style="color:#b2b8ae">火箭噪音 500</span>', '野区遇零散小怪克制开炮，严防一发500噪音跨半张图拽来高达', '彻底解封重火力，朝密集尸潮倾泻范围 AOE 溅射', '严守 2.46s 架炮抬手读条不被打断'],
+            ['<b style="color:#e5b8ff">路西法 / 变异者</b><br><span style="color:#b2b8ae">近战 / 隔墙喷火</span>', '不参与外围游走探路（防误踩恶魔村触发连锁暴兵）', '顶死在墙后或阵线最前排持续喷火/抗线吸引仇恨', '<b style="color:#ffd4a0">禁风筝豁免</b>：残血绝不后逃卖掉后排脆皮']
+          ]
+        },
+        rules: {
+          cols: '1.15fr 2.15fr 1.9fr',
+          headers: ['无上限列表机制', '设计细节与防乱保护', '操作方式'],
+          rows: [
+            ['<b style="color:#d6ffc6">单行直控不折叠</b>', '每队压为 33px 单横行，模式/控噪/防区/收兵/并入全部外露，告别“先点展开再找开关”的二次点击与跳动', '任何高频开关均为 <b>1 次点击直达</b>'],
+            ['<b style="color:#f6e098">动态行高 &amp; 无上限</b>', '1~8 队时面板按实际行数自适应高度（不挡视野、不碰小地图）；第 9 队起锁 8 行可视窗，彻底不限总队数', '超 8 队后直接在列表滚轮滑动或点 <span style="color:#fae6ac">[▲/▼]</span>'],
+            ['<b style="color:#63d8f2">顶栏单胶囊收起</b>', '顶栏外侧不铺排分队小牌子，仅留一枚总开关胶囊 + <span style="color:#fae6ac">[▾]</span>，绝不撞顶栏 [F7] 或中央暂停横幅', '收起时若某队阵亡归零，总胶囊变琥珀色提示 <span style="color:#ffd478">[· N空]</span>'],
+            ['<b style="color:#5ce88b">防幽灵吸兵规则</b>', '仅首支巡防队默认点亮 <span style="color:#d6ffc6">[收兵✓]</span>，后续新建的第 2~N 队默认 <span style="color:#cbbd9d">[关]</span>，且巡防满编自动溢出留集结点', '底部共用栏随时用 <span style="color:#fae6ac">[-][+]</span> 微调当前选中队上限'],
+            ['<b style="color:#ffd4a0">零膨胀防区调大小</b>', '防区半径支持 <b style="color:#f6e098">12 ~ 36 格</b>，直接显示在单行按钮文字上（如 <span style="color:#d6ffc6">[22格]</span>）', '战场按住拖拽拉圆 / 按钮右键切三档 / 滚轮±2格']
+          ]
+        }
+      };
+
+      let drawerOpen = true;
+      let helpOpen = false;
+      let activeHelpTab = 'modes';
+      let masterPaused = false;
+      let permanentRelease = false;
+      let selectedSquadId = 1;
+      let simSelectedFreeCount = 3;
+      let rowOffset = 0;
+      let nextSeq = 1;
+
+      let pickingSectorSquadId = null;
+      let dragSectorOrigin = null;
+      let dragSectorCurrentR = DEFAULT_SECTOR_R;
+
+      let squads = [];
+
+      const stageEl = document.getElementById('gameStage');
+      const secCanvas = document.getElementById('sectorCanvas');
+      const secCtx = secCanvas.getContext('2d');
+      const tooltipEl = document.getElementById('natTooltip');
+
+      function makeSquad(title, mode, count, softCap, forceLoud, sector, acceptNew) {
+        const idx = nextSeq++;
+        return {
+          id: idx,
+          color: COLORS[(idx - 1) % COLORS.length],
+          name: `#${idx} ${title}`,
+          mode,
+          count,
+          softCap,
+          forceLoud,
+          sector,
+          acceptNew,
+        };
+      }
+
+      function loadPreset(kind) {
+        drawerOpen = true;
+        helpOpen = false;
+        masterPaused = false;
+        pickingSectorSquadId = null;
+        rowOffset = 0;
+        nextSeq = 1;
+        simSelectedFreeCount = 3;
+
+        if (kind === 2) {
+          squads = [
+            makeSquad('家防巡逻队', 'semi',  5, 6, false, { x: 860, y: 370, r: 22 }, true),
+            makeSquad('东路攻坚队', 'local', 4, 6, false, null, false),
+          ];
+          showToast('预设① (2支队)：面板仅 2 行极简高度，大片左上角战场完全露出来！');
+        } else if (kind === 6) {
+          squads = [
+            makeSquad('北口游侠哨', 'semi',  6, 6, false, { x: 820, y: 240, r: 18 }, true),
+            makeSquad('南口游侠哨', 'semi',  4, 6, false, { x: 910, y: 495, r: 22 }, true),
+            makeSquad('西矿护卫队', 'semi',  5, 6, false, { x: 675, y: 390, r: 16 }, false),
+            makeSquad('东门卡口队', 'local', 8, 6, false, null, false),
+            makeSquad('正面狙击团', 'local', 24,6, true,  null, false),
+            makeSquad('死神机动队', 'paused',4, 6, false, null, false),
+          ];
+          showToast('预设② (6支队)：同屏 6 行全外露、零滚动；顶栏依然只有 1 枚总胶囊，绝不越界挡暂停横幅！');
+        } else {
+          const names = ['北一矿哨','北二矿哨','西林巡防','西南农田','南门外哨','东南油井','东口驻防','中路机动','一团狙击','二团士兵','死神重装'];
+          squads = names.map((nm, i) => makeSquad(
+            nm,
+            i < 6 ? 'semi' : (i < 10 ? 'local' : 'paused'),
+            i === 8 ? 25 : (3 + (i % 4)),
+            6,
+            i >= 8,
+            i === 0 ? { x: 830, y: 255, r: 18 } : (i === 3 ? { x: 930, y: 480, r: 26 } : null),
+            i === 0
+          ));
+          showToast('预设③ (11支队)：自动锁在 8 行高度不压小地图，在列表上【滚鼠标滚轮】或点右上角 [▲/▼] 丝滑翻看！');
+        }
+
+        selectedSquadId = squads[0]?.id ?? null;
+        renderAll();
+        drawSectorCanvas();
+      }
+
+      let toastTimer = null;
+      function showToast(msg) {
+        const el = document.getElementById('natToast');
+        el.textContent = msg;
+        el.classList.add('show');
+        if (toastTimer) clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => el.classList.remove('show'), 3100);
+      }
+
+      function clampRowOffset() {
+        const maxOff = Math.max(0, squads.length - MAX_VISIBLE_ROWS);
+        rowOffset = Math.max(0, Math.min(maxOff, rowOffset));
+      }
+
+      function renderHelpTable() {
+        const spec = HELP_TABLES[activeHelpTab];
+        const container = document.getElementById('helpTableContainer');
+        document.querySelectorAll('.help-tab-btn').forEach(btn => {
+          const isAct = btn.getAttribute('data-htab') === activeHelpTab;
+          btn.className = 'help-tab-btn nat-btn-barsmall' + (isAct ? '' : ' nat-hue-dim');
+        });
+        let html = `<div class="nat-grid-thead" style="grid-template-columns:${spec.cols};">`;
+        spec.headers.forEach(h => { html += `<div class="nat-grid-cell">${h}</div>`; });
+        html += `</div><div>`;
+        spec.rows.forEach(r => {
+          html += `<div class="nat-grid-row" style="grid-template-columns:${spec.cols};">`;
+          r.forEach(c => { html += `<div class="nat-grid-cell"><div>${c}</div></div>`; });
+          html += `</div>`;
+        });
+        html += `</div>`;
+        container.innerHTML = html;
+      }
+
+      function renderAll() {
+        clampRowOffset();
+        const totalManaged = squads.reduce((s, q) => s + q.count, 0);
+        const runningSquads = masterPaused ? 0 : squads.filter(q => q.mode !== 'paused' && q.count > 0).length;
+        const emptyActiveSquads = masterPaused ? 0 : squads.filter(q => q.mode !== 'paused' && q.count === 0).length;
+
+        const capBtn = document.getElementById('natMasterCapsule');
+        const capTxt = document.getElementById('natCapsuleText');
+        if (masterPaused || (runningSquads === 0 && emptyActiveSquads === 0)) {
+          capBtn.className = 'nat-btn-barsmall nat-hue-red';
+          capTxt.style.color = '#ffe2e2';
+          capTxt.textContent = masterPaused ? `副官: 总暂停 (${totalManaged}兵)` : '副官: 待命 (0活跃)';
+        } else if (emptyActiveSquads > 0) {
+          capBtn.className = 'nat-btn-barsmall';
+          capTxt.style.color = '#ffd478';
+          capTxt.textContent = `副官: ${runningSquads}队 · ${emptyActiveSquads}空 (${totalManaged}兵)`;
+        } else {
+          capBtn.className = 'nat-btn-barsmall';
+          capTxt.style.color = '#d6ffc6';
+          capTxt.textContent = `副官: ${runningSquads}队运行 (${totalManaged}兵)`;
+        }
+
+        const winEl = document.getElementById('natSquadWindow');
+        winEl.style.display = drawerOpen ? 'block' : 'none';
+        winEl.style.width = helpOpen ? '688px' : '634px';
+        document.getElementById('natDrawerArrow').textContent = drawerOpen ? '▴' : '▾';
+
+        document.getElementById('viewSquadManager').style.display = helpOpen ? 'none' : 'block';
+        document.getElementById('viewHelpHandbook').style.display = helpOpen ? 'block' : 'none';
+        document.getElementById('hdrTitle').textContent = helpOpen
+          ? '战术副官 · 模式与兵种效果手册'
+          : '战术副官 · 托管编队列表';
+        document.getElementById('natCountBadge').textContent = helpOpen
+          ? '非模态速查'
+          : `共 ${squads.length} 队 · 无上限`;
+        document.getElementById('natHelpToggleBtn').className = 'nat-btn-sq' + (helpOpen ? ' is-active-help' : '');
+
+        if (helpOpen) renderHelpTable();
+
+        document.getElementById('lblNatCreate').textContent = `+ 新建托管队 (选${Math.max(1, simSelectedFreeCount)}兵)`;
+        document.getElementById('btnNatEject').disabled = !squads.some(s => s.id === selectedSquadId);
+        document.getElementById('natChkMarkImg').style.display = permanentRelease ? 'block' : 'none';
+
+        const pagerWrap = document.getElementById('scrollPagerWrap');
+        if (squads.length > MAX_VISIBLE_ROWS) {
+          pagerWrap.style.display = 'flex';
+          const endIdx = Math.min(squads.length, rowOffset + MAX_VISIBLE_ROWS);
+          document.getElementById('scrollRangeText').textContent = `显示 ${rowOffset + 1}-${endIdx} / 共${squads.length}队`;
+          document.getElementById('btnScrollUp').disabled = rowOffset <= 0;
+          document.getElementById('btnScrollDown').disabled = endIdx >= squads.length;
+        } else {
+          pagerWrap.style.display = 'none';
+        }
+
+        const tbody = document.getElementById('squadRowsBody');
+        tbody.innerHTML = '';
+
+        if (squads.length === 0) {
+          const empty = document.createElement('div');
+          empty.style.padding = '16px';
+          empty.style.textAlign = 'center';
+          empty.style.color = '#b2b8ae';
+          empty.style.fontSize = '12px';
+          empty.textContent = '暂无托管编队 — 框选单位后点上方「+ 新建托管队」即可无限添加';
+          tbody.appendChild(empty);
+        } else {
+          const visibleSlice = squads.slice(rowOffset, rowOffset + MAX_VISIBLE_ROWS);
+          visibleSlice.forEach(sq => {
+            const isSel = selectedSquadId === sq.id;
+            const isPick = pickingSectorSquadId === sq.id;
+            const row = document.createElement('div');
+            row.className = 'nat-squad-row' + (isSel ? ' is-selected' : '');
+
+            const countBadge = sq.mode === 'semi'
+              ? `<span style="color:${sq.count >= sq.softCap ? '#f6e098' : '#d6ffc6'};font-family:Consolas,monospace;">[${sq.count}/${sq.softCap}]</span>`
+              : `<span style="color:#a8e8ff;font-family:Consolas,monospace;">[${sq.count}兵]</span>`;
+
+            const modeCls = sq.mode === 'semi' ? '' : (sq.mode === 'local' ? 'nat-hue-blue' : 'nat-hue-red');
+            const modeIcon = sq.mode === 'semi' ? 'IconPatrol.png' : (sq.mode === 'local' ? 'IconAttack.png' : 'IconPause.png');
+            const modeText = sq.mode === 'semi' ? '半托管' : (sq.mode === 'local' ? '局部辅' : '已暂停');
+
+            const secText = sq.mode !== 'semi'
+              ? '局部6格'
+              : (isPick ? '拖拽中..' : (sq.sector ? `防区${sq.sector.r}g` : '全基地'));
+
+            row.innerHTML = `
+              <div data-act="sel" style="display:flex; align-items:center; justify-content:space-between; gap:5px; cursor:pointer; min-width:0; padding-right:4px;"
+                data-tip="点击选中【${sq.name}】并在底部微调栏调节该队巡防编制上限">
+                <div style="display:flex; align-items:center; gap:6px; min-width:0;">
+                  <span style="display:inline-block; width:9px; height:9px; border-radius:50%; background:${sq.color}; box-shadow:0 0 5px ${sq.color}; flex-shrink:0;"></span>
+                  <span style="color:#f6e098; font-weight:700; font-size:12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; text-shadow:0 1px 2px #000;">
+                    ${sq.name}
+                  </span>
+                </div>
+                ${countBadge}
+              </div>
+
+              <button data-act="mode" class="nat-btn-barsmall ${modeCls}" style="height:25px; width:100%; padding:2px 4px 0;"
+                data-tip="左键点击循环切换：半托管巡防 → 局部智能辅助 → 暂停托管（无需展开，1键直切！）">
+                <img class="nat-icon-sm" style="width:12px;height:12px;" src="native_ui_assets/icons/${modeIcon}" alt="" />
+                <span>${modeText}</span>
+              </button>
+
+              <button data-act="noise" class="nat-btn-rect ${sq.forceLoud ? 'is-lit-emerald' : ''}" style="height:24px; width:100%; padding:0 3px;"
+                data-tip="1键切换：🔇控噪优先 (防吵醒高达) ⇄ 🔥火力全开">
+                <img class="nat-icon-sm" style="width:12px;height:12px;" src="native_ui_assets/icons/${sq.forceLoud ? 'IconTargetPriorityStrongest.png' : 'EventWarning.png'}" alt="" />
+                <span>${sq.forceLoud ? '全开' : '控噪'}</span>
+              </button>
+
+              <button data-act="sector" class="nat-btn-rect ${(sq.mode === 'semi' && (sq.sector || isPick)) ? 'is-lit-emerald' : (sq.mode !== 'semi' ? 'nat-hue-dim' : '')}" style="height:24px; width:100%; padding:0 3px;"
+                data-tip="左键在画面单击(22格)/按住拖拽拉圆(12~36格)；右键切小(14)/中(22)/大(32)三档；悬停滚轮±2格微调！">
+                <img class="nat-icon-sm" style="width:12px;height:12px;" src="native_ui_assets/icons/${sq.mode === 'semi' ? 'TargetGold.png' : 'IconHold.png'}" alt="" />
+                <span>${secText}</span>
+              </button>
+
+              <button data-act="beacon" class="nat-btn-rect ${sq.acceptNew ? 'is-lit-emerald' : 'nat-hue-dim'}" style="height:24px; width:100%; padding:0 2px;"
+                data-tip="【收新兵信标】点亮后自动吸纳兵营闲置新兵，满 ${sq.softCap} 人自动溢出留集结点（新建第2+队默认关，防幽灵抢兵）">
+                <img class="nat-icon-sm" style="width:12px;height:12px;" src="native_ui_assets/icons/FlagGold.png" alt="" />
+                <span>${sq.acceptNew ? '收✓' : '关'}</span>
+              </button>
+
+              <div style="display:flex; align-items:center; justify-content:flex-end; gap:3px;">
+                <button data-act="merge" class="nat-btn-rect" style="height:24px; padding:0 6px;"
+                  data-tip="将当前框选单位抢占并入【${sq.name}】（自动从旧队剥离）">+并</button>
+                <button data-act="disband" class="nat-btn-sq" style="width:24px; height:24px;"
+                  data-tip="解散【${sq.name}】（单位保留原地自由状态）">✕</button>
+              </div>
+            `;
+
+            row.querySelector('[data-act="sel"]').addEventListener('click', () => {
+              selectedSquadId = sq.id;
+              renderAll();
+              drawSectorCanvas();
+            });
+
+            row.querySelector('[data-act="mode"]').addEventListener('click', () => {
+              const order = ['semi', 'local', 'paused'];
+              sq.mode = order[(order.indexOf(sq.mode) + 1) % 3];
+              selectedSquadId = sq.id;
+              renderAll();
+              drawSectorCanvas();
+            });
+
+            row.querySelector('[data-act="noise"]').addEventListener('click', () => {
+              sq.forceLoud = !sq.forceLoud;
+              selectedSquadId = sq.id;
+              renderAll();
+            });
+
+            const secBtn = row.querySelector('[data-act="sector"]');
+            secBtn.addEventListener('click', () => {
+              selectedSquadId = sq.id;
+              if (sq.mode !== 'semi') {
+                showToast(`【${sq.name}】当前为局部辅助，移动范围由玩家 A/H 锚点(6格牵引绳)控制`);
+                renderAll();
+                return;
+              }
+              if (sq.sector) {
+                sq.sector = null;
+                pickingSectorSquadId = null;
+                secCanvas.style.pointerEvents = 'none';
+                renderAll();
+                drawSectorCanvas();
+                showToast(`【${sq.name}】已切回全基地外围巡防`);
+              } else {
+                pickingSectorSquadId = sq.id;
+                secCanvas.style.pointerEvents = 'auto';
+                secCanvas.style.cursor = 'crosshair';
+                renderAll();
+                showToast(`请在右侧战场上【单击(=22格)】或【按住外拖(=12~36格)】为 ${sq.name} 划定防区圆！`);
+              }
+            });
+
+            secBtn.addEventListener('contextmenu', e => {
+              e.preventDefault();
+              sq.mode = 'semi';
+              selectedSquadId = sq.id;
+              const presets = [14, 22, 32];
+              if (!sq.sector) sq.sector = { x: 860, y: 370, r: 14 };
+              else sq.sector.r = presets[(presets.indexOf(sq.sector.r) + 1) % presets.length];
+              renderAll();
+              drawSectorCanvas();
+              showToast(`右键三档切换：【${sq.name}】防区半径 = ${sq.sector.r} 格`);
+            });
+
+            secBtn.addEventListener('wheel', e => {
+              e.preventDefault();
+              e.stopPropagation();
+              sq.mode = 'semi';
+              selectedSquadId = sq.id;
+              if (!sq.sector) sq.sector = { x: 860, y: 370, r: DEFAULT_SECTOR_R };
+              sq.sector.r = Math.max(MIN_SECTOR_R, Math.min(MAX_SECTOR_R, sq.sector.r + (e.deltaY < 0 ? 2 : -2)));
+              renderAll();
+              drawSectorCanvas();
+              showToast(`按钮滚轮微调：【${sq.name}】防区半径 = ${sq.sector.r} 格`);
+            }, { passive: false });
+
+            row.querySelector('[data-act="beacon"]').addEventListener('click', () => {
+              sq.acceptNew = !sq.acceptNew;
+              selectedSquadId = sq.id;
+              renderAll();
+            });
+
+            row.querySelector('[data-act="merge"]').addEventListener('click', () => {
+              const addN = Math.max(1, simSelectedFreeCount);
+              sq.count += addN;
+              if (sq.mode === 'semi' && sq.count > sq.softCap) sq.softCap = sq.count;
+              selectedSquadId = sq.id;
+              renderAll();
+              showToast(`已并入 ${addN} 兵至【${sq.name}】（现共 ${sq.count} 兵）`);
+            });
+
+            row.querySelector('[data-act="disband"]').addEventListener('click', () => {
+              squads = squads.filter(s => s.id !== sq.id);
+              if (selectedSquadId === sq.id) selectedSquadId = squads[0]?.id ?? null;
+              renderAll();
+              drawSectorCanvas();
+              showToast(`已解散【${sq.name}】`);
+            });
+
+            tbody.appendChild(row);
+          });
+        }
+
+        const ctxBar = document.getElementById('selectedContextBar');
+        const curSq = squads.find(s => s.id === selectedSquadId) || squads[0];
+        if (!curSq) {
+          ctxBar.innerHTML = `<span style="color:#b2b8ae;">未选中托管队</span>`;
+        } else if (curSq.mode === 'semi') {
+          const pct = Math.min(100, Math.round((curSq.count / Math.max(1, curSq.softCap)) * 100));
+          ctxBar.innerHTML = `
+            <span style="color:#f6e098; font-weight:700; text-shadow:0 1px 2px #000;">${curSq.name} 编制:</span>
+            <div class="nat-cap-track">
+              <div class="nat-cap-fill-emerald" style="width:${pct}%;"></div>
+              <span style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:700;color:#f2ebd9;text-shadow:0 1px 2px #000;">
+                ${curSq.count}/${curSq.softCap}兵
+              </span>
+            </div>
+            <button id="ctxCapMinus" class="nat-btn-sq" style="width:22px;height:22px;" data-tip="降低选中巡防队的编制软上限"><img style="width:10px;height:10px;" src="native_ui_assets/icons/IconMinus.png" alt="-"/></button>
+            <button id="ctxCapPlus" class="nat-btn-sq" style="width:22px;height:22px;" data-tip="提高选中巡防队的编制软上限"><img style="width:10px;height:10px;" src="native_ui_assets/icons/IconPlus.png" alt="+"/></button>
+          `;
+          document.getElementById('ctxCapMinus').addEventListener('click', () => { curSq.softCap = Math.max(2, curSq.softCap - 1); renderAll(); });
+          document.getElementById('ctxCapPlus').addEventListener('click', () => { curSq.softCap = Math.min(20, curSq.softCap + 1); renderAll(); });
+        } else {
+          ctxBar.innerHTML = `
+            <span style="color:#f6e098; font-weight:700; text-shadow:0 1px 2px #000;">${curSq.name}:</span>
+            <span style="color:#a8e8ff; text-shadow:0 1px 2px #000;">主力模式（${curSq.count}兵 · 人数无上限）</span>
+          `;
+        }
+
+        bindTooltips();
+      }
+
+      document.getElementById('squadListContainer').addEventListener('wheel', e => {
+        if (squads.length <= MAX_VISIBLE_ROWS) return;
+        e.preventDefault();
+        rowOffset += (e.deltaY > 0 ? 1 : -1);
+        renderAll();
+      }, { passive: false });
+
+      document.getElementById('btnScrollUp').addEventListener('click', () => { rowOffset -= 2; renderAll(); });
+      document.getElementById('btnScrollDown').addEventListener('click', () => { rowOffset += 2; renderAll(); });
+
+      function createUnlimitedSquad() {
+        const isFirstSemi = squads.every(s => !s.acceptNew);
+        const titles = ['机动巡防队', '外围哨兵组', '前线清图队', '分矿驻守组', '特感猎杀组'];
+        const t = titles[(nextSeq - 1) % titles.length];
+        const nSq = makeSquad(t, 'semi', 3, 6, false, null, isFirstSemi);
+        squads.push(nSq);
+        selectedSquadId = nSq.id;
+        if (squads.length > MAX_VISIBLE_ROWS) {
+          rowOffset = squads.length - MAX_VISIBLE_ROWS;
+        }
+        drawerOpen = true;
+        helpOpen = false;
+        renderAll();
+        showToast(`已创建【${nSq.name}】（共 ${squads.length} 队 · 新建队默认 [收新兵:关] 防误吸兵营新兵）`);
+      }
+
+      document.getElementById('btnNatCreate').addEventListener('click', createUnlimitedSquad);
+      document.getElementById('simAddOne').addEventListener('click', createUnlimitedSquad);
+
+      document.getElementById('btnSimBarracks').addEventListener('click', () => {
+        let target = null;
+        const fullNames = [];
+        for (const sq of squads) {
+          if (!sq.acceptNew) continue;
+          if (sq.mode === 'semi' && sq.count >= sq.softCap) {
+            fullNames.push(`${sq.name}(${sq.count}/${sq.softCap})`);
+            continue;
+          }
+          target = sq;
+          break;
+        }
+        if (target) {
+          target.count += 1;
+          selectedSquadId = target.id;
+          renderAll();
+          showToast(`兵营新游侠 → 自动补入【${target.name}】(${target.count}/${target.softCap})`);
+        } else {
+          renderAll();
+          showToast(fullNames.length ? `满编溢出分流：${fullNames.join('、')} 已满员，新游侠自动留在集结点充当主力预备队！` : '所有编队均未开启 [收✓]，新兵留在兵营集结点待命');
+        }
+      });
+
+      document.getElementById('btnNatEject').addEventListener('click', () => {
+        const sq = squads.find(s => s.id === selectedSquadId);
+        if (!sq) return;
+        squads = squads.filter(s => s.id !== sq.id);
+        selectedSquadId = squads[Math.min(rowOffset, squads.length - 1)]?.id ?? null;
+        renderAll();
+        drawSectorCanvas();
+        showToast(`已将【${sq.name}】移出托管`);
+      });
+
+      const PX_PER_CELL = 6.8;
+      function drawSectorCanvas() {
+        secCtx.clearRect(0, 0, secCanvas.width, secCanvas.height);
+        squads.forEach(sq => {
+          if (sq.mode !== 'semi' || !sq.sector) return;
+          const isSel = selectedSquadId === sq.id;
+          const radPx = sq.sector.r * PX_PER_CELL;
+          secCtx.save();
+          secCtx.beginPath();
+          secCtx.arc(sq.sector.x, sq.sector.y, radPx, 0, Math.PI * 2);
+          secCtx.fillStyle = isSel ? 'rgba(92, 232, 139, 0.10)' : 'rgba(92, 232, 139, 0.03)';
+          secCtx.fill();
+          secCtx.setLineDash([8, 5]);
+          secCtx.lineWidth = isSel ? 2.4 : 1.4;
+          secCtx.strokeStyle = sq.color;
+          secCtx.stroke();
+          secCtx.setLineDash([]);
+          secCtx.font = 'bold 13px "Microsoft YaHei", sans-serif';
+          secCtx.textAlign = 'center';
+          secCtx.fillStyle = '#000';
+          secCtx.fillText(`${sq.name} (${sq.sector.r}格)`, sq.sector.x + 1, sq.sector.y - radPx + 16);
+          secCtx.fillStyle = '#f6e098';
+          secCtx.fillText(`${sq.name} (${sq.sector.r}格)`, sq.sector.x, sq.sector.y - radPx + 15);
+          secCtx.restore();
+        });
+
+        if (dragSectorOrigin) {
+          const radPx = dragSectorCurrentR * PX_PER_CELL;
+          secCtx.save();
+          secCtx.beginPath();
+          secCtx.arc(dragSectorOrigin.x, dragSectorOrigin.y, radPx, 0, Math.PI * 2);
+          secCtx.fillStyle = 'rgba(246, 224, 152, 0.14)';
+          secCtx.fill();
+          secCtx.setLineDash([6, 4]);
+          secCtx.lineWidth = 2.4;
+          secCtx.strokeStyle = '#f6e098';
+          secCtx.stroke();
+          secCtx.setLineDash([]);
+          secCtx.font = 'bold 14px "Microsoft YaHei", sans-serif';
+          secCtx.textAlign = 'center';
+          secCtx.fillStyle = '#d6ffc6';
+          secCtx.fillText(`松手锁定: 半径 ${dragSectorCurrentR} 格 (12~36)`, dragSectorOrigin.x, dragSectorOrigin.y + 4);
+          secCtx.restore();
+        }
+      }
+
+      function toCanvasPt(ev) {
+        const r = secCanvas.getBoundingClientRect();
+        return { x: (ev.clientX - r.left) * (secCanvas.width / r.width), y: (ev.clientY - r.top) * (secCanvas.height / r.height) };
+      }
+
+      secCanvas.addEventListener('pointerdown', ev => {
+        if (!pickingSectorSquadId) return;
+        dragSectorOrigin = toCanvasPt(ev);
+        dragSectorCurrentR = DEFAULT_SECTOR_R;
+        drawSectorCanvas();
+      });
+      window.addEventListener('pointermove', ev => {
+        if (!dragSectorOrigin) return;
+        const cur = toCanvasPt(ev);
+        const d = Math.hypot(cur.x - dragSectorOrigin.x, cur.y - dragSectorOrigin.y);
+        dragSectorCurrentR = d < 18 ? DEFAULT_SECTOR_R : Math.max(MIN_SECTOR_R, Math.min(MAX_SECTOR_R, Math.round(d / PX_PER_CELL)));
+        drawSectorCanvas();
+      });
+      window.addEventListener('pointerup', () => {
+        if (!dragSectorOrigin) return;
+        const sq = squads.find(s => s.id === pickingSectorSquadId);
+        if (sq) {
+          sq.sector = { x: dragSectorOrigin.x, y: dragSectorOrigin.y, r: dragSectorCurrentR };
+          showToast(`已锁定【${sq.name}】防区圆：半径 ${dragSectorCurrentR} 格`);
+        }
+        dragSectorOrigin = null;
+        pickingSectorSquadId = null;
+        secCanvas.style.pointerEvents = 'none';
+        renderAll();
+        drawSectorCanvas();
+      });
+
+      function bindTooltips() {
+        stageEl.querySelectorAll('[data-tip]').forEach(el => {
+          if (el._tipBound) return;
+          el._tipBound = true;
+          el.addEventListener('pointerenter', ev => {
+            const txt = el.getAttribute('data-tip');
+            if (!txt) return;
+            tooltipEl.textContent = txt;
+            tooltipEl.style.display = 'block';
+            posTip(ev);
+          });
+          el.addEventListener('pointermove', posTip);
+          el.addEventListener('pointerleave', () => { tooltipEl.style.display = 'none'; });
+        });
+      }
+      function posTip(ev) {
+        if (tooltipEl.style.display === 'none') return;
+        const sr = stageEl.getBoundingClientRect();
+        let lx = ev.clientX - sr.left + 14, ly = ev.clientY - sr.top + 16;
+        if (lx + 320 > sr.width) lx = Math.max(8, sr.width - 325);
+        if (ly + 80 > sr.height) ly = Math.max(8, sr.height - 75);
+        tooltipEl.style.left = `${lx}px`; tooltipEl.style.top = `${ly}px`;
+      }
+
+      const toggleHelp = () => { drawerOpen = true; helpOpen = !helpOpen; renderAll(); };
+      document.getElementById('natHelpToggleBtn').addEventListener('click', toggleHelp);
+      document.getElementById('simOpenHelp').addEventListener('click', toggleHelp);
+      document.getElementById('btnBackToSquads').addEventListener('click', () => { helpOpen = false; renderAll(); });
+      document.querySelectorAll('.help-tab-btn').forEach(b => b.addEventListener('click', () => { activeHelpTab = b.getAttribute('data-htab'); renderHelpTable(); }));
+
+      document.getElementById('natMasterCapsule').addEventListener('click', () => { masterPaused = !masterPaused; renderAll(); });
+      document.getElementById('natMasterCapsule').addEventListener('contextmenu', e => { e.preventDefault(); drawerOpen = !drawerOpen; renderAll(); });
+      document.getElementById('natDrawerBtn').addEventListener('click', () => { drawerOpen = !drawerOpen; renderAll(); });
+      document.getElementById('natClosePanelX').addEventListener('click', () => { drawerOpen = false; renderAll(); });
+      document.getElementById('btnNatHold').addEventListener('click', () => showToast('已对选中部队锁定 6 格牵引绳驻防 (H)'));
+      document.getElementById('btnNatRetreat').addEventListener('click', () => showToast('已触发一键消音回撤'));
+      document.getElementById('natChkPermanentWrap').addEventListener('click', () => { permanentRelease = !permanentRelease; renderAll(); });
+
+      document.getElementById('preset2').addEventListener('click', () => loadPreset(2));
+      document.getElementById('preset6').addEventListener('click', () => loadPreset(6));
+      document.getElementById('preset11').addEventListener('click', () => loadPreset(11));
+
+      window.addEventListener('keydown', e => { if (e.key === 'F8') { e.preventDefault(); drawerOpen = !drawerOpen; renderAll(); } });
+
+      loadPreset(2);
+    })();
+  </script>
+</body>
+</html>

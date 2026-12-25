@@ -27,6 +27,7 @@ namespace TABCoopMod.Patches
         private static Type _mayorType;
         private static PropertyInfo _idProp;
         private static DXObject _activeMayorModal;
+        private static readonly List<string> _activeOfferedMayorIds = new List<string>(2);
         private static int _lastDispatchedMayorLevel;
         private static int _lastDispatchedMayorTick = -1;
         private static double _lastDispatchedMayorWallMs = -10000.0;
@@ -245,7 +246,148 @@ namespace TABCoopMod.Patches
         internal static void SetActiveMayorWindow(DXObject modal)
         {
             _activeMayorModal = modal;
-            ModLogger.Info($"[MayorSync] Tracked open mayor selection modal (inModal={DXModalScreen.IsInModal}).");
+            _activeOfferedMayorIds.Clear();
+            ExtractOfferedMayorIdsFromModal(modal, _activeOfferedMayorIds);
+            ModLogger.Info($"[MayorSync] Tracked open mayor selection modal (inModal={DXModalScreen.IsInModal}, offered={string.Join(",", _activeOfferedMayorIds)}).");
+        }
+
+        internal static List<string> GetActiveOfferedMayorIds()
+        {
+            if (!IsActiveMayorWindowOpen() || _activeOfferedMayorIds.Count == 0)
+                return null;
+            return new List<string>(_activeOfferedMayorIds);
+        }
+
+        private sealed class RefEqualityComparer : IEqualityComparer<object>
+        {
+            public static readonly RefEqualityComparer Instance = new RefEqualityComparer();
+            public new bool Equals(object x, object y) => ReferenceEquals(x, y);
+            public int GetHashCode(object obj) => System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(obj);
+        }
+
+        private static bool IsEngineGraphRoot(object obj)
+        {
+            if (obj == null) return true;
+            if (obj is DXGame || obj is DXScene || obj is DXSystem || obj is DXProject || obj is DXTableManager)
+                return true;
+            Type t = obj.GetType();
+            if (GameBridge.LevelStateType != null && GameBridge.LevelStateType.IsAssignableFrom(t))
+                return true;
+            return false;
+        }
+
+        private static bool IsEngineGraphRootType(Type t)
+        {
+            if (t == null) return true;
+            if (typeof(DXGame).IsAssignableFrom(t)
+                || typeof(DXScene).IsAssignableFrom(t)
+                || typeof(DXSystem).IsAssignableFrom(t)
+                || typeof(DXProject).IsAssignableFrom(t)
+                || typeof(DXTableManager).IsAssignableFrom(t))
+                return true;
+            if (GameBridge.LevelStateType != null && GameBridge.LevelStateType.IsAssignableFrom(t))
+                return true;
+            return false;
+        }
+
+        private static void ExtractOfferedMayorIdsFromModal(DXObject root, List<string> outIds)
+        {
+            if (root == null || GameBridge.TypeZXMayor == null) return;
+            var mayorType = GameBridge.TypeZXMayor;
+            var idProp = mayorType.GetProperty("ID", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+            if (idProp == null) return;
+
+            var visited = new HashSet<object>(RefEqualityComparer.Instance);
+            var closureObjs = new HashSet<object>(RefEqualityComparer.Instance);
+            var stack = new Stack<object>();
+            stack.Push(root);
+            int budget = 1024;
+            const BindingFlags bf = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly;
+
+            while (stack.Count > 0 && budget-- > 0 && outIds.Count < 2)
+            {
+                object cur = stack.Pop();
+                if (cur == null || !visited.Add(cur)) continue;
+
+                if (mayorType.IsInstanceOfType(cur))
+                {
+                    string mid = null;
+                    try { mid = idProp.GetValue(cur) as string; } catch { }
+                    if (!string.IsNullOrEmpty(mid) && !outIds.Contains(mid))
+                        outIds.Add(mid);
+                    continue;
+                }
+
+                if (cur is Delegate del)
+                {
+                    foreach (var d in del.GetInvocationList())
+                    {
+                        if (d.Target != null && !IsEngineGraphRoot(d.Target) && !visited.Contains(d.Target))
+                        {
+                            closureObjs.Add(d.Target);
+                            stack.Push(d.Target);
+                        }
+                    }
+                    continue;
+                }
+
+                if (IsEngineGraphRoot(cur)) continue;
+
+                Type ct = cur.GetType();
+                if (ct.IsPrimitive || ct == typeof(string) || ct.IsEnum) continue;
+                bool isClosure = closureObjs.Contains(cur)
+                    || ct.Name.IndexOf("DisplayClass", StringComparison.Ordinal) >= 0;
+
+                // Walk base types explicitly so private backing fields like DXButton.Activated are visible!
+                for (Type t = ct; t != null && t != typeof(object); t = t.BaseType)
+                {
+                    foreach (var fi in t.GetFields(bf))
+                    {
+                        Type ft = fi.FieldType;
+                        if (ft.IsPrimitive || ft == typeof(string) || ft.IsEnum) continue;
+                        if (IsEngineGraphRootType(ft)) continue;
+                        string fn = fi.Name;
+                        if (fn.IndexOf("Parent", StringComparison.OrdinalIgnoreCase) >= 0
+                            || fn.IndexOf("Scene", StringComparison.OrdinalIgnoreCase) >= 0
+                            || fn.IndexOf("Owner", StringComparison.OrdinalIgnoreCase) >= 0
+                            || fn.IndexOf("Modal", StringComparison.OrdinalIgnoreCase) >= 0
+                            || fn.IndexOf("Root", StringComparison.OrdinalIgnoreCase) >= 0)
+                            continue;
+
+                        bool isNestedClosureType = ft.IsNested && ft.IsClass && !typeof(DXObject).IsAssignableFrom(ft);
+                        bool interesting = mayorType.IsAssignableFrom(ft)
+                            || typeof(Delegate).IsAssignableFrom(ft)
+                            || typeof(System.Collections.IList).IsAssignableFrom(ft)
+                            || (!isClosure && typeof(DXObject).IsAssignableFrom(ft))
+                            || (isClosure && isNestedClosureType)
+                            || ft.Name.IndexOf("DisplayClass", StringComparison.Ordinal) >= 0;
+                        if (!interesting) continue;
+                        object fv = null;
+                        try { fv = fi.GetValue(cur); } catch { }
+                        if (fv == null || IsEngineGraphRoot(fv)) continue;
+                        if (fv is System.Collections.IList list)
+                        {
+                            for (int i = 0; i < list.Count && i < 64; i++)
+                            {
+                                object item = null;
+                                try { item = list[i]; } catch { }
+                                if (item == null || IsEngineGraphRoot(item) || visited.Contains(item)) continue;
+                                Type it = item.GetType();
+                                if (isClosure && !typeof(DXObject).IsAssignableFrom(it) && (it.IsNested || it.Name.IndexOf("DisplayClass", StringComparison.Ordinal) >= 0))
+                                    closureObjs.Add(item);
+                                stack.Push(item);
+                            }
+                        }
+                        else if (!visited.Contains(fv))
+                        {
+                            Type vt = fv.GetType();
+                            if (isClosure && !typeof(DXObject).IsAssignableFrom(vt) && (vt.IsNested || vt.Name.IndexOf("DisplayClass", StringComparison.Ordinal) >= 0))
+                                closureObjs.Add(fv);
+                            stack.Push(fv);
+                        }
+                    }
+                }
+            }
         }
 
         internal static void NotifyRemoteMayorCommitted(int currentMayorCount)
@@ -264,6 +406,7 @@ namespace TABCoopMod.Patches
         {
             var modal = _activeMayorModal;
             _activeMayorModal = null;
+            _activeOfferedMayorIds.Clear();
             if (modal == null || modal.Scene == null) return;
 
             if (!GameBridge.CloseZXWindow(modal))
@@ -277,6 +420,7 @@ namespace TABCoopMod.Patches
         internal static void ResetTracking()
         {
             _activeMayorModal = null;
+            _activeOfferedMayorIds.Clear();
             _lastDispatchedMayorLevel = 0;
             _lastDispatchedMayorTick = -1;
             _lastDispatchedMayorWallMs = -10000.0;
@@ -373,6 +517,7 @@ namespace TABCoopMod.Patches
             }
 
             _activeMayorModal = null;
+            _activeOfferedMayorIds.Clear();
             NoteLocalUiSelectedMayor(id, curTick);
 
             CommandInterceptor.Dispatch(new NetCommand

@@ -597,7 +597,10 @@ namespace TABCoopMod.Commands
                     case NetCommandType.SetGameSpeed:
                         if (DXGame.Current != null)
                         {
-                            DXGame.Current.GameSpeed = Math.Max(0.0, Math.Min(20.0, (double)netCmd.GameSpeed));
+                            double maxSpeed = (!TABCoopMod.Sync.CoopSessionManager.IsInSyncedLevel && TABCoopMod.Testing.TestHarnessConfig.HeadlessNoRender)
+                                ? 60.0
+                                : 20.0;
+                            DXGame.Current.GameSpeed = Math.Max(0.0, Math.Min(maxSpeed, (double)netCmd.GameSpeed));
                             ShowBannerOutsideDet(Loc.F("cmd.speed_set", netCmd.PlayerId, DXGame.Current.GameSpeed.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)), Color.Gold, 1200);
                         }
                         break;
@@ -920,9 +923,12 @@ namespace TABCoopMod.Commands
                     if (GameBridge.IsRepairCommand(cmd) && executor is DXEntity repairExecEnt)
                         GameBridge.NormalizeOrphanedStructureRepairState(repairExecEnt);
 
-                    if (GameBridge.IsResourceSpendingCommand(cmd, executor))
+                    string preExecCmdTypeName = cmd.GetType().FullName;
+                    bool isImmediateRemovalCmd = preExecCmdTypeName == ObfuscatedSymbols.Type_UndoBuilding
+                        || preExecCmdTypeName == ObfuscatedSymbols.Type_Destroy;
+                    if (GameBridge.IsResourceSpendingCommand(cmd, executor) || isImmediateRemovalCmd)
                     {
-                        if (!recalcedBeforeSpend)
+                        if (!recalcedBeforeSpend && !isImmediateRemovalCmd)
                         {
                             recalcedBeforeSpend = true;
                             RecalculateActiveEconomyState();

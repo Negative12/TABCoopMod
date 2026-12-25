@@ -1016,6 +1016,12 @@ namespace TABCoopMod.Determinism
             {
                 double soloSpeed = __instance.GameSpeed;
                 int soloMax = soloSpeed > 1.05 ? Math.Max(2, (int)Math.Ceiling(soloSpeed)) : 2;
+                if (Testing.TestHarnessConfig.HeadlessNoRender && soloMax > 8)
+                {
+                    // Cap each zero-render outer iteration to 8 ticks (~0.267s game time) so ControlServer
+                    // RPCs and PostMethods drain with micro-level latency before immediately looping again.
+                    soloMax = 8;
+                }
                 maxTicksThisFrame = LockstepClock.ConsumeHostRealTimeTicks(soloSpeed, soloMax);
             }
             else
@@ -1036,6 +1042,7 @@ namespace TABCoopMod.Determinism
             // any remaining due ticks (maxTicksThisFrame - 1) execute via bounded post-render catchup in FinishFrame.
             bool canOverlapAsync = (inCoop || Testing.TestHarnessConfig.SoloDeterministicMode)
                 && !Testing.TestHarnessConfig.DisableAsyncTick
+                && !Testing.TestHarnessConfig.HeadlessNoRender
                 && !Testing.DeterministicReplayVerifier.IsRunning;
 
             if (canOverlapAsync)

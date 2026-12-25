@@ -1,0 +1,1533 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TABCoopMod — 副官多编队可视化托管 UI 与交互沙盒 (v2)</title>
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    :root {
+      --background: #0c1013;
+      --card: #141a1f;
+      --border: #2a3640;
+      --foreground: #f2ebd9;
+      --muted-foreground: #94a3b0;
+      --primary: #5ad4e6;
+      --success: #52d18c;
+      --warning: #f0b44c;
+      --error: #ef6464;
+    }
+    body {
+      background: var(--background);
+      color: var(--foreground);
+      font-family: "Microsoft YaHei", "PingFang SC", "Segoe UI", sans-serif;
+    }
+    .tab-brass-bar {
+      background: linear-gradient(180deg, #252018 0%, #15120e 100%);
+      border: 1px solid #8b6834;
+      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.65), inset 0 1px 0 rgba(255, 224, 150, 0.18);
+    }
+    .tab-capsule-active {
+      background: linear-gradient(180deg, #1a3829 0%, #0f2319 100%);
+      border: 1px solid #52d18c;
+      color: #c9ffe3;
+      box-shadow: 0 0 12px rgba(82, 209, 140, 0.25);
+    }
+    .tab-capsule-paused {
+      background: linear-gradient(180deg, #2a2622 0%, #191614 100%);
+      border: 1px solid #6b5d49;
+      color: #c7baa5;
+    }
+    .tab-menu-panel {
+      background: linear-gradient(180deg, rgba(20, 24, 27, 0.96) 0%, rgba(12, 15, 18, 0.97) 100%);
+      border: 1px solid #9c7438;
+      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.82), inset 0 0 0 1px rgba(243, 216, 140, 0.12);
+    }
+    .tab-squad-card {
+      background: linear-gradient(180deg, rgba(31, 38, 41, 0.95) 0%, rgba(18, 23, 25, 0.95) 100%);
+      border: 1px solid #57462b;
+      transition: border-color 0.14s ease, box-shadow 0.14s ease;
+    }
+    .tab-squad-card.card-selected {
+      border-color: #f3d078;
+      box-shadow: 0 0 0 1px rgba(243, 208, 120, 0.35), 0 4px 14px rgba(0, 0, 0, 0.5);
+    }
+    .tab-btn {
+      background: linear-gradient(180deg, #262f2c 0%, #161d1b 100%);
+      border: 1px solid #574528;
+      color: #e9dec4;
+      transition: all 0.12s ease;
+    }
+    .tab-btn:hover:not(:disabled) {
+      border-color: #cfa04e;
+      color: #fff5d6;
+      filter: brightness(1.12);
+    }
+    .tab-btn:disabled {
+      opacity: 0.4;
+      cursor: not-allowed;
+    }
+    .tab-btn-semi {
+      background: linear-gradient(180deg, #1f4f36 0%, #123121 100%);
+      border-color: #5ee099;
+      color: #dcffec;
+    }
+    .tab-btn-local {
+      background: linear-gradient(180deg, #1e4b54 0%, #133036 100%);
+      border-color: #5ad4e6;
+      color: #d8fbff;
+    }
+    .tab-btn-gold {
+      background: linear-gradient(180deg, #5e431c 0%, #3b2910 100%);
+      border-color: #e0b15a;
+      color: #ffecb8;
+    }
+    .tab-btn-danger {
+      background: linear-gradient(180deg, #4b2222 0%, #2d1313 100%);
+      border-color: #c95b5b;
+      color: #ffd4d4;
+    }
+    canvas {
+      touch-action: none;
+      user-select: none;
+    }
+  </style>
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] antialiased m-0 p-3 sm:p-4">
+  <div class="max-w-7xl mx-auto space-y-3 min-w-0">
+
+    <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[var(--border)]">
+      <div class="min-w-0">
+        <div class="flex items-center gap-2 flex-wrap">
+          <h1 class="text-base font-bold tracking-tight text-[var(--foreground)]">TABCoopMod — 副官多编队托管 UI 与「加入 / 移出 / 溢出」交互沙盒</h1>
+          <span class="text-xs px-2 py-0.5 rounded bg-[var(--card)] border border-[var(--border)] text-[var(--muted-foreground)]">与原版 1~8 编队完全独立 · 最多 4 支战术托管队 (α/β/γ/δ)</span>
+        </div>
+        <p class="text-xs text-[var(--muted-foreground)] mt-0.5">
+          试试：① 点连续两次 <b>「+ 兵营产游侠」</b> 看 `α队(5/6)` 满编后的<b>新兵溢出留集结点</b>；② 框选单位点 <b>「+ 新建托管队」</b> 或卡片上的 <b>「+并入」</b> 体验单归属迁移与 4 槽上限保护！
+        </p>
+      </div>
+      <div class="flex flex-wrap items-center gap-1.5 text-xs">
+        <button id="btnSpawnUnit" class="px-2.5 py-1.5 rounded bg-[var(--card)] hover:opacity-90 border border-[var(--border)] font-semibold text-[var(--success)] cursor-pointer">+ 兵营产游侠 (测满编溢出)</button>
+        <button id="btnSpawnSniper" class="px-2.5 py-1.5 rounded bg-[var(--card)] hover:opacity-90 border border-[var(--border)] font-medium cursor-pointer">+ 产自由狙击手</button>
+        <button id="btnSpawnWave" class="px-2.5 py-1.5 rounded bg-[var(--card)] hover:opacity-90 border border-[var(--border)] font-medium text-[var(--warning)] cursor-pointer">⚡ 刷特感袭击</button>
+        <button id="btnReset" class="px-2.5 py-1.5 rounded bg-[var(--card)] hover:opacity-90 border border-[var(--border)] text-[var(--muted-foreground)] cursor-pointer">重置双编队开局</button>
+      </div>
+    </div>
+
+    <div class="grid grid-cols-1 lg:grid-cols-12 gap-3 items-start">
+
+      <div class="lg:col-span-8 space-y-2 min-w-0">
+        <div class="relative w-full rounded-lg overflow-hidden border border-[var(--border)] shadow-lg bg-[#111615]">
+
+          <div class="relative z-20 flex flex-wrap items-center justify-between gap-1.5 px-2.5 py-1.5 bg-black/60 backdrop-blur-[2px] border-b border-amber-900/40 text-xs select-none">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <div class="tab-brass-bar px-2 py-0.5 rounded text-xs font-mono text-amber-200/90 hidden sm:flex items-center gap-1.5">
+                <span class="inline-block w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
+                <span>TPS 30.0</span>
+              </div>
+
+              <div class="inline-flex items-stretch rounded overflow-hidden shadow">
+                <button id="hudCapsuleMain" title="左键（或 F8）一键总暂停 / 恢复所有托管编队"
+                  class="tab-capsule-active px-2.5 py-0.5 text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-all">
+                  <span id="capsuleDot" class="inline-block w-2 h-2 rounded-full bg-emerald-300"></span>
+                  <span id="capsuleLabel">副官: 2队运行 (9兵)</span>
+                </button>
+                <button id="hudCapsuleArrow" title="展开 / 收起托管编队管理面板"
+                  class="tab-brass-bar px-2 py-0.5 text-xs text-amber-200 hover:text-white cursor-pointer border-l-0">
+                  <span id="capsuleChevron">▴</span>
+                </button>
+              </div>
+
+              <div id="topSquadChips" class="flex flex-wrap items-center gap-1"></div>
+            </div>
+
+            <div class="flex items-center gap-2 font-mono text-xs text-amber-100/90">
+              <span id="statFreeUnits" class="text-stone-300">自由兵: 0</span>
+              <span id="statWokenBoss" class="text-emerald-300">高达: 沉睡</span>
+            </div>
+          </div>
+
+          <div id="tacticalMenu" class="absolute left-2.5 top-10 z-30 w-[calc(100%-1.25rem)] sm:w-[545px] tab-menu-panel rounded-md p-2.5 text-xs space-y-2">
+            <div class="flex flex-wrap items-center justify-between gap-1.5 border-b border-amber-800/45 pb-1.5">
+              <div class="flex items-center gap-1.5 flex-wrap">
+                <span class="font-bold text-amber-200">⚔ 托管编队管理</span>
+                <span id="slotCounterBadge" class="px-1.5 py-0.5 rounded bg-black/50 border border-amber-900/50 font-mono text-xs text-amber-100/80">槽位 2/4</span>
+              </div>
+              <div class="flex items-center gap-1">
+                <button id="btnCreateSquad" class="tab-btn tab-btn-gold px-2 py-1 rounded text-xs font-semibold cursor-pointer">
+                  + 以选中兵新建编队
+                </button>
+                <button id="btnEjectSelected" class="tab-btn px-2 py-1 rounded text-xs cursor-pointer" title="将当前框选单位移出托管，恢复为无托管自由身">
+                  - 移出托管
+                </button>
+                <button id="btnCloseMenu" class="text-amber-200/70 hover:text-amber-100 px-1.5 py-0.5 cursor-pointer">✕</button>
+              </div>
+            </div>
+
+            <div id="squadCardsGrid" class="grid grid-cols-1 sm:grid-cols-2 gap-1.5"></div>
+
+            <div class="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-amber-900/45 text-xs text-amber-100/80">
+              <label class="inline-flex items-center gap-1.5 cursor-pointer">
+                <input id="chkManualRelease" type="checkbox" class="accent-amber-500 cursor-pointer" />
+                <span>手操右键即<b>永久退队</b> <span class="opacity-65">(默认不勾=暂挂6s自动归队)</span></span>
+              </label>
+              <div class="flex items-center gap-1">
+                <button id="actHoldLocal" class="tab-btn px-2 py-0.5 rounded text-xs cursor-pointer">选中就地驻防(H)</button>
+                <button id="actSilentRetreat" class="tab-btn px-2 py-0.5 rounded text-xs cursor-pointer">选中消音回撤</button>
+              </div>
+            </div>
+          </div>
+
+          <canvas id="battleCanvas" width="780" height="480" class="block w-full h-auto cursor-crosshair"></canvas>
+
+          <div class="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 bg-black/75 border-t border-amber-900/35 text-xs text-stone-300">
+            <div class="flex flex-wrap items-center gap-1">
+              <span class="text-stone-400">快速选兵:</span>
+              <button id="selFree" class="tab-btn px-2 py-0.5 rounded text-xs cursor-pointer">选无托管自由兵</button>
+              <button id="selRangers" class="tab-btn px-2 py-0.5 rounded text-xs cursor-pointer">全选游侠</button>
+              <button id="selLoud" class="tab-btn px-2 py-0.5 rounded text-xs cursor-pointer">选枪兵+狙击</button>
+            </div>
+            <div class="flex flex-wrap items-center gap-1">
+              <span class="text-stone-400">鼠标左键模式:</span>
+              <button data-tool="select" class="tool-btn tab-btn tab-btn-gold px-2 py-0.5 rounded text-xs cursor-pointer">框选 (默认)</button>
+              <button data-tool="amove" class="tool-btn tab-btn px-2 py-0.5 rounded text-xs cursor-pointer">A+左 推进</button>
+              <button data-tool="move" class="tool-btn tab-btn px-2 py-0.5 rounded text-xs cursor-pointer">右键 纯移动</button>
+              <button data-tool="sector" class="tool-btn tab-btn px-2 py-0.5 rounded text-xs cursor-pointer">划防区圆</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="lg:col-span-4 space-y-3 min-w-0">
+
+        <div class="p-3 rounded-lg bg-[var(--card)] border border-[var(--border)] space-y-2.5 text-xs">
+          <div class="flex items-center justify-between border-b border-[var(--border)] pb-1.5">
+            <span class="font-bold text-[var(--foreground)]">📊 当前选中/聚焦编队底层状态</span>
+            <span id="inspSquadTag" class="px-2 py-0.5 rounded font-mono text-xs bg-[var(--background)] border border-[var(--border)]">β 东路攻坚</span>
+          </div>
+
+          <div class="grid grid-cols-2 gap-2 font-mono text-xs">
+            <div class="p-2 rounded bg-[var(--background)] border border-[var(--border)]">
+              <div class="text-[var(--muted-foreground)]">编队模式 & 掩码</div>
+              <div id="inspModeMask" class="font-bold mt-0.5 text-[var(--foreground)]">局部辅助 (0..20)</div>
+            </div>
+            <div class="p-2 rounded bg-[var(--background)] border border-[var(--border)]">
+              <div class="text-[var(--muted-foreground)]">编制人数 / 软上限</div>
+              <div id="inspCap" class="font-bold mt-0.5 text-[var(--foreground)]">4 / ∞ (主力不限)</div>
+            </div>
+            <div class="p-2 rounded bg-[var(--background)] border border-[var(--border)]">
+              <div class="text-[var(--muted-foreground)]">姿态 `goal_type`</div>
+              <div id="inspGoal" class="font-bold mt-0.5 text-[var(--primary)]">CLEAR_PUSH (1)</div>
+            </div>
+            <div class="p-2 rounded bg-[var(--background)] border border-[var(--border)]">
+              <div class="text-[var(--muted-foreground)]">新兵信标 `📥`</div>
+              <div id="inspAutoIn" class="font-bold mt-0.5 text-[var(--muted-foreground)]">关闭 (防抢主力)</div>
+            </div>
+          </div>
+
+          <div class="p-2 rounded bg-[var(--background)] border border-[var(--border)] space-y-1 text-xs leading-relaxed text-[var(--muted-foreground)]">
+            <div class="font-semibold text-[var(--foreground)]">已实装的「加入 · 移出 · 溢出」保护机制：</div>
+            <div>• <b>互斥单归属</b>：框选旧队兵点另一队的 <span class="text-[var(--foreground)]">[+并入]</span> 自动从旧队剥离，绝不双队抢控制权。</div>
+            <div>• <b>巡防满编溢出</b>：半托管队设软上限（演示为 <span class="font-mono">6</span> 人，匹配 7 建筑槽），<span class="font-mono">📥</span> 满员后新兵自动溢出留在集结点变自由预备队。</div>
+            <div>• <b>4 槽上限溢出</b>：满 4 队新建时优先自动回收 <span class="font-mono">0</span> 人空队；全满时锁定新建并高亮 <span class="text-[var(--foreground)]">[+并入]</span> 引导合流，零滚动条。</div>
+          </div>
+        </div>
+
+        <div class="p-3 rounded-lg bg-[var(--card)] border border-[var(--border)] space-y-2 text-xs">
+          <div class="flex items-center justify-between border-b border-[var(--border)] pb-1.5">
+            <span class="font-bold text-[var(--foreground)]">📜 编队流转与微操实时日志</span>
+            <button id="btnClearLog" class="text-xs text-[var(--muted-foreground)] hover:text-[var(--foreground)] cursor-pointer">清空</button>
+          </div>
+          <div id="eventLog" class="space-y-1 font-mono text-xs min-h-[165px] max-h-[230px] overflow-y-auto pr-1"></div>
+        </div>
+
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (() => {
+      const CELL = 12;
+      const W_CELLS = 65;
+      const H_CELLS = 480 / CELL;
+      const CC_XY = { x: 29, y: 21 };
+      const RALLY_XY = { x: 29, y: 24.8 };
+      const MAX_SQUAD_SLOTS = 4;
+
+      const SQUAD_PALETTE = [
+        { greek: 'α', color: '#34d399', ring: 'rgba(52, 211, 153, 0.9)', bg: 'rgba(16, 65, 47, 0.85)' },
+        { greek: 'β', color: '#38bdf8', ring: 'rgba(56, 189, 248, 0.9)', bg: 'rgba(18, 58, 74, 0.85)' },
+        { greek: 'γ', color: '#fbbf24', ring: 'rgba(251, 191, 36, 0.9)', bg: 'rgba(72, 50, 14, 0.85)' },
+        { greek: 'δ', color: '#c084fc', ring: 'rgba(192, 132, 252, 0.9)', bg: 'rgba(58, 28, 82, 0.85)' },
+      ];
+
+      const canvas = document.getElementById('battleCanvas');
+      const ctx = canvas.getContext('2d');
+
+      let globalPaused = false;
+      let menuOpen = true;
+      let clickTool = 'select';
+      let pendingSectorSquadId = null;
+      let aKeyArmed = false;
+
+      let squads = [];
+      let nextSquadUid = 1;
+
+      let buildings = [];
+      let walls = [];
+      let units = [];
+      let enemies = [];
+      let projectiles = [];
+      let floatTexts = [];
+      let cmdEffects = [];
+      let noiseGrid = {};
+      let simTime = 0;
+      let nextUnitId = 1;
+      let nextEnemyId = 1;
+      let trickleTimer = 0;
+      let noiseDecayTimer = 0;
+
+      let dragStart = null;
+      let dragCur = null;
+      let isDragging = false;
+
+      const UNIT_SPECS = {
+        Ranger:  { label: '游侠', hp: 60,  speed: 4.0, range: 6.0, dmg: 11, windup: 0.20, cd: 0.75, noise: 1,  color: '#6ee7b7', radius: 0.48 },
+        Soldier: { label: '士兵', hp: 120, speed: 2.5, range: 5.0, dmg: 17, windup: 0.20, cd: 0.35, noise: 4,  color: '#60a5fa', radius: 0.54 },
+        Sniper:  { label: '狙击', hp: 150, speed: 1.85,range: 8.2, dmg: 110,windup: 1.45, cd: 0.55, noise: 10, color: '#f59e0b', radius: 0.56 },
+      };
+
+      const ENEMY_SPECS = {
+        Walker: { label: '慢尸', hp: 38,  speed: 0.65, range: 0.9, dps: 8,  aggro: 5.0, alpha: 2.0, rank: 1, color: '#9ca3af', r: 0.44 },
+        Runner: { label: '跑尸', hp: 48,  speed: 2.05, range: 0.95,dps: 13, aggro: 6.2, alpha: 3.5, rank: 2, color: '#f87171', r: 0.46 },
+        Chubby: { label: '胖子', hp: 360, speed: 1.35, range: 1.1, dps: 36, aggro: 5.5, alpha: 3.0, rank: 5, color: '#a3e635', r: 0.74 },
+        Mutant: { label: '高达', hp: 1400,speed: 3.40, range: 1.35,dps: 95, aggro: 7.0, alpha: 10.0,rank: 9, color: '#e879f9', r: 0.98 },
+      };
+
+      const logEl = document.getElementById('eventLog');
+      let lastLogMsg = '';
+      let lastLogTime = -10;
+      function pushLog(tag, msg, tone = 'normal') {
+        if (msg === lastLogMsg && simTime - lastLogTime < 1.5) return;
+        lastLogMsg = msg;
+        lastLogTime = simTime;
+        const row = document.createElement('div');
+        const cls = tone === 'warn'
+          ? 'text-[var(--warning)]'
+          : tone === 'danger'
+          ? 'text-[var(--error)]'
+          : tone === 'ok'
+          ? 'text-[var(--success)]'
+          : 'text-[var(--muted-foreground)]';
+        row.className = `${cls} leading-snug`;
+        row.textContent = `[${simTime.toFixed(1).padStart(5, ' ')}s] [${tag}] ${msg}`;
+        logEl.prepend(row);
+        while (logEl.children.length > 32) logEl.removeChild(logEl.lastChild);
+      }
+      document.getElementById('btnClearLog').addEventListener('click', () => { logEl.innerHTML = ''; });
+
+      function addFloatText(x, y, text, color = '#fef08a') {
+        floatTexts.push({ x, y, text, color, life: 1.35 });
+      }
+      function dist(a, b) { return Math.hypot(a.x - b.x, a.y - b.y); }
+      function getSquad(sqId) { return squads.find(s => s.id === sqId) || null; }
+      function getSquadUnits(sqId) { return units.filter(u => u.squadId === sqId); }
+
+      function firstFreePaletteSlot() {
+        const used = new Set(squads.map(s => s.slotIdx));
+        for (let i = 0; i < MAX_SQUAD_SLOTS; i++) {
+          if (!used.has(i)) return i;
+        }
+        return 0;
+      }
+
+      function autoSquadName(slotIdx, memberUnits, mode) {
+        const g = SQUAD_PALETTE[slotIdx].greek;
+        const hasSniper = memberUnits.some(u => u.type === 'Sniper');
+        const hasSoldier = memberUnits.some(u => u.type === 'Soldier');
+        if (mode === 'semi') return `${g} 家防巡逻队`;
+        if (hasSniper || hasSoldier) return `${g} 攻坚推进队`;
+        return `${g} 机动分队`;
+      }
+
+      function pruneEmptySquads(silent = false) {
+        const before = squads.length;
+        squads = squads.filter(sq => {
+          const cnt = getSquadUnits(sq.id).length;
+          if (cnt > 0 || sq.autoAcceptNew) return true;
+          if (!silent) pushLog('空队回收', `编队【${sq.name}】人数归零且未开启📥收新兵，已自动回收槽位。`);
+          return false;
+        });
+        if (squads.length !== before) renderSquadUI();
+      }
+
+      function initDefaultMatch() {
+        simTime = 0;
+        globalPaused = false;
+        noiseGrid = {};
+        projectiles = [];
+        floatTexts = [];
+        cmdEffects = [];
+        squads = [];
+        nextSquadUid = 1;
+        nextUnitId = 1;
+        nextEnemyId = 1;
+
+        buildings = [
+          { id: 100, type: 'CC',      label: '指挥中心', x: CC_XY.x, y: CC_XY.y, hp: 1200, maxHp: 1200, size: 3.4, underAtk: 0 },
+          { id: 101, type: 'Tent',    label: '北帐篷',   x: 28, y: 12.0, hp: 80, maxHp: 80, size: 1.6, underAtk: 0 },
+          { id: 102, type: 'Sawmill', label: '西锯木厂', x: 18.5, y: 19.5, hp: 150, maxHp: 150, size: 1.8, underAtk: 0 },
+          { id: 103, type: 'Tent',    label: '西南帐篷', x: 20.5, y: 28.5, hp: 80, maxHp: 80, size: 1.6, underAtk: 0 },
+          { id: 104, type: 'Tesla',   label: '南电塔',   x: 30.5, y: 30.5, hp: 120, maxHp: 120, size: 1.3, underAtk: 0 },
+          { id: 105, type: 'Tesla',   label: '东前哨塔', x: 38.0, y: 20.5, hp: 120, maxHp: 120, size: 1.3, underAtk: 0 },
+        ];
+
+        walls = [];
+        for (let wy = 14.5; wy <= 17.5; wy += 1.0) walls.push({ x: 36.5, y: wy });
+
+        const sqAlpha = {
+          id: nextSquadUid++,
+          slotIdx: 0,
+          name: 'α 家防巡逻队',
+          mode: 'semi',
+          forceLoud: false,
+          autoAcceptNew: true,
+          softCap: 6,
+          sector: null,
+          goalType: 0,
+          goalX: CC_XY.x,
+          goalY: CC_XY.y,
+        };
+        const sqBeta = {
+          id: nextSquadUid++,
+          slotIdx: 1,
+          name: 'β 东路攻坚队',
+          mode: 'local',
+          forceLoud: false,
+          autoAcceptNew: false,
+          softCap: 99,
+          sector: null,
+          goalType: 1,
+          goalX: 50.0,
+          goalY: 21.0,
+        };
+        squads.push(sqAlpha, sqBeta);
+
+        units = [];
+        const addU = (type, x, y, squadId, selected = false) => {
+          const sp = UNIT_SPECS[type];
+          const sq = getSquad(squadId);
+          units.push({
+            id: nextUnitId++,
+            type,
+            x, y,
+            hp: sp.hp,
+            maxHp: sp.hp,
+            windup: 0,
+            cd: 0,
+            prio: 0,
+            selected,
+            squadId,
+            localGoal: sq ? sq.goalType : 0,
+            goalX: sq ? sq.goalX : x,
+            goalY: sq ? sq.goalY : y,
+            manualOverrideUntil: -1,
+            idleTimer: 0,
+            moveTarget: null,
+            statusTag: '',
+            kiteCooldown: 0,
+          });
+        };
+
+        addU('Ranger', 26.5, 17.5, sqAlpha.id, false);
+        addU('Ranger', 23.5, 22.0, sqAlpha.id, false);
+        addU('Ranger', 28.0, 26.5, sqAlpha.id, false);
+        addU('Ranger', 31.5, 25.0, sqAlpha.id, false);
+        addU('Ranger', 31.5, 16.5, sqAlpha.id, false);
+
+        addU('Soldier', 39.2, 20.8, sqBeta.id, true);
+        addU('Soldier', 39.2, 22.4, sqBeta.id, true);
+        addU('Sniper',  37.6, 21.0, sqBeta.id, true);
+        addU('Sniper',  37.6, 22.6, sqBeta.id, true);
+
+        enemies = [];
+        const addE = (type, x, y, awake = false) => {
+          const sp = ENEMY_SPECS[type];
+          enemies.push({ id: nextEnemyId++, type, x, y, hp: sp.hp, maxHp: sp.hp, awake, pollTimer: Math.random() * 2.0 });
+        };
+
+        addE('Walker', 46.5, 20.0, true);
+        addE('Walker', 47.5, 22.2, true);
+        addE('Runner', 48.8, 21.0, true);
+        addE('Chubby', 49.5, 22.8, true);
+        addE('Walker', 51.8, 19.2, false);
+        addE('Mutant', 55.5, 30.5, false);
+        addE('Runner', 54.0, 29.2, false);
+        addE('Runner', 54.0, 10.0, false);
+        addE('Chubby', 54.8, 9.0, false);
+
+        addE('Walker', 27.5, 4.5, true);
+        addE('Walker', 9.5,  18.5, true);
+        addE('Runner', 13.0, 32.5, true);
+        addE('Walker', 31.5, 37.0, true);
+
+        pushLog('双编队协同', 'α队(5/6 游侠) 正在家里【半托管巡防】；β队(2兵+2狙) 正在东口【局部辅助·控噪推进】，两队独立运行互不干扰！', 'ok');
+        renderSquadUI();
+      }
+
+      function createSquadFromSelection() {
+        const sel = units.filter(u => u.selected);
+        if (!sel.length) {
+          pushLog('提示', '请先在战场上左键框选至少 1 名单位，再点击新建托管编队。', 'warn');
+          return;
+        }
+
+        if (squads.length >= MAX_SQUAD_SLOTS) {
+          const emptyIdx = squads.findIndex(s => getSquadUnits(s.id).length === 0);
+          if (emptyIdx >= 0) {
+            const removed = squads.splice(emptyIdx, 1)[0];
+            pushLog('空槽覆写', `已满 4 槽，自动回收 0 人空编队【${removed.name}】以腾出槽位！`, 'ok');
+          } else {
+            pushLog('4槽上限保护', '当前 4 个托管槽位 (α/β/γ/δ) 均满员运行中！请点击任一现有卡片上的【+并入】合流，或先解散旧队（避免出滚动条）。', 'warn');
+            return;
+          }
+        }
+
+        const slotIdx = firstFreePaletteSlot();
+        const mostlyRangers = sel.filter(u => u.type === 'Ranger').length >= sel.length * 0.6;
+        const defaultMode = mostlyRangers ? 'semi' : 'local';
+        const cx = sel.reduce((s, u) => s + u.x, 0) / sel.length;
+        const cy = sel.reduce((s, u) => s + u.y, 0) / sel.length;
+
+        const newSq = {
+          id: nextSquadUid++,
+          slotIdx,
+          name: autoSquadName(slotIdx, sel, defaultMode),
+          mode: defaultMode,
+          forceLoud: false,
+          autoAcceptNew: squads.every(s => !s.autoAcceptNew) && defaultMode === 'semi',
+          softCap: defaultMode === 'semi' ? Math.max(6, sel.length + 2) : 99,
+          sector: null,
+          goalType: defaultMode === 'semi' ? 0 : 2,
+          goalX: cx,
+          goalY: cy,
+        };
+        squads.push(newSq);
+
+        let migrated = 0;
+        sel.forEach(u => {
+          if (u.squadId !== null && u.squadId !== newSq.id) migrated++;
+          u.squadId = newSq.id;
+          u.manualOverrideUntil = -1;
+          u.localGoal = newSq.goalType;
+          u.goalX = u.x;
+          u.goalY = u.y;
+        });
+
+        pruneEmptySquads(true);
+        pushLog(
+          '新建编队',
+          `已创建【${newSq.name}】(${sel.length}兵, 默认${defaultMode === 'semi' ? '半托管' : '局部辅助'})${migrated > 0 ? `，其中 ${migrated} 兵已自动从旧编队平滑剥离` : ''}。`,
+          'ok'
+        );
+        renderSquadUI();
+      }
+
+      function mergeSelectionIntoSquad(targetSqId) {
+        const sq = getSquad(targetSqId);
+        const sel = units.filter(u => u.selected);
+        if (!sq || !sel.length) return;
+
+        const curMembers = getSquadUnits(sq.id);
+        const incoming = sel.filter(u => u.squadId !== sq.id);
+        if (!incoming.length) {
+          pushLog('提示', `选中的单位已经全部在【${sq.name}】中。`);
+          return;
+        }
+
+        if (sq.mode === 'semi' && curMembers.length + incoming.length > sq.softCap) {
+          sq.softCap = curMembers.length + incoming.length;
+          pushLog('编制扩容', `玩家显式并入，【${sq.name}】巡防编制上限已自动扩至 ${sq.softCap} 人。`, 'ok');
+        }
+
+        incoming.forEach(u => {
+          u.squadId = sq.id;
+          u.manualOverrideUntil = -1;
+          u.localGoal = sq.goalType;
+          u.goalX = sq.goalX;
+          u.goalY = sq.goalY;
+        });
+
+        pruneEmptySquads(false);
+        pushLog('并入编队', `${incoming.length} 名单位已并入【${sq.name}】（现共 ${getSquadUnits(sq.id).length} 兵）。`, 'ok');
+        renderSquadUI();
+      }
+
+      function ejectSelectionFromSquads() {
+        const sel = units.filter(u => u.selected && u.squadId !== null);
+        if (!sel.length) return;
+        sel.forEach(u => {
+          u.squadId = null;
+          u.manualOverrideUntil = -1;
+          u.localGoal = 0;
+          u.statusTag = '';
+        });
+        pruneEmptySquads(false);
+        pushLog('移出托管', `已将 ${sel.length} 名选中单位移出托管编队，恢复为自由手操单位。`, 'warn');
+        renderSquadUI();
+      }
+
+      function spawnBarracksUnit(type) {
+        const sp = UNIT_SPECS[type];
+        let targetSq = null;
+        let overflowedSqNames = [];
+
+        if (type === 'Ranger') {
+          for (const sq of squads) {
+            if (!sq.autoAcceptNew) continue;
+            const cnt = getSquadUnits(sq.id).length;
+            if (sq.mode === 'semi' && cnt >= sq.softCap) {
+              overflowedSqNames.push(`${sq.name}(${cnt}/${sq.softCap})`);
+              continue;
+            }
+            targetSq = sq;
+            break;
+          }
+        }
+
+        const ux = RALLY_XY.x + (Math.random() - 0.5) * 2.6;
+        const uy = RALLY_XY.y + (Math.random() - 0.5) * 1.4;
+        const u = {
+          id: nextUnitId++,
+          type,
+          x: ux, y: uy,
+          hp: sp.hp, maxHp: sp.hp, windup: 0, cd: 0, prio: 0,
+          selected: targetSq === null,
+          squadId: targetSq ? targetSq.id : null,
+          localGoal: targetSq ? targetSq.goalType : 0,
+          goalX: ux, goalY: uy,
+          manualOverrideUntil: -1, idleTimer: 0, moveTarget: null, statusTag: '', kiteCooldown: 0,
+        };
+        units.push(u);
+
+        if (targetSq) {
+          const newCnt = getSquadUnits(targetSq.id).length;
+          addFloatText(ux, uy - 0.8, `📥入编 ${SQUAD_PALETTE[targetSq.slotIdx].greek} (${newCnt}/${targetSq.softCap})`, SQUAD_PALETTE[targetSq.slotIdx].color);
+          pushLog('新兵自动入编', `${sp.label}#${u.id} 产出 → 自动补入开启📥的【${targetSq.name}】(${newCnt}/${targetSq.softCap})！`, 'ok');
+        } else if (overflowedSqNames.length > 0) {
+          addFloatText(ux, uy - 0.8, '⚠满编溢出→留集结点', '#fbbf24');
+          pushLog('满编溢出分流', `${sp.label}#${u.id} 产出 → 因 ${overflowedSqNames.join('、')} 已达巡防编制上限，新兵不再挤占哨位，自动留在集结点待命充当主力预备队！`, 'warn');
+        } else {
+          addFloatText(ux, uy - 0.8, '自由新兵(集结点)', '#e2e8f0');
+          pushLog('自由新兵', `${sp.label}#${u.id} 产出 → 无匹配📥信标，停在集结点作为自由兵待命。`);
+        }
+        renderSquadUI();
+      }
+
+      function renderSquadUI() {
+        const managedTotal = units.filter(u => u.squadId !== null).length;
+        const freeTotal = units.length - managedTotal;
+        const activeSquads = squads.filter(s => s.mode !== 'paused' && getSquadUnits(s.id).length > 0).length;
+
+        const capMain = document.getElementById('hudCapsuleMain');
+        const capDot = document.getElementById('capsuleDot');
+        const capLbl = document.getElementById('capsuleLabel');
+
+        if (globalPaused || activeSquads === 0) {
+          capMain.className = 'tab-capsule-paused px-2.5 py-0.5 text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-all';
+          capDot.className = 'inline-block w-2 h-2 rounded-full bg-stone-400';
+          capLbl.textContent = globalPaused ? `副官: 总暂停 (${managedTotal}兵)` : '副官: 待命 (0活跃队)';
+        } else {
+          capMain.className = 'tab-capsule-active px-2.5 py-0.5 text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-all';
+          capDot.className = 'inline-block w-2 h-2 rounded-full bg-emerald-300';
+          capLbl.textContent = `副官: ${activeSquads}队运行 (${managedTotal}兵)`;
+        }
+
+        document.getElementById('statFreeUnits').textContent = `自由兵: ${freeTotal}`;
+        document.getElementById('tacticalMenu').style.display = menuOpen ? 'block' : 'none';
+        document.getElementById('capsuleChevron').textContent = menuOpen ? '▴' : '▾';
+        document.getElementById('slotCounterBadge').textContent = `槽位 ${squads.length}/${MAX_SQUAD_SLOTS}`;
+
+        const selUnits = units.filter(u => u.selected);
+        const createBtn = document.getElementById('btnCreateSquad');
+        const allSlotsBusy = squads.length >= MAX_SQUAD_SLOTS && squads.every(s => getSquadUnits(s.id).length > 0);
+        createBtn.disabled = selUnits.length === 0;
+        createBtn.textContent = allSlotsBusy ? '已满4槽 (请点卡片+并入)' : `+ 以选中兵新建 (${selUnits.length})`;
+        document.getElementById('btnEjectSelected').disabled = !selUnits.some(u => u.squadId !== null);
+
+        const chipsEl = document.getElementById('topSquadChips');
+        chipsEl.innerHTML = '';
+        squads.forEach(sq => {
+          const pal = SQUAD_PALETTE[sq.slotIdx];
+          const members = getSquadUnits(sq.id);
+          const chip = document.createElement('button');
+          chip.className = 'px-1.5 py-0.5 rounded text-xs font-mono flex items-center gap-1 cursor-pointer border transition-all';
+          chip.style.background = pal.bg;
+          chip.style.borderColor = sq.mode === 'paused' || globalPaused ? '#57534e' : pal.color;
+          chip.style.color = '#f8fafc';
+          chip.title = `左键选中【${sq.name}】；右键单队暂停/恢复`;
+          const modeShort = sq.mode === 'semi' ? '巡' : sq.mode === 'local' ? '辅' : '停';
+          chip.innerHTML = `<span style="color:${pal.color};font-weight:700">${pal.greek}</span><span>${members.length}</span><span class="opacity-75">${modeShort}</span>`;
+          chip.addEventListener('click', () => {
+            units.forEach(u => { u.selected = (u.squadId === sq.id); });
+            renderSquadUI();
+          });
+          chip.addEventListener('contextmenu', e => {
+            e.preventDefault();
+            sq.mode = sq.mode === 'paused' ? 'semi' : 'paused';
+            renderSquadUI();
+          });
+          chipsEl.appendChild(chip);
+        });
+
+        const gridEl = document.getElementById('squadCardsGrid');
+        gridEl.innerHTML = '';
+
+        if (squads.length === 0) {
+          const emptyDiv = document.createElement('div');
+          emptyDiv.className = 'col-span-2 py-4 text-center text-stone-400 border border-dashed border-amber-900/50 rounded';
+          emptyDiv.textContent = '暂无托管编队 — 在战场上框选单位后点击右上角「+ 以选中兵新建」即可创建';
+          gridEl.appendChild(emptyDiv);
+        }
+
+        squads.forEach(sq => {
+          const pal = SQUAD_PALETTE[sq.slotIdx];
+          const members = getSquadUnits(sq.id);
+          const suspendedCnt = members.filter(u => simTime < u.manualOverrideUntil).length;
+          const isSquadSelected = members.length > 0 && members.every(u => u.selected);
+          const canMergeIn = selUnits.some(u => u.squadId !== sq.id);
+
+          const card = document.createElement('div');
+          card.className = `tab-squad-card rounded p-2 space-y-1.5 ${isSquadSelected ? 'card-selected' : ''}`;
+
+          const capText = sq.mode === 'semi' ? `${members.length}/${sq.softCap}兵` : `${members.length}兵`;
+          const suspText = suspendedCnt > 0 ? ` <span class="text-amber-300">(${suspendedCnt}暂挂)</span>` : '';
+
+          card.innerHTML = `
+            <div class="flex items-center justify-between gap-1">
+              <button data-act="select" class="flex items-center gap-1.5 text-left font-bold text-xs cursor-pointer hover:underline min-w-0 truncate" title="点击选中此编队全体成员">
+                <span class="inline-block w-2.5 h-2.5 rounded-full shrink-0" style="background:${pal.color}"></span>
+                <span class="truncate text-amber-100">${sq.name}</span>
+                <span class="font-mono text-xs text-stone-300 shrink-0">[${capText}]${suspText}</span>
+              </button>
+              <div class="flex items-center gap-1 shrink-0">
+                ${canMergeIn ? `<button data-act="merge" class="tab-btn tab-btn-gold px-1.5 py-0.5 rounded text-xs font-semibold cursor-pointer" title="将当前框选的其他单位并入此编队">+并入</button>` : ''}
+                <button data-act="disband" class="text-stone-400 hover:text-rose-300 px-1 cursor-pointer" title="解散此托管编队（不杀死单位）">✕</button>
+              </div>
+            </div>
+
+            <div class="flex flex-wrap items-center justify-between gap-1">
+              <div class="inline-flex rounded bg-black/45 p-0.5 border border-amber-900/40 gap-0.5">
+                <button data-mode="semi" class="px-1.5 py-0.5 rounded text-xs cursor-pointer ${sq.mode === 'semi' ? 'tab-btn-semi font-semibold' : 'text-stone-400 hover:text-white'}">半托管</button>
+                <button data-mode="local" class="px-1.5 py-0.5 rounded text-xs cursor-pointer ${sq.mode === 'local' ? 'tab-btn-local font-semibold' : 'text-stone-400 hover:text-white'}">局部</button>
+                <button data-mode="paused" class="px-1.5 py-0.5 rounded text-xs cursor-pointer ${sq.mode === 'paused' ? 'tab-btn-gold font-semibold' : 'text-stone-400 hover:text-white'}">⏸</button>
+              </div>
+
+              <div class="flex items-center gap-1">
+                <button data-act="noise" class="tab-btn px-1.5 py-0.5 rounded text-xs cursor-pointer ${sq.forceLoud ? 'tab-btn-gold' : ''}" title="切换该编队的控噪纪律 vs 火力全开">
+                  ${sq.forceLoud ? '🔥全开' : '🔇控噪'}
+                </button>
+                <button data-act="sector" class="tab-btn px-1.5 py-0.5 rounded text-xs cursor-pointer ${sq.sector ? 'tab-btn-semi' : ''}" title="${sq.sector ? '点击清除专属防区圆（恢复全基地巡防）' : '在地图上点选 22 格专属巡防圆'}">
+                  ${sq.sector ? '🎯防区✓' : '🎯划区'}
+                </button>
+                <button data-act="beacon" class="tab-btn px-1.5 py-0.5 rounded text-xs cursor-pointer ${sq.autoAcceptNew ? 'tab-btn-semi' : 'opacity-65'}" title="开启后：兵营新产出的闲置游侠自动补入此队（满 ${sq.softCap} 人后自动溢出留集结点）">
+                  📥${sq.autoAcceptNew ? '收兵' : '关'}
+                </button>
+              </div>
+            </div>
+          `;
+
+          card.querySelector('[data-act="select"]').addEventListener('click', () => {
+            units.forEach(u => { u.selected = (u.squadId === sq.id); });
+            renderSquadUI();
+          });
+          const mergeBtn = card.querySelector('[data-act="merge"]');
+          if (mergeBtn) mergeBtn.addEventListener('click', () => mergeSelectionIntoSquad(sq.id));
+
+          card.querySelector('[data-act="disband"]').addEventListener('click', () => {
+            members.forEach(u => { u.squadId = null; u.statusTag = ''; });
+            squads = squads.filter(s => s.id !== sq.id);
+            pushLog('解散编队', `已解散【${sq.name}】，原 ${members.length} 名成员恢复为自由手操单位。`, 'warn');
+            renderSquadUI();
+          });
+
+          card.querySelectorAll('[data-mode]').forEach(mb => {
+            mb.addEventListener('click', () => {
+              const nm = mb.getAttribute('data-mode');
+              sq.mode = nm;
+              if (nm === 'local') {
+                members.forEach(u => { u.localGoal = 2; u.goalX = u.x; u.goalY = u.y; });
+              } else if (nm === 'semi') {
+                sq.goalType = 0;
+              }
+              pushLog('编队切档', `【${sq.name}】独立切换为：${nm === 'semi' ? '半托管巡防' : nm === 'local' ? '局部智能辅助' : '暂停托管'}。`, 'ok');
+              renderSquadUI();
+            });
+          });
+
+          card.querySelector('[data-act="noise"]').addEventListener('click', () => {
+            sq.forceLoud = !sq.forceLoud;
+            pushLog('编队纪律', `【${sq.name}】切换为：${sq.forceLoud ? '🔥火力全开 (is_wave=1)' : '🔇控噪优先 (is_wave=0)'}。`, 'ok');
+            renderSquadUI();
+          });
+
+          card.querySelector('[data-act="sector"]').addEventListener('click', () => {
+            if (sq.sector) {
+              sq.sector = null;
+              pushLog('防区解除', `【${sq.name}】已解除防区圆限制，恢复全基地外围巡防。`);
+              renderSquadUI();
+            } else {
+              pendingSectorSquadId = sq.id;
+              clickTool = 'sector';
+              sq.mode = 'semi';
+              units.forEach(u => { u.selected = (u.squadId === sq.id); });
+              pushLog('划定防区', `请在地图上点击左键，为【${sq.name}】指定专属巡防防区圆心！`, 'ok');
+              renderSquadUI();
+            }
+          });
+
+          card.querySelector('[data-act="beacon"]').addEventListener('click', () => {
+            sq.autoAcceptNew = !sq.autoAcceptNew;
+            pushLog('收兵信标', `【${sq.name}】新兵自动补充信标已${sq.autoAcceptNew ? `开启 (上限 ${sq.softCap} 人，满编自动溢出)` : '关闭'}。`, 'ok');
+            pruneEmptySquads(true);
+            renderSquadUI();
+          });
+
+          gridEl.appendChild(card);
+        });
+
+        document.querySelectorAll('.tool-btn').forEach(btn => {
+          const t = btn.getAttribute('data-tool');
+          btn.className = 'tool-btn tab-btn px-2 py-0.5 rounded text-xs cursor-pointer ' + (t === clickTool ? 'tab-btn-gold' : '');
+        });
+
+        updateRightInspector(selUnits);
+      }
+
+      function updateRightInspector(selUnits) {
+        const sampleU = selUnits[0] || units[0];
+        const sq = sampleU && sampleU.squadId ? getSquad(sampleU.squadId) : squads[0];
+        if (!sq) {
+          document.getElementById('inspSquadTag').textContent = '无托管 (自由兵)';
+          document.getElementById('inspModeMask').textContent = 'OFF (纯原版)';
+          document.getElementById('inspCap').textContent = `${selUnits.length} 自由兵`;
+          document.getElementById('inspGoal').textContent = 'NONE';
+          document.getElementById('inspAutoIn').textContent = '-';
+          return;
+        }
+        const members = getSquadUnits(sq.id);
+        document.getElementById('inspSquadTag').textContent = sq.name;
+        document.getElementById('inspModeMask').textContent = sq.mode === 'semi'
+          ? '半托管 (0..36 全开)'
+          : sq.mode === 'local'
+          ? '局部辅助 (21..36 屏蔽)'
+          : '暂停托管';
+        document.getElementById('inspCap').textContent = sq.mode === 'semi'
+          ? `${members.length} / ${sq.softCap} (满编溢出)`
+          : `${members.length} / ∞ (主力不限)`;
+        const gMap = { 0: 'PATROL_DEFEND (0)', 1: 'CLEAR_PUSH (1)', 2: 'GARRISON_CHOKE (2)', 3: 'RETREAT_SILENCE (3)' };
+        document.getElementById('inspGoal').textContent = sq.mode === 'semi' ? gMap[0] : (gMap[sampleU ? sampleU.localGoal : sq.goalType] || 'MANUAL');
+        document.getElementById('inspAutoIn').textContent = sq.autoAcceptNew ? `开启 (满${sq.softCap}溢出)` : '关闭';
+      }
+
+      function getNoiseAt(x, y) { return noiseGrid[`${Math.floor(x) >> 2},${Math.floor(y) >> 2}`] || 0; }
+      function addNoiseAt(x, y, val) {
+        const k = `${Math.floor(x) >> 2},${Math.floor(y) >> 2}`;
+        noiseGrid[k] = Math.min(400, (noiseGrid[k] || 0) + val);
+      }
+
+      function issuePlayerMove(wx, wy) {
+        const sel = units.filter(u => u.selected);
+        if (!sel.length) return;
+        const permEject = document.getElementById('chkManualRelease').checked;
+        let ejected = 0, suspended = 0;
+
+        sel.forEach((u, idx) => {
+          const ang = (idx / Math.max(1, sel.length)) * Math.PI * 2;
+          const sp = sel.length > 1 ? 0.75 : 0;
+          u.moveTarget = { x: wx + Math.cos(ang) * sp, y: wy + Math.sin(ang) * sp };
+          u.localGoal = -1;
+          u.windup = 0;
+          u.idleTimer = 0;
+          if (u.squadId !== null) {
+            if (permEject) {
+              u.squadId = null;
+              ejected++;
+            } else {
+              u.manualOverrideUntil = simTime + 999;
+              suspended++;
+            }
+          }
+        });
+        cmdEffects.push({ x: wx, y: wy, color: '#60a5fa', r: 0.4, maxR: 2.2, life: 0.45 });
+        if (ejected > 0) {
+          pruneEmptySquads(false);
+          pushLog('手操退队', `玩家右键移动 → ${ejected} 名单位已永久移出原托管编队。`, 'warn');
+        } else if (suspended > 0) {
+          pushLog('手操暂挂', `玩家右键移动 → ${suspended} 名单位临时让权赶路（抵达停稳 6s 后自动回原编队岗位）。`, 'ok');
+        }
+        renderSquadUI();
+      }
+
+      function issuePlayerAttackMove(wx, wy) {
+        const sel = units.filter(u => u.selected);
+        if (!sel.length) return;
+        sel.forEach((u, idx) => {
+          const offY = (idx - (sel.length - 1) / 2) * 0.85;
+          u.goalX = wx;
+          u.goalY = Math.max(2, Math.min(H_CELLS - 2, wy + offY));
+          u.localGoal = 1;
+          u.manualOverrideUntil = -1;
+          u.moveTarget = { x: u.goalX, y: u.goalY };
+          const sq = u.squadId ? getSquad(u.squadId) : null;
+          if (sq && sq.mode === 'semi') {
+            sq.goalType = 1;
+            sq.goalX = wx;
+            sq.goalY = wy;
+          }
+        });
+        cmdEffects.push({ x: wx, y: wy, color: '#f87171', r: 0.4, maxR: 2.5, life: 0.5 });
+        pushLog('A键推进', `已对 ${sel.length} 名单位下达推进锚点 (${wx.toFixed(1)}, ${wy.toFixed(1)})，托管成员自动执行控噪与风筝。`, 'ok');
+        renderSquadUI();
+      }
+
+      function issuePlayerHold() {
+        const sel = units.filter(u => u.selected);
+        if (!sel.length) return;
+        sel.forEach(u => {
+          u.localGoal = 2;
+          u.goalX = u.x;
+          u.goalY = u.y;
+          u.moveTarget = null;
+          u.manualOverrideUntil = -1;
+        });
+        cmdEffects.push({ x: sel[0].x, y: sel[0].y, color: '#38bdf8', r: 0.8, maxR: 6.0, life: 0.6 });
+        pushLog('就地驻防', `${sel.length} 名单位锁定原地 6 格牵引绳驻防。`, 'ok');
+        renderSquadUI();
+      }
+
+      function issueSectorForSquad(wx, wy) {
+        let sq = pendingSectorSquadId ? getSquad(pendingSectorSquadId) : null;
+        pendingSectorSquadId = null;
+        if (!sq) {
+          const sel = units.filter(u => u.selected && u.squadId !== null);
+          if (sel.length > 0) sq = getSquad(sel[0].squadId);
+        }
+        if (!sq) {
+          if (units.some(u => u.selected)) {
+            createSquadFromSelection();
+            const sel2 = units.filter(u => u.selected && u.squadId !== null);
+            if (sel2.length > 0) sq = getSquad(sel2[0].squadId);
+          }
+        }
+        if (!sq) return;
+        sq.mode = 'semi';
+        sq.sector = { x: wx, y: wy, r: 15.0 };
+        cmdEffects.push({ x: wx, y: wy, color: SQUAD_PALETTE[sq.slotIdx].color, r: 2.0, maxR: 15.0, life: 0.75 });
+        pushLog('专属防区', `【${sq.name}】已绑定专属巡防圆 (${wx.toFixed(1)}, ${wy.toFixed(1)})，仅护卫该圈内建筑！`, 'ok');
+        renderSquadUI();
+      }
+
+      function stepSim(dt) {
+        simTime += dt;
+        noiseDecayTimer += dt;
+        if (noiseDecayTimer >= 2.0) {
+          noiseDecayTimer -= 2.0;
+          for (const k of Object.keys(noiseGrid)) {
+            noiseGrid[k] = noiseGrid[k] >> 1;
+            if (noiseGrid[k] <= 0) delete noiseGrid[k];
+          }
+        }
+
+        trickleTimer += dt;
+        if (trickleTimer >= 5.0 && enemies.filter(e => e.type !== 'Mutant').length < 22) {
+          trickleTimer = 0;
+          const edges = [
+            { x: 26 + Math.random() * 6, y: 2.0 },
+            { x: 4.0, y: 15 + Math.random() * 11 },
+            { x: 22 + Math.random() * 10, y: H_CELLS - 2.0 },
+            { x: W_CELLS - 3.0, y: 18 + Math.random() * 7 },
+          ];
+          const p = edges[Math.floor(Math.random() * edges.length)];
+          const t = Math.random() < 0.32 ? 'Runner' : 'Walker';
+          const sp = ENEMY_SPECS[t];
+          enemies.push({ id: nextEnemyId++, type: t, x: p.x, y: p.y, hp: sp.hp, maxHp: sp.hp, awake: true, pollTimer: 1 });
+        }
+
+        buildings.forEach(b => { b.underAtk = Math.max(0, b.underAtk - dt * 0.6); });
+
+        const bldgClaims = new Map();
+        const enemyClaims = new Map();
+        const order = [...units].sort((a, b) => (a.type === 'Ranger' ? 1 : 0) - (b.type === 'Ranger' ? 1 : 0));
+
+        for (const u of order) {
+          const sp = UNIT_SPECS[u.type];
+          const sq = u.squadId ? getSquad(u.squadId) : null;
+          u.cd = Math.max(0, u.cd - dt);
+          u.kiteCooldown = Math.max(0, u.kiteCooldown - dt);
+          u.statusTag = '';
+
+          if (sq && simTime < u.manualOverrideUntil) {
+            if (!u.moveTarget) {
+              u.idleTimer += dt;
+              u.statusTag = `暂挂(${Math.max(0, 6 - u.idleTimer).toFixed(0)}s归${SQUAD_PALETTE[sq.slotIdx].greek})`;
+              if (u.idleTimer >= 6.0) {
+                u.manualOverrideUntil = -1;
+                u.localGoal = sq.mode === 'semi' ? 0 : 2;
+                pushLog('自动归队', `${sp.label}#${u.id} 闲置满 6s，自动回归【${sq.name}】岗位。`, 'ok');
+                renderSquadUI();
+              }
+            } else {
+              u.statusTag = '手操移动';
+            }
+          }
+
+          if (u.localGoal === -1 || u.localGoal === 3) {
+            if (u.moveTarget) {
+              const d = dist(u, u.moveTarget);
+              if (d > 0.35) {
+                u.x += ((u.moveTarget.x - u.x) / d) * sp.speed * dt;
+                u.y += ((u.moveTarget.y - u.y) / d) * sp.speed * dt;
+                u.statusTag = u.localGoal === 3 ? '🔇消音回撤' : '手操移动';
+                continue;
+              } else {
+                u.moveTarget = null;
+                if (u.localGoal === 3) u.localGoal = 2;
+              }
+            }
+          }
+
+          const sqActive = !globalPaused && sq && sq.mode !== 'paused' && simTime >= u.manualOverrideUntil;
+          const isSemi = sqActive && sq.mode === 'semi';
+          const isLocal = sqActive && sq.mode === 'local';
+          const forceLoud = sq ? sq.forceLoud : false;
+
+          const nearEnemies = enemies
+            .map(e => ({ e, d: dist(u, e) }))
+            .filter(x => x.d <= 15.5)
+            .sort((a, b) => a.d - b.d);
+          const inRangeEnemies = nearEnemies.filter(x => x.d <= sp.range);
+          const closestAwake = nearEnemies.find(x => x.e.awake);
+
+          if (isSemi || isLocal) {
+            const hasSpecial = inRangeEnemies.some(x => ENEMY_SPECS[x.e.type].rank >= 5);
+            if (u.type !== 'Ranger' && hasSpecial && u.prio !== 1) {
+              u.prio = 1;
+              addFloatText(u.x, u.y - 0.9, '🎯切最强', '#fbbf24');
+            } else if (!hasSpecial && u.prio !== 0) {
+              u.prio = 0;
+            }
+
+            const dangerR = u.type === 'Soldier' ? 2.6 : 3.6;
+            const behindWall = walls.some(w => Math.abs(w.y - u.y) < 1.2 && w.x > u.x && w.x < u.x + 3.0);
+            if (!behindWall && closestAwake && closestAwake.d <= dangerR && (u.hp / u.maxHp < 0.62 || (u.type !== 'Soldier' && closestAwake.d < 2.1))) {
+              const ex = closestAwake.e.x, ey = closestAwake.e.y;
+              let kx = u.x - ex, ky = u.y - ey;
+              const kn = Math.max(0.01, Math.hypot(kx, ky));
+              kx = (kx / kn) * 0.7 + ((CC_XY.x - u.x) / Math.max(1, dist(u, CC_XY))) * 0.3;
+              ky = (ky / kn) * 0.7 + ((CC_XY.y - u.y) / Math.max(1, dist(u, CC_XY))) * 0.3;
+              const knn = Math.max(0.01, Math.hypot(kx, ky));
+              const sx = Math.max(2, Math.min(W_CELLS - 2, u.x + (kx / knn) * sp.speed * dt));
+              const sy = Math.max(2, Math.min(H_CELLS - 2, u.y + (ky / knn) * sp.speed * dt));
+              if (!(isLocal && u.localGoal === 2 && Math.hypot(sx - u.goalX, sy - u.goalY) > 6.0)) {
+                u.x = sx; u.y = sy; u.windup = 0;
+                u.statusTag = '↩风筝';
+                continue;
+              }
+            }
+
+            const localNoise = getNoiseAt(u.x, u.y);
+            const bossNear = enemies.some(e => !e.awake && (e.type === 'Mutant' || e.type === 'Chubby') && dist(u, e) <= 21.0);
+            const noiseCap = u.type === 'Ranger' ? 999 : (bossNear ? 22 : 42);
+            if (!forceLoud && localNoise >= noiseCap && u.type !== 'Ranger') {
+              u.statusTag = '🔇控噪点刹';
+              u.windup = 0;
+              const dxC = CC_XY.x - u.x, dyC = CC_XY.y - u.y;
+              const dn = Math.max(1, Math.hypot(dxC, dyC));
+              u.x += (dxC / dn) * (sp.speed * 0.65) * dt;
+              u.y += (dyC / dn) * (sp.speed * 0.65) * dt;
+              continue;
+            }
+
+            if (isSemi) {
+              const sec = sq.sector;
+              const scopedBldgs = buildings.filter(b => b.type !== 'CC' && (!sec || dist(b, sec) <= sec.r));
+              let bestThreat = null, bestSc = 1e9;
+              for (const e of enemies) {
+                if (!e.awake) continue;
+                if (sec && dist(e, sec) > sec.r + 4) continue;
+                let minBd = 999;
+                for (const b of (scopedBldgs.length ? scopedBldgs : buildings)) minBd = Math.min(minBd, dist(e, b));
+                if (minBd <= 10.5) {
+                  const cl = enemyClaims.get(e.id) || 0;
+                  const sc = minBd + dist(u, e) * 0.45 + cl * 7.5;
+                  if (sc < bestSc) { bestSc = sc; bestThreat = e; }
+                }
+              }
+              if (bestThreat) {
+                enemyClaims.set(bestThreat.id, (enemyClaims.get(bestThreat.id) || 0) + 1);
+                u.statusTag = '⚡拦截';
+                if (dist(u, bestThreat) > sp.range * 0.88) {
+                  const d = dist(u, bestThreat);
+                  u.x += ((bestThreat.x - u.x) / d) * sp.speed * dt;
+                  u.y += ((bestThreat.y - u.y) / d) * sp.speed * dt;
+                  u.windup = 0;
+                  continue;
+                }
+              } else if (scopedBldgs.length > 0 && inRangeEnemies.length === 0) {
+                let bestPost = null, bestPSc = -1e9;
+                for (const b of scopedBldgs) {
+                  const cl = bldgClaims.get(b.id) || 0;
+                  const vx = b.x - CC_XY.x, vy = b.y - CC_XY.y;
+                  const vn = Math.max(1, Math.hypot(vx, vy));
+                  const post = { x: b.x + (vx / vn) * 3.4, y: b.y + (vy / vn) * 3.4, b };
+                  const sc = b.underAtk * 25 - cl * 14 - dist(u, post) * 0.35;
+                  if (sc > bestPSc) { bestPSc = sc; bestPost = post; }
+                }
+                if (bestPost) {
+                  bldgClaims.set(bestPost.b.id, (bldgClaims.get(bestPost.b.id) || 0) + 1);
+                  const dp = dist(u, bestPost);
+                  u.statusTag = `守:${bestPost.b.label}`;
+                  if (dp > 1.3) {
+                    u.x += ((bestPost.x - u.x) / dp) * sp.speed * dt;
+                    u.y += ((bestPost.y - u.y) / dp) * sp.speed * dt;
+                    u.windup = 0;
+                    continue;
+                  }
+                }
+              }
+            }
+          }
+
+          const validTargets = inRangeEnemies.filter(x => x.e.awake || forceLoud || !sqActive || x.d <= sp.range * 0.82);
+          if (validTargets.length > 0) {
+            validTargets.sort((a, b) => {
+              if (u.prio === 1) {
+                const rd = ENEMY_SPECS[b.e.type].rank - ENEMY_SPECS[a.e.type].rank;
+                if (rd !== 0) return rd;
+              }
+              return a.d - b.d;
+            });
+            const tgt = validTargets[0].e;
+            if (u.cd <= 0) {
+              u.windup += dt;
+              if (u.windup >= sp.windup) {
+                tgt.hp -= sp.dmg;
+                tgt.awake = true;
+                u.windup = 0;
+                u.cd = sp.cd;
+                addNoiseAt(u.x, u.y, sp.noise * 4);
+                projectiles.push({ x1: u.x, y1: u.y, x2: tgt.x, y2: tgt.y, color: sp.color, life: 0.14 });
+                if (tgt.hp <= 0) enemies = enemies.filter(e => e.id !== tgt.id);
+              }
+            }
+          } else {
+            u.windup = Math.max(0, u.windup - dt * 0.5);
+            if (u.localGoal === 1) {
+              const dg = Math.hypot(u.goalX - u.x, u.goalY - u.y);
+              if (dg > 1.1) {
+                u.x += ((u.goalX - u.x) / dg) * sp.speed * dt;
+                u.y += ((u.goalY - u.y) / dg) * sp.speed * dt;
+                if (isLocal) u.statusTag = '控噪推进';
+              }
+            } else if (u.localGoal === 2 && isLocal) {
+              const dg = Math.hypot(u.goalX - u.x, u.goalY - u.y);
+              if (dg > 1.8) {
+                u.x += ((u.goalX - u.x) / dg) * sp.speed * dt;
+                u.y += ((u.goalY - u.y) / dg) * sp.speed * dt;
+              }
+              u.statusTag = '⚓驻防';
+            }
+          }
+        }
+
+        for (const e of [...enemies]) {
+          const esp = ENEMY_SPECS[e.type];
+          if (!e.awake) {
+            if (units.some(u => dist(u, e) <= esp.aggro)) {
+              e.awake = true;
+            } else {
+              e.pollTimer -= dt;
+              if (e.pollTimer <= 0) {
+                e.pollTimer = 1.6;
+                let maxSc = 0;
+                for (const [k, val] of Object.entries(noiseGrid)) {
+                  const [gx, gy] = k.split(',').map(Number);
+                  const cx = gx * 4 + 2, cy = gy * 4 + 2;
+                  const d2 = Math.max(1, (e.x - cx) ** 2 + (e.y - cy) ** 2);
+                  if (d2 <= (esp.aggro * 4.2) ** 2) maxSc = Math.max(maxSc, (val * 18 * esp.alpha) / d2);
+                }
+                if (maxSc > 22 && Math.random() * 100 < maxSc) {
+                  e.awake = true;
+                  addFloatText(e.x, e.y - 1.1, '❗枪声惊醒!', '#f43f5e');
+                  if (e.type === 'Mutant') pushLog('💀高达惊醒', '宏格枪声过大吵醒东南高达！', 'danger');
+                }
+              }
+            }
+          }
+          if (!e.awake) continue;
+
+          let bestTgt = null, bestD = 1e9, isU = false;
+          for (const u of units) { const d = dist(e, u); if (d < bestD) { bestD = d; bestTgt = u; isU = true; } }
+          for (const b of buildings) { const d = dist(e, b) - b.size * 0.45; if (d + 1.5 < bestD) { bestD = d; bestTgt = b; isU = false; } }
+          if (!bestTgt) continue;
+
+          if (bestD <= esp.range) {
+            bestTgt.hp -= esp.dps * dt;
+            if (!isU) {
+              bestTgt.underAtk = 1.0;
+              if (bestTgt.hp <= 0) {
+                if (bestTgt.type !== 'CC') {
+                  addFloatText(bestTgt.x, bestTgt.y, '💥感染!', '#ef4444');
+                  buildings = buildings.filter(b => b.id !== bestTgt.id);
+                } else bestTgt.hp = bestTgt.maxHp;
+              }
+            } else if (bestTgt.hp <= 0) {
+              const deadSq = bestTgt.squadId;
+              units = units.filter(u => u.id !== bestTgt.id);
+              if (deadSq) pruneEmptySquads(false);
+              renderSquadUI();
+            }
+          } else {
+            const d = Math.max(0.01, dist(e, bestTgt));
+            let nx = e.x + ((bestTgt.x - e.x) / d) * esp.speed * dt;
+            let ny = e.y + ((bestTgt.y - e.y) / d) * esp.speed * dt;
+            if (walls.some(w => Math.hypot(nx - w.x, ny - w.y) < 0.78)) ny += (ny < 16 ? -1 : 1) * esp.speed * dt * 0.85;
+            else { e.x = nx; e.y = ny; }
+          }
+        }
+
+        projectiles = projectiles.filter(p => (p.life -= dt) > 0);
+        floatTexts.forEach(f => { f.y -= dt * 1.1; f.life -= dt; });
+        floatTexts = floatTexts.filter(f => f.life > 0);
+        cmdEffects.forEach(c => { c.life -= dt; });
+        cmdEffects = cmdEffects.filter(c => c.life > 0);
+
+        const mutant = enemies.find(e => e.type === 'Mutant');
+        const bossEl = document.getElementById('statWokenBoss');
+        bossEl.textContent = !mutant ? '高达: 已击杀' : (mutant.awake ? '高达: ⚠暴走!' : '高达: 沉睡');
+        bossEl.className = mutant && mutant.awake ? 'text-rose-400 font-bold' : 'text-emerald-300';
+      }
+
+      function draw() {
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        ctx.fillStyle = '#131a17';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+        ctx.strokeStyle = 'rgba(255,255,255,0.03)';
+        ctx.lineWidth = 1;
+        for (let x = 0; x <= canvas.width; x += CELL * 4) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, canvas.height); ctx.stroke(); }
+        for (let y = 0; y <= canvas.height; y += CELL * 4) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(canvas.width, y); ctx.stroke(); }
+
+        for (const [k, val] of Object.entries(noiseGrid)) {
+          if (val <= 1) continue;
+          const [gx, gy] = k.split(',').map(Number);
+          ctx.fillStyle = val >= 22 ? `rgba(239,68,68,${Math.min(0.45, val / 75)})` : `rgba(245,158,11,${Math.min(0.4, val / 75)})`;
+          ctx.fillRect(gx * 4 * CELL, gy * 4 * CELL, 4 * CELL, 4 * CELL);
+          if (val >= 8) {
+            ctx.fillStyle = 'rgba(254,226,226,0.8)';
+            ctx.font = '12px monospace';
+            ctx.fillText(`🔊${val}`, gx * 4 * CELL + 3, gy * 4 * CELL + 13);
+          }
+        }
+
+        ctx.save();
+        ctx.strokeStyle = 'rgba(226, 232, 240, 0.35)';
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath();
+        ctx.arc(RALLY_XY.x * CELL, RALLY_XY.y * CELL, 2.1 * CELL, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.fillStyle = 'rgba(203, 213, 225, 0.65)';
+        ctx.font = '12px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText('⚑集结点(溢出待命区)', RALLY_XY.x * CELL, (RALLY_XY.y + 3.1) * CELL);
+        ctx.restore();
+
+        for (const sq of squads) {
+          if (sq.mode === 'semi' && sq.sector) {
+            const pal = SQUAD_PALETTE[sq.slotIdx];
+            ctx.save();
+            ctx.strokeStyle = pal.ring;
+            ctx.fillStyle = 'rgba(255,255,255,0.03)';
+            ctx.setLineDash([6, 4]);
+            ctx.lineWidth = 1.6;
+            ctx.beginPath();
+            ctx.arc(sq.sector.x * CELL, sq.sector.y * CELL, sq.sector.r * CELL, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.stroke();
+            ctx.setLineDash([]);
+            ctx.fillStyle = pal.color;
+            ctx.font = 'bold 12px sans-serif';
+            ctx.textAlign = 'center';
+            ctx.fillText(`${sq.name} 专属防区`, sq.sector.x * CELL, (sq.sector.y - sq.sector.r + 1.3) * CELL);
+            ctx.restore();
+          }
+        }
+
+        for (const w of walls) {
+          ctx.fillStyle = '#78552b'; ctx.strokeStyle = '#b6894c';
+          ctx.fillRect((w.x - 0.45) * CELL, (w.y - 0.45) * CELL, 0.9 * CELL, 0.9 * CELL);
+          ctx.strokeRect((w.x - 0.45) * CELL, (w.y - 0.45) * CELL, 0.9 * CELL, 0.9 * CELL);
+        }
+
+        for (const b of buildings) {
+          const px = b.x * CELL, py = b.y * CELL, half = (b.size * CELL) / 2;
+          ctx.fillStyle = b.type === 'CC' ? '#2c4a3e' : b.type === 'Tesla' ? '#1e3a5f' : '#3d3122';
+          ctx.strokeStyle = b.underAtk > 0.1 ? '#ef4444' : b.type === 'CC' ? '#cfa04e' : '#8c734b';
+          ctx.lineWidth = b.underAtk > 0.1 ? 2.4 : 1.5;
+          ctx.fillRect(px - half, py - half, half * 2, half * 2);
+          ctx.strokeRect(px - half, py - half, half * 2, half * 2);
+
+          const hpR = Math.max(0, b.hp / b.maxHp);
+          ctx.fillStyle = 'rgba(0,0,0,0.65)';
+          ctx.fillRect(px - half, py - half - 6, half * 2, 4);
+          ctx.fillStyle = hpR > 0.5 ? '#4ade80' : '#f87171';
+          ctx.fillRect(px - half, py - half - 6, half * 2 * hpR, 4);
+
+          ctx.fillStyle = '#e7dec8';
+          ctx.font = '12px sans-serif';
+          ctx.textAlign = 'center';
+          ctx.fillText(b.label, px, py + half + 13);
+        }
+
+        for (const e of enemies) {
+          const esp = ENEMY_SPECS[e.type];
+          const px = e.x * CELL, py = e.y * CELL;
+          ctx.beginPath();
+          ctx.arc(px, py, esp.r * CELL, 0, Math.PI * 2);
+          ctx.fillStyle = e.awake ? esp.color : 'rgba(148, 163, 184, 0.45)';
+          ctx.fill();
+          ctx.strokeStyle = e.awake ? '#7f1d1d' : '#475569';
+          ctx.stroke();
+
+          if (e.type === 'Mutant') {
+            ctx.fillStyle = e.awake ? '#f5d0fe' : '#cbd5e1';
+            ctx.font = 'bold 12px sans-serif';
+            ctx.textAlign = 'center';
+            ctx.fillText(e.awake ? '⚠暴走高达' : '高达(沉睡)', px, py + esp.r * CELL + 13);
+          }
+        }
+
+        for (const u of units) {
+          const sp = UNIT_SPECS[u.type];
+          const sq = u.squadId ? getSquad(u.squadId) : null;
+          const px = u.x * CELL, py = u.y * CELL;
+
+          if (sq) {
+            const pal = SQUAD_PALETTE[sq.slotIdx];
+            ctx.save();
+            if (simTime < u.manualOverrideUntil || sq.mode === 'paused' || globalPaused) {
+              ctx.setLineDash([3, 3]);
+            }
+            ctx.beginPath();
+            ctx.arc(px, py, (sp.radius + 0.36) * CELL, 0, Math.PI * 2);
+            ctx.strokeStyle = pal.ring;
+            ctx.lineWidth = 2.0;
+            ctx.stroke();
+            ctx.restore();
+
+            ctx.fillStyle = pal.color;
+            ctx.font = 'bold 12px monospace';
+            ctx.textAlign = 'right';
+            ctx.fillText(pal.greek, px - sp.radius * CELL - 2, py - 2);
+          }
+
+          if (u.selected) {
+            ctx.beginPath();
+            ctx.arc(px, py, (sp.radius + 0.62) * CELL, 0, Math.PI * 2);
+            ctx.strokeStyle = '#fde047';
+            ctx.lineWidth = 1.6;
+            ctx.stroke();
+          }
+
+          ctx.beginPath();
+          ctx.arc(px, py, sp.radius * CELL, 0, Math.PI * 2);
+          ctx.fillStyle = sp.color;
+          ctx.fill();
+          ctx.strokeStyle = '#0f172a';
+          ctx.lineWidth = 1.2;
+          ctx.stroke();
+
+          const bw = 16;
+          ctx.fillStyle = 'rgba(0,0,0,0.75)';
+          ctx.fillRect(px - bw / 2, py - sp.radius * CELL - 7, bw, 3.5);
+          ctx.fillStyle = u.hp / u.maxHp > 0.55 ? '#22c55e' : '#f97316';
+          ctx.fillRect(px - bw / 2, py - sp.radius * CELL - 7, bw * Math.max(0, u.hp / u.maxHp), 3.5);
+
+          if (u.statusTag) {
+            ctx.fillStyle = 'rgba(226, 248, 255, 0.92)';
+            ctx.font = '12px sans-serif';
+            ctx.textAlign = 'center';
+            ctx.fillText(u.statusTag, px, py + sp.radius * CELL + 13);
+          }
+        }
+
+        for (const p of projectiles) {
+          ctx.strokeStyle = p.color; ctx.lineWidth = 1.8;
+          ctx.beginPath(); ctx.moveTo(p.x1 * CELL, p.y1 * CELL); ctx.lineTo(p.x2 * CELL, p.y2 * CELL); ctx.stroke();
+        }
+        for (const c of cmdEffects) {
+          const r = c.r + (c.maxR - c.r) * Math.max(0, Math.min(1, 1 - c.life / 0.65));
+          ctx.strokeStyle = c.color; ctx.globalAlpha = Math.max(0, c.life * 1.4); ctx.lineWidth = 1.8;
+          ctx.beginPath(); ctx.arc(c.x * CELL, c.y * CELL, r * CELL, 0, Math.PI * 2); ctx.stroke();
+          ctx.globalAlpha = 1;
+        }
+        for (const f of floatTexts) {
+          ctx.fillStyle = f.color; ctx.font = 'bold 12px sans-serif'; ctx.textAlign = 'center';
+          ctx.fillText(f.text, f.x * CELL, f.y * CELL);
+        }
+        if (isDragging && dragStart && dragCur) {
+          const x0 = Math.min(dragStart.x, dragCur.x) * CELL, y0 = Math.min(dragStart.y, dragCur.y) * CELL;
+          const w = Math.abs(dragCur.x - dragStart.x) * CELL, h = Math.abs(dragCur.y - dragStart.y) * CELL;
+          ctx.fillStyle = 'rgba(250, 204, 21, 0.12)'; ctx.strokeStyle = 'rgba(250, 204, 21, 0.88)';
+          ctx.fillRect(x0, y0, w, h); ctx.strokeRect(x0, y0, w, h);
+        }
+      }
+
+      function getCanvasCell(ev) {
+        const rect = canvas.getBoundingClientRect();
+        return {
+          x: ((ev.clientX - rect.left) * (canvas.width / rect.width)) / CELL,
+          y: ((ev.clientY - rect.top) * (canvas.height / rect.height)) / CELL,
+        };
+      }
+
+      canvas.addEventListener('contextmenu', e => e.preventDefault());
+      canvas.addEventListener('pointerdown', ev => {
+        const pt = getCanvasCell(ev);
+        if (ev.button === 2) {
+          if (ev.altKey) issueSectorForSquad(pt.x, pt.y);
+          else issuePlayerMove(pt.x, pt.y);
+          aKeyArmed = false;
+          return;
+        }
+        if (aKeyArmed || clickTool === 'amove') {
+          issuePlayerAttackMove(pt.x, pt.y);
+          aKeyArmed = false;
+          if (clickTool === 'amove') { clickTool = 'select'; renderSquadUI(); }
+          return;
+        }
+        if (clickTool === 'move') {
+          issuePlayerMove(pt.x, pt.y);
+          clickTool = 'select'; renderSquadUI();
+          return;
+        }
+        if (clickTool === 'sector') {
+          issueSectorForSquad(pt.x, pt.y);
+          clickTool = 'select'; renderSquadUI();
+          return;
+        }
+        dragStart = pt; dragCur = pt; isDragging = true;
+      });
+
+      window.addEventListener('pointermove', ev => { if (isDragging) dragCur = getCanvasCell(ev); });
+      window.addEventListener('pointerup', ev => {
+        if (!isDragging) return;
+        isDragging = false;
+        const endPt = getCanvasCell(ev);
+        if (Math.abs(endPt.x - dragStart.x) < 0.8 && Math.abs(endPt.y - dragStart.y) < 0.8) {
+          let hit = null, bestD = 1.6;
+          for (const u of units) { const d = dist(u, endPt); if (d < bestD) { bestD = d; hit = u; } }
+          if (hit) units.forEach(u => { u.selected = (u.id === hit.id); });
+        } else {
+          const x0 = Math.min(dragStart.x, endPt.x), x1 = Math.max(dragStart.x, endPt.x);
+          const y0 = Math.min(dragStart.y, endPt.y), y1 = Math.max(dragStart.y, endPt.y);
+          const inside = units.filter(u => u.x >= x0 && u.x <= x1 && u.y >= y0 && u.y <= y1);
+          if (inside.length > 0) {
+            const ids = new Set(inside.map(u => u.id));
+            units.forEach(u => { u.selected = ids.has(u.id); });
+          }
+        }
+        renderSquadUI();
+      });
+
+      window.addEventListener('keydown', ev => {
+        if (ev.target && (ev.target.tagName === 'INPUT' || ev.target.tagName === 'TEXTAREA')) return;
+        const k = ev.key.toLowerCase();
+        if (ev.key === 'F8') {
+          ev.preventDefault();
+          globalPaused = !globalPaused;
+          pushLog('全局开关', globalPaused ? '已一键总暂停所有托管编队。' : '已恢复所有托管编队运行。', 'ok');
+          renderSquadUI();
+        } else if (k === 'a' || k === 'q') {
+          if (units.some(u => u.selected)) { aKeyArmed = true; clickTool = 'amove'; renderSquadUI(); }
+        } else if (k === 'h') {
+          issuePlayerHold();
+        }
+      });
+
+      document.getElementById('hudCapsuleMain').addEventListener('click', () => {
+        globalPaused = !globalPaused;
+        renderSquadUI();
+      });
+      document.getElementById('hudCapsuleArrow').addEventListener('click', () => {
+        menuOpen = !menuOpen;
+        renderSquadUI();
+      });
+      document.getElementById('btnCloseMenu').addEventListener('click', () => {
+        menuOpen = false;
+        renderSquadUI();
+      });
+
+      document.getElementById('btnCreateSquad').addEventListener('click', createSquadFromSelection);
+      document.getElementById('btnEjectSelected').addEventListener('click', ejectSelectionFromSquads);
+      document.getElementById('actHoldLocal').addEventListener('click', issuePlayerHold);
+      document.getElementById('actSilentRetreat').addEventListener('click', () => {
+        const sel = units.filter(u => u.selected);
+        sel.forEach((u, idx) => {
+          const ang = (idx / Math.max(1, sel.length)) * Math.PI * 2;
+          u.localGoal = 3;
+          u.moveTarget = { x: CC_XY.x + Math.cos(ang) * 3.2, y: CC_XY.y + Math.sin(ang) * 3.2 };
+          u.windup = 0;
+        });
+        if (sel.length) pushLog('消音回撤', `${sel.length} 名单位停火纯移动退回基地！`, 'ok');
+      });
+
+      document.querySelectorAll('.tool-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          clickTool = btn.getAttribute('data-tool');
+          aKeyArmed = (clickTool === 'amove');
+          renderSquadUI();
+        });
+      });
+
+      document.getElementById('selFree').addEventListener('click', () => {
+        units.forEach(u => { u.selected = (u.squadId === null); });
+        renderSquadUI();
+      });
+      document.getElementById('selRangers').addEventListener('click', () => {
+        units.forEach(u => { u.selected = (u.type === 'Ranger'); });
+        renderSquadUI();
+      });
+      document.getElementById('selLoud').addEventListener('click', () => {
+        units.forEach(u => { u.selected = (u.type !== 'Ranger'); });
+        renderSquadUI();
+      });
+
+      document.getElementById('btnSpawnUnit').addEventListener('click', () => spawnBarracksUnit('Ranger'));
+      document.getElementById('btnSpawnSniper').addEventListener('click', () => spawnBarracksUnit('Sniper'));
+      document.getElementById('btnReset').addEventListener('click', initDefaultMatch);
+      document.getElementById('btnSpawnWave').addEventListener('click', () => {
+        const flanks = [{ x: 61, y: 19, l: '东侧' }, { x: 27, y: 2.5, l: '北侧' }, { x: 16, y: 37, l: '西南侧' }];
+        const f = flanks[Math.floor(Math.random() * flanks.length)];
+        for (let i = 0; i < 4; i++) enemies.push({ id: nextEnemyId++, type: 'Runner', x: f.x + (Math.random() - 0.5) * 3, y: f.y + (Math.random() - 0.5) * 3, hp: 48, maxHp: 48, awake: true, pollTimer: 1 });
+        enemies.push({ id: nextEnemyId++, type: 'Chubby', x: f.x, y: f.y, hp: 360, maxHp: 360, awake: true, pollTimer: 1 });
+        pushLog('⚡特感袭击', `${f.l}刷出 4 跑尸 + 1 胖子！`, 'warn');
+      });
+
+      window.addEventListener('themechange', draw);
+
+      initDefaultMatch();
+      let lastTs = performance.now();
+      function loop(now) {
+        const dt = Math.min(0.05, (now - lastTs) / 1000);
+        lastTs = now;
+        stepSim(dt);
+        draw();
+        requestAnimationFrame(loop);
+      }
+      requestAnimationFrame(loop);
+    })();
+  </script>
+</body>
+</html>

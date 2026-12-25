@@ -259,7 +259,150 @@ namespace TABCoopMod.Testing
                         Thread.Sleep(remainMs);
                     }
                 }
+                else if (TestHarnessConfig.HeadlessNoRender
+                    && (game.Paused || GameBridge.CurrentLevelState == null || GameBridge.IsGameLoading()))
+                {
+                    // Avoid busy-spinning a CPU core while waiting at main menu, loading, or paused on Mayor selection.
+                    Thread.Sleep(4);
+                }
             }
+        }
+
+        private static Action<DXScene, DXObject> _fastSceneRenderObject;
+        private static Func<DXScene, bool> _fastSceneDrawScene;
+        private static Action<DXScene> _fastSceneUpdateCameraArea;
+        private static Action<DXGame> _fastGameWaitForLogic;
+        private static Action<DXGame> _fastGameOnStartFrame;
+        private static Action<DXGame> _fastGameUpdateLogic;
+        private static Action<DXSystem> _fastSystemOnStartFrame;
+        private static volatile bool _headlessRenderLogged;
+
+        private static Action<T> CompileVoidInstanceCall<T>(MethodInfo target, string name)
+        {
+            if (target == null) return null;
+            var dm = new DynamicMethod(name, typeof(void), new[] { typeof(T) }, typeof(T), true);
+            ILGenerator il = dm.GetILGenerator();
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit( target.IsVirtual ? OpCodes.Callvirt : OpCodes.Call, target);
+            il.Emit(OpCodes.Ret);
+            return (Action<T>)dm.CreateDelegate(typeof(Action<T>));
+        }
+
+        private static void EnsureSceneRenderDelegates()
+        {
+            if (_fastSceneRenderObject != null && _fastSceneDrawScene != null && _fastGameUpdateLogic != null)
+                return;
+
+            MethodInfo mRenderObj = AccessTools.Method(typeof(DXScene), "RenderObject", new[] { typeof(DXObject) });
+            if (mRenderObj != null && _fastSceneRenderObject == null)
+            {
+                var dm = new DynamicMethod("TABCoop_DXScene_RenderObject", typeof(void), new[] { typeof(DXScene), typeof(DXObject) }, typeof(DXScene), true);
+                ILGenerator il = dm.GetILGenerator();
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Ldarg_1);
+                il.Emit(OpCodes.Call, mRenderObj);
+                il.Emit(OpCodes.Ret);
+                _fastSceneRenderObject = (Action<DXScene, DXObject>)dm.CreateDelegate(typeof(Action<DXScene, DXObject>));
+            }
+
+            MethodInfo mDrawScene = AccessTools.Method(typeof(DXScene), "DrawScene", Type.EmptyTypes);
+            if (mDrawScene != null && _fastSceneDrawScene == null)
+            {
+                var dm = new DynamicMethod("TABCoop_DXScene_DrawScene", typeof(bool), new[] { typeof(DXScene) }, typeof(DXScene), true);
+                ILGenerator il = dm.GetILGenerator();
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Call, mDrawScene);
+                il.Emit(OpCodes.Ret);
+                _fastSceneDrawScene = (Func<DXScene, bool>)dm.CreateDelegate(typeof(Func<DXScene, bool>));
+            }
+
+            if (_fastSceneUpdateCameraArea == null)
+                _fastSceneUpdateCameraArea = CompileVoidInstanceCall<DXScene>(AccessTools.Method(typeof(DXScene), "UpdateCameraArea", Type.EmptyTypes), "TABCoop_DXScene_UpdateCameraArea");
+            if (_fastGameWaitForLogic == null)
+                _fastGameWaitForLogic = CompileVoidInstanceCall<DXGame>(AccessTools.Method(typeof(DXGame), "WaitForGameLogic", Type.EmptyTypes), "TABCoop_DXGame_WaitForGameLogic");
+            if (_fastGameOnStartFrame == null)
+                _fastGameOnStartFrame = CompileVoidInstanceCall<DXGame>(AccessTools.Method(typeof(DXGame), "OnStartFrame", Type.EmptyTypes), "TABCoop_DXGame_OnStartFrame");
+            if (_fastGameUpdateLogic == null)
+                _fastGameUpdateLogic = CompileVoidInstanceCall<DXGame>(AccessTools.Method(typeof(DXGame), "UpdateGameLogic", Type.EmptyTypes), "TABCoop_DXGame_UpdateGameLogic");
+            if (_fastSystemOnStartFrame == null)
+                _fastSystemOnStartFrame = CompileVoidInstanceCall<DXSystem>(AccessTools.Method(typeof(DXSystem), "OnStartFrame", Type.EmptyTypes), "TABCoop_DXSystem_OnStartFrame");
+        }
+
+        public static bool ShouldSkipHeadlessSceneDraw(DXScene scene)
+        {
+            if (!TestHarnessConfig.HeadlessNoRender || scene == null)
+                return false;
+            if (scene.DrawingToImage || scene.RenderToTexture)
+                return false;
+            if (!ReferenceEquals(scene, DXScene.Current))
+                return false;
+            if (ScreenshotService.HasPendingWork)
+                return false;
+            if (GameBridge.CurrentLevelState == null || GameBridge.IsGameLoading() || GameBridge.IsLoadingFadeInScene())
+                return false;
+            if (!(scene.RootObject is DXIsometricGridObject))
+                return false;
+
+            if (!_headlessRenderLogged)
+            {
+                _headlessRenderLogged = true;
+                ModLogger.InfoImmediate("[SilentBg] HeadlessNoRender active in-level: bypassing 58k-entity UpdateSceneObject, DXScene.RenderObject & DrawScene (0 GPU 3D load).");
+            }
+            return true;
+        }
+
+        private static void RunHeadlessSetCameraAndLogic(DXScene scene)
+        {
+            EnsureSceneRenderDelegates();
+            DXGame game = DXGame.Current;
+            if (game == null || game.Disposing)
+                return;
+
+            // In vanilla DXVision, RootObject.OnRender() inside RenderObject(RootObject) calls DXGame.SetCamera(),
+            // which drains PostMethods_OnSafeLogicAndDrawing, fires DXSystem.OnStartFrame(), updates 58k sprite
+            // SceneObjects, and finally calls UpdateGameLogic(). Execute ONLY the non-visual lifecycle + logic steps!
+            _fastSceneUpdateCameraArea?.Invoke(scene);
+            _fastGameWaitForLogic?.Invoke(game);
+            game.PostMethods_OnSafeLogicAndDrawing?.ExecuteAll();
+            _fastGameOnStartFrame?.Invoke(game);
+
+            DXGame.LockSystems.EnterReadLock();
+            try
+            {
+                foreach (DXSystem sys in game.Systems)
+                {
+                    if (sys != null && sys.Enabled)
+                        _fastSystemOnStartFrame?.Invoke(sys);
+                }
+            }
+            finally
+            {
+                DXGame.LockSystems.ExitReadLock();
+            }
+
+            if (!DXGame.IsInDesigner)
+            {
+                _fastGameUpdateLogic?.Invoke(game);
+            }
+        }
+
+        public static void RenderObjectIfNeeded(DXScene scene, DXObject root)
+        {
+            if (ShouldSkipHeadlessSceneDraw(scene))
+            {
+                RunHeadlessSetCameraAndLogic(scene);
+                return;
+            }
+            EnsureSceneRenderDelegates();
+            _fastSceneRenderObject?.Invoke(scene, root);
+        }
+
+        public static bool DrawSceneIfNeeded(DXScene scene)
+        {
+            if (ShouldSkipHeadlessSceneDraw(scene))
+                return true;
+            EnsureSceneRenderDelegates();
+            return _fastSceneDrawScene != null && _fastSceneDrawScene(scene);
         }
     }
 
@@ -738,6 +881,47 @@ namespace TABCoopMod.Testing
                     if (Equals(mi, MFormBringToFront))
                     {
                         yield return new CodeInstruction(OpCodes.Call, MHelperBringToFront) { labels = inst.labels, blocks = inst.blocks };
+                        continue;
+                    }
+                }
+                yield return inst;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Redirects DXScene.RenderObject(RootObject) and DXScene.DrawScene() inside flat DXScene.RenderScene()
+    /// (avoiding DrawScene's own C# catch-when filter) so HeadlessNoRender sessions skip 100% of CPU sprite
+    /// traversal, minimap bitmap locks, and D3D9 GPU rendering/Present while keeping Render_Iteration,
+    /// DXScript fade-ins, EventPreRender/UpdateGameLogic, and post-frame object queues completely intact.
+    /// </summary>
+    [HarmonyPatch(typeof(DXScene), nameof(DXScene.RenderScene), new Type[0])]
+    internal static class Patch_DXScene_RenderScene_HeadlessNoRender
+    {
+        private static readonly MethodInfo MRenderObject =
+            AccessTools.Method(typeof(DXScene), "RenderObject", new[] { typeof(DXObject) });
+        private static readonly MethodInfo MDrawScene =
+            AccessTools.Method(typeof(DXScene), "DrawScene", Type.EmptyTypes);
+        private static readonly MethodInfo MRenderObjectHook =
+            AccessTools.Method(typeof(SilentBackgroundState), nameof(SilentBackgroundState.RenderObjectIfNeeded), new[] { typeof(DXScene), typeof(DXObject) });
+        private static readonly MethodInfo MDrawSceneHook =
+            AccessTools.Method(typeof(SilentBackgroundState), nameof(SilentBackgroundState.DrawSceneIfNeeded), new[] { typeof(DXScene) });
+
+        [HarmonyTranspiler]
+        public static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
+        {
+            foreach (var inst in instructions)
+            {
+                if ((inst.opcode == OpCodes.Call || inst.opcode == OpCodes.Callvirt) && inst.operand is MethodInfo mi)
+                {
+                    if (MRenderObject != null && MRenderObjectHook != null && Equals(mi, MRenderObject))
+                    {
+                        yield return new CodeInstruction(OpCodes.Call, MRenderObjectHook) { labels = inst.labels, blocks = inst.blocks };
+                        continue;
+                    }
+                    if (MDrawScene != null && MDrawSceneHook != null && Equals(mi, MDrawScene))
+                    {
+                        yield return new CodeInstruction(OpCodes.Call, MDrawSceneHook) { labels = inst.labels, blocks = inst.blocks };
                         continue;
                     }
                 }

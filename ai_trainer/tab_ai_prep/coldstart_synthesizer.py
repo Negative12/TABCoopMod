@@ -29,10 +29,12 @@ from .surrogate_env import (
     ACT_EXPAND_TESLA,
     ACT_FORTIFY_CHOKEPOINT,
     ACT_GARRISON_CHOKEPOINT,
+    ACT_PAUSE_FACILITY,
     ACT_RESEARCH_COOP_TECH,
     ACT_RESEARCH_DEFENSE_TECH,
     ACT_RESEARCH_ECON_TECH,
     ACT_RESEARCH_UNIT_TECH,
+    ACT_RESUME_FACILITY,
     ACT_RETREAT_SILENCE,
     ACT_SCOUT_FRONTIER,
     ACT_SELECT_MAYOR_LEFT,
@@ -43,7 +45,9 @@ from .surrogate_env import (
     ACT_TRAIN_SOLDIER,
     ACT_TRANSFER_SURPLUS_TO_ALLY,
     ACT_WAIT_SAVE_GOLD,
+    CHOKE_FEAT_DIM,
     GLOBAL_FEAT_DIM,
+    NUM_MACRO_ACTIONS,
     REGION_FEAT_DIM,
     BatchVanillaCoopEnv,
     EnvStepBatch,
@@ -118,7 +122,7 @@ def heuristic_utility_policy(obs: EnvStepBatch) -> Tuple[torch.Tensor, torch.Ten
     # 5. Bottleneck-driven economy growth + Sawmill-first Wood pacing + explicit 2D Tesla Grid Expansion!
     fac_tier = (g[:, 25] * 4.0).round()
     econ_tech = (g[:, 26] * 4.0).round()
-    unit_tech = (g[:, 28] * 2.0).round()
+    unit_tech = (g[:, 28] * 3.0).round()
     wood_now = torch.expm1(g[:, 11] * 8.0)
     rangers = torch.expm1(g[:, 31] * 5.0)
     soldiers = torch.expm1(g[:, 32] * 5.0)
@@ -131,7 +135,11 @@ def heuristic_utility_policy(obs: EnvStepBatch) -> Tuple[torch.Tensor, torch.Ten
     saving_for_tech = (
         (~wave_urgent)
         & (progress > 0.25)
-        & (((fac_tier == 2) & (gold_now >= 1200.0) & (gold_now < 3050.0)) | ((unit_tech == 1) & (fac_tier >= 3) & (gold_now >= 650.0) & (gold_now < 1150.0)))
+        & (
+            ((fac_tier == 2) & (gold_now >= 1200.0) & (gold_now < 3050.0))
+            | ((unit_tech == 1) & (fac_tier >= 3) & (gold_now >= 900.0) & (gold_now < 2050.0))
+            | ((unit_tech == 2) & (fac_tier >= 3) & (gold_now >= 1200.0) & (gold_now < 3050.0))
+        )
     )
     saving_wood_core = (
         (~wave_urgent)
@@ -175,11 +183,16 @@ def heuristic_utility_policy(obs: EnvStepBatch) -> Tuple[torch.Tensor, torch.Ten
     scores[:, ACT_BUILD_IRON] = torch.where((progress > 0.08) & (g[:, 18] < 0.14), 6.85, torch.where(g[:, 18] < 0.32, 5.5, 2.3))
     scores[:, ACT_BUILD_OIL] = 7.75
 
-    # 6. Tech progression & Combined-Arms military scaling (First Barracks -> Rangers/Soldiers -> Snipers -> Foundry/Thanatos!)
+    # 6. Tech progression & Combined-Arms military scaling (First Barracks -> Rangers/Soldiers -> Snipers -> Foundry/AdvUnitCenter/Thanatos!)
+    need_eng_center = (fac_tier >= 3) & (unit_tech >= 2) & (heavies < 1.0)
     scores[:, ACT_BUILD_MILITARY_PROD] = torch.where(
-        rax_cnt < 1.0,
-        7.85,
-        torch.where((rax_cnt < 2.0) & (progress > 0.22), 6.95, torch.where((rax_cnt < 4.0) & (progress > 0.42), 6.45, 2.6)),
+        need_eng_center,
+        7.60,
+        torch.where(
+            rax_cnt < 1.0,
+            7.85,
+            torch.where((rax_cnt < 2.0) & (progress > 0.22), 6.95, torch.where((rax_cnt < 4.0) & (progress > 0.42), 6.45, 2.6)),
+        ),
     )
     need_ww_for_farms = (fac_tier == 0) & ((food_free < 14.0) | (rax_cnt >= 1.0) | (progress > 0.08))
     scores[:, ACT_BUILD_TECH_FACILITY] = torch.where(need_ww_for_farms | (rax_cnt >= 1.0), 7.45, 5.80)
@@ -187,6 +200,11 @@ def heuristic_utility_policy(obs: EnvStepBatch) -> Tuple[torch.Tensor, torch.Ten
     scores[:, ACT_RESEARCH_UNIT_TECH] = 7.25
     scores[:, ACT_RESEARCH_ECON_TECH] = torch.where(econ_tech == 0, 7.50, 6.75)
     scores[:, ACT_RESEARCH_COOP_TECH] = 5.50
+    if scores.shape[1] > ACT_RESUME_FACILITY:
+        ew_starved = (energy_free < 1.5) & (workers_free < 4.0)
+        paused_wk = g[:, 64] * 20.0 if g.shape[1] > 64 else torch.zeros_like(workers_free)
+        scores[:, ACT_PAUSE_FACILITY] = torch.where(ew_starved, 8.90, -1.50)
+        scores[:, ACT_RESUME_FACILITY] = torch.where((paused_wk >= 3.5) & (energy_free >= 14.0) & (workers_free >= 10.0), 7.80, -1.00)
 
     has_mutants = g[:, 5] > 0.05
     scores[:, ACT_TRAIN_RANGER] = torch.where((rangers < 10.0) & (progress < 0.32), torch.where(rax_idle, 6.60, 5.2), 0.6)
@@ -203,7 +221,7 @@ def heuristic_utility_policy(obs: EnvStepBatch) -> Tuple[torch.Tensor, torch.Ten
     idle_clear = am[:, ACT_CLEAR_REGION] & (~already_clearing) & army_ready & (~wave_urgent) & (~danger_noise)
     scores[:, ACT_CLEAR_REGION] = torch.where(idle_clear, 6.05, -1.0)
     ally_threat_est = torch.expm1(ally_press * 6.8)
-    own_rescue_pwr = rangers * 5.6 + soldiers * 13.5 + snipers * 13.5 + heavies * 88.0
+    own_rescue_pwr = rangers * 7.8 + soldiers * 18.9 + snipers * 18.9 + heavies * 123.2
     safe_to_rescue = (ally_press > 0.25) & (own_rescue_pwr >= ally_threat_est * 0.85)
     scores[:, ACT_DISPATCH_SQUAD_TO_ALLY] = torch.where(safe_to_rescue, 7.0, -1.0)
     scores[:, ACT_TRANSFER_SURPLUS_TO_ALLY] = torch.where(ally_press > 0.20, 5.2, 1.0)
@@ -301,10 +319,10 @@ def synthesize_coldstart_trajectories(
     # Pre-allocate compact CPU trajectory ring [T, B, ...] (zero Python per-env loops!)
     hist_g = torch.empty((T, B, GLOBAL_FEAT_DIM), dtype=torch.float32)
     hist_r = torch.empty((T, B, 36, REGION_FEAT_DIM), dtype=torch.float32)
-    hist_c = torch.empty((T, B, 64, 18), dtype=torch.float32)
+    hist_c = torch.empty((T, B, 64, CHOKE_FEAT_DIM), dtype=torch.float32)
     hist_e = torch.empty((T, B, 64, 2), dtype=torch.long)
-    hist_am = torch.empty((T, B, 30), dtype=torch.bool)
-    hist_tm = torch.empty((T, B, 30, 100), dtype=torch.bool)
+    hist_am = torch.empty((T, B, NUM_MACRO_ACTIONS), dtype=torch.bool)
+    hist_tm = torch.empty((T, B, NUM_MACRO_ACTIONS, 100), dtype=torch.bool)
     hist_a = torch.empty((T, B), dtype=torch.long)
     hist_t = torch.empty((T, B), dtype=torch.long)
     hist_ep_id = torch.empty((T, B), dtype=torch.long)
@@ -359,10 +377,10 @@ def synthesize_coldstart_trajectories(
     base_ds = SynthesizedDataset(
         global_feat=hist_g.reshape(N_all, GLOBAL_FEAT_DIM)[kept_indices],
         region_feat=hist_r.reshape(N_all, 36, REGION_FEAT_DIM)[kept_indices],
-        choke_feat=hist_c.reshape(N_all, 64, 18)[kept_indices],
+        choke_feat=hist_c.reshape(N_all, 64, CHOKE_FEAT_DIM)[kept_indices],
         choke_edges=hist_e.reshape(N_all, 64, 2)[kept_indices],
-        action_mask=hist_am.reshape(N_all, 30)[kept_indices],
-        target_mask=hist_tm.reshape(N_all, 30, 100)[kept_indices],
+        action_mask=hist_am.reshape(N_all, NUM_MACRO_ACTIONS)[kept_indices],
+        target_mask=hist_tm.reshape(N_all, NUM_MACRO_ACTIONS, 100)[kept_indices],
         actions=hist_a.reshape(N_all)[kept_indices],
         targets=hist_t.reshape(N_all)[kept_indices],
     )

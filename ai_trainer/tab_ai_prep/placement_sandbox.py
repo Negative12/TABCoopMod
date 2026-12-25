@@ -115,10 +115,11 @@ LIVE_TYPE_TO_CAT: Dict[str, int] = {
     "ZX.Entities.ShockingTower": B_TOWER,
 }
 
-# Observation dimensions (exact contract shared with `SpatialPlacementUNet` and C# `ai_local_grid_48`)
+# Observation dimensions (exact contract shared with `SpatialPlacementUNet` and `NeuralPlacementController`)
 BASE_GRID_CHANNELS = 23
 BLUEPRINT_CHANNELS = 5
-GRID_CHANNELS = BASE_GRID_CHANNELS + BLUEPRINT_CHANNELS  # 23 local + 5 persistent MasterBlueprint channels
+CONTROL_CHANNELS = 1
+GRID_CHANNELS = BASE_GRID_CHANNELS + BLUEPRINT_CHANNELS + CONTROL_CHANNELS  # 23 local + 5 MasterBlueprint + 1 DefendedControlField (29)
 COND_DIM = 42
 MAX_SEQ_LEN = 128
 
@@ -297,7 +298,8 @@ class BatchPlacementSandbox:
         self.k_oil_stamp = torch.flip(self.k_oil_touch, dims=(-2, -1))
         self.k_tesla_pow = _make_disk_kernel(TESLA_ENERGY_R, center_offset=0.5).to(self.device)
         self.k_tesla_stamp = torch.flip(self.k_tesla_pow, dims=(-2, -1))
-        self.k_aura_13 = _make_disk_kernel(AURA_RADIUS, center_offset=0.0).to(self.device)
+# Exact Vanilla `PlacementSandbox` 27x27 Square Enhancer Aura (`CellArea.Enlarge(SameBuildingMargin=12)` on 3x3 = 729 cells)
+        self.k_aura_13 = torch.ones((1, 1, 27, 27), dtype=torch.float32, device=self.device)
         self.k_tower_rng = _make_disk_kernel(TOWER_RANGE_R, center_offset=0.5).to(self.device)
         self.k_tower_stamp = torch.flip(self.k_tower_rng, dims=(-2, -1))
         self.k_excl = {cat: _make_disk_kernel(r, center_offset=0.0).to(self.device) for cat, r in EXCL_RADII.items()}
@@ -312,6 +314,7 @@ class BatchPlacementSandbox:
         self.xx = xx
         self.dist_center = (torch.hypot(xx.float() - 23.5, yy.float() - 23.5) / 24.0).clamp(0.0, 1.5)
         self.rr_center = torch.hypot(xx.float() - 23.5, yy.float() - 23.5)
+        self.ang_center = torch.atan2(yy.float() - 23.5, xx.float() - 23.5)
         bm_edge = torch.zeros((PATCH_SIZE, PATCH_SIZE), dtype=torch.bool, device=self.device)
         bm_edge[0, :] = True
         bm_edge[-1, :] = True
@@ -411,6 +414,8 @@ class BatchPlacementSandbox:
         self.bp_core_hits = torch.zeros(self.B, dtype=torch.float32, device=self.device)
         self.bp_core_total = torch.zeros(self.B, dtype=torch.float32, device=self.device)
         self.mid_wave_done = torch.zeros(self.B, dtype=torch.bool, device=self.device)
+        self.ctrl_focus_ang = torch.zeros(self.B, dtype=torch.float32, device=self.device)
+        self.ctrl_lag_ang = torch.zeros(self.B, dtype=torch.float32, device=self.device)
         # Cached anchored-wall span preview (recomputed ONLY on reset & B_WALL placement -> 10x faster env.step!)
         self._wall_preview = torch.zeros((self.B, S, S), dtype=torch.float32, device=self.device)
 
@@ -624,7 +629,7 @@ class BatchPlacementSandbox:
         d_sh_f = dir_surv_h_4.float()
         d_sh_cnt = d_sh_f.sum(dim=(-2, -1))  # [K, 4]
         d_sp = (swarm_4 <= 0.18).float()
-        d_gold = 400.0 + (d_sh_f * HOUSE_BASE_GOLD_8H * bank_mul).sum(dim=(-2, -1))
+        d_gold = 200.0 + (d_sh_f * HOUSE_BASE_GOLD_8H * bank_mul).sum(dim=(-2, -1))
         d_fsav = (d_sh_f * HOUSE_BASE_FOOD_NEED * mkt_sav).sum(dim=(-2, -1))
         d_fprod = 20.0 + (self.prod_food_map[idx].unsqueeze(1) * d_sp * wh_mul).sum(dim=(-2, -1))
         d_rprod = (self.prod_res_map[idx].unsqueeze(1) * d_sp * wh_mul).sum(dim=(-2, -1))
@@ -635,7 +640,7 @@ class BatchPlacementSandbox:
         surv_h_f = surv_h.float()
         surv_h_cnt = surv_h_f.sum(dim=(-2, -1))
         inf_h_cnt = infected_h.float().sum(dim=(-2, -1))
-        a_gold = 400.0 + (surv_h_f * HOUSE_BASE_GOLD_8H * (1.0 + 0.30 * self.bank_aura[idx].float())).sum(dim=(-2, -1))
+        a_gold = 200.0 + (surv_h_f * HOUSE_BASE_GOLD_8H * (1.0 + 0.30 * self.bank_aura[idx].float())).sum(dim=(-2, -1))
         a_fsav = (surv_h_f * HOUSE_BASE_FOOD_NEED * 0.20 * self.market_aura[idx].float()).sum(dim=(-2, -1))
         a_fprod = 20.0 + (self.prod_food_map[idx] * surv_p * (1.0 + 0.20 * self.wh_aura[idx].float())).sum(dim=(-2, -1))
         a_rprod = (self.prod_res_map[idx] * surv_p * (1.0 + 0.20 * self.wh_aura[idx].float())).sum(dim=(-2, -1))
@@ -680,19 +685,24 @@ class BatchPlacementSandbox:
         lens = np.zeros(len(idx), dtype=np.int64)
         for i in range(len(idx)):
             # Phase 1: Early opening (~29..33 builds, compact strips inside planned T1/CC pocket)
-            early: List[int] = [B_HOUSE] * int(cpu_rng.integers(18, 23)) + [B_HUNTER] * 2 + [B_TESLA] * 2 + [B_MILL] * 2
+            # With exact vanilla `CC_ENERGY_R=11` / `TESLA_ENERGY_R=9`, guarantee 1 Tesla early before 18+ houses
+            # saturate the small CC circle, and budget 9 Teslas across the 48x48 district (matching real TAB!).
+            early_core: List[int] = [B_HOUSE] * 6 + [B_HUNTER] * 2 + [B_TESLA] * 2
+            cpu_rng.shuffle(early_core)
+            early_rest: List[int] = [B_HOUSE] * int(cpu_rng.integers(11, 16)) + [B_TESLA] + [B_MILL] * 2
             if has_tree[i]:
-                early += [B_SAWMILL] * 2
+                early_rest += [B_SAWMILL] * 2
             if has_stone[i]:
-                early += [B_QUARRY_STONE]
-            early += [B_WORKSHOP, B_BARRACKS]
+                early_rest += [B_QUARRY_STONE]
+            early_rest += [B_WORKSHOP, B_BARRACKS]
             if self.include_defense:
-                early += [B_WALL] * 2
-            cpu_rng.shuffle(early)
+                early_rest += [B_WALL] * 2
+            cpu_rng.shuffle(early_rest)
+            early = early_core + early_rest
 
-            # Phase 2: Mid-game core expansion (~47..53 builds: Market + Bank + WareHouse + 5..7 Farms + 28..34 Houses)
-            mid: List[int] = [B_HOUSE] * int(cpu_rng.integers(28, 35)) + [B_FARM] * int(cpu_rng.integers(5, 8))
-            mid += [B_MARKET, B_BANK, B_WAREHOUSE, B_MILL, B_WORKSHOP, B_TESLA, B_TESLA]
+            # Phase 2: Mid-game core expansion (~47..53 builds: Market + Bank + WareHouse + 5..7 Farms + 26..32 Houses)
+            mid: List[int] = [B_HOUSE] * int(cpu_rng.integers(26, 33)) + [B_FARM] * int(cpu_rng.integers(5, 8))
+            mid += [B_MARKET, B_BANK, B_WAREHOUSE, B_MILL, B_WORKSHOP] + [B_TESLA] * 4
             if has_iron[i]:
                 mid += [B_QUARRY_IRON]
             if has_oil[i]:
@@ -701,8 +711,8 @@ class BatchPlacementSandbox:
                 mid += [B_WALL] * 4 + [B_TOWER] * 2
             cpu_rng.shuffle(mid)
 
-            # Phase 3: Late-game high-density fill (total ~75..86 houses physically forces dense 2xN strips inside r=13!)
-            late: List[int] = [B_HOUSE] * int(cpu_rng.integers(25, 33)) + [B_FARM] * 2 + [B_MILL] * 2 + [B_TESLA, B_BARRACKS]
+            # Phase 3: Late-game high-density fill (total ~72..82 houses forces dense 2xN strips inside 27x27 aura!)
+            late: List[int] = [B_HOUSE] * int(cpu_rng.integers(22, 30)) + [B_FARM] * 2 + [B_MILL] * 2 + [B_TESLA] * 2 + [B_BARRACKS]
             if self.include_defense:
                 late += [B_WALL] * 3 + [B_TOWER] * 2
             cpu_rng.shuffle(late)
@@ -869,7 +879,7 @@ class BatchPlacementSandbox:
                 self.b_power[bi, ty : ty + 2, tx : tx + 2] = True
                 self.static_blocked[bi, ty : ty + 2, tx : tx + 2] = False
                 rr_t = torch.hypot(self.xx.float() - (tx + 0.5), self.yy.float() - (ty + 0.5))
-                self.energy[bi] = (rr_t <= 13.0) | (self.rr_center <= 13.0)
+                self.energy[bi] = rr_t <= TESLA_ENERGY_R
 
         # Optional 25% co-op ally interference: sprinkle 1..2 pre-existing 3x3/2x2 ally structures on valid powered land
         if self.ally_interference_prob > 0.0:
@@ -890,7 +900,7 @@ class BatchPlacementSandbox:
 
         # Reset episode accumulators & build sequence
         self.step_idx[idx] = 0
-        self.total_gold_8h[idx] = 400.0
+        self.total_gold_8h[idx] = 200.0
         self.total_food_prod[idx] = 20.0
         self.total_food_saved[idx] = 0.0
         self.total_res_prod[idx] = 0.0
@@ -909,6 +919,23 @@ class BatchPlacementSandbox:
         self.bp_core_hits[idx] = 0.0
         self.bp_core_total[idx] = 0.0
         self.mid_wave_done[idx] = False
+
+        # Sample asymmetric troop-clearing focus direction (`ctrl_focus_ang`) — 70% aligned toward nearby Stone/Tree
+        # or M∩B blueprint hub (mirroring Micro v4 clearing the priority resource pocket early with 0 Ballistas!),
+        # and an opposite/flank lagging sector (`ctrl_lag_ang`) that stays uncleared until midgame or fortified!
+        rand_focus = (torch.rand(n, generator=self.rng, device=self.device) * 2.0 - 1.0) * math.pi
+        res_cue = self.static_stone[idx].float() * 3.0 + self.static_tree[idx].float() * 1.2 + (self.blueprint[idx, 0] >= 0.40).float() * 0.5
+        in_ring = ((self.rr_center >= 10.0) & (self.rr_center <= 23.0)).float().unsqueeze(0)
+        w_cue = res_cue * in_ring
+        has_cue = w_cue.sum(dim=(-2, -1)) > 1.0
+        cue_vx = (w_cue * torch.cos(self.ang_center).unsqueeze(0)).sum(dim=(-2, -1))
+        cue_vy = (w_cue * torch.sin(self.ang_center).unsqueeze(0)).sum(dim=(-2, -1))
+        cue_ang = torch.atan2(cue_vy, cue_vx) + (torch.rand(n, generator=self.rng, device=self.device) - 0.5) * 0.45
+        use_cue = has_cue & (torch.rand(n, generator=self.rng, device=self.device) < 0.70)
+        self.ctrl_focus_ang[idx] = torch.where(use_cue, cue_ang, rand_focus)
+        lag_off = math.pi * (0.65 + 0.70 * torch.rand(n, generator=self.rng, device=self.device))
+        self.ctrl_lag_ang[idx] = self.ctrl_focus_ang[idx] + lag_off
+
         self._wall_preview[idx] = self._compute_wall_span_preview(self.static_blocked[idx], max_half=9)
 
         self._build_episode_sequences(idx)
@@ -1017,12 +1044,28 @@ class BatchPlacementSandbox:
                 prev = (oy >= 0.5).float()
 
             elif cat == B_TESLA:
+                # Never waste Teslas inside CC's inner core (`r < 7.0`, matching exact `CC_ENERGY_R=11.0`) when outer spots exist!
+                is_cc_t = (self.has_cc[sub_idx] > 0.5).view(-1, 1, 1)
+                ok_outer_t = ok & ((~is_cc_t) | (self.rr_center.unsqueeze(0) >= 7.0))
+                has_outer_t = ok_outer_t.view(sub_idx.numel(), -1).any(dim=1).view(-1, 1, 1)
+                ok = torch.where(has_outer_t, ok_outer_t, ok)
+
                 unpow = (~self.energy[sub_idx]).float()
+                zero_saw_t = (~self.cat_centers[sub_idx, B_SAWMILL].view(sub_idx.numel(), -1).any(dim=1)).view(-1, 1, 1)
+                zero_qry_t = (
+                    ~(self.cat_centers[sub_idx, B_QUARRY_STONE] | self.cat_centers[sub_idx, B_QUARRY_IRON])
+                    .view(sub_idx.numel(), -1)
+                    .any(dim=1)
+                ).view(-1, 1, 1)
+                need_fm_t = (self.n_farms[sub_idx] < 2.0).view(-1, 1, 1)
+                w_tree = torch.where(zero_saw_t, 6.0, 0.8)
+                w_ore = torch.where(zero_qry_t, 5.0, 2.0)
+                w_grass = torch.where(need_fm_t, 2.2, 0.5)
                 val_tile = unpow * (
                     (~self.static_blocked[sub_idx]).float() * 1.0
-                    + self.static_grass[sub_idx].float() * 0.5
-                    + self.static_tree[sub_idx].float() * 0.6
-                    + (self.static_stone[sub_idx] | self.static_iron[sub_idx]).float() * 1.8
+                    + self.static_grass[sub_idx].float() * w_grass
+                    + self.static_tree[sub_idx].float() * w_tree
+                    + (self.static_stone[sub_idx] | self.static_iron[sub_idx]).float() * w_ore
                     + self.oil_free[sub_idx].float() * 3.0
                 )
                 gain = self._conv2d_same(val_tile, self.k_tesla_pow)
@@ -1063,6 +1106,39 @@ class BatchPlacementSandbox:
         self._cached_legal = legal
         self._cached_preview = preview
 
+    def _compute_control_and_live_zheat(self, prog: torch.Tensor, exp_f: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Computes `[B, 48, 48]` `defended_control_field` (`ch28`, friendly troop guard + tower coverage)
+        and dynamically cleared `live_zheat` (troops/towers clear wild zombies inside their active perimeter!)."""
+        B = self.B
+        p_v = prog.view(B, 1, 1)
+        ang_g = self.ang_center.unsqueeze(0)  # [1, 48, 48]
+        cos_foc = torch.cos(ang_g - self.ctrl_focus_ang.view(B, 1, 1))
+        cos_lag = torch.cos(ang_g - self.ctrl_lag_ang.view(B, 1, 1))
+
+        # Starting 4R+1S clears outward along `ctrl_focus_ang` to r=19..22 early (unlocking starter Stone/Wood with 0 turrets!),
+        # while `ctrl_lag_ang` stays conservative (r=11.5..14) until army grows (`prog`) or towers/walls fortify it!
+        base_r = 13.8 + 11.0 * p_v
+        foc_push = 5.2 * (cos_foc - 0.15).clamp(min=0.0) * (1.0 - 0.35 * p_v)
+        lag_drag = 3.2 * (cos_lag - 0.25).clamp(min=0.0) * (1.0 - 1.45 * p_v).clamp(min=0.0)
+        r_troop_cc = base_r + foc_push - lag_drag
+
+        # Expansion patches (`has_cc < 0.5`): troop vanguard covers powered hub + progressive perimeter
+        pow_dil = (F.max_pool2d(self.energy.float().unsqueeze(1), kernel_size=7, stride=1, padding=3).squeeze(1) > 0.5).float()
+        troop_cc = ((r_troop_cc - self.rr_center.unsqueeze(0)) / 2.5).clamp(0.0, 1.0)
+        troop_ex = torch.maximum(((13.0 + 11.0 * p_v - self.rr_center.unsqueeze(0)) / 2.5).clamp(0.0, 1.0), pow_dil * 0.85)
+        is_cc_v = (self.has_cc > 0.5).view(B, 1, 1)
+        troop_ctrl = torch.where(is_cc_v, troop_cc, troop_ex)
+
+        twr_f = (self.tower_cov > 0).float()
+        raw_ctrl = torch.maximum(troop_ctrl, twr_f)
+        # Active troop/tower control clears wild static zombies deep inside the controlled ring (`raw_ctrl >= 0.72`),
+        # while zombies outside troop cover (`raw_ctrl < 0.45`) remain live threats!
+        clr_atten = (1.0 - ((raw_ctrl - 0.40) / 0.45).clamp(0.0, 1.0))
+        live_zh = self.zombie_heat * clr_atten
+        # Subtract residual border threat pressure from unfortified troop fringe (1:1 with `live_placement_controller.py`)
+        ctrl_field = (raw_ctrl - 0.75 * live_zh * (1.0 - twr_f)).clamp(0.0, 1.0) * exp_f
+        return ctrl_field, live_zh
+
     def _build_obs(self) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         B, S = self.B, PATCH_SIZE
         prog = (self.step_idx.float() / self.seq_len.float().clamp(min=1.0)).clamp(0.0, 1.0)
@@ -1073,8 +1149,9 @@ class BatchPlacementSandbox:
         else:
             explored = torch.ones((B, S, S), dtype=torch.bool, device=self.device)
         exp_f = explored.float()
+        ctrl_field, live_zh = self._compute_control_and_live_zheat(prog, exp_f)
 
-        # Stack 28 local channels: 23 fog-masked live channels + 5 persistent MasterBlueprint channels (23..27, unmasked!)
+        # Stack 29 local channels: 23 fog-masked live channels + 5 MasterBlueprint channels (23..27) + 1 DefendedControlField (28)
         grid = torch.stack(
             [
                 self.static_blocked.float() * exp_f,
@@ -1094,7 +1171,7 @@ class BatchPlacementSandbox:
                 self.market_aura.float(),
                 self.bank_aura.float(),
                 self.wh_aura.float(),
-                self.zombie_heat * exp_f,
+                live_zh * exp_f,
                 self.farm_claimed.float(),
                 self.dist_center.unsqueeze(0).expand(B, -1, -1),
                 self._cached_legal.float(),
@@ -1105,9 +1182,10 @@ class BatchPlacementSandbox:
                 self.blueprint[:, 2],
                 self.blueprint[:, 3],
                 self.blueprint[:, 4],
+                ctrl_field,
             ],
             dim=1,
-        )  # [B, 28, 48, 48]
+        )  # [B, 29, 48, 48]
 
         # Build 42-dim conditioning vector
         cond = torch.zeros((B, COND_DIM), dtype=torch.float32, device=self.device)
@@ -1130,7 +1208,7 @@ class BatchPlacementSandbox:
         cond[:, 19] = _rem((B_SAWMILL,), 3.0)
         cond[:, 20] = _rem((B_QUARRY_STONE, B_QUARRY_IRON), 3.0)
         cond[:, 21] = _rem((B_OIL,), 2.0)
-        cond[:, 22] = _rem((B_TESLA,), 3.0)
+        cond[:, 22] = _rem((B_TESLA,), 9.0)
         cond[:, 23] = _rem((B_MILL,), 4.0)
         cond[:, 24] = _rem((B_WORKSHOP, B_BARRACKS), 4.0)
         cond[:, 25] = _rem((B_MARKET,), 1.0)
@@ -1182,13 +1260,50 @@ class BatchPlacementSandbox:
         ok_m = has_any_legal
         if ok_m.any():
             ok_idx = torch.nonzero(ok_m, as_tuple=False).squeeze(-1)
+            # Authentic troop-control & WatchRange / Quarry-noise aggro destruction check BEFORE stamping buildings:
+            # Dropping an unguarded economy/power building outside `defended_control_field` within 5 cells of live
+            # uncleared zombies wakes them and gets the building bitten/destroyed (zero yield + -2.2 outcome loss),
+            # whereas a troop-cleared Stone pocket (`ctrl >= 0.45`) with 0 Ballistas builds 100% safely!
+            prog_s = (self.step_idx.float() / self.seq_len.float().clamp(min=1.0)).clamp(0.0, 1.0)
+            if self.fog_progressive:
+                vis_rs = (16.5 + 15.0 * prog_s).view(B, 1, 1)
+                exp_s = ((self.rr_center.unsqueeze(0) <= vis_rs) | self.energy).float()
+            else:
+                exp_s = torch.ones((B, S, S), dtype=torch.float32, device=self.device)
+            ctrl_all, live_zh_all = self._compute_control_and_live_zheat(prog_s, exp_s)
+            ar_ok = torch.arange(ok_idx.numel(), device=self.device)
+            ok_cats_raw = self.cur_type[ok_idx]
+            ok_ctrl = ctrl_all[ok_idx, ay[ok_idx], ax[ok_idx]]
+            ok_in_twr_raw = self.tower_cov[ok_idx, ay[ok_idx], ax[ok_idx]] > 0
+            z_near_5 = F.max_pool2d(live_zh_all[ok_idx].unsqueeze(1), kernel_size=11, stride=1, padding=5).squeeze(1)[
+                ar_ok, ay[ok_idx], ax[ok_idx]
+            ]
+            is_econ_raw = ok_cats_raw < NUM_ECON_TYPES
+            is_noisy_ext = (
+                (ok_cats_raw == B_QUARRY_STONE)
+                | (ok_cats_raw == B_QUARRY_IRON)
+                | (ok_cats_raw == B_SAWMILL)
+                | (ok_cats_raw == B_OIL)
+                | (ok_cats_raw == B_MILL)
+            )
+            is_prot_raw = (ok_ctrl >= 0.45) | ok_in_twr_raw
+            aggro_thresh = torch.where(is_noisy_ext, torch.full_like(z_near_5, 0.34), torch.full_like(z_near_5, 0.42))
+            bitten_unguarded = is_econ_raw & (~is_prot_raw) & (z_near_5 >= aggro_thresh)
+            if bitten_unguarded.any():
+                bit_bi = ok_idx[bitten_unguarded]
+                rewards[bit_bi] -= 2.2
+                self.ep_exposure[bit_bi] += 1.5
+                ok_idx = ok_idx[~bitten_unguarded]
+
+        if ok_m.any() and ok_idx.numel() > 0:
             # Vectorized one-hot center impulse map `[N_ok, 48, 48]`
             imp_all = torch.zeros((ok_idx.numel(), S, S), dtype=torch.float32, device=self.device)
             imp_all[torch.arange(ok_idx.numel(), device=self.device), ay[ok_idx], ax[ok_idx]] = 1.0
             ok_cats = self.cur_type[ok_idx]
             ok_prev = self._cached_preview[ok_idx, ay[ok_idx], ax[ok_idx]]
-            ok_zh = self.zombie_heat[ok_idx, ay[ok_idx], ax[ok_idx]]
-            ok_in_twr = self.tower_cov[ok_idx, ay[ok_idx], ax[ok_idx]] > 0
+            ok_zh = live_zh_all[ok_idx, ay[ok_idx], ax[ok_idx]]
+            ok_ctrl_surv = ctrl_all[ok_idx, ay[ok_idx], ax[ok_idx]]
+            ok_in_twr = (self.tower_cov[ok_idx, ay[ok_idx], ax[ok_idx]] > 0) | (ok_ctrl_surv >= 0.45)
 
             # Stamp footprints per size (only 3 fast `conv2d` calls!)
             fp_mask_all = torch.zeros((ok_idx.numel(), S, S), dtype=torch.bool, device=self.device)
@@ -1338,13 +1453,29 @@ class BatchPlacementSandbox:
                 bps = float(self.bp_shaping_scale)
                 new_dual = (new_pow & (self.blueprint[bi, 0] >= 0.40)).float().sum(dim=(-2, -1))
                 new_res = (new_pow & (self.blueprint[bi, 2] > 0.45)).float().sum(dim=(-2, -1))
+                # Pure-outcome critical resource unlocking: powering unpowered trees/ore/meadow while extractors are missing!
+                zero_saw_r = (~self.cat_centers[bi, B_SAWMILL].view(bi.numel(), -1).any(dim=1)).float()
+                zero_qry_r = (
+                    ~(self.cat_centers[bi, B_QUARRY_STONE] | self.cat_centers[bi, B_QUARRY_IRON])
+                    .view(bi.numel(), -1)
+                    .any(dim=1)
+                ).float()
+                need_fm_r = (self.n_farms[bi] < 2.0).float()
+                new_trees = (new_pow & self.static_tree[bi]).float().sum(dim=(-2, -1)).clamp(max=25.0)
+                new_ore = (new_pow & (self.static_stone[bi] | self.static_iron[bi])).float().sum(dim=(-2, -1)).clamp(max=16.0)
+                new_grass = (new_pow & self.static_grass[bi]).float().sum(dim=(-2, -1)).clamp(max=60.0)
+                res_unlock_bon = (
+                    0.035 * new_trees * zero_saw_r
+                    + 0.045 * new_ore * zero_qry_r
+                    + 0.012 * new_grass * need_fm_r
+                )
                 # Physical early-game exposure risk: before walls are up, stretching Teslas beyond r=13.5 or
                 # into high zombie heat exposes undefended structures to stray-zombie leaks (mirrors live Run 28).
                 early_t = ((self.has_cc[bi] > 0.5) & (self.step_idx[bi] < 38) & (self.n_wall_tiles[bi] < 4)).float()
                 r_t = self.rr_center[ay[bi], ax[bi]]
                 zh_t = self.zombie_heat[bi, ay[bi], ax[bi]]
                 early_pen = early_t * (0.30 * (r_t - 13.5).clamp(min=0.0) + 1.80 * (zh_t - 0.12).clamp(min=0.0))
-                rewards[bi] += 0.009 * (pv * 220.0) + bps * 0.004 * (new_dual + 3.0 * new_res) - early_pen
+                rewards[bi] += 0.009 * (pv * 220.0) + res_unlock_bon + bps * 0.004 * (new_dual + 3.0 * new_res) - early_pen
 
             bps_all = float(self.bp_shaping_scale)
             for f_cat in (B_MILL, B_WORKSHOP, B_BARRACKS):
@@ -1509,7 +1640,7 @@ class BatchPlacementSandbox:
                 # Pure-outcome terminal reward: ONLY surviving colony economy + true breach defense outcome!
                 term = (
                     0.055 * tb["surv_sust_pop"]
-                    + 0.022 * (tb["surv_gold"] - 400.0)
+                    + 0.022 * (tb["surv_gold"] - 200.0)
                     + 0.045 * tb["surv_res_prod"]
                     + def_term
                     - 1.5 * self.n_failed_key[di]
@@ -1520,7 +1651,7 @@ class BatchPlacementSandbox:
                 sust_pop[di] = torch.minimum(self.n_houses[di], max_houses_by_food) * HOUSE_COLONISTS
                 term = (
                     0.045 * sust_pop[di]
-                    + 0.016 * (self.total_gold_8h[di] - 400.0)
+                    + 0.016 * (self.total_gold_8h[di] - 200.0)
                     + 0.045 * self.total_res_prod[di]
                     - 1.5 * self.n_failed_key[di]
                 )
@@ -1636,7 +1767,7 @@ class BatchPlacementSandbox:
 
 def random_legal_actions(env: BatchPlacementSandbox, legal: torch.Tensor) -> torch.Tensor:
     B, S, _ = legal.shape
-    noise = torch.rand((B, S * S), device=legal.device) + 0.01
+    noise = torch.rand((B, S * S), generator=env.rng, device=legal.device) + 0.01
     scores = torch.where(legal.view(B, -1), noise, torch.full_like(noise, -1.0))
     return scores.argmax(dim=1)
 
@@ -1746,6 +1877,9 @@ def oracle_expert_actions(env: BatchPlacementSandbox, grid: torch.Tensor, legal:
     zheat = grid[:, 17]
     grass = grid[:, 1]
     choke = grid[:, 22]
+    ctrl = grid[:, 28] if grid.shape[1] >= 29 else torch.ones_like(zheat)
+    z_near = F.max_pool2d(zheat.unsqueeze(1), kernel_size=11, stride=1, padding=5).squeeze(1)
+    unguarded_risk = (1.0 - (ctrl / 0.50).clamp(0.0, 1.0)) * z_near
 
     in_dual = (bp0 >= 0.40).float()
     in_sing = ((bp0 >= 0.15) & (bp0 < 0.40)).float()
@@ -1771,37 +1905,38 @@ def oracle_expert_actions(env: BatchPlacementSandbox, grid: torch.Tensor, legal:
         + 4.0 * in_dual
         + 1.0 * in_sing
         + 3.5 * h_adj
+        + 1.5 * ctrl
         - 12.0 * res_ov_2
         - 6.0 * farm_ov_2
         - 2.4 * dist
         - 2.2 * zheat
+        - 6.0 * unguarded_risk
         - 1.0 * grass
     )
 
     # Market & Bank: dead-center on reserved 3x3 bullseye inside M∩B (highest coverage breaks ties)
-    mb_score = 35.0 * (res_ctr * in_dual) + 12.0 * (res_mask * in_dual) + 8.0 * prev + 2.0 * in_dual - 4.0 * farm_ov_3 - 1.5 * zheat
+    mb_score = 35.0 * (res_ctr * in_dual) + 12.0 * (res_mask * in_dual) + 8.0 * prev + 2.0 * in_dual - 4.0 * farm_ov_3 - 1.5 * zheat - 5.0 * unguarded_risk
     # WareHouse: dead-center on reserved 3x3 bullseye inside WH aura (strongly prefer outside M∩B)
-    wh_score = 35.0 * (res_ctr * (bp1 > 0.5).float() * (1.0 - in_dual)) + 15.0 * (res_ctr * (bp1 > 0.5).float()) + 8.0 * prev - 8.0 * dual_ov_3 - 1.5 * zheat
+    wh_score = 35.0 * (res_ctr * (bp1 > 0.5).float() * (1.0 - in_dual)) + 15.0 * (res_ctr * (bp1 > 0.5).float()) + 8.0 * prev - 8.0 * dual_ov_3 - 1.5 * zheat - 5.0 * unguarded_risk
 
     # Farm: exact planned 2x2 barn first, else max food yield outside M∩B & reserved cores
-    f_score = 22.0 * f_exact + 6.0 * prev - 10.0 * res_ov_2 - 8.0 * in_dual - 1.0 * zheat
+    f_score = 22.0 * f_exact + 6.0 * prev - 10.0 * res_ov_2 - 8.0 * in_dual - 1.0 * zheat - 5.0 * unguarded_risk
 
     # Industrial / Military 3x3 (Mill/Workshop/Barracks): safe non-grass outside M∩B, farms, & reserved cores
     grass_3 = env._conv2d_same(grass, env.fp_ker[3]) / 9.0
-    fn_score = -1.2 * dist - 14.0 * res_ov_3 - 10.0 * dual_ov_3 - 8.0 * farm_ov_3 - 4.0 * grass_3 - 2.5 * zheat - 1.2 * choke
+    fn_score = -1.2 * dist - 14.0 * res_ov_3 - 10.0 * dual_ov_3 - 8.0 * farm_ov_3 - 4.0 * grass_3 - 2.5 * zheat - 5.5 * unguarded_risk - 1.2 * choke
 
-    # Extractors (Hunter/Sawmill/Quarry/Oil): max yield while staying off reserved cores & planned farms & M∩B
-    ext_score = 8.0 * prev - 12.0 * res_ov_2 - 5.0 * farm_ov_2 - 4.0 * in_dual - 1.0 * zheat - 0.3 * dist
+    # Extractors (Hunter/Sawmill/Quarry/Oil): max yield inside troop-cleared control zone, off reserved cores & M∩B
+    ext_score = 8.0 * prev + 1.5 * ctrl - 12.0 * res_ov_2 - 5.0 * farm_ov_2 - 4.0 * in_dual - 1.0 * zheat - 7.0 * unguarded_risk - 0.3 * dist
 
-    # Tesla: prioritize powering unpowered M∩B dual city & M/B/W cores first; before walls are up,
-    # keep Teslas compact inside the safe inner pocket instead of over-extending to outer W1/wall lines!
+    # Tesla: prioritize powering unpowered M∩B dual city, M/B/W cores, & troop-controlled veins; avoid unguarded zombie risks!
     unpow = (1.0 - env.energy.float()) * (1.0 - env.static_blocked.float())
     early_t = ((env.has_cc > 0.5) & (env.step_idx < 40) & (env.n_wall_tiles < 4)).float().view(B, 1, 1)
     outer_w = 1.0 - 0.85 * early_t
     bp_need = unpow * (3.0 * in_dual + 6.5 * res_mask + outer_w * (1.2 * farm_mask + 2.5 * w_dil))
     bp_gain = (env._conv2d_same(bp_need, env.k_tesla_pow) / 220.0).clamp(0.0, 2.0)
-    t_early_pen = early_t * (5.0 * (dist - 0.55).clamp(min=0.0) + 4.5 * zheat)
-    t_score = 6.0 * bp_gain + (3.5 - 1.5 * early_t) * prev - 12.0 * res_ov_2 - 4.0 * farm_ov_2 - 3.5 * h_exact - 1.2 * zheat - t_early_pen
+    t_early_pen = early_t * (5.0 * unguarded_risk + 2.5 * zheat)
+    t_score = 6.0 * bp_gain + (3.5 - 1.0 * early_t) * prev + 1.5 * ctrl - 12.0 * res_ov_2 - 4.0 * farm_ov_2 - 3.5 * h_exact - 1.2 * zheat - 5.5 * unguarded_risk - t_early_pen
 
     # Wall: snap onto planned Dinic wall line where anchored cliff-to-cliff span is tightest
     w_score = 10.0 * (bp4 > 0.5).float() + 6.0 * w_dil + 5.0 * prev + 1.0 * choke - 2.0 * in_dual + 0.3 * dist

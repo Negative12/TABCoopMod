@@ -2575,16 +2575,41 @@ namespace TABCoopMod.Core
             if (levelEvents != null)
             {
                 PropertyInfo pRepeatTimeH = null;
+                PropertyInfo pName = null;
+                PropertyInfo pRandOffH = null;
+                PropertyInfo[] pEntTypes = null;
                 int idx = 0;
                 foreach (object ev in levelEvents)
                 {
                     if (ev == null) continue;
+                    Type evT = ev.GetType();
                     if (pRepeatTimeH == null)
-                        pRepeatTimeH = AccessTools.Property(ev.GetType(), "RepeatTimeH");
+                    {
+                        pRepeatTimeH = AccessTools.Property(evT, "RepeatTimeH");
+                        pName = AccessTools.Property(evT, "Name");
+                        pRandOffH = AccessTools.Property(evT, "GameTimeRandomOffsetH");
+                        pEntTypes = new PropertyInfo[10];
+                        for (int ei = 0; ei < 10; ei++)
+                            pEntTypes[ei] = AccessTools.Property(evT, "EntityType" + (ei + 1));
+                    }
 
                     GetLevelEventTiming(ev, out int startTimeH, out int gameTimeH, out bool isFinal);
                     IsLevelEventPeriodicSwarm(ev, out _, out bool showCountdown, out bool attackCC, out int maxReps);
                     int repeatTimeH = pRepeatTimeH != null ? Convert.ToInt32(pRepeatTimeH.GetValue(ev)) : 0;
+                    int randOffH = pRandOffH != null ? Convert.ToInt32(pRandOffH.GetValue(ev)) : 0;
+                    float factorPerRep = _propLevelEventFactorUnitsPerRep != null ? Convert.ToSingle(_propLevelEventFactorUnitsPerRep.GetValue(ev)) : 0f;
+                    float maxFactorPerRep = _propLevelEventMaxFactorUnitsPerRep != null ? Convert.ToSingle(_propLevelEventMaxFactorUnitsPerRep.GetValue(ev)) : 0f;
+                    string evName = pName?.GetValue(ev) as string ?? string.Empty;
+                    var entTypeList = new List<string>();
+                    if (pEntTypes != null)
+                    {
+                        for (int ei = 0; ei < pEntTypes.Length; ei++)
+                        {
+                            string etStr = pEntTypes[ei]?.GetValue(ev) as string;
+                            if (!string.IsNullOrWhiteSpace(etStr))
+                                entTypeList.Add(etStr);
+                        }
+                    }
                     int nTriggered = GetLevelEventNTimesTriggered(ev);
                     string gensRaw = _propLevelEventGenerators?.GetValue(ev) as string;
                     var curIds = _propLevelEventCurrentIDGenerators?.GetValue(ev) as IList;
@@ -2600,10 +2625,15 @@ namespace TABCoopMod.Core
                     eventsList.Add(new Dictionary<string, object>
                     {
                         ["index"] = idx++,
+                        ["name"] = evName,
                         ["startTimeH"] = startTimeH,
                         ["gameTimeH"] = gameTimeH,
+                        ["gameTimeRandomOffsetH"] = randOffH,
                         ["repeatTimeH"] = repeatTimeH,
                         ["maxRepetitions"] = maxReps,
+                        ["factorUnitsPerRep"] = factorPerRep,
+                        ["maxFactorUnitsPerRep"] = maxFactorPerRep,
+                        ["entityTypes"] = entTypeList,
                         ["nTriggered"] = nTriggered,
                         ["isFinalSwarm"] = isFinal,
                         ["attackCC"] = attackCC,

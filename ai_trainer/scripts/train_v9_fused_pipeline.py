@@ -72,6 +72,8 @@ from tab_ai_prep.placement_sandbox import (
 from tab_ai_prep.surrogate_env import (
     CHOKE_FEAT_DIM,
     GLOBAL_FEAT_DIM,
+    MAP_GRID_CHANNELS,
+    MAP_GRID_RES,
     NUM_MACRO_ACTIONS,
     NUM_POINTER_TARGETS,
     REGION_FEAT_DIM,
@@ -128,7 +130,7 @@ def harvest_macro_ctx_bank(
     for step in range(rollout_steps):
         with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
             a_log, t_log, _val, ctx = macro.forward_with_ctx(
-                obs.global_feat, obs.region_feat, obs.choke_feat, obs.choke_edges, obs.action_mask, obs.target_mask
+                obs.global_feat, obs.region_feat, obs.choke_feat, obs.choke_edges, obs.action_mask, obs.target_mask, obs.map_grid
             )
         ctx_f = ctx.float()
         if step % stride == 0:
@@ -198,6 +200,7 @@ def benchmark_fused_onnx_cpu(onnx_path: Path) -> Dict[str, Dict[str, float]]:
     so.intra_op_num_threads = 1
     so.inter_op_num_threads = 1
     sess = ort.InferenceSession(str(onnx_path), sess_options=so, providers=["CPUExecutionProvider"])
+    in_names = {inp.name for inp in sess.get_inputs()}
     m_feed = {
         "global_feat": np.zeros((1, GLOBAL_FEAT_DIM), dtype=np.float32),
         "region_feat": np.ones((1, MAX_REGIONS, REGION_FEAT_DIM), dtype=np.float32),
@@ -206,6 +209,8 @@ def benchmark_fused_onnx_cpu(onnx_path: Path) -> Dict[str, Dict[str, float]]:
         "action_mask": np.ones((1, NUM_MACRO_ACTIONS), dtype=bool),
         "target_mask": np.ones((1, NUM_MACRO_ACTIONS, NUM_POINTER_TARGETS), dtype=bool),
     }
+    if "map_grid" in in_names:
+        m_feed["map_grid"] = np.zeros((1, MAP_GRID_CHANNELS, MAP_GRID_RES, MAP_GRID_RES), dtype=np.float32)
     full_feed = dict(
         m_feed,
         local_grid=np.zeros((1, GRID_CHANNELS, PATCH_SIZE, PATCH_SIZE), dtype=np.float32),
@@ -682,16 +687,23 @@ def run_stage_b_fusion(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Sequential Stage A (v9 Macro) + Stage B (Fused Placement) pipeline")
     parser.add_argument("--macro-updates", type=int, default=120)
+    parser.add_argument("--macro-batch-size", type=int, default=512)
     parser.add_argument("--macro-horizon", type=int, default=96)
+    parser.add_argument("--macro-epochs", type=int, default=3)
+    parser.add_argument("--macro-minibatch", type=int, default=2048)
+    parser.add_argument("--macro-target-kl", type=float, default=0.0, help="Early-stop PPO epochs when mean approx_kl exceeds this threshold (0 = off)")
     parser.add_argument("--macro-lr", type=float, default=4.5e-5)
     parser.add_argument("--macro-ent", type=float, default=0.006)
     parser.add_argument("--macro-kl-coef", type=float, default=0.0, help="Masked forward-KL anchor KL(pi_ref||pi_new) vs init macro policy (annealed to 15%%)")
     parser.add_argument("--kl-anchor-after-wakeup", action="store_true", help="Freeze KL reference AFTER upd-0 wakeup and anchor full basin (except a9 Power)")
     parser.add_argument("--wake-collapsed-logits", action="store_true", help="One-time upd-0 on-policy bias wake-up for collapsed late-game tech/clear logits")
     parser.add_argument("--macro-wake-bias", type=str, default="", help="Optional custom upd-0 bias shifts 'act_id:delta,...' (e.g. '12:3.0,24:1.6,13:1.0')")
+    parser.add_argument("--freeze-base-macro-actions", action="store_true", help="Freeze GAT/CNN trunk and base actions 0..29 bit-exact while training rows 30..31")
     parser.add_argument("--macro-action-eps", type=float, default=0.0, help="Deprecated (keep 0.0); retained for CLI compat")
     parser.add_argument("--gamma", type=float, default=0.995, help="PPO discount factor (e.g. 0.998 for Day 80 long horizon)")
     parser.add_argument("--gae-lambda", type=float, default=0.95, help="GAE lambda (e.g. 0.97 with H=160)")
+    parser.add_argument("--max-train-diff", type=float, default=1.15, help="Upper cap on Macro curriculum difficulty")
+    parser.add_argument("--eval-every", type=int, default=0, help="Explicit periodic eval cadence for Stage A (0 = auto)")
     parser.add_argument("--seed", type=int, default=20261229, help="Random seed for macro PPO training")
     parser.add_argument("--critic-warmup", type=int, default=12)
     parser.add_argument("--critic-warmup-lr", type=float, default=0.0, help="Dedicated value_head LR during critic warmup (0.0 = share macro-lr)")
@@ -706,6 +718,13 @@ def main() -> None:
     parser.add_argument("--stage2-mix-prob", type=float, default=0.15, help="Stage 2 (D50 Expand) arena mix fraction when --four-phase-focus is enabled")
     parser.add_argument("--stage3-mix-prob", type=float, default=0.20, help="Stage 3 (D70 Army) arena mix fraction when --four-phase-focus is enabled")
     parser.add_argument("--tech-shaping-scale", type=float, default=1.0, help="Annealable [1.0 -> 0.0] mid/late tech-transition shaping inside --stage12-econ-focus")
+    parser.add_argument("--shaping-alpha-start", type=float, default=1.0, help="Initial PBRS shaping weight [1.0=full shaping, 0.0=100%% pure official score]")
+    parser.add_argument("--shaping-alpha-end", type=float, default=1.0, help="Final PBRS shaping weight after linear anneal across --macro-updates")
+    parser.add_argument("--midgame-fork-prob", type=float, default=0.0, help="Fraction [0..0.5] of FullMatch resets forked from snapshot buffer")
+    parser.add_argument("--midgame-fork-min-hour", type=int, default=864, help="Min in-game hour for snapshot capture (864=D36, 480=D20)")
+    parser.add_argument("--map-group-size", type=int, default=1, help="Per-map parallel group size G (e.g. 4) for intra-seed baseline")
+    parser.add_argument("--group-adv-coef", type=float, default=0.0, help="Weight [0..0.6] of per-(map, phase) relative advantage baseline subtraction")
+    parser.add_argument("--dual-win-critic-coef", type=float, default=0.0, help="Weight [0..0.6] of auxiliary survival/win critic V_win advantage blend")
     parser.add_argument("--solo-only", action="store_true", help="Disable co-op ally interference for clean opening training")
     parser.add_argument("--init-macro-ckpt", type=str, default="", help="Optional macro warm-start checkpoint (defaults to v8)")
     parser.add_argument("--init-place-ckpt", type=str, default="", help="Optional placement warm-start checkpoint (defaults to exp_placement_v1)")
@@ -760,7 +779,7 @@ def main() -> None:
         cfg = TrainConfig(
             npz_corpus_path=str(train_graphs),
             out_dir=str(macro_dir),
-            env_batch_size=512,
+            env_batch_size=int(args.macro_batch_size),
             decision_interval_hours=4,
             synth_rollout_steps=660,
             bc_epochs=6,
@@ -768,8 +787,9 @@ def main() -> None:
             bc_lr=1.2e-3,
             ppo_updates=args.macro_updates,
             ppo_horizon=args.macro_horizon,
-            ppo_epochs=3,
-            ppo_minibatch_size=2048,
+            ppo_epochs=int(args.macro_epochs),
+            ppo_minibatch_size=int(args.macro_minibatch),
+            target_kl=float(args.macro_target_kl),
             ppo_lr=args.macro_lr,
             gamma=float(args.gamma),
             gae_lambda=float(args.gae_lambda),
@@ -778,6 +798,7 @@ def main() -> None:
             kl_anchor_after_wakeup=bool(args.kl_anchor_after_wakeup),
             wake_collapsed_logits=bool(args.wake_collapsed_logits),
             macro_wake_bias=str(args.macro_wake_bias),
+            freeze_base_macro_actions=bool(args.freeze_base_macro_actions),
             action_eps_start=float(args.macro_action_eps),
             init_checkpoint_path=str(v8_pt),
             reset_critic_on_init=not bool(args.no_reset_critic),
@@ -801,6 +822,15 @@ def main() -> None:
             stage2_mix_prob=float(args.stage2_mix_prob) if econ_focus_st == 3 else 0.0,
             stage3_mix_prob=float(args.stage3_mix_prob) if econ_focus_st == 3 else 0.0,
             tech_shaping_scale=float(args.tech_shaping_scale),
+            shaping_alpha_start=float(args.shaping_alpha_start),
+            shaping_alpha_end=float(args.shaping_alpha_end),
+            max_train_diff=float(args.max_train_diff),
+            eval_every_override=int(args.eval_every),
+            midgame_fork_prob=float(args.midgame_fork_prob),
+            midgame_fork_min_hour=int(args.midgame_fork_min_hour),
+            map_group_size=int(args.map_group_size),
+            group_adv_coef=float(args.group_adv_coef),
+            dual_win_critic_coef=float(args.dual_win_critic_coef),
             seed=int(args.seed),
         )
         t_a = time.perf_counter()
@@ -811,7 +841,12 @@ def main() -> None:
         v9_pol = VanillaCoopGraphPolicy().to(device)
         load_macro_weights_compat(v9_pol, torch.load(macro_pt, map_location=device, weights_only=False))
         v8_pol = VanillaCoopGraphPolicy().to(device)
-        load_macro_weights_compat(v8_pol, torch.load(v8_pt, map_location=device, weights_only=False))
+        v8_ckpt_raw = torch.load(v8_pt, map_location=device, weights_only=False)
+        v8_sd_raw = v8_ckpt_raw["state_dict"] if ("state_dict" in v8_ckpt_raw and isinstance(v8_ckpt_raw["state_dict"], dict)) else v8_ckpt_raw
+        load_macro_weights_compat(v8_pol, v8_ckpt_raw)
+        if "action_head.2.bias" in v8_sd_raw and v8_sd_raw["action_head.2.bias"].shape[0] < NUM_MACRO_ACTIONS:
+            with torch.no_grad():
+                v8_pol.action_head[2].bias[v8_sd_raw["action_head.2.bias"].shape[0] :] = -1e4
 
         v9_onnx = models_dir / f"tab_teammate_vanilla_{args.run_name.replace('prod_vanilla_', '')}.onnx"
         prod_onnx = models_dir / "tab_teammate_vanilla.onnx"
@@ -834,9 +869,9 @@ def main() -> None:
                     ("full_solo_test", 0, False),
                 )
             for m_name, st_id, coop_flag in eval_specs:
-                ev_t = BatchVanillaCoopEnv(test_graphs, batch_size=512, device=device, decision_interval_hours=4, strictness_level=1.0, coop_interference=coop_flag, seed=202699)
+                ev_t = BatchVanillaCoopEnv(test_graphs, batch_size=128, device=device, decision_interval_hours=4, strictness_level=1.0, coop_interference=coop_flag, seed=202699)
                 ev_t.set_wave_stage(st_id, lookahead_prob=0.0, fullmatch_prob=1.0 if st_id == 0 else 0.0, milestone_shaping=False, pure_outcome_rewards=False, econ_focus_stage=econ_focus_st if st_id > 0 else 0)
-                ev_b = BatchVanillaCoopEnv(test_graphs, batch_size=512, device=device, decision_interval_hours=4, strictness_level=1.0, coop_interference=coop_flag, seed=202699)
+                ev_b = BatchVanillaCoopEnv(test_graphs, batch_size=128, device=device, decision_interval_hours=4, strictness_level=1.0, coop_interference=coop_flag, seed=202699)
                 ev_b.set_wave_stage(st_id, lookahead_prob=0.0, fullmatch_prob=1.0 if st_id == 0 else 0.0, milestone_shaping=False, pure_outcome_rewards=False, econ_focus_stage=econ_focus_st if st_id > 0 else 0)
                 suite_eval[m_name] = {
                     "trained_policy": evaluate_policy(v9_pol, ev_t, episodes_batches=1, difficulty=0.95),

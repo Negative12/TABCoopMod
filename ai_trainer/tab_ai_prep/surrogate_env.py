@@ -29,6 +29,7 @@ from .map_schema import (
     VANILLA_THEMES,
     ZOMBIE_BTK_WEIGHTS,
 )
+from .natural_chokes import compute_region_expansion_geometry_torch
 from .topology_preprocess import MAX_CHOKEPOINTS, MAX_REGIONS
 from .vanilla_zxrules import (
     BALLISTA_SPEC,
@@ -65,6 +66,8 @@ from .vanilla_zxrules import (
     FARM_COST,
     FARM_GOLD_UPKEEP,
     FOUNDRY_SPEC,
+    GATE_STONE_COST,
+    GATE_WOOD_COST,
     GOLD_PER_STORAGE,
     GOLD_QUARRY_YIELD_8H,
     HUNTER_BUILD_HOURS,
@@ -130,6 +133,7 @@ from .vanilla_zxrules import (
     UNIT_SNIPER_TRAIN_H,
     UNIT_SOLDIER_TRAIN_H,
     UNIT_SPEED_CELLS_PER_HOUR,
+    UNIT_SPEED_PATH_FACTOR,
     UNIT_TECH_COSTS,
     UNIT_THANATOS_OIL_UPKEEP,
     UNIT_VENOM_DMG_FACTOR,
@@ -140,23 +144,29 @@ from .vanilla_zxrules import (
     UPG_TENT_TO_COTTAGE_WOOD,
     VANILLA_MAYOR_THRESHOLDS,
     WALL_STONE_HP,
+    WALL_STONE_TILE_COST,
     WALL_WOOD_BUILD_HOURS,
     WALL_WOOD_HP,
     WALL_WOOD_LINE_COST,
+    WALL_WOOD_TILE_COST,
     WAREHOUSE_EFF_RES_MUL,
     WAREHOUSE_SPEC,
     WAREHOUSE_STORAGE_ADD,
     WOOD_WORKSHOP_SPEC,
 )
 
-GLOBAL_FEAT_DIM = 54
-REGION_FEAT_DIM = 32
-CHOKE_FEAT_DIM = 18
-NUM_MACRO_ACTIONS = 30
+GLOBAL_FEAT_DIM = 66
+REGION_FEAT_DIM = 34
+CHOKE_FEAT_DIM = 20
+MAP_GRID_CHANNELS = 12
+MAP_GRID_RES = 32
+NUM_MACRO_ACTIONS = 32
 NUM_POINTER_TARGETS = MAX_REGIONS + MAX_CHOKEPOINTS  # 36 + 64 = 100
-BUILD_QUEUE_SLOTS = 12
+BUILD_QUEUE_SLOTS = 24
+MAX_INSTANT_ACTIONS_PER_TICK = 4  # v24: up to 4 zero-hour commands per timestamp (hits cap -> advances only 1h!)
+K_SQUADS = 6  # v23 free multi-front independent combat squads (no 1-front serial lock)
 
-# 30 Macro-Action IDs (100% identical interface to v1 & docs/33)
+# 32 Macro-Action IDs (slots 0..29 100% backward-compatible; slots 30..31 native PauseProduction/ResumeProduction)
 ACT_SCOUT_FRONTIER = 0
 ACT_BUILD_VISION_TOWER = 1
 ACT_WAIT_SAVE_GOLD = 2
@@ -188,6 +198,8 @@ ACT_EMERGENCY_INNER_WALL = 26  # Backward-compatible alias; slot 26 now drives e
 ACT_DISPATCH_SQUAD_TO_ALLY = 27
 ACT_TRANSFER_SURPLUS_TO_ALLY = 28
 ACT_CONTRIBUTE_WONDER = 29
+ACT_PAUSE_FACILITY = 30
+ACT_RESUME_FACILITY = 31
 
 ACTION_NAMES: Tuple[str, ...] = (
     "Scout_Frontier",
@@ -220,6 +232,8 @@ ACTION_NAMES: Tuple[str, ...] = (
     "Dispatch_Squad_To_Ally",
     "Transfer_Surplus_To_Ally",
     "Contribute_Active_Wonder",
+    "Pause_Facility",
+    "Resume_Facility",
 )
 
 # Construction queue payload types
@@ -241,18 +255,29 @@ Q_FORTIFY_CHK = 14
 Q_VISION_TOWER = 15
 Q_TESLA = 16
 Q_GOLD_MINE = 17
+Q_OUTPOST_CHK = 18
+Q_TRAP_CHK = 19
+
+# Exact Vanilla `WatchTowerWood` & `TrapStakes` specs (`vanilla_zxrules_full.json` @ 3.5s/h)
+WATCH_TOWER_WOOD_COST = (120.0, 10.0)   # 120G + 10W, 0 workers, 0 energy, Life=800+200, BuildingTime=36 (10.286h)
+WATCH_TOWER_BUILD_HOURS = 36.0 / 3.5
+TRAP_STAKES_TECH_GOLD = 300.0           # TechTrapStakes at WoodWorkshop (300G, 8.0h)
+TRAP_STAKES_PATCH_COST = (300.0, 30.0)  # 10x TrapStakes (30G+3W each), 0 workers, 0 energy, 4.0h, 1500 total HP
+TRAP_STAKES_BUILD_HOURS = 14.0 / 3.5
+TRAP_STAKES_PATCH_HP = 1500.0
 
 
 @dataclass
 class EnvStepBatch:
-    global_feat: torch.Tensor   # [B, 48] float32
-    region_feat: torch.Tensor   # [B, 36, 28] float32
+    global_feat: torch.Tensor   # [B, 58] float32
+    region_feat: torch.Tensor   # [B, 36, 32] float32
     choke_feat: torch.Tensor    # [B, 64, 18] float32
     choke_edges: torch.Tensor   # [B, 64, 2] int64
     region_valid: torch.Tensor  # [B, 36] bool
     choke_valid: torch.Tensor   # [B, 64] bool
     action_mask: torch.Tensor   # [B, 30] bool
     target_mask: torch.Tensor   # [B, 30, 100] bool
+    map_grid: Optional[torch.Tensor] = None  # [B, 12, 32, 32] float32 fog-honest spatial map
 
 
 class BatchVanillaCoopEnv:
@@ -343,15 +368,18 @@ class BatchVanillaCoopEnv:
         noise_lut = torch.ones(7, dtype=torch.float32, device=self.device)
         energy_lut = torch.ones(7, dtype=torch.float32, device=self.device)
         speed_lut = torch.ones(7, dtype=torch.float32, device=self.device)
+        vis_lut = torch.ones(7, dtype=torch.float32, device=self.device)
         score_lut = torch.ones(7, dtype=torch.float32, device=self.device)
         for tid, spec in VANILLA_THEMES.items():
             noise_lut[tid] = spec.noise_sensitivity_mul
             energy_lut[tid] = spec.energy_need_mul
             speed_lut[tid] = spec.unit_speed_mul
+            vis_lut[tid] = 1.10 if tid == 4 else 1.00  # Exact vanilla DS `ZXEntity.WatchRange * 1.1`
             score_lut[tid] = THEME_SCORE_FACTORS.get(tid, 1.0)
         self.theme_noise_lut = noise_lut
         self.theme_energy_lut = energy_lut
         self.theme_speed_lut = speed_lut
+        self.theme_vis_lut = vis_lut
         self.theme_score_lut = score_lut
 
         self.difficulty_scale = 1.0
@@ -367,11 +395,133 @@ class BatchVanillaCoopEnv:
         self.stage2_mix_prob: float = 0.0       # When econ_focus_stage == 3, fraction of arenas capped at Stage 2 (D50 Expand)
         self.stage3_mix_prob: float = 0.0       # When econ_focus_stage == 3, fraction of arenas capped at Stage 3 (D70 Army)
         self.tech_shaping_scale: float = 1.0    # Annealable [1.0 -> 0.0] mid/late tech-transition shaping inside econ_focus_stage >= 2
+        self.shaping_alpha: float = 1.0         # Phase-2 PBRS -> Pure Official Score anneal [1.0 = full shaping, 0.0 = 100% pure official score]
+        self.midgame_fork_prob: float = 0.0     # Fraction [0..0.5] of FullMatch resets forked from Day 36-54 healthy midgame ring buffer
+        self.map_group_size: int = 1            # Per-map parallel group size G (e.g. 4) for GRPO-style intra-seed baseline
+        self._mid_pool_cap: int = 256
+        self._mid_pool_size: int = 0
+        self._mid_pool_cursor: int = 0
+        self.midgame_fork_min_hour: int = 864
+        self._mid_pool_env: Dict[str, torch.Tensor] = {}
+        self._mid_pool_sp: Dict[str, torch.Tensor] = {}
         # v10 3-stage curriculum: skips trivial Wave 1 (~60 BTK) and easy Day 30-40 Wave 3-4 lull (~142-218 BTK)
         # Stage 1 = Wave 2 (~Day 20, 20% prog), Stage 2 = Wave 6 (~Day 52, 54% prog, ~517 BTK), Stage 0/3 = Full Match
         self._stage_wave_counts = (0, 2, 6, 0)
+        pre_alloc_keys = set(vars(self).keys())
         self._allocate_state_tensors()
+        self.ep_snap_captured = torch.zeros(self.B, dtype=torch.bool, device=self.device)
+        self._dyn_tensor_names: List[str] = sorted(
+            k for k in (set(vars(self).keys()) - pre_alloc_keys)
+            if isinstance(getattr(self, k), torch.Tensor) and k != "ep_snap_captured"
+        )
+        self._sp_dyn_names: List[str] = (
+            [
+                "env_grid_n", "p_xy", "p_home_xy", "p_counts", "p_boss_kind", "p_boss_hp",
+                "p_reg", "p_state", "p_is_wave", "p_in_reg_pool", "p_dyn_cursor",
+                "wave_breach_logged", "last_stray_leak_h", "active_wave_remaining_btk",
+                "last_sentry_total", "last_open_frontiers", "last_guarded_frontiers",
+                "last_open_width", "recent_breach_alert", "home_housing_ang", "home_cleared_r",
+                "tile_safe_32", "reg_safe_frac", "reg_safe_res_frac", "reg_init_btk",
+                "roam_weak_next_h", "roam_weak_reps", "roam_med_next_h", "roam_med_reps",
+                "crate_xy", "crate_kind", "crate_amt", "crate_reg", "crate_collected",
+                "ep_crates_collected",
+            ]
+            if self.spatial_sim is not None
+            else []
+        )
         self.reset()
+
+    def set_phase2_options(
+        self,
+        shaping_alpha: Optional[float] = None,
+        midgame_fork_prob: Optional[float] = None,
+        map_group_size: Optional[int] = None,
+        midgame_fork_min_hour: Optional[int] = None,
+    ) -> None:
+        """Updates Phase-2 reward annealing (`shaping_alpha`), midgame snapshot forking, and map grouping."""
+        if shaping_alpha is not None:
+            self.shaping_alpha = float(np.clip(shaping_alpha, 0.0, 1.0))
+        if midgame_fork_prob is not None:
+            self.midgame_fork_prob = float(np.clip(midgame_fork_prob, 0.0, 1.0))
+        if map_group_size is not None:
+            self.map_group_size = max(1, int(map_group_size))
+        if midgame_fork_min_hour is not None:
+            self.midgame_fork_min_hour = max(240, min(1200, int(midgame_fork_min_hour)))
+
+    def _ensure_midgame_pool_allocated(self) -> None:
+        if self._mid_pool_env:
+            return
+        cap = self._mid_pool_cap
+        for k in self._dyn_tensor_names:
+            src = getattr(self, k)
+            self._mid_pool_env[k] = torch.empty((cap, *src.shape[1:]), dtype=src.dtype, device=self.device)
+        if self.spatial_sim is not None:
+            for k in self._sp_dyn_names:
+                src = getattr(self.spatial_sim, k)
+                self._mid_pool_sp[k] = torch.empty((cap, *src.shape[1:]), dtype=src.dtype, device=self.device)
+
+    def _capture_midgame_snapshots(self) -> None:
+        """Records healthy genuine (non-forked) trajectories (`midgame_fork_min_hour..1296`) into the midgame ring buffer."""
+        if self.midgame_fork_prob <= 0.0:
+            return
+        min_h = int(self.midgame_fork_min_hour)
+        min_col = 240.0 if min_h < 720 else 420.0
+        qual = (
+            (~self.done)
+            & (~self.ep_snap_captured)
+            & (self.hour >= min_h)
+            & (self.hour <= 1296)
+            & (self.colonists >= min_col)
+            & (self.facility_tier >= 1)
+            & (self.colonists_infected < 20.0)
+        )
+        if not qual.any():
+            return
+        self._ensure_midgame_pool_allocated()
+        q_idx = torch.nonzero(qual, as_tuple=False).squeeze(-1)[:8]
+        n_cap = int(q_idx.numel())
+        cap = self._mid_pool_cap
+        slots = (torch.arange(n_cap, device=self.device) + self._mid_pool_cursor) % cap
+        for k in self._dyn_tensor_names:
+            self._mid_pool_env[k][slots] = getattr(self, k)[q_idx]
+        if self.spatial_sim is not None:
+            for k in self._sp_dyn_names:
+                self._mid_pool_sp[k][slots] = getattr(self.spatial_sim, k)[q_idx]
+        self.ep_snap_captured[q_idx] = True
+        self._mid_pool_cursor = (self._mid_pool_cursor + n_cap) % cap
+        self._mid_pool_size = min(cap, self._mid_pool_size + n_cap)
+
+    def _try_fork_from_midgame_pool(self, idx: torch.Tensor) -> None:
+        """Restores a fraction of newly reset FullMatch arenas from the midgame snapshot pool."""
+        if self.midgame_fork_prob <= 0.0 or self._mid_pool_size < 16 or idx.numel() == 0:
+            return
+        is_fm = (self.ep_phase_cap[idx] == 0) & (self.ep_target_waves[idx] == 0)
+        if not is_fm.any():
+            return
+        fm_idx = idx[is_fm]
+        u = torch.rand((fm_idx.numel(),), generator=self.gen, device=self.device)
+        pick_m = u < self.midgame_fork_prob
+        if not pick_m.any():
+            return
+        fork_idx = fm_idx[pick_m]
+        nf = int(fork_idx.numel())
+        pool_slots = torch.randint(0, self._mid_pool_size, (nf,), generator=self.gen, device=self.device)
+        for k in self._dyn_tensor_names:
+            getattr(self, k)[fork_idx] = self._mid_pool_env[k][pool_slots]
+        if self.spatial_sim is not None:
+            for k in self._sp_dyn_names:
+                getattr(self.spatial_sim, k)[fork_idx] = self._mid_pool_sp[k][pool_slots]
+        # Force clean FullMatch continuation & mark `ep_snap_captured=True` to prevent pool inbreeding!
+        self.done[fork_idx] = False
+        self.won[fork_idx] = False
+        self.truncated[fork_idx] = False
+        self.ep_phase_cap[fork_idx] = 0
+        self.ep_target_waves[fork_idx] = 0
+        self.stage_clear_hour[fork_idx] = 99999
+        self.ep_snap_captured[fork_idx] = True
+        self.prev_potential[fork_idx] = self._compute_shaping_potential()[fork_idx]
+        self.prev_raw_score[fork_idx] = self._compute_rl_official_raw_score()[fork_idx]
+        self.prev_s1_econ[fork_idx] = self._compute_stage1_econ_score()[fork_idx]
 
     def set_curriculum_difficulty(self, scale: float, strictness: Optional[float] = None) -> None:
         self.difficulty_scale = float(np.clip(scale, 0.30, 1.35))
@@ -428,6 +578,7 @@ class BatchVanillaCoopEnv:
         self.noise_mul = torch.ones(B, dtype=torch.float32, device=dev)
         self.energy_mul = torch.ones(B, dtype=torch.float32, device=dev)
         self.unit_speed_mul = torch.ones(B, dtype=torch.float32, device=dev)
+        self.vis_mul = torch.ones(B, dtype=torch.float32, device=dev)
         self.theme_score_mul = torch.ones(B, dtype=torch.float32, device=dev)
         self.base_pop_factor = torch.ones(B, dtype=torch.float32, device=dev)
         self.pop_scale = torch.ones(B, dtype=torch.float32, device=dev)
@@ -456,6 +607,7 @@ class BatchVanillaCoopEnv:
         self.q_val2 = torch.zeros((B, BUILD_QUEUE_SLOTS), dtype=torch.float32, device=dev)
         self.q_upkeep_g = torch.zeros((B, BUILD_QUEUE_SLOTS), dtype=torch.float32, device=dev)
         self.q_upkeep_w = torch.zeros((B, BUILD_QUEUE_SLOTS), dtype=torch.float32, device=dev)
+        self.q_meta = torch.zeros((B, BUILD_QUEUE_SLOTS), dtype=torch.float32, device=dev)
 
         # Sequential Barracks/EngineeringCenter Training Queue: [Rangers, Soldiers, Snipers, HeavyAOE]
         self.train_queued = torch.zeros((B, 4), dtype=torch.float32, device=dev)
@@ -463,9 +615,14 @@ class BatchVanillaCoopEnv:
 
         self.facility_tier = torch.zeros(B, dtype=torch.long, device=dev)
         self.facility_pending = torch.zeros(B, dtype=torch.bool, device=dev)
+        self.facility_paused = torch.zeros(B, dtype=torch.bool, device=dev)
+        self.pause_toggle_cd_h = torch.zeros(B, dtype=torch.float32, device=dev)
+        self.paused_upkeep_8h = torch.zeros(B, dtype=torch.float32, device=dev)
+        self.consec_instant_steps = torch.zeros(B, dtype=torch.long, device=dev)
         self.foundry_tech_done = torch.zeros(B, dtype=torch.bool, device=dev)
         self.oil_tech_done = torch.zeros(B, dtype=torch.bool, device=dev)
         self.lookout_tech_done = torch.zeros(B, dtype=torch.bool, device=dev)
+        self.trap_tech_done = torch.zeros(B, dtype=torch.bool, device=dev)
         self.warehouse_count = torch.zeros(B, dtype=torch.float32, device=dev)
         self.market_built = torch.zeros(B, dtype=torch.bool, device=dev)
         self.bank_built = torch.zeros(B, dtype=torch.bool, device=dev)
@@ -483,13 +640,20 @@ class BatchVanillaCoopEnv:
         self.sniper_speed_bonus = torch.zeros(B, dtype=torch.float32, device=dev)
         self.tower_aoe_bonus = torch.ones(B, dtype=torch.float32, device=dev)
 
-        # Mobile Army & Geodesic March State
+        # Mobile Army, Multi-Squad (`K_SQUADS=6`) & Geodesic March State
         self.army = torch.zeros((B, 4), dtype=torch.float32, device=dev)
+        self.sq_reg = torch.full((B, K_SQUADS), -1, dtype=torch.long, device=dev)
+        self.sq_units = torch.zeros((B, K_SQUADS, 4), dtype=torch.float32, device=dev)
+        self.sq_transit_h = torch.zeros((B, K_SQUADS), dtype=torch.float32, device=dev)
         self.squad_loc_reg = torch.zeros(B, dtype=torch.long, device=dev)
         self.squad_transit_h = torch.zeros(B, dtype=torch.float32, device=dev)
         self.active_clear_reg = torch.full((B,), -1, dtype=torch.long, device=dev)
         self.garrisoned_chk = torch.full((B,), -1, dtype=torch.long, device=dev)
         self.last_garrison_h = torch.full((B,), -100, dtype=torch.long, device=dev)
+        self.last_scout_h = torch.full((B,), -100, dtype=torch.long, device=dev)
+        self.last_retreat_h = torch.full((B,), -100, dtype=torch.long, device=dev)
+        self.ally_next_act_h = torch.full((B,), 8, dtype=torch.long, device=dev)
+        self._ally_batch_tick: int = 0
 
         # Official Vanilla Score Tracking & Potential Shaping
         self.killed_btk = torch.zeros(B, dtype=torch.float32, device=dev)
@@ -531,8 +695,12 @@ class BatchVanillaCoopEnv:
 
         self.reg_explored = torch.zeros((B, MAX_REGIONS), dtype=torch.float32, device=dev)
         self.reg_power_cov = torch.zeros((B, MAX_REGIONS), dtype=torch.float32, device=dev)
+        self.home_wood_needs_tesla = torch.zeros(B, dtype=torch.bool, device=dev)
         self.home_stone_needs_tesla = torch.zeros(B, dtype=torch.bool, device=dev)
+        self.home_iron_needs_tesla = torch.zeros(B, dtype=torch.bool, device=dev)
         self.reg_controlled = torch.zeros((B, MAX_REGIONS), dtype=torch.bool, device=dev)
+        self.reg_safe_frac = torch.zeros((B, MAX_REGIONS), dtype=torch.float32, device=dev)
+        self.reg_safe_res_frac = torch.zeros((B, MAX_REGIONS, 5), dtype=torch.float32, device=dev)
         self.reg_ally_owned = torch.zeros((B, MAX_REGIONS), dtype=torch.bool, device=dev)
         self.reg_human_voronoi = torch.zeros((B, MAX_REGIONS), dtype=torch.bool, device=dev)
         self.reg_ally_house_grab = torch.zeros((B, MAX_REGIONS), dtype=torch.float32, device=dev)
@@ -550,6 +718,14 @@ class BatchVanillaCoopEnv:
         self.reg_iron_built = torch.zeros((B, MAX_REGIONS), dtype=torch.float32, device=dev)
         self.reg_gold_built = torch.zeros((B, MAX_REGIONS), dtype=torch.float32, device=dev)
         self.reg_oil_built = torch.zeros((B, MAX_REGIONS), dtype=torch.float32, device=dev)
+        self.reg_mills = torch.zeros((B, MAX_REGIONS), dtype=torch.float32, device=dev)
+        self.reg_wood_paused = torch.zeros((B, MAX_REGIONS), dtype=torch.float32, device=dev)
+        self.reg_paused_wood_y8h = torch.zeros((B, MAX_REGIONS), dtype=torch.float32, device=dev)
+        self.reg_quarry_paused = torch.zeros((B, MAX_REGIONS), dtype=torch.float32, device=dev)
+        self.reg_paused_stone_y8h = torch.zeros((B, MAX_REGIONS), dtype=torch.float32, device=dev)
+        self.reg_paused_iron_y8h = torch.zeros((B, MAX_REGIONS), dtype=torch.float32, device=dev)
+        self.reg_paused_gold_y8h = torch.zeros((B, MAX_REGIONS), dtype=torch.float32, device=dev)
+        self.reg_oil_paused = torch.zeros((B, MAX_REGIONS), dtype=torch.float32, device=dev)
 
         self.reg_zombies = torch.zeros((B, MAX_REGIONS, 6), dtype=torch.float32, device=dev)
         self.reg_doom_pool = torch.zeros((B, MAX_REGIONS), dtype=torch.float32, device=dev)
@@ -565,6 +741,8 @@ class BatchVanillaCoopEnv:
         self.chk_wall_max_hp = torch.ones((B, MAX_CHOKEPOINTS), dtype=torch.float32, device=dev)
         self.chk_single_dps = torch.zeros((B, MAX_CHOKEPOINTS), dtype=torch.float32, device=dev)
         self.chk_aoe_dps = torch.zeros((B, MAX_CHOKEPOINTS), dtype=torch.float32, device=dev)
+        self.chk_trap_hp = torch.zeros((B, MAX_CHOKEPOINTS), dtype=torch.float32, device=dev)
+        self.chk_wt_cnt = torch.zeros((B, MAX_CHOKEPOINTS), dtype=torch.float32, device=dev)
 
         self.next_wave_hour = torch.full((B,), 260, dtype=torch.long, device=dev)
         self.last_wave_hour = torch.full((B,), -999, dtype=torch.long, device=dev)
@@ -646,8 +824,13 @@ class BatchVanillaCoopEnv:
         wonder_pts = torch.where(self.telescope_done, torch.full_like(surv_prog, 1000.0), torch.zeros_like(surv_prog))
 
         surv_pts = 1000.0 * surv_prog
-        inf_ded = torch.minimum(0.50 * surv_pts, 2.0 * self.colonists_infected.clamp(min=0.0))
-        running = (surv_pts - inf_ded) + 0.5 * self.colonists.clamp(min=0.0) + 0.1 * est_kills + wonder_pts
+        # Authentic official TAB infection penalty: -10 pts per infected colonist (matching victory card
+        # `win_base * 10`), zeroing surviving colonists on CC collapse, while preserving a 20% `surv_pts`
+        # anti-suicide floor so surviving to late game ALWAYS beats early-suicide / zero-tent turtling!
+        eff_col = torch.where(self.done & (~self.won), torch.zeros_like(self.colonists), self.colonists.clamp(min=0.0))
+        inf_cap = 0.80 * surv_pts + 0.5 * eff_col
+        inf_ded = torch.minimum(inf_cap, 10.0 * self.colonists_infected.clamp(min=0.0))
+        running = (surv_pts - inf_ded) + 0.5 * eff_col + 0.1 * est_kills + wonder_pts
 
         win_base = (
             1000.0
@@ -657,7 +840,8 @@ class BatchVanillaCoopEnv:
             + est_kills / 100.0
         )
         win_raw = win_base * 10.0 + wonder_pts
-        is_full_win = self.won & (~self.truncated)
+        is_stage_sub = (self.ep_target_waves > 0) | (self.ep_phase_cap > 0)
+        is_full_win = self.won & (~self.truncated) & (~is_stage_sub)
         return torch.where(is_full_win, win_raw, running)
 
     def compute_official_vanilla_score(self) -> torch.Tensor:
@@ -678,10 +862,19 @@ class BatchVanillaCoopEnv:
         return torch.round(self.score_factor * raw_pts)
 
     def _econ_gold_8h(self) -> torch.Tensor:
-        """Pre-unit-upkeep economic gold income per tick (so training army never double-penalizes econ pace)."""
+        """Pre-unit-upkeep economic gold income per tick (so training army never double-penalizes econ pace).
+
+        Includes `paused_upkeep_8h` so temporarily pausing a Workshop/Quarry/Sawmill cannot be farmed for fake
+        PBRS shaping spikes (while actual 8h `_net_gold_8h` settlement still saves real gold upkeep 1:1 with vanilla!).
+        """
         bank_mul = torch.where(self.bank_built, BANK_EFF_GOLD_MUL, 1.0)
         wh_mul = torch.where(self.warehouse_count >= 1.0, WAREHOUSE_EFF_RES_MUL, 1.0)
-        return CC_GOLD_INCOME_8H + self.housing_gold_8h * bank_mul + self.gold_mine_income_8h * wh_mul - self.building_upkeep_8h
+        return (
+            CC_GOLD_INCOME_8H
+            + self.housing_gold_8h * bank_mul
+            + self.gold_mine_income_8h * wh_mul
+            - (self.building_upkeep_8h + self.paused_upkeep_8h)
+        )
 
     def _army_and_defense_value(self) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Unit-type-neutral gold-equivalent capital of alive army, fixed defenses & military tech infra.
@@ -714,16 +907,22 @@ class BatchVanillaCoopEnv:
             z,
         )
         q_act = self.q_rem_h > 0.0
-        rax_q = (q_act & (self.q_kind == Q_BARRACKS)).float().sum(dim=1)
-        rax_val = (self.barracks_count + rax_q).clamp(max=8.0) * 950.0
+        rax_q_std = (q_act & (self.q_kind == Q_BARRACKS) & (self.q_val1 < 1.5)).float().sum(dim=1)
+        eng_q = (q_act & (self.q_kind == Q_BARRACKS) & (self.q_val1 >= 1.5)).float().sum(dim=1)
+        # Only bridge capital lag for the 1st SoldiersCenter (450G) and EngineeringCenter (3000G):
+        # additional Barracks (#2..#4) must justify themselves strictly via actual trained units & survival!
+        rax_val = (
+            (self.barracks_count + rax_q_std).clamp(max=1.0) * 450.0
+            + (self.eng_center_count + eng_q).clamp(max=2.0) * 3000.0
+        )
         oil_val = self.reg_oil_built.sum(dim=1).clamp(max=16.0) * 1900.0
 
         ut = self.unit_tech
-        ut_done = torch.where(ut >= 2, 1800.0, torch.where(ut == 1, 700.0, 0.0))
-        ut_pend = torch.where((q_act & (self.q_kind == Q_UNIT_TECH)).any(dim=1), 700.0 + ut.float() * 400.0, z)
+        ut_done = torch.where(ut >= 3, 4700.0, torch.where(ut == 2, 2700.0, torch.where(ut == 1, 700.0, 0.0)))
+        ut_pend = torch.where((q_act & (self.q_kind == Q_UNIT_TECH)).any(dim=1), torch.where(ut == 0, 700.0, 2000.0), z)
         dt = self.def_tech
-        dt_done = torch.where(dt >= 3, 2700.0, torch.where(dt == 2, 1400.0, torch.where(dt == 1, 500.0, 0.0)))
-        dt_pend = torch.where((q_act & (self.q_kind == Q_DEF_TECH)).any(dim=1), 500.0 + dt.float() * 400.0, z)
+        dt_done = torch.where(dt >= 3, 5100.0, torch.where(dt == 2, 2100.0, torch.where(dt == 1, 700.0, 0.0)))
+        dt_pend = torch.where((q_act & (self.q_kind == Q_DEF_TECH)).any(dim=1), torch.where(dt == 0, 700.0, torch.where(dt == 1, 1400.0, 3000.0)), z)
         infra_val = fac_done + fac_pend + rax_val + oil_val + ut_done + ut_pend + dt_done + dt_pend
         return army_val, def_val, infra_val
 
@@ -740,51 +939,118 @@ class BatchVanillaCoopEnv:
         if self.econ_focus_stage >= 3:
             # v14j 4-Phase Parallel Curriculum (D20 Econ -> D50 Expand/Resources -> D70 Total Fighting Army -> D73+ Final Swarm):
             # All 3 sub-potentials are strictly non-negative, reversible, and capped against infinite spam!
+            # v24.4 0h Semi-MDP Queue-Credit Symmetry: credit 75% of paid in-flight housing, iron/oil, EngCenter,
+            # unit training, and turret construction directly onto the 0h action that placed the order (strictly
+            # reversible potential; remaining 25% lands on completion, eliminating Wait_SaveGold credit theft!).
             q_act_s = self.q_rem_h > 0.0
+            has_et_q = (q_act_s & (self.q_kind == Q_ECON_TECH)).any(dim=1).float()
             has_dt_q = (q_act_s & (self.q_kind == Q_DEF_TECH)).any(dim=1).float()
             has_ut_q = (q_act_s & (self.q_kind == Q_UNIT_TECH)).any(dim=1).float()
+            qh_m = q_act_s & (self.q_kind == Q_HOUSING)
+            if qh_m.any():
+                qmc = self.q_val2
+                qcnt = torch.where(qh_m, self.q_val1, torch.zeros_like(self.q_val1))
+                is_new_stn = qmc >= 12.5
+                is_upg_stn = (qmc >= 2.5) & (qmc < 5.0)
+                is_new_cot = (qmc >= 10.0) & (qmc < 12.5)
+                is_upg_cot = (qmc >= 1.5) & (qmc < 2.5)
+                q_col_per = torch.where(
+                    is_new_stn,
+                    STONEHOUSE_COLONISTS,
+                    torch.where(is_upg_stn | is_new_cot, COTTAGE_COLONISTS, TENT_COLONISTS),
+                )
+                q_g_per = torch.where(
+                    is_new_stn,
+                    STONEHOUSE_GOLD_8H,
+                    torch.where(
+                        is_upg_stn,
+                        STONEHOUSE_GOLD_8H - COTTAGE_GOLD_8H,
+                        torch.where(
+                            is_new_cot,
+                            COTTAGE_GOLD_8H,
+                            torch.where(is_upg_cot, COTTAGE_GOLD_8H - TENT_GOLD_8H, TENT_GOLD_8H),
+                        ),
+                    ),
+                )
+                pend_col = (qcnt * q_col_per).sum(dim=1)
+                bank_mul_s = torch.where(self.bank_built, BANK_EFF_GOLD_MUL, 1.0)
+                pend_eg = (qcnt * q_g_per).sum(dim=1) * bank_mul_s
+            else:
+                pend_col = torch.zeros_like(col)
+                pend_eg = torch.zeros_like(eg)
+            eff_col = (col + 0.75 * pend_col).clamp(max=1800.0)
+            eff_eg = (eg + 0.75 * pend_eg).clamp(max=2400.0)
+            paused_ext_cnt = (self.reg_wood_paused + self.reg_quarry_paused + self.reg_oil_paused).sum(dim=1).clamp(max=4.0)
             eff_fac = (
                 self.facility_tier.float()
+                - 0.25 * paused_ext_cnt
                 + self.market_built.float()
                 + self.bank_built.float()
                 + self.warehouse_count.clamp(max=1.0)
                 + 0.80 * self.facility_pending.float()
-            ).clamp(max=6.0)
+            ).clamp(min=0.0, max=6.0)
+            eff_et = (self.econ_tech.float() + 0.80 * has_et_q).clamp(max=4.0)
             eff_dt = (self.def_tech.float() + 0.80 * has_dt_q).clamp(max=3.0)
-            eff_ut = (self.unit_tech.float() + 0.80 * has_ut_q).clamp(max=2.0)
+            eff_ut = (self.unit_tech.float() + 0.80 * has_ut_q).clamp(max=3.0)
+            pend_iron = torch.where(q_act_s & (self.q_kind == Q_IRON), self.q_val1, torch.zeros_like(self.q_val1)).sum(dim=1)
+            pend_oil = torch.where(q_act_s & (self.q_kind == Q_OIL), self.q_val1, torch.zeros_like(self.q_val1)).sum(dim=1)
+            pend_eng = (q_act_s & (self.q_kind == Q_BARRACKS) & (self.q_val1 >= 1.5)).float().sum(dim=1)
+            eff_iron = (self.res_income_8h[:, 2] + 0.75 * pend_iron).clamp(max=28.0)
+            eff_oil = (self.res_income_8h[:, 3] + 0.75 * pend_oil).clamp(max=24.0)
+            eff_eng = (self.eng_center_count + 0.75 * pend_eng).clamp(max=2.0)
             ts = float(self.tech_shaping_scale)
 
-            # Phase 1 (D0-D20): Clean early economic engine (`econ_tech` trimmed 180 -> 95 so it never crowds out Iron/Oil/Clear!)
+            # Phase 1 (D0-D20): Clean early economic engine + smooth early perimeter clearing progress (`area_ctrl`)
+            area_ctrl = self.reg_safe_frac.sum(dim=1)
             p1_econ = (
-                col.clamp(max=1800.0) * 1.15
-                + eg.clamp(max=2400.0) * 1.00
+                eff_col * 1.15
+                + eff_eg * 1.00
                 + eff_fac * 150.0
-                + self.econ_tech.clamp(max=4).float() * 95.0
-                + self.barracks_count.clamp(max=4.0) * 50.0
+                + eff_et * 95.0
+                + (area_ctrl - 0.6).clamp(0.0, 4.0) * 140.0
             )
-            # Phase 2 (D20-D50): Map expansion, clearing kills & capped strategic Iron/Oil/Foundry readiness
+            # Phase 2 (D20-D50): Progressive 2D map expansion, clearing kills & capped strategic Iron/Oil/Foundry readiness
             p2_expand = (
-                (self.reg_controlled.float().sum(dim=1) - 1.0).clamp(0.0, 10.0) * 340.0
+                (area_ctrl - 1.0).clamp(0.0, 12.0) * 340.0
                 + (self.killed_btk * 0.22).clamp(max=2200.0)
-                + self.res_income_8h[:, 2].clamp(max=28.0) * 16.0
-                + self.res_income_8h[:, 3].clamp(max=24.0) * 24.0
-                + ts * (eff_dt * 240.0 + eff_ut * 280.0 + self.eng_center_count.clamp(max=2.0) * 240.0)
+                + eff_iron * 16.0
+                + eff_oil * 24.0
+                + ts * (eff_dt * 240.0 + eff_ut * 280.0 + eff_eng * 240.0)
             )
-            # Phase 3 (D50-D70): Quality-weighted total fighting army value + fortified final-wave perimeter
+            # Phase 3 (D50-D70): Quality-weighted total fighting army value + expansion-friendly perimeter doctrine!
+            # Peacetime midgame rewards absolute capped outer outposts (so expanding 2 -> 6 frontier chokes NEVER
+            # penalizes `perim_seal_val`!); full stone-wall sealing ramps ONLY in the final 15 days (`prog >= 0.65`)!
+            eff_arm = self.army.clamp(min=0.0) + 0.75 * self.train_queued.clamp(min=0.0)
             army_combat_val = (
-                self.army[:, 0].clamp(max=60.0) * 4.0
-                + self.army[:, 1].clamp(max=40.0) * 7.0
-                + self.army[:, 2].clamp(max=180.0) * 18.0
-                + self.army[:, 3].clamp(max=40.0) * 85.0
+                eff_arm[:, 0].clamp(max=60.0) * 4.0
+                + eff_arm[:, 1].clamp(max=40.0) * 7.0
+                + eff_arm[:, 2].clamp(max=180.0) * 18.0
+                + eff_arm[:, 3].clamp(max=40.0) * 85.0
             )
-            turret_val = (self.chk_single_dps.sum(dim=1) * 7.0 + self.chk_aoe_dps.sum(dim=1) * 8.0).clamp(max=2200.0)
-            wall_val = ((self.chk_wall_max_hp - 1.0).clamp(min=0.0).sum(dim=1) * 0.12).clamp(max=1200.0)
+            prog_s = (self.hour.float() / self.max_hours.float().clamp(min=1.0)).clamp(0.0, 1.0)
+            late_seal_w = ((prog_s - 0.65) / 0.15).clamp(0.0, 1.0)
+            q_tur_m = q_act_s & ((self.q_kind == Q_FORTIFY_CHK) | (self.q_kind == Q_OUTPOST_CHK))
+            pend_sng = torch.where(q_tur_m, self.q_val2.clamp(min=0.0), torch.zeros_like(self.q_val2)).sum(dim=1)
+            pend_aoe = torch.where(q_tur_m, self.q_val1.clamp(min=0.0), torch.zeros_like(self.q_val1)).sum(dim=1)
+            turret_val = ((self.chk_single_dps.sum(dim=1) + 0.75 * pend_sng) * 6.0 + (self.chk_aoe_dps.sum(dim=1) + 0.75 * pend_aoe) * 7.0).clamp(max=1500.0)
+            wall_val = ((self.chk_wall_max_hp - 1.0).clamp(min=0.0).sum(dim=1) * 0.10).clamp(max=800.0) * late_seal_w
+            u_fr = self.chk_edges[:, :, 0].clamp(0, MAX_REGIONS - 1)
+            v_fr = self.chk_edges[:, :, 1].clamp(0, MAX_REGIONS - 1)
+            fr_chk = self.chk_valid & (torch.gather(self.reg_controlled, 1, u_fr) ^ torch.gather(self.reg_controlled, 1, v_fr))
+            n_fr = fr_chk.float().sum(dim=1).clamp(min=1.0)
+            fr_outpost_cnt = (
+                fr_chk & (((self.chk_single_dps + self.chk_aoe_dps) >= 1.5) | (self.chk_trap_hp >= 200.0) | (self.chk_wt_cnt >= 0.5))
+            ).float().sum(dim=1)
+            fr_outpost_r = fr_outpost_cnt.clamp(max=4.0) / 4.0
+            fr_walled_r = (fr_chk & (self.chk_wall_tier >= 1.0)).float().sum(dim=1) / n_fr
+            fr_stone_r = (fr_chk & (self.chk_wall_tier >= 2.0)).float().sum(dim=1) / n_fr
+            perim_seal_val = fr_outpost_r * 640.0 + late_seal_w * (fr_walled_r * 420.0 + fr_stone_r * 460.0)
             p3_army_def = (
                 army_combat_val
                 + turret_val
                 + wall_val
-                + self.barracks_count.clamp(max=6.0) * 60.0
-                + self.eng_center_count.clamp(max=2.0) * 180.0
+                + perim_seal_val
+                + eff_eng * 180.0
             )
 
             ds = self.dur_scale.clamp(0.70, 1.50)
@@ -802,22 +1068,23 @@ class BatchVanillaCoopEnv:
             q_act_s = self.q_rem_h > 0.0
             has_dt_q = (q_act_s & (self.q_kind == Q_DEF_TECH)).any(dim=1).float()
             has_ut_q = (q_act_s & (self.q_kind == Q_UNIT_TECH)).any(dim=1).float()
+            paused_ext_cnt = (self.reg_wood_paused + self.reg_quarry_paused + self.reg_oil_paused).sum(dim=1).clamp(max=4.0)
             eff_fac = (
                 self.facility_tier.float()
+                - 0.25 * paused_ext_cnt
                 + self.market_built.float()
                 + self.bank_built.float()
                 + self.warehouse_count.clamp(max=1.0)
                 + 0.80 * self.facility_pending.float()
-            ).clamp(max=6.0)
+            ).clamp(min=0.0, max=6.0)
             eff_dt = (self.def_tech.float() + 0.80 * has_dt_q).clamp(max=3.0)
-            eff_ut = (self.unit_tech.float() + 0.80 * has_ut_q).clamp(max=2.0)
+            eff_ut = (self.unit_tech.float() + 0.80 * has_ut_q).clamp(max=3.0)
             turret_pts = (self.chk_single_dps.sum(dim=1) * 6.0 + self.chk_aoe_dps.sum(dim=1) * 4.5).clamp(max=1200.0)
             kill_pts = (self.killed_btk * 0.16).clamp(max=1400.0)
             ts = float(self.tech_shaping_scale)
             tech_econ = (
                 eff_fac * 160.0
                 + self.econ_tech.clamp(max=4).float() * 180.0
-                + self.barracks_count.clamp(max=4.0) * 55.0
                 + is_s2_plus * (
                     kill_pts
                     + (self.reg_controlled.float().sum(dim=1) - 1.0).clamp(0.0, 10.0) * 260.0
@@ -890,7 +1157,7 @@ class BatchVanillaCoopEnv:
             dev_score = (
                 self.colonists * col_w
                 + self.killed_btk * 0.40
-                + self.reg_controlled.float().sum(dim=1) * 180.0
+                + self.reg_safe_frac.sum(dim=1) * 180.0
                 + mil_pts
                 + defense_pts
                 + boom_milestone_pts
@@ -919,7 +1186,7 @@ class BatchVanillaCoopEnv:
         dev_score = (
             self.colonists * 10.5
             + self.killed_btk * 0.40
-            + self.reg_controlled.float().sum(dim=1) * 180.0
+            + self.reg_safe_frac.sum(dim=1) * 180.0
             + defense_pts
             + boom_milestone_pts
             + self.ally_saves * 450.0
@@ -968,9 +1235,10 @@ class BatchVanillaCoopEnv:
         )
 
         # Effective specs incorporating authentic vanilla `Tech*` prerequisite gold & research duration
+        # Note: WareHouse has `CommandRequisite = None` in `vanilla_zxrules_full.json` (no separate research fee!).
         mk_s = (MARKET_SPEC[0] + TECH_MARKET_GOLD, MARKET_SPEC[1], MARKET_SPEC[2], MARKET_SPEC[3], MARKET_SPEC[4], MARKET_SPEC[5], MARKET_SPEC[6], MARKET_SPEC[7], MARKET_SPEC[8] + TECH_RESEARCH_HOURS)
         sw_s = (STONE_WORKSHOP_SPEC[0] + TECH_STONE_WORKSHOP_GOLD, STONE_WORKSHOP_SPEC[1], STONE_WORKSHOP_SPEC[2], STONE_WORKSHOP_SPEC[3], STONE_WORKSHOP_SPEC[4], STONE_WORKSHOP_SPEC[5], STONE_WORKSHOP_SPEC[6], STONE_WORKSHOP_SPEC[7], STONE_WORKSHOP_SPEC[8] + TECH_RESEARCH_HOURS)
-        wh_s = (WAREHOUSE_SPEC[0] + TECH_WAREHOUSE_GOLD, WAREHOUSE_SPEC[1], WAREHOUSE_SPEC[2], WAREHOUSE_SPEC[3], WAREHOUSE_SPEC[4], WAREHOUSE_SPEC[5], WAREHOUSE_SPEC[6], WAREHOUSE_SPEC[7], WAREHOUSE_SPEC[8] + TECH_RESEARCH_HOURS)
+        wh_s = WAREHOUSE_SPEC
         bk_s = (BANK_SPEC[0] + TECH_BANK_GOLD, BANK_SPEC[1], BANK_SPEC[2], BANK_SPEC[3], BANK_SPEC[4], BANK_SPEC[5], BANK_SPEC[6], BANK_SPEC[7], BANK_SPEC[8] + TECH_RESEARCH_HOURS)
         fnt_s = (TECH_FOUNDRY_GOLD, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, TECH_RESEARCH_HOURS)
         fn_s = FOUNDRY_SPEC
@@ -998,6 +1266,7 @@ class BatchVanillaCoopEnv:
         val2: torch.Tensor | float = 0.0,
         upkeep_g: torch.Tensor | float = 0.0,
         upkeep_w: torch.Tensor | float = 0.0,
+        meta: torch.Tensor | float = 0.0,
     ) -> None:
         if not mask.any():
             return
@@ -1013,9 +1282,10 @@ class BatchVanillaCoopEnv:
         v2_vec = val2 if isinstance(val2, torch.Tensor) else torch.full((bi.numel(),), float(val2), device=self.device)
         ug_vec = upkeep_g if isinstance(upkeep_g, torch.Tensor) else torch.full((bi.numel(),), float(upkeep_g), device=self.device)
         uw_vec = upkeep_w if isinstance(upkeep_w, torch.Tensor) else torch.full((bi.numel(),), float(upkeep_w), device=self.device)
+        mt_vec = meta if isinstance(meta, torch.Tensor) else torch.full((bi.numel(),), float(meta), device=self.device)
 
         if self.strictness <= 0.05:
-            self._complete_queue_items(bi, torch.full_like(bi, kind), tgt[mask], v1_vec, v2_vec, ug_vec, uw_vec)
+            self._complete_queue_items(bi, torch.full_like(bi, kind), tgt[mask], v1_vec, v2_vec, ug_vec, uw_vec, mt_vec)
             return
 
         # Pick first free queue slot (or soonest-finishing slot if all 12 are occupied)
@@ -1027,7 +1297,7 @@ class BatchVanillaCoopEnv:
             es = slot[existing]
             self._complete_queue_items(
                 eb, self.q_kind[eb, es], self.q_tgt[eb, es], self.q_val1[eb, es], self.q_val2[eb, es],
-                self.q_upkeep_g[eb, es], self.q_upkeep_w[eb, es],
+                self.q_upkeep_g[eb, es], self.q_upkeep_w[eb, es], self.q_meta[eb, es],
             )
 
         self.q_rem_h[bi, slot] = h_vec
@@ -1037,6 +1307,7 @@ class BatchVanillaCoopEnv:
         self.q_val2[bi, slot] = v2_vec
         self.q_upkeep_g[bi, slot] = ug_vec
         self.q_upkeep_w[bi, slot] = uw_vec
+        self.q_meta[bi, slot] = mt_vec
 
     def _complete_queue_items(
         self,
@@ -1047,10 +1318,13 @@ class BatchVanillaCoopEnv:
         v2: torch.Tensor,
         up_g: Optional[torch.Tensor] = None,
         up_w: Optional[torch.Tensor] = None,
+        meta: Optional[torch.Tensor] = None,
     ) -> None:
         if bi.numel() == 0:
             return
         # Vanilla upkeep begins strictly on construction completion (verified against Run 18 D00H12->D01H00).
+        # CRITICAL: Always use `index_add_` / `scatter_add_` (NEVER indexed `+=`) because 2+ queue slots
+        # in the same env routinely complete on the exact same hour (e.g. Farm 12h + Hunter 8h)!
         if up_g is not None:
             self.building_upkeep_8h.scatter_add_(0, bi, up_g)
         if up_w is not None:
@@ -1058,21 +1332,16 @@ class BatchVanillaCoopEnv:
         m = kinds == Q_HOUSING
         if m.any():
             b, r, cnt, mode_code = bi[m], tgts[m], v1[m], v2[m]
-            # mode_code:
-            # 1.0 = new Tent (+4 col, +2 wkr, +7.8G)
-            # 2.0 = in-place upgrade Tent -> Cottage (+4 col, +2 wkr, +10.0G)
-            # 3.0 = in-place upgrade Cottage -> StoneHouse (+8 col, +4 wkr, +21.7G)
-            # 12.0 = new Cottage on open land (+8 col, +4 wkr, +17.8G)
-            # 13.0 = new StoneHouse on open land (+16 col, +8 wkr, +39.5G)
             is_new_tent = mode_code < 1.5
             is_upg_cot = (mode_code >= 1.5) & (mode_code < 2.5)
             is_upg_stn = (mode_code >= 2.5) & (mode_code < 5.0)
             is_new_cot = (mode_code >= 10.0) & (mode_code < 12.5)
             is_new_stn = mode_code >= 12.5
 
-            self.reg_tents[b, r] += torch.where(is_new_tent, cnt, torch.zeros_like(cnt))
-            self.reg_cottages[b, r] += torch.where(is_upg_cot | is_new_cot, cnt, torch.zeros_like(cnt))
-            self.reg_stonehouses[b, r] += torch.where(is_upg_stn | is_new_stn, cnt, torch.zeros_like(cnt))
+            flat_br = b * MAX_REGIONS + r
+            self.reg_tents.view(-1).index_add_(0, flat_br, torch.where(is_new_tent, cnt, torch.zeros_like(cnt)))
+            self.reg_cottages.view(-1).index_add_(0, flat_br, torch.where(is_upg_cot | is_new_cot, cnt, torch.zeros_like(cnt)))
+            self.reg_stonehouses.view(-1).index_add_(0, flat_br, torch.where(is_upg_stn | is_new_stn, cnt, torch.zeros_like(cnt)))
 
             col_add = torch.where(
                 is_new_stn,
@@ -1097,38 +1366,40 @@ class BatchVanillaCoopEnv:
                     ),
                 ),
             )
-            self.colonists[b] += cnt * col_add
+            self.colonists.index_add_(0, b, cnt * col_add)
             self.peak_colonists[b] = torch.maximum(self.peak_colonists[b], self.colonists[b])
-            self.workers_free[b] += cnt * wkr_add
-            self.housing_gold_8h[b] += cnt * gold_add
+            self.workers_free.index_add_(0, b, cnt * wkr_add)
+            self.housing_gold_8h.index_add_(0, b, cnt * gold_add)
 
         m = kinds == Q_FOOD
         if m.any():
-            self.food_free[bi[m]] += v1[m]
+            self.food_free.index_add_(0, bi[m], v1[m])
 
         m = kinds == Q_WOOD
         if m.any():
-            self.res_income_8h[bi[m], 0] += v1[m]
+            self.res_income_8h[:, 0].index_add_(0, bi[m], v1[m])
 
         m = kinds == Q_STONE
         if m.any():
-            self.res_income_8h[bi[m], 1] += v1[m]
+            self.res_income_8h[:, 1].index_add_(0, bi[m], v1[m])
 
         m = kinds == Q_IRON
         if m.any():
-            self.res_income_8h[bi[m], 2] += v1[m]
+            self.res_income_8h[:, 2].index_add_(0, bi[m], v1[m])
 
         m = kinds == Q_OIL
         if m.any():
-            self.res_income_8h[bi[m], 3] += v1[m]
+            self.res_income_8h[:, 3].index_add_(0, bi[m], v1[m])
 
         m = kinds == Q_GOLD_MINE
         if m.any():
-            self.gold_mine_income_8h[bi[m]] += v1[m]
+            self.gold_mine_income_8h.index_add_(0, bi[m], v1[m])
 
         m = kinds == Q_POWER
         if m.any():
-            self.energy_free[bi[m]] += v1[m]
+            self.energy_free.index_add_(0, bi[m], v1[m])
+            flat_mp = bi[m] * MAX_REGIONS + tgts[m].clamp(0, MAX_REGIONS - 1)
+            self.reg_mills.view(-1).index_add_(0, flat_mp, v2[m])
 
         m = kinds == Q_FACILITY
         if m.any():
@@ -1141,21 +1412,41 @@ class BatchVanillaCoopEnv:
             is_tier = (~is_wh) & (~is_mk) & (~is_bk) & (~is_fnt)
             if is_wh.any():
                 wb = b[is_wh]
-                self.warehouse_count[wb] += 1.0
-                self.storage_cap[wb] += WAREHOUSE_STORAGE_ADD
-                self.gold_cap[wb] += WAREHOUSE_STORAGE_ADD * GOLD_PER_STORAGE
+                ones_w = torch.ones_like(wb, dtype=torch.float32)
+                self.warehouse_count.index_add_(0, wb, ones_w)
+                self.storage_cap.index_add_(0, wb, ones_w * WAREHOUSE_STORAGE_ADD)
+                self.gold_cap.index_add_(0, wb, ones_w * (WAREHOUSE_STORAGE_ADD * GOLD_PER_STORAGE))
             if is_mk.any():
                 mk_b = b[is_mk]
                 first_mk = ~self.market_built[mk_b]
                 if first_mk.any():
                     fmb = mk_b[first_mk]
-                    # Exact vanilla Market completion: retroactively frees food saved on already-built housing!
+                    # Exact vanilla Market completion: retroactively frees food saved on already-built AND
+                    # in-flight `Q_HOUSING` houses (which paid full 1.0x food at placement time)!
                     existing_h_food = (
                         self.reg_tents[fmb].sum(dim=1) * TENT_FOOD_NEED
                         + self.reg_cottages[fmb].sum(dim=1) * COTTAGE_FOOD_NEED
                         + self.reg_stonehouses[fmb].sum(dim=1) * STONEHOUSE_FOOD_NEED
                     )
-                    self.food_free[fmb] += existing_h_food * (1.0 - MARKET_EFF_FOOD_MUL)
+                    qh_m = (self.q_rem_h[fmb] > 0.0) & (self.q_kind[fmb] == Q_HOUSING)
+                    if qh_m.any():
+                        qmc = self.q_val2[fmb]
+                        qcnt = self.q_val1[fmb]
+                        q_f_per = torch.where(
+                            qmc >= 12.5,
+                            STONEHOUSE_FOOD_NEED,
+                            torch.where(
+                                (qmc >= 2.5) & (qmc < 5.0),
+                                STONEHOUSE_FOOD_NEED - COTTAGE_FOOD_NEED,
+                                torch.where(
+                                    (qmc >= 10.0) & (qmc < 12.5),
+                                    COTTAGE_FOOD_NEED,
+                                    torch.where((qmc >= 1.5) & (qmc < 2.5), COTTAGE_FOOD_NEED - TENT_FOOD_NEED, TENT_FOOD_NEED),
+                                ),
+                            ),
+                        )
+                        existing_h_food = existing_h_food + torch.where(qh_m, qcnt * q_f_per, torch.zeros_like(qcnt)).sum(dim=1)
+                    self.food_free.index_add_(0, fmb, existing_h_food * (1.0 - MARKET_EFF_FOOD_MUL))
                 self.market_built[mk_b] = True
             if is_bk.any():
                 self.bank_built[b[is_bk]] = True
@@ -1179,7 +1470,7 @@ class BatchVanillaCoopEnv:
 
         m = kinds == Q_UNIT_TECH
         if m.any():
-            self.unit_tech[bi[m]] = (self.unit_tech[bi[m]] + 1).clamp(max=2)
+            self.unit_tech[bi[m]] = (self.unit_tech[bi[m]] + 1).clamp(max=3)
             self.tech_researching[bi[m]] = False
 
         m = kinds == Q_COOP_TECH
@@ -1191,25 +1482,64 @@ class BatchVanillaCoopEnv:
         if m.any():
             b = bi[m]
             is_eng = v1[m] >= 1.5
-            self.eng_center_count[b] += torch.where(is_eng, 1.0, 0.0)
-            self.barracks_count[b] += torch.where(is_eng, 0.0, 1.0)
+            self.eng_center_count.index_add_(0, b, torch.where(is_eng, 1.0, 0.0))
+            self.barracks_count.index_add_(0, b, torch.where(is_eng, 0.0, 1.0))
 
         m = kinds == Q_FORTIFY_CHK
         if m.any():
             b, c = bi[m], tgts[m]
-            new_tier = (self.chk_wall_tier[b, c] + 1.0).clamp(max=3.0)
+            # Exact paid wall tier encoded in `meta` at enqueue time (prevents free Stone Wall if TechStoneWall finishes
+            # while a Wood Wall is queued, and distinguishes 1.0 SingleWood, 1.5 DoubleWood, 2.0 SingleStone, 3.0 DoubleStone!)
+            cur_t = self.chk_wall_tier[b, c]
+            if meta is not None and (meta[m] > 0.1).any():
+                paid_t = meta[m]
+                new_tier = torch.maximum(cur_t, paid_t).clamp(max=3.0)
+            else:
+                has_stone_w = self.def_tech[b] >= 2
+                step_t = torch.where(
+                    has_stone_w,
+                    torch.where(cur_t < 1.8, torch.full_like(cur_t, 2.0), torch.full_like(cur_t, 3.0)),
+                    torch.where(cur_t < 0.5, torch.full_like(cur_t, 1.0), torch.full_like(cur_t, 1.5)),
+                )
+                new_tier = step_t.clamp(max=3.0)
             self.chk_wall_tier[b, c] = new_tier
             # Exact Vanilla 2-cell Focal Breach Wall HP (`WallWood=400`, `WallStone=1000`, `Armor=0.0`):
-            # Tier 1 WoodWall (`2x400=800`), Tier 2 Single Stone (`2x1000=2000`), Tier 3 Double Stone (`4x1000=4000`)
+            # 1.0 = Single Wood (800), 1.5 = Double Wood (1600), 2.0 = Single Stone (2000), 3.0 = Double Stone (4000)
             focal_hp = torch.where(
                 new_tier >= 2.8,
                 WALL_STONE_HP * 4.0,
-                torch.where(new_tier >= 1.8, WALL_STONE_HP * 2.0, WALL_WOOD_HP * 2.0),
+                torch.where(
+                    new_tier >= 1.8,
+                    WALL_STONE_HP * 2.0,
+                    torch.where(new_tier >= 1.3, WALL_WOOD_HP * 4.0, WALL_WOOD_HP * 2.0),
+                ),
             )
             self.chk_wall_max_hp[b, c] = focal_hp
             self.chk_wall_hp[b, c] = focal_hp
-            self.chk_aoe_dps[b, c] += v1[m]
-            self.chk_single_dps[b, c] += v2[m]
+            flat_bc = b * MAX_CHOKEPOINTS + c
+            self.chk_aoe_dps.view(-1).index_add_(0, flat_bc, v1[m])
+            self.chk_single_dps.view(-1).index_add_(0, flat_bc, v2[m])
+
+        m = kinds == Q_OUTPOST_CHK
+        if m.any():
+            b, c = bi[m], tgts[m]
+            # Peacetime standalone outpost (or post-max-wall turret add-on):
+            # - WatchTowerWood (`v1 < -0.5`): manned-only (`chk_wt_cnt += 1`, ZERO fake `chk_wall_hp` so melee defense stays honest!)
+            # - Ballista / ShockingTower / Executor (`v1 >= 0`): autonomous turret fire without premature walls!
+            is_wt = v1[m] < -0.5
+            is_tur = ~is_wt
+            if is_tur.any():
+                flat_t = b[is_tur] * MAX_CHOKEPOINTS + c[is_tur]
+                self.chk_aoe_dps.view(-1).index_add_(0, flat_t, v1[m][is_tur])
+                self.chk_single_dps.view(-1).index_add_(0, flat_t, v2[m][is_tur])
+            if is_wt.any():
+                flat_w = b[is_wt] * MAX_CHOKEPOINTS + c[is_wt]
+                self.chk_wt_cnt.view(-1).index_add_(0, flat_w, torch.ones_like(flat_w, dtype=torch.float32))
+
+        m = kinds == Q_TRAP_CHK
+        if m.any():
+            b, c = bi[m], tgts[m]
+            self.chk_trap_hp[b, c] = torch.maximum(self.chk_trap_hp[b, c], v1[m])
 
         m = kinds == Q_VISION_TOWER
         if m.any():
@@ -1220,7 +1550,9 @@ class BatchVanillaCoopEnv:
         m = kinds == Q_TESLA
         if m.any():
             b, r = bi[m], tgts[m]
-            self.reg_power_cov[b, r] = (self.reg_power_cov[b, r] + 0.45).clamp(max=1.0)
+            flat_br = b * MAX_REGIONS + r
+            self.reg_power_cov.view(-1).index_add_(0, flat_br, torch.full_like(flat_br, 0.45, dtype=torch.float32))
+            self.reg_power_cov.clamp_(max=1.0)
 
     def reset(self, env_mask: Optional[torch.Tensor] = None) -> EnvStepBatch:
         if env_mask is None:
@@ -1231,8 +1563,15 @@ class BatchVanillaCoopEnv:
                 return self.observe()
 
         n = idx.numel()
-        m_idx = torch.randint(0, self.corpus_size, (n,), generator=self.gen, device=self.device)
+        G = max(1, int(self.map_group_size))
+        if env_mask is None and G > 1 and n >= G:
+            n_grp = (n + G - 1) // G
+            grp_maps = torch.randint(0, self.corpus_size, (n_grp,), generator=self.gen, device=self.device)
+            m_idx = grp_maps.repeat_interleave(G)[:n]
+        else:
+            m_idx = torch.randint(0, self.corpus_size, (n,), generator=self.gen, device=self.device)
         self.map_idx[idx] = m_idx
+        self.ep_snap_captured[idx] = False
 
         meta = self.c_meta[m_idx]
         theme_ids = meta[:, 0].long().clamp(1, 6)
@@ -1245,6 +1584,7 @@ class BatchVanillaCoopEnv:
         self.noise_mul[idx] = self.theme_noise_lut[theme_ids]
         self.energy_mul[idx] = self.theme_energy_lut[theme_ids]
         self.unit_speed_mul[idx] = self.theme_speed_lut[theme_ids]
+        self.vis_mul[idx] = self.theme_vis_lut[theme_ids]
         self.theme_score_mul[idx] = self.theme_score_lut[theme_ids]
         self.base_pop_factor[idx] = meta[:, 6].clamp(min=0.1)
         preset_mul = torch.where(preset >= 1.5, 1.55, torch.where(preset >= 0.5, 1.22, 1.0))
@@ -1292,6 +1632,7 @@ class BatchVanillaCoopEnv:
         self.q_kind[idx] = Q_NONE
         self.q_upkeep_g[idx] = 0.0
         self.q_upkeep_w[idx] = 0.0
+        self.q_meta[idx] = 0.0
         self.train_queued[idx] = 0.0
         self.train_prog_h[idx] = 0.0
 
@@ -1300,6 +1641,7 @@ class BatchVanillaCoopEnv:
         self.foundry_tech_done[idx] = False
         self.oil_tech_done[idx] = False
         self.lookout_tech_done[idx] = False
+        self.trap_tech_done[idx] = False
         self.warehouse_count[idx] = 0.0
         self.market_built[idx] = False
         self.bank_built[idx] = False
@@ -1318,11 +1660,17 @@ class BatchVanillaCoopEnv:
         self.tower_aoe_bonus[idx] = 1.0
 
         self.army[idx] = torch.tensor([4.0, 1.0, 0.0, 0.0], device=self.device)
+        self.sq_reg[idx] = -1
+        self.sq_units[idx] = 0.0
+        self.sq_transit_h[idx] = 0.0
         self.squad_loc_reg[idx] = h_reg
         self.squad_transit_h[idx] = 0.0
         self.active_clear_reg[idx] = -1
         self.garrisoned_chk[idx] = -1
         self.last_garrison_h[idx] = -100
+        self.last_scout_h[idx] = -100
+        self.last_retreat_h[idx] = -100
+        self.ally_next_act_h[idx] = 8
 
         self.killed_btk[idx] = 0.0
         self.colonists_infected[idx] = 0.0
@@ -1413,18 +1761,28 @@ class BatchVanillaCoopEnv:
         exp = torch.where(home_nb & (exp < 0.35), torch.full_like(exp, 0.35), exp)
         self.reg_explored[idx] = exp
 
-        # Real 2D Tesla Power Coverage: CC only powers inner ~45% of `home_reg` (14-cell radius); outer Stone/Chokepoints
-        # and adjacent regions require explicit `ACT_EXPAND_TESLA` (`EnergyWoodTower`: 300G, 20W, 6h)!
+        # Real 2D Tesla Power Coverage: CC only powers inner ~45% of `home_reg` (exact 10-cell EnergyTransferRadius);
+        # use exact per-map CC reachability from `_spatial.npz` when available (else empirical rates: 3.5%/20%/76%)!
         pcov = torch.zeros((n, MAX_REGIONS), dtype=torch.float32, device=self.device)
         pcov[batch_arange, h_reg] = 0.45 if self.strictness > 0.05 else 1.0
         self.reg_power_cov[idx] = pcov
-        self.home_stone_needs_tesla[idx] = torch.rand((n,), generator=self.gen, device=self.device) < 0.55
+        if self.spatial_sim is not None and self.spatial_sim.c_cc_res_needs_tesla is not None:
+            needs3 = self.spatial_sim.c_cc_res_needs_tesla[m_idx, ai_s.clamp(0, 2)]  # [n, 3]
+            self.home_wood_needs_tesla[idx] = needs3[:, 0]
+            self.home_stone_needs_tesla[idx] = needs3[:, 1]
+            self.home_iron_needs_tesla[idx] = needs3[:, 2]
+        else:
+            self.home_wood_needs_tesla[idx] = torch.rand((n,), generator=self.gen, device=self.device) < 0.035
+            self.home_stone_needs_tesla[idx] = torch.rand((n,), generator=self.gen, device=self.device) < 0.20
+            self.home_iron_needs_tesla[idx] = torch.rand((n,), generator=self.gen, device=self.device) < 0.76
 
         ctrl = torch.zeros((n, MAX_REGIONS), dtype=torch.bool, device=self.device)
         ctrl[batch_arange, h_reg] = True
         ally_own = torch.zeros((n, MAX_REGIONS), dtype=torch.bool, device=self.device)
         ally_own[batch_arange, a_reg] = has_sep_ally
         self.reg_controlled[idx] = ctrl
+        self.reg_safe_frac[idx] = ctrl.float()
+        self.reg_safe_res_frac[idx] = ctrl.float().unsqueeze(-1).expand(-1, -1, 5)
         self.reg_ally_owned[idx] = ally_own
         self.reg_ally_house_grab[idx] = 0.0
         self.reg_ally_mine_grab[idx] = 0.0
@@ -1441,6 +1799,18 @@ class BatchVanillaCoopEnv:
         self.reg_iron_built[idx] = 0.0
         self.reg_gold_built[idx] = 0.0
         self.reg_oil_built[idx] = 0.0
+        self.reg_mills[idx] = 0.0
+        self.reg_wood_paused[idx] = 0.0
+        self.reg_paused_wood_y8h[idx] = 0.0
+        self.reg_quarry_paused[idx] = 0.0
+        self.reg_paused_stone_y8h[idx] = 0.0
+        self.reg_paused_iron_y8h[idx] = 0.0
+        self.reg_paused_gold_y8h[idx] = 0.0
+        self.reg_oil_paused[idx] = 0.0
+        self.facility_paused[idx] = False
+        self.pause_toggle_cd_h[idx] = 0.0
+        self.paused_upkeep_8h[idx] = 0.0
+        self.consec_instant_steps[idx] = 0
 
         z_init = self.c_reg_zombies[m_idx] * self.difficulty_scale
         z_init[batch_arange, h_reg] = 0.0
@@ -1462,8 +1832,11 @@ class BatchVanillaCoopEnv:
         self.chk_wall_max_hp[idx] = 1.0
         self.chk_single_dps[idx] = 0.0
         self.chk_aoe_dps[idx] = 0.0
+        self.chk_trap_hp[idx] = 0.0
+        self.chk_wt_cnt[idx] = 0.0
 
-        first_wave = (288.0 * f_dur).long().clamp(160, 480)
+        # Authentic vanilla Wave 1 timing: ~Day 11.2 on 80d (`336 * 0.8 = 268.8h`), matching live BR16/VO19!
+        first_wave = (336.0 * f_dur).long().clamp(180, 520)
         self.next_wave_hour[idx] = first_wave
         self.last_wave_hour[idx] = -999
         self.wave_index[idx] = 0
@@ -1478,7 +1851,12 @@ class BatchVanillaCoopEnv:
                 (self.wave_fullmatch_prob > 0.0) or (self.stage1_mix_prob > 0.0) or (self.stage2_mix_prob > 0.0)
             )
             if is_mix:
-                u_rand = torch.rand((n,), generator=self.gen, device=self.device)
+                if env_mask is None and G > 1 and n >= G:
+                    n_grp = (n + G - 1) // G
+                    u_grp = torch.rand((n_grp,), generator=self.gen, device=self.device)
+                    u_rand = u_grp.repeat_interleave(G)[:n]
+                else:
+                    u_rand = torch.rand((n,), generator=self.gen, device=self.device)
                 c0 = self.wave_fullmatch_prob
                 c1 = c0 + self.stage1_mix_prob
                 c2 = c1 + self.stage2_mix_prob
@@ -1527,11 +1905,74 @@ class BatchVanillaCoopEnv:
         if self.spatial_sim is not None:
             self.spatial_sim.reset_envs(idx, self)
 
+        if env_mask is not None and self.midgame_fork_prob > 0.0:
+            self._try_fork_from_midgame_pool(idx)
+
+        # Training-only (`milestone_shaping=True`) restart distribution `\rho_0` (22% Day-12 Power/Worker Crisis & Recovery):
+        # - 13% Pre-Pause Crisis `(E <= 0, Wk <= 2, 0 paused)` -> high-density transitions for `ACT_PAUSE_FACILITY` unlock
+        # -  9% Post-Recovery Paused `(E = 18..34, Wk = 6..12, 1 Sawmill paused)` -> high-density transitions for `ACT_RESUME_FACILITY`
+        if self.milestone_shaping and self.strictness > 0.5 and self.econ_focus_stage >= 3:
+            u_cr = torch.rand((n,), generator=self.gen, device=self.device)
+            c_roll = u_cr < 0.22
+            if c_roll.any():
+                ci = idx[c_roll]
+                is_rec = u_cr[c_roll] >= 0.13
+                chr_i = self.home_reg[ci]
+                cn = ci.numel()
+                self.hour[ci] = torch.where(is_rec, torch.full((cn,), 316, dtype=torch.long, device=self.device), torch.full((cn,), 288, dtype=torch.long, device=self.device))
+                self.wave_index[ci] = 1
+                self.last_wave_hour[ci] = 264
+                self.next_wave_hour[ci] = (468.0 * self.dur_scale[ci]).long().clamp(360, 620)
+                self.colonists[ci] = torch.where(is_rec, torch.full((cn,), 132.0, device=self.device), torch.full((cn,), 112.0, device=self.device))
+                self.peak_colonists[ci] = torch.where(is_rec, torch.full((cn,), 132.0, device=self.device), torch.full((cn,), 124.0, device=self.device))
+                tents_n = torch.where(is_rec, torch.full((cn,), 31.0, device=self.device), torch.full((cn,), 26.0, device=self.device))
+                self.reg_tents[ci, chr_i] = tents_n
+                self.reg_houses[ci, chr_i] = tents_n
+                self.housing_gold_8h[ci] = tents_n * TENT_GOLD_8H
+                self.stock[ci, 0] = 850.0 + 750.0 * torch.rand((cn,), generator=self.gen, device=self.device)
+                self.stock[ci, 1] = 28.0 + 22.0 * torch.rand((cn,), generator=self.gen, device=self.device)
+                self.stock[ci, 2] = 14.0
+                self.food_free[ci] = 14.0
+                e_crisis = -8.0 * torch.rand((cn,), generator=self.gen, device=self.device)
+                e_rec = 18.0 + 16.0 * torch.rand((cn,), generator=self.gen, device=self.device)
+                wk_crisis = torch.floor(3.0 * torch.rand((cn,), generator=self.gen, device=self.device))
+                wk_rec = 6.0 + torch.floor(7.0 * torch.rand((cn,), generator=self.gen, device=self.device))
+                self.energy_free[ci] = torch.where(is_rec, e_rec, e_crisis)
+                self.workers_free[ci] = torch.where(is_rec, wk_rec, wk_crisis)
+                self.facility_tier[ci] = 1
+                self.def_tech[ci] = 1
+                self.unit_tech[ci] = 1
+                self.barracks_count[ci] = 1.0
+                self.reg_wood_built[ci, chr_i] = 2.0
+                self.reg_stone_built[ci, chr_i] = 1.0
+                self.reg_food_built[ci, chr_i] = 4.0
+                self.reg_mills[ci, chr_i] = torch.where(is_rec, torch.ones((cn,), device=self.device), torch.zeros((cn,), device=self.device))
+                self.reg_wood_paused[ci, chr_i] = torch.where(is_rec, torch.ones((cn,), device=self.device), torch.zeros((cn,), device=self.device))
+                self.reg_paused_wood_y8h[ci, chr_i] = torch.where(is_rec, torch.full((cn,), 10.0, device=self.device), torch.zeros((cn,), device=self.device))
+                self.res_income_8h[ci, 0] = torch.where(is_rec, torch.full((cn,), 10.0, device=self.device), torch.full((cn,), 20.0, device=self.device))
+                self.res_income_8h[ci, 1] = 6.0
+                base_upk = WOOD_WORKSHOP_SPEC[7] + 2.0 * SAWMILL_GOLD_UPKEEP + QUARRY_GOLD_UPKEEP + BARRACKS_SPEC[7] + 4.0 * HUNTER_GOLD_UPKEEP
+                self.building_upkeep_8h[ci] = torch.where(is_rec, torch.full((cn,), base_upk + MILL_GOLD_UPKEEP - SAWMILL_GOLD_UPKEEP, device=self.device), torch.full((cn,), base_upk, device=self.device))
+                self.paused_upkeep_8h[ci] = torch.where(is_rec, torch.full((cn,), SAWMILL_GOLD_UPKEEP, device=self.device), torch.zeros((cn,), device=self.device))
+                self.army[ci, 0] = 10.0
+                self.army[ci, 1] = 1.0
+                self.reg_power_cov[ci, chr_i] = 0.85
+                self.mayor_stage[ci] = 1
+                self.mayor_pending[ci] = False
+                self.next_mayor_col[ci] = 200.0
+                if self.spatial_sim is not None:
+                    self.spatial_sim.home_cleared_r[ci] = 20.0
+                    self.spatial_sim.compute_progressive_safe_grid(self, b_idx=ci)
+                self.prev_potential[ci] = self._compute_shaping_potential()[ci]
+                self.prev_raw_score[ci] = self._compute_rl_official_raw_score()[ci]
+                self.prev_s1_econ[ci] = self._compute_stage1_econ_score()[ci]
+
         return self.observe()
 
     def _compute_masks(self) -> Tuple[torch.Tensor, torch.Tensor]:
         B = self.B
         dev = self.device
+        self._sync_squad_summaries()
         act_mask = torch.zeros((B, NUM_MACRO_ACTIONS), dtype=torch.bool, device=dev)
         tgt_mask = torch.zeros((B, NUM_MACRO_ACTIONS, NUM_POINTER_TARGETS), dtype=torch.bool, device=dev)
 
@@ -1552,64 +1993,116 @@ class BatchVanillaCoopEnv:
         q_has_slot = (self.q_rem_h <= 0.0).any(dim=1)
 
         has_explored_nb = torch.bmm(self.reg_adj.float(), (self.reg_explored >= 0.5).float().unsqueeze(-1)).squeeze(-1) > 0
-        scout_cand = self.reg_valid & (self.reg_explored < 0.99) & ((self.reg_explored > 0.0) | has_explored_nb)
-        act_mask[:, ACT_SCOUT_FRONTIER] = (self.army[:, 0] >= 1.0) & scout_cand.any(dim=1)
+        raw_scout_cand = self.reg_valid & (self.reg_explored < 0.99) & ((self.reg_explored > 0.0) | has_explored_nb)
+        # v22 Safe Early Scouting & Home-Perimeter Clearing Focus (`09_THREE_MODEL_ARCHITECTURE_AND_TRAINING_SPEC.md`):
+        # - Targeting `home_reg` while `home_cleared_r < 22.5` or `reg_explored < 0.99` directs Micro v4 to push & clear
+        #   home-perimeter slow Walkers (e.g. starter Stone/Wood pockets) WITHOUT stripping any frontier sentry (`army[0] >= 2`);
+        # - Scouting distant non-home outer regions requires surplus Rangers beyond open frontiers (`>= clamp(n_open + 1, 4, 5)`)
+        #   and no imminent/active wave (`hrs_to_wave > 24`), preventing Day 8-9 sentry-stripping suicide treks!
+        u_sc = self.chk_edges[:, :, 0].clamp(0, MAX_REGIONS - 1)
+        v_sc = self.chk_edges[:, :, 1].clamp(0, MAX_REGIONS - 1)
+        is_fr_sc = self.chk_valid & (torch.gather(self.reg_controlled, 1, u_sc) ^ torch.gather(self.reg_controlled, 1, v_sc))
+        pwr_sc = (self.energy_free >= 0.0).float().unsqueeze(1)
+        is_fort_sc = (self.chk_wall_tier >= 0.5) | (((self.chk_single_dps + self.chk_aoe_dps) * pwr_sc) >= 1.5) | (self.chk_trap_hp >= 200.0)
+        n_open_sc = (is_fr_sc & (~is_fort_sc)).float().sum(dim=1)
+        min_outer_scout_r = (n_open_sc + 1.0).clamp(4.0, 5.0)
+        hrs_w_sc = (self.next_wave_hour - self.hour).clamp(min=0)
+        act_w_sc = (self.spatial_sim.active_wave_remaining_btk > 0.5) if self.spatial_sim is not None else torch.zeros(B, dtype=torch.bool, device=dev)
+        no_wave_sc = (~act_w_sc) & (hrs_w_sc > 24)
+        can_outer_scout = (self.army[:, 0] >= min_outer_scout_r) & no_wave_sc
+        home_oh_sc = torch.arange(MAX_REGIONS, device=dev).unsqueeze(0) == self.home_reg.unsqueeze(1)
+        home_clr_need = (self.spatial_sim.home_cleared_r < 22.5) if self.spatial_sim is not None else torch.zeros(B, dtype=torch.bool, device=dev)
+        home_scout_ok = home_oh_sc & (self.army[:, 0] >= 2.0).unsqueeze(1) & no_wave_sc.unsqueeze(1) & (raw_scout_cand | home_clr_need.unsqueeze(1))
+        scout_cand = (raw_scout_cand & (~home_oh_sc) & can_outer_scout.unsqueeze(1)) | home_scout_ok
+        scout_cd_ok = (self.hour - self.last_scout_h) >= 4
+        act_mask[:, ACT_SCOUT_FRONTIER] = scout_cd_ok & scout_cand.any(dim=1)
         tgt_mask[:, ACT_SCOUT_FRONTIER, :MAX_REGIONS] = scout_cand
 
         border_fog = torch.bmm(self.reg_adj.float(), (self.reg_explored < 0.85).float().unsqueeze(-1)).squeeze(-1) > 0
-        vis_cand = self.reg_controlled & border_fog
+        q_is_vis = (self.q_rem_h > 0.0) & (self.q_kind == Q_VISION_TOWER)
+        pending_vis_reg = torch.zeros((B, MAX_REGIONS), dtype=torch.bool, device=dev)
+        if q_is_vis.any():
+            pb_v, ps_v = torch.nonzero(q_is_vis, as_tuple=True)
+            pending_vis_reg[pb_v, self.q_tgt[pb_v, ps_v].clamp(0, MAX_REGIONS - 1)] = True
+        vis_cand = self.reg_controlled & border_fog & (~pending_vis_reg)
         vis_g_req = LOOKOUT_SPEC[0] + torch.where(self.lookout_tech_done, 0.0, TECH_LOOKOUT_TOWER_GOLD)
         act_mask[:, ACT_BUILD_VISION_TOWER] = (
             q_has_slot & (self.facility_tier >= 1) & (gold >= vis_g_req) & (wood >= LOOKOUT_SPEC[1]) & (self.workers_free >= LOOKOUT_SPEC[5]) & vis_cand.any(dim=1)
         )
         tgt_mask[:, ACT_BUILD_VISION_TOWER, :MAX_REGIONS] = vis_cand
 
-        z_sum = self.reg_zombies.sum(dim=-1) + self.reg_mutants + self.reg_giants
-        safe_ctrl = self.reg_controlled & (z_sum < 0.5) & (self.reg_explored >= 0.75)
-        # Ring-1 Tesla Foothold: natural wood/stone/iron veins on the immediate inner edge of adjacent regions
-        # (`d_self <= 52`, lightly guarded `z_sum < 45`, no Bosses) can be tapped via Tesla, while outer Iron/Stone/Gold,
-        # Oil Platforms, housing districts & outer chokepoints require real regional clearing (`safe_ctrl`)!
-        ring1_foothold = (
-            self.reg_valid
-            & (self.reg_dist_self <= 52.0)
-            & (self.reg_explored >= 0.65)
-            & ((self.reg_mutants + self.reg_giants) < 0.2)
-            & (z_sum < 45.0)
-            & (~self.reg_human_voronoi)
-            & (~self.reg_ally_owned)
-        )
-        # Strict Voronoi Non-Encroachment: AI never builds civil/economic structures in Human territory
-        ai_build_ctrl = safe_ctrl & (~self.reg_human_voronoi) & (~self.reg_ally_owned)
-        ai_gather_ctrl = ai_build_ctrl | ring1_foothold
-
-        # Effective land, food & mineral capacities gated by REAL 2D Tesla Power Coverage (`reg_power_cov`)!
+        # v23 Progressive Push-a-Bit, Build-a-Bit Frontier (driven by real 32x32 zombie positions in `spatial_sim`!):
+        # Replaces binary `reg_controlled` & heuristic `ring1_foothold` so clearing the front 20..60% of a region
+        # immediately unlocks ONLY those cleared front tiles/veins while keeping zombie-occupied rear tiles locked!
         use_tesla = self.strictness > 0.05
         cov_eff = self.reg_power_cov if use_tesla else torch.ones_like(self.reg_power_cov)
+        safe_f = self.reg_safe_frac if use_tesla else torch.maximum(self.reg_safe_frac, self.reg_controlled.float())
+        safe_res = self.reg_safe_res_frac if use_tesla else torch.maximum(self.reg_safe_res_frac, self.reg_controlled.float().unsqueeze(-1))
+
+        # Strict Voronoi Non-Encroachment: AI never builds civil/economic structures in Human territory
+        ai_build_ctrl = self.reg_valid & (safe_f >= 0.18) & (~self.reg_human_voronoi) & (~self.reg_ally_owned)
+        ai_gather_ctrl = ai_build_ctrl
+
+        # Effective land, food & mineral capacities gated by BOTH 2D Tesla Power Coverage (`cov_eff`) AND real cleared safe fraction!
         reg_ar = torch.arange(MAX_REGIONS, device=dev).unsqueeze(0)
         is_home_mask = reg_ar == self.home_reg.unsqueeze(1)
         powered_for_build = cov_eff >= 0.35
 
-        eff_house_cap = ((self.reg_static[:, :, 1] - self.reg_ally_house_grab) * cov_eff).clamp(min=0.0)
+        if self.spatial_sim is not None and use_tesla:
+            h_clr_r = self.spatial_sim.home_cleared_r
+            outer_vein_cleared = (h_clr_r >= 16.2).unsqueeze(1)
+        else:
+            outer_vein_cleared = torch.ones((B, 1), dtype=torch.bool, device=dev)
+
+        # Tesla placed inside the cleared portion of a region powers `min(cov_eff, safe_f)` of the region's buildable land!
+        eff_cov_safe = torch.minimum(cov_eff, safe_f)
+        eff_house_cap = ((self.reg_static[:, :, 1] - self.reg_ally_house_grab) * eff_cov_safe).clamp(min=0.0)
         eff_open_houses = (eff_house_cap - self.reg_houses).clamp(min=0.0)
 
         # Real Vanilla Pre-Farm Food Cap: HunterCottage/FishermanCottage have exclusion radius (~2..4 huts in inner core)
-        # until `WoodWorkshop -> TechFarms` (`econ_tech >= 1`) unlocks full Farm grassland capacity!
-        pre_farm_cap = torch.ceil((self.reg_static[:, :, 3].clamp(min=2.0, max=5.0)) * cov_eff).clamp(min=0.0) * powered_for_build.float()
-        farm_cap = ((self.reg_static[:, :, 3] + 2.0 - 0.30 * self.reg_ally_house_grab) * cov_eff).clamp(min=0.0)
+        # until `WoodWorkshop -> TechFarms` (`econ_tech >= 1`) unlocks full Farm grassland capacity (always strictly > pre-Farm)!
+        food_safe = torch.where(is_home_mask, torch.maximum(safe_res[:, :, 0], safe_f.clamp(min=0.72)), safe_res[:, :, 0])
+        eff_food_cov = torch.minimum(cov_eff, food_safe)
+        pre_farm_cap = torch.ceil((self.reg_static[:, :, 3].clamp(min=2.0, max=5.0)) * eff_food_cov).clamp(min=0.0) * powered_for_build.float()
+        farm_cap = torch.maximum(
+            pre_farm_cap + 1.5 * powered_for_build.float() * (food_safe >= 0.25).float(),
+            ((self.reg_static[:, :, 3] + 2.0 - 0.30 * self.reg_ally_house_grab) * eff_food_cov).clamp(min=0.0),
+        )
         eff_food_cap = torch.where((self.econ_tech >= 1).unsqueeze(1), farm_cap, pre_farm_cap)
 
-        eff_wood_cap = ((self.reg_static[:, :, 2] / 8.0) * cov_eff).clamp(min=0.0)
-        # On ~55% of maps (like real `Seed 20261216`), nearest Stone deposit sits just outside 14-cell CC radius -> needs 1 Tesla!
+        wood_cov_req = torch.where(
+            is_home_mask & self.home_wood_needs_tesla.unsqueeze(1),
+            torch.full_like(cov_eff, 0.70),
+            torch.full_like(cov_eff, 0.35),
+        )
+        wood_safe = torch.where(is_home_mask & (~self.home_wood_needs_tesla.unsqueeze(1)), torch.maximum(safe_res[:, :, 1], torch.full_like(safe_f, 0.50)), safe_res[:, :, 1])
+        wood_powered = (cov_eff >= wood_cov_req) & ((~(is_home_mask & self.home_wood_needs_tesla.unsqueeze(1))) | outer_vein_cleared)
+        eff_wood_cap = ((self.reg_static[:, :, 2] / 8.0) * torch.minimum(cov_eff, wood_safe)).clamp(min=0.0) * wood_powered.float()
+
+        # Exact per-map CC energy reachability for Stone / Iron / Gold / Oil + real cleared-vein fraction!
         stone_cov_req = torch.where(
             is_home_mask & self.home_stone_needs_tesla.unsqueeze(1),
             torch.full_like(cov_eff, 0.70),
             torch.full_like(cov_eff, 0.35),
         )
-        stone_powered = cov_eff >= stone_cov_req
-        eff_stone_cap = (self.reg_static[:, :, 4] - self.reg_ally_mine_grab[:, :, 0]).clamp(min=0.0) * stone_powered.float()
-        eff_iron_cap = (self.reg_static[:, :, 5] - self.reg_ally_mine_grab[:, :, 1]).clamp(min=0.0) * powered_for_build.float()
-        eff_gold_cap = self.reg_static[:, :, 6].clamp(min=0.0) * stone_powered.float()
-        eff_oil_cap = (self.reg_static[:, :, 7] - self.reg_ally_mine_grab[:, :, 2]).clamp(min=0.0) * powered_for_build.float()
+        stone_powered = (cov_eff >= stone_cov_req) & ((~(is_home_mask & self.home_stone_needs_tesla.unsqueeze(1))) | outer_vein_cleared)
+        stone_safe = torch.where(is_home_mask & (~self.home_stone_needs_tesla.unsqueeze(1)), torch.ones_like(safe_f), safe_res[:, :, 2])
+        iron_cov_req = torch.where(
+            is_home_mask & self.home_iron_needs_tesla.unsqueeze(1),
+            torch.full_like(cov_eff, 0.70),
+            torch.full_like(cov_eff, 0.35),
+        )
+        iron_powered = (cov_eff >= iron_cov_req) & ((~(is_home_mask & self.home_iron_needs_tesla.unsqueeze(1))) | outer_vein_cleared)
+        iron_safe = torch.where(is_home_mask & (~self.home_iron_needs_tesla.unsqueeze(1)), torch.ones_like(safe_f), safe_res[:, :, 3])
+        oil_safe = safe_res[:, :, 4]
+        raw_stone_rem = (self.reg_static[:, :, 4] - self.reg_ally_mine_grab[:, :, 0]).clamp(min=0.0)
+        raw_iron_rem = (self.reg_static[:, :, 5] - self.reg_ally_mine_grab[:, :, 1]).clamp(min=0.0)
+        raw_gold_rem = self.reg_static[:, :, 6].clamp(min=0.0)
+        raw_oil_rem = (self.reg_static[:, :, 7] - self.reg_ally_mine_grab[:, :, 2]).clamp(min=0.0)
+        eff_stone_cap = torch.where(stone_safe >= 0.25, torch.ceil((raw_stone_rem * stone_safe).clamp(min=0.0) - 1e-4).clamp(min=0.0), torch.zeros_like(raw_stone_rem)) * stone_powered.float()
+        eff_iron_cap = torch.where(iron_safe >= 0.25, torch.ceil((raw_iron_rem * iron_safe).clamp(min=0.0) - 1e-4).clamp(min=0.0), torch.zeros_like(raw_iron_rem)) * iron_powered.float()
+        eff_gold_cap = torch.where(stone_safe >= 0.25, torch.ceil((raw_gold_rem * stone_safe).clamp(min=0.0) - 1e-4).clamp(min=0.0), torch.zeros_like(raw_gold_rem)) * stone_powered.float()
+        eff_oil_cap = torch.where(oil_safe >= 0.25, torch.ceil((raw_oil_rem * oil_safe).clamp(min=0.0) - 1e-4).clamp(min=0.0), torch.zeros_like(raw_oil_rem)) * powered_for_build.float()
 
         # Exact Vanilla Housing: In-Place Upgrade delta (`max(0, target - source)`) OR New Dwelling on open tiles
         mkt_food_mul = torch.where(self.market_built, MARKET_EFF_FOOD_MUL, 1.0)
@@ -1646,12 +2139,14 @@ class BatchVanillaCoopEnv:
         act_mask[:, ACT_EXPAND_HOUSING] = q_has_slot & house_cand.any(dim=1)
         tgt_mask[:, ACT_EXPAND_HOUSING, :MAX_REGIONS] = house_cand
 
-        # Exact Vanilla Food: Hunter/Fisherman (80G, 0W, 0wkr, 1E) vs Farm (300G, 30W, 0wkr, 4E)
-        food_cand = ai_gather_ctrl & powered_for_build & ((eff_food_cap - self.reg_food_built) >= 1.0)
-        f_gold = torch.where(self.econ_tech >= 1, FARM_COST[0], HUNTER_COST[0])
-        f_wood = torch.where(self.econ_tech >= 1, FARM_COST[1], HUNTER_COST[1])
-        f_eng = torch.where(self.econ_tech >= 1, 4.0, 1.0) * self.energy_mul
-        act_mask[:, ACT_BUILD_FOOD] = q_has_slot & (gold >= f_gold) & (wood >= f_wood) & (self.energy_free >= f_eng) & food_cand.any(dim=1)
+        # Exact Vanilla Food: Farm (300G, 30W, 4E) when TechFarms unlocked & affordable,
+        # WITH authentic Hunter/Fisherman (80G, 0W, 1E) fallback when wood < 30 or gold < 300 (1:1 with live!)
+        aff_farm = (self.econ_tech >= 1) & (gold >= FARM_COST[0]) & (wood >= FARM_COST[1]) & (self.energy_free >= 4.0 * self.energy_mul)
+        aff_hunt = (gold >= HUNTER_COST[0]) & (wood >= HUNTER_COST[1]) & (self.energy_free >= 1.0 * self.energy_mul)
+        food_farm_cand = ai_gather_ctrl & powered_for_build & ((eff_food_cap - self.reg_food_built) >= 1.0) & aff_farm.unsqueeze(1)
+        food_hunt_cand = ai_gather_ctrl & powered_for_build & ((pre_farm_cap - self.reg_food_built) >= 1.0) & aff_hunt.unsqueeze(1)
+        food_cand = food_farm_cand | food_hunt_cand
+        act_mask[:, ACT_BUILD_FOOD] = q_has_slot & food_cand.any(dim=1)
         tgt_mask[:, ACT_BUILD_FOOD, :MAX_REGIONS] = food_cand
 
         wood_cand = ai_gather_ctrl & powered_for_build & ((eff_wood_cap - self.reg_wood_built) >= 1.0)
@@ -1666,9 +2161,10 @@ class BatchVanillaCoopEnv:
         act_mask[:, ACT_BUILD_IRON] = q_has_slot & (gold >= QUARRY_IRON_COST[0]) & (wood >= QUARRY_IRON_COST[1]) & (self.workers_free >= 4.0) & (self.energy_free >= 4.0 * self.energy_mul) & iron_cand.any(dim=1)
         tgt_mask[:, ACT_BUILD_IRON, :MAX_REGIONS] = iron_cand
 
-        # Oil Platforms strictly require Foundry (`facility_tier >= 3`), cleared territory & `TechOilPlatform` (1200G on 1st)!
+        # Oil Platforms strictly require Foundry (`facility_tier >= 3`), heavily cleared region (`>= 65%` safe or controlled), & `TechOilPlatform` (1200G on 1st)!
         oil_g_req = OIL_PLATFORM_COST[0] + torch.where(self.oil_tech_done, 0.0, TECH_OIL_PLATFORM_GOLD)
-        oil_cand = ai_build_ctrl & (self.facility_tier.unsqueeze(1) >= 3) & ((eff_oil_cap - self.reg_oil_built) >= 1.0)
+        oil_safe_ctrl = ai_build_ctrl & (self.reg_controlled | ((safe_f >= 0.65) & (oil_safe >= 0.50)))
+        oil_cand = oil_safe_ctrl & (self.facility_tier.unsqueeze(1) >= 3) & ((eff_oil_cap - self.reg_oil_built) >= 1.0)
         act_mask[:, ACT_BUILD_OIL] = q_has_slot & (gold >= oil_g_req) & (stone >= OIL_PLATFORM_COST[1]) & (iron >= OIL_PLATFORM_COST[2]) & (self.workers_free >= 10.0) & (self.energy_free >= 30.0 * self.energy_mul) & oil_cand.any(dim=1)
         tgt_mask[:, ACT_BUILD_OIL, :MAX_REGIONS] = oil_cand
 
@@ -1695,33 +2191,45 @@ class BatchVanillaCoopEnv:
         tgt_mask[:, ACT_BUILD_TECH_FACILITY, :MAX_REGIONS] = pow_cand
 
         # Exact Vanilla Research Facility Prerequisites & `ZX.Commands.Tech*` Gold Costs
+        # (`AvailableWhenEntityDisabled => false`: pausing the active Workshop disables its tech buttons until resumed!)
         not_res = q_has_slot & (~self.tech_researching)
         econ_req_fac = torch.where(self.econ_tech >= 2, 2, 1)
+        econ_fac_ok = (self.facility_tier >= econ_req_fac) & ((~self.facility_paused) | (self.facility_tier > econ_req_fac))
         econ_cost = self.econ_tech_cost_lut[self.econ_tech.clamp(max=len(ECON_TECH_COSTS) - 1)]
-        act_mask[:, ACT_RESEARCH_ECON_TECH] = not_res & (self.facility_tier >= econ_req_fac) & (self.econ_tech < 4) & (gold >= econ_cost)
+        act_mask[:, ACT_RESEARCH_ECON_TECH] = not_res & econ_fac_ok & (self.econ_tech < 4) & (gold >= econ_cost)
         tgt_mask[:, ACT_RESEARCH_ECON_TECH] = canon_tgt
 
         def_req_fac = torch.where(self.def_tech >= 2, 3, torch.where(self.def_tech >= 1, 2, 1))
+        def_fac_ok = (self.facility_tier >= def_req_fac) & ((~self.facility_paused) | (self.facility_tier > def_req_fac))
         def_cost = self.def_tech_cost_lut[self.def_tech.clamp(max=len(DEF_TECH_COSTS) - 1)]
-        act_mask[:, ACT_RESEARCH_DEFENSE_TECH] = not_res & (self.facility_tier >= def_req_fac) & (self.def_tech < 3) & (gold >= def_cost)
+        act_mask[:, ACT_RESEARCH_DEFENSE_TECH] = not_res & def_fac_ok & (self.def_tech < 3) & (gold >= def_cost)
         tgt_mask[:, ACT_RESEARCH_DEFENSE_TECH] = canon_tgt
 
+        # Unbundled unit tech chain:
+        # 0->1: TechSniper (700G, 8h, WW); 1->2: TechAdvancedUnitCenter (2000G, 8h, Foundry);
+        # 2->3: TechThanatos (2000G, 8h, requires Foundry AND >= 1 AdvancedUnitCenter built!)
         unit_req_fac = torch.where(self.unit_tech >= 1, 3, 1)
+        unit_fac_ok = (self.facility_tier >= unit_req_fac) & ((~self.facility_paused) | (self.facility_tier > unit_req_fac))
         unit_cost = self.unit_tech_cost_lut[self.unit_tech.clamp(max=len(UNIT_TECH_COSTS) - 1)]
-        act_mask[:, ACT_RESEARCH_UNIT_TECH] = not_res & (self.facility_tier >= unit_req_fac) & (self.unit_tech < 2) & (gold >= unit_cost)
+        unit_can_step = (self.unit_tech < 2) | ((self.unit_tech == 2) & (self.eng_center_count >= 1.0))
+        act_mask[:, ACT_RESEARCH_UNIT_TECH] = not_res & unit_fac_ok & unit_can_step & (gold >= unit_cost)
         tgt_mask[:, ACT_RESEARCH_UNIT_TECH] = canon_tgt
 
-        act_mask[:, ACT_RESEARCH_COOP_TECH] = not_res & (self.facility_tier >= 2) & (self.coop_tech < 4) & (gold >= 800.0 + self.coop_tech.float() * 400.0)
+        coop_fac_ok = (self.facility_tier >= 2) & ((~self.facility_paused) | (self.facility_tier > 2))
+        act_mask[:, ACT_RESEARCH_COOP_TECH] = not_res & coop_fac_ok & (self.coop_tech < 4) & (gold >= 800.0 + self.coop_tech.float() * 400.0)
         tgt_mask[:, ACT_RESEARCH_COOP_TECH] = canon_tgt
 
-        # Exact Vanilla Military Production: SoldiersCenter (max 4) + AdvancedUnitCenter (max 2, matching live driver)
+        # Exact Vanilla Military Production: SoldiersCenter (max 4 incl. pending) + AdvancedUnitCenter (max 2 incl. pending)
+        q_act_m = self.q_rem_h > 0.0
+        rax_q_m = (q_act_m & (self.q_kind == Q_BARRACKS) & (self.q_val1 < 1.5)).float().sum(dim=1)
+        eng_q_m = (q_act_m & (self.q_kind == Q_BARRACKS) & (self.q_val1 >= 1.5)).float().sum(dim=1)
         can_eng_c = (
-            (self.facility_tier >= 3) & (self.unit_tech >= 2) & (self.eng_center_count < 2.0)
+            (self.facility_tier >= 3) & (self.unit_tech >= 2) & ((self.eng_center_count + eng_q_m) < 2.0)
             & (gold >= ENG_CENTER_SPEC[0]) & (stone >= ENG_CENTER_SPEC[2]) & (iron >= ENG_CENTER_SPEC[3]) & (oil >= ENG_CENTER_SPEC[4])
             & (self.workers_free >= ENG_CENTER_SPEC[5]) & (self.energy_free >= ENG_CENTER_SPEC[6] * self.energy_mul)
         )
         can_rax_c = (
-            (self.barracks_count < 4.0)
+            ((self.barracks_count + rax_q_m) < 4.0)
             & (gold >= BARRACKS_SPEC[0]) & (wood >= BARRACKS_SPEC[1]) & (stone >= BARRACKS_SPEC[2])
             & (self.workers_free >= BARRACKS_SPEC[5]) & (self.energy_free >= BARRACKS_SPEC[6] * self.energy_mul)
         )
@@ -1744,7 +2252,7 @@ class BatchVanillaCoopEnv:
         net_oil_prod = self.res_income_8h[:, 3] * wh_mul_m - (self.army[:, 3] + self.train_queued[:, 3]) * oil_unit_up
         has_eng = (self.eng_center_count >= 1.0) & (self.train_queued[:, 3] < self.eng_center_count * 5.0)
         act_mask[:, ACT_TRAIN_HEAVY_AOE] = (
-            has_eng & (self.facility_tier >= 3) & (self.unit_tech >= 2)
+            has_eng & (self.facility_tier >= 3) & (self.unit_tech >= 3)
             & (gold >= 600.0) & (iron >= 10.0) & (oil >= 20.0)
             & (self.workers_free >= 1.0) & (self.food_free >= 2.0)
             & (net_oil_prod >= oil_unit_up)
@@ -1762,6 +2270,7 @@ class BatchVanillaCoopEnv:
         v_cov = torch.gather(cov_eff, 1, v_e)
         inner_reg_c = torch.where(u_ctrl, u_e, v_e)
         inner_cov = torch.where(u_ctrl, u_cov, v_cov)
+        inner_exp = torch.where(u_ctrl, u_exp, v_exp)
         # Home region needs 1 Tesla beyond CC (`>= 0.65` when `home_stone_needs_tesla` else `0.65`);
         # newly cleared outer regions only need 1 Tesla Tower (`>= 0.40`, 11.2h) to fortify their new outer chokes!
         fort_cov_req = torch.where(
@@ -1777,27 +2286,7 @@ class BatchVanillaCoopEnv:
         # (wide open plains/wasteland gaps dilute turret coverage `8.5/w_span`, NEVER banned from walling!);
         # interior (`~is_frontier`) anti-dummy-wall guard still requires anchor or narrow gap `<= 14`.
         true_anchored = is_frontier | (self.chk_static[:, :, 3] >= 0.5) | (self.chk_static[:, :, 0] <= 14.0)
-        # Exact Vanilla Fortify mask: cheap Tier-1 WoodWall (`aff_early`) stays legal on ANY unwalled choke even
-        # after unlocking Ballista/Shock/Exec (if turret is affordable -> builds wall+turret; else emergency WoodWall!).
-        aff_early = (gold >= WALL_WOOD_LINE_COST[0]) & (wood >= WALL_WOOD_LINE_COST[1])
-        aff_bal = (self.def_tech >= 1) & (gold >= BALLISTA_SPEC[0]) & (wood >= BALLISTA_SPEC[1]) & (self.workers_free >= BALLISTA_SPEC[5]) & (self.energy_free >= BALLISTA_SPEC[6] * self.energy_mul)
-        aff_shk = (self.def_tech >= 2) & (gold >= SHOCK_SPEC[0]) & (wood >= SHOCK_SPEC[1]) & (stone >= SHOCK_SPEC[2]) & (self.workers_free >= SHOCK_SPEC[5]) & (self.energy_free >= SHOCK_SPEC[6] * self.energy_mul)
-        aff_exe = (self.def_tech >= 3) & (gold >= EXECUTOR_SPEC[0]) & (iron >= EXECUTOR_SPEC[3]) & (oil >= EXECUTOR_SPEC[4]) & (self.workers_free >= EXECUTOR_SPEC[5]) & (self.energy_free >= EXECUTOR_SPEC[6] * self.energy_mul)
-        aff_turret = aff_bal | aff_shk | aff_exe
-        chk_aff = torch.where(self.chk_wall_tier < 0.5, (aff_early | aff_turret).unsqueeze(1), aff_turret.unsqueeze(1))
-        # Exact vanilla tech cap: def_tech=0 (wood wall only -> tier 1.0), def_tech=1 (Ballista -> tier 2.0), def_tech>=2 (Stone/Shock/Exec -> tier 3.0)
-        max_wall_tier = torch.where(self.def_tech == 0, 1.0, torch.where(self.def_tech == 1, 2.0, 3.0)).unsqueeze(1)
-        fort_cand = self.chk_valid & touches_ctrl & both_explored & true_anchored & (inner_cov >= fort_cov_req) & (self.chk_wall_tier < max_wall_tier) & chk_aff
-        act_mask[:, ACT_FORTIFY_CHOKEPOINT] = q_has_slot & fort_cand.any(dim=1)
-        tgt_mask[:, ACT_FORTIFY_CHOKEPOINT, MAX_REGIONS:] = fort_cand
-
-        not_cur_gar = torch.arange(MAX_CHOKEPOINTS, device=dev).unsqueeze(0) != self.garrisoned_chk.unsqueeze(1)
-        gar_cand = self.chk_valid & touches_ctrl & (u_exp >= 0.30) & not_cur_gar
-        total_army = self.army.sum(dim=1)
-        # Wave-aligned & peacetime anti-ping-pong garrison rule (1:1 parity with live `run_live_ai_match.py`):
-        # - Inside 48h wave warning or 12h post-wave defense: unlock ONLY if NOT already garrisoned on a wave-aligned
-        #   frontier choke (`wave_align >= 0.72`), eliminating pointless 8h ping-pong off the incoming wave!
-        # - Outside wave windows: unlock ONLY when idle (`active_clear_reg < 0`) AND not already on a valid frontier choke.
+        # Honest 24h wave-warning window (matches official ~8-10h HUD countdown banner + ~12-16h march time!)
         hrs_w_now = (self.next_wave_hour - self.hour).clamp(min=0)
         since_w_now = self.hour - self.last_wave_hour
         active_w_now = (
@@ -1805,34 +2294,142 @@ class BatchVanillaCoopEnv:
             if self.spatial_sim is not None
             else torch.zeros(B, dtype=torch.bool, device=dev)
         )
-        wave_gar_win = (hrs_w_now <= 48) | active_w_now | ((self.last_wave_hour >= 0) & (since_w_now <= 12))
+        wave_warn_m = (hrs_w_now <= 24) | active_w_now
+        wave_gar_win = wave_warn_m | ((self.last_wave_hour >= 0) & (since_w_now <= 12))
         eff_wave_ang_m = torch.where(active_w_now, self.active_wave_angle, self.wave_angle)
-        has_gar = self.garrisoned_chk >= 0
-        cur_gar_idx = self.garrisoned_chk.clamp(0, MAX_CHOKEPOINTS - 1).unsqueeze(1)
-        cur_gar_valid_fr = has_gar & torch.gather(self.chk_valid & is_frontier, 1, cur_gar_idx).squeeze(1)
         home_xy_m = self.reg_cent[b_idx, self.home_reg].unsqueeze(1)
         chk_xy_m = self.chk_static[:, :, 1:3] - home_xy_m
         chk_ang_m = torch.atan2(chk_xy_m[:, :, 1], chk_xy_m[:, :, 0])
         wave_align_m = 0.5 + 0.5 * torch.cos(chk_ang_m - eff_wave_ang_m.unsqueeze(1))
+
+        # Human-Authentic Fortification Mask:
+        # - Peacetime (`prog < 0.65` & non-wave flank): deploy standalone WatchTowerWood (`120G+10W`), standalone
+        #   Ballista (`def_tech>=1`), OR upgrade outpost with ShockingTower (`def_tech>=2, aoe<12`) / Executor (`def_tech>=3, aoe<24`)
+        #   with NO premature walls!
+        # - Wave-Time on incoming flank (`wave_warn_m & align >= 0.65`) or Pre-Final-Swarm (`prog >= 0.65`):
+        #   allow TrapStakes carpet on Wave 1-2 (`def_tech==0, WW built`) OR direct emergency Wood/Stone Wall + turret!
+        prog_m = (self.hour.float() / self.max_hours.float().clamp(min=1.0)).clamp(0.0, 1.0)
+        is_late_seal_m = prog_m >= 0.65
+        is_wave_chk_m = wave_warn_m.unsqueeze(1) & (wave_align_m >= 0.65)
+        needs_wall_m = is_late_seal_m.unsqueeze(1) | is_wave_chk_m
+
+        has_sawmill_m = self.reg_wood_built.sum(dim=1) >= 1.0
+        total_army_pre = self.army.sum(dim=1)
+        # Never allow Day-1 WatchTowerWood to burn starting 20W before a Sawmill exists or without real troops to man it!
+        aff_wt = has_sawmill_m & (total_army_pre >= 8.0) & (gold >= WATCH_TOWER_WOOD_COST[0]) & (wood >= 30.0)
+        trap_g_req = TRAP_STAKES_PATCH_COST[0] + torch.where(self.trap_tech_done, 0.0, TRAP_STAKES_TECH_GOLD)
+        aff_trap = (self.def_tech == 0) & (self.facility_tier >= 1) & (self.wave_index <= 2) & (gold >= trap_g_req) & (wood >= TRAP_STAKES_PATCH_COST[1])
+        # Exact span-scaled Wood & Stone Wall affordability per choke (`WallWood=10G+3W`, `GateWood=50G+10W`, `WallStone=30G+3S`, `GateStone=200G+3W+6S`)
+        w_span_m = self.chk_static[:, :, 0].clamp(3.0, 18.0)
+        n_w_m = (w_span_m - 3.0).clamp(min=2.0)
+        n_w2_m = w_span_m.clamp(min=4.0)
+        ww_g = GATE_WOOD_COST[0] + n_w_m * WALL_WOOD_TILE_COST[0]
+        ww_w = GATE_WOOD_COST[1] + n_w_m * WALL_WOOD_TILE_COST[1]
+        ww2_g = n_w2_m * WALL_WOOD_TILE_COST[0]
+        ww2_w = n_w2_m * WALL_WOOD_TILE_COST[1]
+        sw1_g = GATE_STONE_COST[0] + n_w_m * WALL_STONE_TILE_COST[0]
+        sw1_w = torch.full_like(w_span_m, GATE_STONE_COST[1])
+        sw1_s = GATE_STONE_COST[2] + n_w_m * WALL_STONE_TILE_COST[1]
+        sw2_g = n_w2_m * WALL_STONE_TILE_COST[0]
+        sw2_s = n_w2_m * WALL_STONE_TILE_COST[1]
+
+        has_sw_m = (self.def_tech >= 2).unsqueeze(1)
+        need_wall_g = torch.where(
+            has_sw_m,
+            torch.where(self.chk_wall_tier < 1.8, sw1_g, sw2_g),
+            torch.where(self.chk_wall_tier < 0.5, ww_g, ww2_g),
+        )
+        need_wall_w = torch.where(
+            has_sw_m,
+            torch.where(self.chk_wall_tier < 1.8, sw1_w, torch.zeros_like(sw1_w)),
+            torch.where(self.chk_wall_tier < 0.5, ww_w, ww2_w),
+        )
+        need_wall_s = torch.where(
+            has_sw_m,
+            torch.where(self.chk_wall_tier < 1.8, sw1_s, sw2_s),
+            torch.zeros_like(sw1_s),
+        )
+        aff_wall_line = (gold.unsqueeze(1) >= need_wall_g) & (wood.unsqueeze(1) >= need_wall_w) & (stone.unsqueeze(1) >= need_wall_s)
+
+        aff_bal = (self.def_tech >= 1) & (gold >= BALLISTA_SPEC[0]) & (wood >= BALLISTA_SPEC[1]) & (self.workers_free >= BALLISTA_SPEC[5]) & (self.energy_free >= BALLISTA_SPEC[6] * self.energy_mul)
+        aff_shk = (self.def_tech >= 2) & (gold >= SHOCK_SPEC[0]) & (wood >= SHOCK_SPEC[1]) & (stone >= SHOCK_SPEC[2]) & (self.workers_free >= SHOCK_SPEC[5]) & (self.energy_free >= SHOCK_SPEC[6] * self.energy_mul)
+        aff_exe = (self.def_tech >= 3) & (gold >= EXECUTOR_SPEC[0]) & (iron >= EXECUTOR_SPEC[3]) & (oil >= EXECUTOR_SPEC[4]) & (self.workers_free >= EXECUTOR_SPEC[5]) & (self.energy_free >= EXECUTOR_SPEC[6] * self.energy_mul)
+        aff_turret = aff_bal | aff_shk | aff_exe
+
+        outpost_dps = self.chk_single_dps + self.chk_aoe_dps
+        turret_upgrade_ok = (
+            ((self.def_tech >= 1).unsqueeze(1) & (outpost_dps < 4.5) & aff_turret.unsqueeze(1))
+            | ((self.def_tech >= 2).unsqueeze(1) & (self.chk_aoe_dps < 16.8) & (aff_shk | aff_exe).unsqueeze(1))
+            | ((self.def_tech >= 3).unsqueeze(1) & (self.chk_aoe_dps < 33.6) & aff_exe.unsqueeze(1))
+        )
+        peacetime_ok = (
+            ((self.def_tech == 0).unsqueeze(1) & (self.chk_wt_cnt < 1.0) & (outpost_dps < 1.2) & (self.chk_wall_tier < 0.5) & aff_wt.unsqueeze(1))
+            | turret_upgrade_ok
+        )
+        # Wall tiers: 0.0=none, 1.0=SingleWood, 1.5=DoubleWood, 2.0=SingleStone, 3.0=DoubleStone
+        max_wall_tier = torch.where(self.def_tech == 0, 1.0, torch.where(self.def_tech == 1, 1.5, 3.0)).unsqueeze(1)
+        wave_trap_ok = is_wave_chk_m & aff_trap.unsqueeze(1) & (self.chk_trap_hp < 300.0)
+        wall_mode_ok = (
+            wave_trap_ok
+            | ((self.chk_wall_tier < max_wall_tier) & aff_wall_line)
+            | ((self.chk_wall_tier >= max_wall_tier) & turret_upgrade_ok)
+        )
+        chk_mode_ok = torch.where(needs_wall_m, wall_mode_ok, peacetime_ok)
+        q_is_fort = (self.q_rem_h > 0.0) & (
+            (self.q_kind == Q_FORTIFY_CHK) | (self.q_kind == Q_OUTPOST_CHK) | (self.q_kind == Q_TRAP_CHK)
+        )
+        pending_fort_chk = torch.zeros((B, MAX_CHOKEPOINTS), dtype=torch.bool, device=dev)
+        if q_is_fort.any():
+            pb_f, ps_f = torch.nonzero(q_is_fort, as_tuple=True)
+            pending_fort_chk[pb_f, self.q_tgt[pb_f, ps_f].clamp(0, MAX_CHOKEPOINTS - 1)] = True
+        fort_cand = self.chk_valid & touches_ctrl & both_explored & true_anchored & (inner_cov >= fort_cov_req) & chk_mode_ok & (~pending_fort_chk)
+        act_mask[:, ACT_FORTIFY_CHOKEPOINT] = q_has_slot & fort_cand.any(dim=1)
+        tgt_mask[:, ACT_FORTIFY_CHOKEPOINT, MAX_REGIONS:] = fort_cand
+
+        not_cur_gar = torch.arange(MAX_CHOKEPOINTS, device=dev).unsqueeze(0) != self.garrisoned_chk.unsqueeze(1)
+        gar_cand = self.chk_valid & touches_ctrl & (inner_exp >= 0.30) & not_cur_gar
+        total_army = self.army.sum(dim=1)
+        has_gar = self.garrisoned_chk >= 0
+        cur_gar_idx = self.garrisoned_chk.clamp(0, MAX_CHOKEPOINTS - 1).unsqueeze(1)
+        cur_gar_valid_fr = has_gar & torch.gather(self.chk_valid & is_frontier, 1, cur_gar_idx).squeeze(1)
         cur_gar_align = torch.gather(wave_align_m, 1, cur_gar_idx).squeeze(1)
         cur_gar_wave_ok = cur_gar_valid_fr & (cur_gar_align >= 0.72)
-        gar_needed = (wave_gar_win & (~cur_gar_wave_ok)) | ((~wave_gar_win) & (self.active_clear_reg < 0) & (~cur_gar_valid_fr))
+        deployed_tot = self.sq_units.sum(dim=(1, 2))
+        free_tot_m = (total_army - deployed_tot).clamp(min=0.0)
+        gar_needed = (wave_gar_win & (~cur_gar_wave_ok)) | ((~wave_gar_win) & (~cur_gar_valid_fr))
         gar_cd_ok = (self.hour - self.last_garrison_h) >= 8
-        gar_ready = (total_army >= 6.0) | (hrs_w_now <= 24)
+        # v23 Multi-Squad Garrison: during waves, full army rallies (`>= 4`); during peacetime, free home reserves
+        # beyond skeleton sentries can garrison a choke WITHOUT cancelling active offensive clearing squads!
+        pwr_gar_m = (self.energy_free >= 0.0).float().unsqueeze(1)
+        is_fort_gar = (self.chk_wall_tier >= 0.5) | (((self.chk_single_dps + self.chk_aoe_dps) * pwr_gar_m) >= 1.5) | (self.chk_trap_hp >= 200.0)
+        n_open_gar = (self.chk_valid & is_frontier & (~is_fort_gar)).float().sum(dim=1)
+        min_peace_gar = (n_open_gar + 2.0).clamp(5.0, 7.0)
+        gar_ready = torch.where(wave_gar_win, (total_army >= 4.0) | (hrs_w_now <= 24), free_tot_m >= min_peace_gar)
         act_mask[:, ACT_GARRISON_CHOKEPOINT] = gar_needed & gar_cd_ok & gar_ready & gar_cand.any(dim=1)
         tgt_mask[:, ACT_GARRISON_CHOKEPOINT, MAX_REGIONS:] = gar_cand
 
         # Explicit 2D Tesla Tower Grid Expansion (`ACT_EXPAND_TESLA = 26`, `300G + 20W + 1 wkr + 6h`)!
-        # Account for in-flight Tesla Towers in build queue so we never over-queue duplicate Teslas on an already-covered region.
+        # Progressive safe-frontier cap: unlocks 1 Tesla into any `>=18%` cleared region, and gates additional Teslas
+        # strictly on real cleared fraction (`safe_f + 0.15`, never blindly stretching into zombie-occupied tiles!).
         q_is_tesla = (self.q_rem_h > 0) & (self.q_kind == Q_TESLA)
         pending_tesla_cnt = torch.zeros((B, MAX_REGIONS), dtype=torch.float32, device=dev)
         if q_is_tesla.any():
             pending_tesla_cnt.scatter_add_(1, self.q_tgt.clamp(0, MAX_REGIONS - 1), q_is_tesla.float())
         eff_tesla_cov = (cov_eff + pending_tesla_cnt * 0.45).clamp(max=1.0)
         has_powered_nb = torch.bmm(self.reg_adj.float(), (eff_tesla_cov >= 0.40).float().unsqueeze(-1)).squeeze(-1) > 0
+        home_t_min = torch.where(
+            self.home_wood_needs_tesla | self.home_stone_needs_tesla | self.home_iron_needs_tesla,
+            torch.full((B,), 0.75, device=dev),
+            torch.full((B,), 0.65, device=dev),
+        ).unsqueeze(1)
+        safe_tesla_cap = torch.where(
+            is_home_mask,
+            torch.maximum((safe_f + 0.15).clamp(max=0.95), home_t_min),
+            (safe_f + 0.15).clamp(min=0.40, max=0.95),
+        )
         tesla_cand = (
-            ai_gather_ctrl
-            & (eff_tesla_cov < 0.95)
+            ai_build_ctrl
+            & (eff_tesla_cov < safe_tesla_cap)
             & ((eff_tesla_cov >= 0.35) | has_powered_nb)
         )
         act_mask[:, ACT_EXPAND_TESLA] = (
@@ -1844,35 +2441,64 @@ class BatchVanillaCoopEnv:
         )
         tgt_mask[:, ACT_EXPAND_TESLA, :MAX_REGIONS] = tesla_cand
 
-        not_cur_clr = torch.arange(MAX_REGIONS, device=dev).unsqueeze(0) != self.active_clear_reg.unsqueeze(1)
-        adj_to_ctrl = torch.bmm(self.reg_adj.float(), self.reg_controlled.float().unsqueeze(-1)).squeeze(-1) > 0
-        clear_cand = self.reg_valid & (~self.reg_controlled) & (~self.reg_ally_owned) & (self.reg_explored >= 0.30) & adj_to_ctrl & not_cur_clr
+        # v23 Completely Free Multi-Squad Clearing (`K_SQUADS = 6`):
+        # - ZERO `total_army >= 6.0` hard lock (model may freely send 2 Rangers on Day 1-2 to push a front!)
+        # - ZERO serial `active_clear_reg < 0` lock (model may freely split army across up to 6 independent fronts!)
+        z_btk_clr = (
+            torch.matmul(self.reg_zombies, self.btk_weights)
+            + self.reg_mutants * MUTANT_BTK_WEIGHT
+            + self.reg_giants * GIANT_BTK_WEIGHT
+        )
+        safe_adj_src = self.reg_controlled | (safe_f >= 0.18)
+        adj_to_safe = torch.bmm(self.reg_adj.float(), safe_adj_src.float().unsqueeze(-1)).squeeze(-1) > 0
+        sq_valid_m = self.sq_reg >= 0
+        in_active_sq_f = torch.zeros((B, MAX_REGIONS), dtype=torch.float32, device=dev)
+        if sq_valid_m.any():
+            in_active_sq_f.scatter_add_(1, self.sq_reg.clamp(0, MAX_REGIONS - 1), sq_valid_m.float())
+        in_active_sq = in_active_sq_f > 0.5
+        max_sq_sz = self.sq_units.sum(dim=-1).max(dim=1).values
+        can_new_front = (free_tot_m >= 1.0) | (max_sq_sz >= 4.0)
+        can_rein_front = free_tot_m >= 2.0
+        clear_cand = (
+            self.reg_valid
+            & (~self.reg_ally_owned)
+            & (self.reg_explored >= 0.15)
+            & ((z_btk_clr > 0.5) | (self.reg_doom_hp > 0.0))
+            & (adj_to_safe | (safe_f >= 0.15))
+            & (
+                ((~in_active_sq) & can_new_front.unsqueeze(1))
+                | (in_active_sq & can_rein_front.unsqueeze(1))
+            )
+        )
         no_active_wave = (
             (self.spatial_sim.active_wave_remaining_btk <= 5.0)
             if self.spatial_sim is not None
             else torch.ones(B, dtype=torch.bool, device=dev)
         )
         wave_far_enough = (self.next_wave_hour - self.hour) > 24
-        # Exact 1:1 parity with live `run_live_ai_match.py`: require >= 6 total army, finish current region clear
-        # (prevents stochastic ping-ponging across half-cleared regions), and never abandon walls during a wave!
-        act_mask[:, ACT_CLEAR_REGION] = (
-            (total_army >= 6.0)
-            & (self.active_clear_reg < 0)
-            & (self.squad_transit_h <= 0.1)
-            & no_active_wave
-            & wave_far_enough
-            & clear_cand.any(dim=1)
-        )
+        act_mask[:, ACT_CLEAR_REGION] = no_active_wave & wave_far_enough & clear_cand.any(dim=1)
         tgt_mask[:, ACT_CLEAR_REGION, :MAX_REGIONS] = clear_cand
 
-        # Exact 1:1 parity with live `run_live_ai_match.py`: retreat-for-silence only unlocks while clearing AND noise >= 95
-        clr_idx = self.active_clear_reg.clamp(0, MAX_REGIONS - 1).unsqueeze(1)
-        clr_noise = torch.gather(self.reg_noise, 1, clr_idx).squeeze(1)
-        noisy_reg = self.reg_valid & (self.reg_noise >= 95.0)
-        act_mask[:, ACT_RETREAT_SILENCE] = (self.active_clear_reg >= 0) & ((clr_noise >= 95.0) | noisy_reg.any(dim=1))
-        tgt_mask[:, ACT_RETREAT_SILENCE, :MAX_REGIONS] = torch.where(
-            noisy_reg.any(dim=1, keepdim=True), noisy_reg, canon_tgt[:, :MAX_REGIONS]
+        # Per-Squad Retreat-for-Silence: unlocks whenever ANY active squad fights under noise >= 95 (recalls ONLY that squad!)
+        sq_has_any = sq_valid_m.any(dim=1)
+        sq_noise = torch.where(
+            sq_valid_m,
+            torch.gather(self.reg_noise, 1, self.sq_reg.clamp(0, MAX_REGIONS - 1)),
+            torch.zeros((B, K_SQUADS), dtype=torch.float32, device=dev),
         )
+        noisy_sq_f = torch.zeros((B, MAX_REGIONS), dtype=torch.float32, device=dev)
+        if (sq_valid_m & (sq_noise >= 95.0)).any():
+            noisy_sq_f.scatter_add_(1, self.sq_reg.clamp(0, MAX_REGIONS - 1), (sq_valid_m & (sq_noise >= 95.0)).float())
+        noisy_sq_reg = noisy_sq_f > 0.5
+        noisy_reg = self.reg_valid & (self.reg_noise >= 95.0)
+        ret_tgt = torch.where(
+            noisy_sq_reg.any(dim=1, keepdim=True),
+            noisy_sq_reg,
+            torch.where(in_active_sq.any(dim=1, keepdim=True), in_active_sq, canon_tgt[:, :MAX_REGIONS]),
+        )
+        ret_cd_ok = (self.hour - self.last_retreat_h) >= 2
+        act_mask[:, ACT_RETREAT_SILENCE] = ret_cd_ok & sq_has_any & (noisy_sq_reg.any(dim=1) | noisy_reg.any(dim=1))
+        tgt_mask[:, ACT_RETREAT_SILENCE, :MAX_REGIONS] = ret_tgt
 
         u_ally = torch.gather(self.reg_ally_owned, 1, u_e)
         v_ally = torch.gather(self.reg_ally_owned, 1, v_e)
@@ -1900,6 +2526,26 @@ class BatchVanillaCoopEnv:
             & (gold >= 1000.0) & (wood >= 15.0) & (stone >= 15.0) & (iron >= 20.0)
         )
         tgt_mask[:, ACT_CONTRIBUTE_WONDER] = canon_tgt
+
+        # Exact Vanilla `ZX.Commands.PauseProduction` (30) & `ZX.Commands.ResumeProduction` (31) (`ZXRules.dat` `CanBeDisabled=Y`):
+        # ONLY resource extractors (`Sawmill` 4Wk/4E, `Quarry` 4Wk/4E, `OilPlatform` 10Wk/30E) have `CanBeDisabled=Y`!
+        # Workshops (`WoodWorkshop`/`StoneWorkshop`/`Foundry`) and `SoldiersCenter`/`AdvancedUnitCenter` have `CanBeDisabled=False`!
+        act_q_r = ((self.reg_stone_built + self.reg_iron_built + self.reg_gold_built) - self.reg_quarry_paused) >= 0.99
+        act_w_r = (self.reg_wood_built - self.reg_wood_paused) >= 0.99
+        act_o_r = (self.reg_oil_built - self.reg_oil_paused) >= 0.99
+        pause_cand = self.reg_valid & self.reg_controlled & (act_q_r | act_w_r | act_o_r)
+        cd_ready = self.pause_toggle_cd_h <= 0.01
+        act_mask[:, ACT_PAUSE_FACILITY] = cd_ready & pause_cand.any(dim=1)
+        tgt_mask[:, ACT_PAUSE_FACILITY, :MAX_REGIONS] = pause_cand
+
+        aff_res_4 = ((self.workers_free >= 4.0) & (self.energy_free >= 4.0 * self.energy_mul)).unsqueeze(1)
+        aff_res_oil = ((self.workers_free >= 10.0) & (self.energy_free >= 30.0 * self.energy_mul)).unsqueeze(1)
+        res_w_r = (self.reg_wood_paused >= 0.99) & aff_res_4
+        res_q_r = (self.reg_quarry_paused >= 0.99) & aff_res_4
+        res_o_r = (self.reg_oil_paused >= 0.99) & aff_res_oil
+        resume_cand = self.reg_valid & self.reg_controlled & (res_w_r | res_q_r | res_o_r)
+        act_mask[:, ACT_RESUME_FACILITY] = cd_ready & resume_cand.any(dim=1)
+        tgt_mask[:, ACT_RESUME_FACILITY, :MAX_REGIONS] = resume_cand
 
         # Vanilla Mayor popup exclusivity (matches live `run_live_ai_match.py` L654)
         if self.mayor_pending.any():
@@ -1933,8 +2579,8 @@ class BatchVanillaCoopEnv:
             if self.spatial_sim is not None
             else torch.zeros(B, dtype=torch.bool, device=dev)
         )
-        # Honest 48h wave-direction warning window + active spatial wave combat tracking
-        wave_warn = ((hrs_to_wave <= 48.0) | active_w_obs).float()
+        # Honest 24h wave-direction warning window + active spatial wave combat tracking
+        wave_warn = ((hrs_to_wave <= 24.0) | active_w_obs).float()
         eff_wave_ang = torch.where(active_w_obs, self.active_wave_angle, self.wave_angle)
         g[:, 3] = torch.where(active_w_obs, torch.zeros_like(hrs_to_wave), hrs_to_wave) / 240.0
         g[:, 4] = self.pop_scale
@@ -1956,9 +2602,11 @@ class BatchVanillaCoopEnv:
         g[:, 25] = (self.facility_tier.float() + self.bank_built.float()) / 4.0
         g[:, 26] = self.econ_tech.float() / 4.0
         g[:, 27] = self.def_tech.float() / 3.0
-        g[:, 28] = self.unit_tech.float() / 2.0
+        g[:, 28] = self.unit_tech.float() / 3.0
         g[:, 29] = self.coop_tech.float() / 4.0
-        g[:, 30] = (self.barracks_count + self.eng_center_count) / 5.0
+        q_act_o = self.q_rem_h > 0.0
+        rax_q_o = (q_act_o & (self.q_kind == Q_BARRACKS)).float().sum(dim=1)
+        g[:, 30] = (self.barracks_count + self.eng_center_count + rax_q_o) / 5.0
         g[:, 31:35] = torch.log1p(self.army) / 5.0
         g[:, 35] = self.mayor_pending.float()
         g[:, 36] = self.cc_hp
@@ -1968,9 +2616,9 @@ class BatchVanillaCoopEnv:
         g[:, 40] = self.wonder_progress
         g[:, 41] = self.telescope_done.float()
         g[:, 42] = self.squad_transit_h / 10.0  # March transit hours remaining!
-        g[:, 43] = self.reg_controlled.float().sum(dim=1) / 20.0
+        g[:, 43] = self.reg_safe_frac.sum(dim=1) / 20.0
         g[:, 44] = self.reg_explored.mean(dim=1)
-        g[:, 45] = (self.q_rem_h > 0).float().sum(dim=1) / float(BUILD_QUEUE_SLOTS)
+        g[:, 45] = ((self.q_rem_h > 0).float().sum(dim=1) / 12.0).clamp(max=2.0)
         g[:, 46] = self.train_queued.sum(dim=1) / 15.0
         g[:, 47] = self.ally_persona.float() / 4.0
         # Stage-B3/Path-A fog-honest blueprint macro summary (`[48..53]`, strictly aggregated over explored regions!)
@@ -1992,6 +2640,56 @@ class BatchVanillaCoopEnv:
         g[:, 51] = vis_tot_w / 60.0
         g[:, 52] = (tot_houses / vis_t1_h.clamp(min=20.0)).clamp(0.0, 2.0) * has_bp
         g[:, 53] = ((vis_tot_cores - built_cores).clamp(min=0.0) / 9.0) * has_bp
+        # v19 exact pixel-derived CC terrain-reachability & early wood-lock danger features (`[54..57]`)
+        b_idx_g = torch.arange(B, device=dev)
+        home_cov_g = self.reg_power_cov[b_idx_g, self.home_reg]
+        need_t_cov = home_cov_g < 0.70
+        g[:, 54] = (self.home_wood_needs_tesla & need_t_cov).float()
+        g[:, 55] = (self.home_stone_needs_tesla & need_t_cov).float()
+        g[:, 56] = (self.home_iron_needs_tesla & need_t_cov).float()
+        g[:, 57] = ((self.reg_wood_built.sum(dim=1) < 0.5) & (self.stock[:, 1] < 25.0)).float()
+
+        # v20 Real-Time Defense Readiness & Perimeter Exposure Assessment (`[58..63]`, strictly fog-honest, 1:1 with live!)
+        u_e_g = self.chk_edges[:, :, 0].clamp(0, MAX_REGIONS - 1)
+        v_e_g = self.chk_edges[:, :, 1].clamp(0, MAX_REGIONS - 1)
+        u_ctrl_g = torch.gather(self.reg_controlled, 1, u_e_g)
+        v_ctrl_g = torch.gather(self.reg_controlled, 1, v_e_g)
+        is_fr_g = self.chk_valid & (u_ctrl_g ^ v_ctrl_g)
+        pwr_g = (self.energy_free >= 0.0).float().unsqueeze(1)
+        is_fort_g = (self.chk_wall_tier >= 0.5) | (((self.chk_single_dps + self.chk_aoe_dps) * pwr_g) >= 1.5) | (self.chk_trap_hp >= 200.0)
+        is_open_g = is_fr_g & (~is_fort_g)
+        n_open_g = is_open_g.float().sum(dim=1)
+        open_w_g = (self.chk_static[:, :, 0].clamp(2.0, 22.0) * is_open_g.float()).sum(dim=1)
+        tot_arm_g = (self.army.sum(dim=1) - self.sq_units.sum(dim=(1, 2))).clamp(min=0.0)
+        guarded_g = torch.minimum(n_open_g, torch.floor(tot_arm_g))
+        guard_ratio_g = torch.where(n_open_g > 0.5, (guarded_g / n_open_g.clamp(min=1.0)).clamp(0.0, 1.0), torch.ones_like(n_open_g))
+        z_btk_g = torch.matmul(self.reg_zombies, self.btk_weights)
+        ext_reg_g = torch.where(u_ctrl_g, v_e_g, u_e_g)
+        ext_exp_g = torch.gather(exp, 1, ext_reg_g)
+        ext_btk_g = torch.gather(z_btk_g, 1, ext_reg_g) * ext_exp_g * is_fr_g.float()
+        army_dps_g = (self.army * self.unit_flood_btk_h.unsqueeze(0)).sum(dim=1)
+        turret_dps_g = ((self.chk_single_dps + self.chk_aoe_dps) * pwr_g * is_fr_g.float()).sum(dim=1)
+        def_vs_thr_g = (torch.log1p(army_dps_g + turret_dps_g) / torch.log1p(ext_btk_g.sum(dim=1) + 10.0)).clamp(0.0, 2.0)
+        breach_al_g = self.spatial_sim.recent_breach_alert if self.spatial_sim is not None else torch.zeros(B, dtype=torch.float32, device=dev)
+        has_haz_r = self.reg_valid & (exp >= 0.30) & ((self.reg_doom_pool > 0.5) | (self.reg_mutants > 0.5) | (self.reg_giants > 0.5))
+        haz_d_g = torch.where(has_haz_r, self.reg_dist_self, torch.full_like(self.reg_dist_self, 999.0)).min(dim=1).values
+        near_haz_g = (1.0 - haz_d_g / 60.0).clamp(0.0, 1.0)
+        g[:, 58] = (n_open_g / 8.0).clamp(0.0, 2.0)
+        g[:, 59] = (open_w_g / 60.0).clamp(0.0, 2.0)
+        g[:, 60] = guard_ratio_g
+        g[:, 61] = def_vs_thr_g
+        g[:, 62] = breach_al_g.clamp(0.0, 1.0)
+        g[:, 63] = near_haz_g
+        # v22.2 Markov Observability of Manually Paused & Pauseable Extractor Workers (`[64..65]`, exact `ZXRules.dat` `CanBeDisabled=Y`!)
+        paused_wk_g = (self.reg_wood_paused.sum(dim=1) + self.reg_quarry_paused.sum(dim=1)) * 4.0 + self.reg_oil_paused.sum(dim=1) * 10.0
+        act_ext_4_g = (
+            (self.reg_wood_built - self.reg_wood_paused).clamp(min=0.0).sum(dim=1)
+            + ((self.reg_stone_built + self.reg_iron_built + self.reg_gold_built) - self.reg_quarry_paused).clamp(min=0.0).sum(dim=1)
+        )
+        act_ext_oil_g = (self.reg_oil_built - self.reg_oil_paused).clamp(min=0.0).sum(dim=1)
+        reclaim_wk_g = act_ext_4_g * 4.0 + act_ext_oil_g * 10.0
+        g[:, 64] = (paused_wk_g / 20.0).clamp(0.0, 3.0)
+        g[:, 65] = (reclaim_wk_g / 20.0).clamp(0.0, 3.0)
 
         R = torch.zeros((B, MAX_REGIONS, REGION_FEAT_DIM), dtype=torch.float32, device=dev)
 
@@ -2019,9 +2717,17 @@ class BatchVanillaCoopEnv:
         eff_iron_rem = (self.reg_static[:, :, 5] - self.reg_ally_mine_grab[:, :, 1] - self.reg_iron_built).clamp(min=0.0)
         eff_oil_rem = (self.reg_static[:, :, 7] - self.reg_ally_mine_grab[:, :, 2] - self.reg_oil_built).clamp(min=0.0)
 
-        R[:, :, 0] = self.reg_controlled.float()
+        R[:, :, 0] = self.reg_safe_frac
         R[:, :, 1] = (self.reg_ally_owned | self.reg_human_voronoi).float()
-        R[:, :, 2] = (self.squad_loc_reg.unsqueeze(1) == torch.arange(MAX_REGIONS, device=dev).unsqueeze(0)).float()
+        sq_tot_r = torch.zeros((B, MAX_REGIONS), dtype=torch.float32, device=dev)
+        sq_sz_o = self.sq_units.sum(dim=-1)
+        sq_act_o = (self.sq_reg >= 0) & (sq_sz_o > 0.05)
+        if sq_act_o.any():
+            sq_tot_r.scatter_add_(1, self.sq_reg.clamp(0, MAX_REGIONS - 1), torch.where(sq_act_o, sq_sz_o, torch.zeros_like(sq_sz_o)))
+        arm_tot_o = self.army.sum(dim=1).clamp(min=1.0)
+        free_o = (arm_tot_o - sq_sz_o.sum(dim=1)).clamp(min=0.0)
+        sq_tot_r.scatter_add_(1, self.squad_loc_reg.clamp(0, MAX_REGIONS - 1).unsqueeze(1), free_o.unsqueeze(1))
+        R[:, :, 2] = (sq_tot_r / arm_tot_o.unsqueeze(1)).clamp(0.0, 1.0)
         R[:, :, 3] = exp
         R[:, :, 4] = (frontier_nb / 4.0).clamp(0.0, 1.5) * vis_gate
         cov_obs = self.reg_power_cov if self.strictness > 0.05 else torch.ones_like(self.reg_power_cov)
@@ -2058,6 +2764,19 @@ class BatchVanillaCoopEnv:
         R[:, :, 29] = (bp_r[:, :, 1] / 3.0) * vis_gate
         R[:, :, 30] = (bp_r[:, :, 2] / 8.0) * vis_gate
         R[:, :, 31] = (bp_r[:, :, 3] / 20.0) * vis_gate
+        # v24.5 Fog-Honest Exact-Terrain Expansion Perimeter-Delta (`[32]`) & Natural Enclosure Backing (`[33]`)
+        perim_gain, nat_backing, choke_narrow_q = compute_region_expansion_geometry_torch(
+            self.reg_valid,
+            self.reg_controlled,
+            exp,
+            self.reg_static[:, :, 0],
+            self.chk_valid,
+            self.chk_edges,
+            self.chk_static[:, :, 0],
+            self.chk_static[:, :, 3],
+        )
+        R[:, :, 32] = perim_gain
+        R[:, :, 33] = nat_backing
 
         C = torch.zeros((B, MAX_CHOKEPOINTS, CHOKE_FEAT_DIM), dtype=torch.float32, device=dev)
         u_e = self.chk_edges[:, :, 0].clamp(0, MAX_REGIONS - 1)
@@ -2099,7 +2818,18 @@ class BatchVanillaCoopEnv:
         C[:, :, 15] = (self.energy_free.unsqueeze(1) >= 0.0).float() * c_vis
         C[:, :, 16] = (self.def_tech.unsqueeze(1) >= 2).float() * c_vis
         C[:, :, 17] = c_vis
+        # v24.5 Natural Narrow Choke Quality (`[18]`) & Inner-Ring Predetermined Defense Choke Candidate (`[19]`)
+        C[:, :, 18] = choke_narrow_q
+        u_dself = torch.gather(self.reg_dist_self, 1, u_e)
+        v_dself = torch.gather(self.reg_dist_self, 1, v_e)
+        min_uv_d = torch.minimum(u_dself, v_dself)
+        C[:, :, 19] = choke_narrow_q * (min_uv_d <= 58.0).float()
 
+        map_grid = (
+            self.spatial_sim.build_map_grid_32(self)
+            if self.spatial_sim is not None
+            else torch.zeros((B, MAP_GRID_CHANNELS, MAP_GRID_RES, MAP_GRID_RES), dtype=torch.float32, device=dev)
+        )
         return EnvStepBatch(
             global_feat=g,
             region_feat=R,
@@ -2109,13 +2839,12 @@ class BatchVanillaCoopEnv:
             choke_valid=self.chk_valid,
             action_mask=act_mask,
             target_mask=tgt_mask,
+            map_grid=map_grid,
         )
 
-    def _army_speed_cells_per_hour(self, sub: torch.Tensor) -> torch.Tensor:
-        """Exact vanilla formation march speed (cells per 2.5s game hour), accounting for slowest substantial group,
-        Level-II Sniper Speed Mayor (`+50%` additive), and CoopTech GridMobility (`+15%` / `+30%` Academy additive).
-        """
-        counts = self.army[sub].clamp(min=0.0)
+    def _squad_speed_cells_per_hour(self, sub: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
+        """Exact vanilla formation march speed (cells per 2.5s game hour) for an arbitrary `[n, 4]` unit group."""
+        counts = counts.clamp(min=0.0)
         tot = counts.sum(dim=1).clamp(min=1.0)
         shares = counts / tot.unsqueeze(1)
 
@@ -2133,7 +2862,7 @@ class BatchVanillaCoopEnv:
         v_all = torch.stack([v_r, v_so, v_sn, v_hv], dim=1)
 
         # Formation speed is harmonic-weighted; only drag whole formation down to slow-core cap when Snipers/Heavies
-        # constitute >= 30% of the army (small mixed Sniper detachments don't freeze an agile Ranger/Soldier vanguard!)
+        # constitute >= 30% of the squad (small mixed Sniper detachments don't freeze an agile Ranger/Soldier vanguard!)
         harm_v = 1.0 / ((shares / v_all.clamp(min=1.0)).sum(dim=1).clamp(min=0.05))
         has_slow_core = (shares[:, 2] >= 0.30) | (shares[:, 3] >= 0.30)
         slow_cap = torch.minimum(
@@ -2142,9 +2871,177 @@ class BatchVanillaCoopEnv:
         )
         return torch.where(has_slow_core, torch.minimum(harm_v, slow_cap), harm_v).clamp(min=2.8)
 
+    def _army_speed_cells_per_hour(self, sub: torch.Tensor) -> torch.Tensor:
+        return self._squad_speed_cells_per_hour(sub, self.army[sub])
+
+    def _squad_run_speed_per_sec(self, sub: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
+        return self._squad_speed_cells_per_hour(sub, counts) / UNIT_SPEED_PATH_FACTOR
+
     def _army_run_speed_per_sec(self, sub: torch.Tensor) -> torch.Tensor:
         """Converts formation speed (`cells/h`) back to raw vanilla `ZXRules` `RunSpeed` (`cells/s`) for kiting/pursuit."""
-        return self._army_speed_cells_per_hour(sub) / 2.20
+        return self._army_speed_cells_per_hour(sub) / UNIT_SPEED_PATH_FACTOR
+
+    def _sync_squad_summaries(self, sub_b: Optional[torch.Tensor] = None) -> None:
+        """Maintains strict `sq_units.sum(dim=1) <= army` invariant, retires depleted slots (`< 0.25`),
+        adopts legacy direct `active_clear_reg` writes in unit tests, and syncs `active_clear_reg` / `squad_transit_h`."""
+        if sub_b is None:
+            adopt = (self.active_clear_reg >= 0) & (self.sq_reg < 0).all(dim=1) & (self.army.sum(dim=1) >= 0.25)
+            if adopt.any():
+                self.sq_reg[adopt, 0] = self.active_clear_reg[adopt]
+                self.sq_units[adopt, 0] = self.army[adopt].clamp(min=0.0)
+                self.sq_transit_h[adopt, 0] = self.squad_transit_h[adopt]
+            sq_u = self.sq_units
+            arm = self.army.clamp(min=0.0)
+            dep = sq_u.sum(dim=1)  # [B, 4]
+            over = dep > (arm + 1e-5)
+            if over.any():
+                scale = torch.where(over, arm / dep.clamp(min=1e-5), torch.ones_like(dep))
+                self.sq_units = sq_u * scale.unsqueeze(1)
+            dead_slot = (self.sq_reg >= 0) & (self.sq_units.sum(dim=-1) < 0.25)
+            if dead_slot.any():
+                self.sq_reg = torch.where(dead_slot, torch.full_like(self.sq_reg, -1), self.sq_reg)
+                self.sq_units = torch.where(dead_slot.unsqueeze(-1), torch.zeros_like(self.sq_units), self.sq_units)
+                self.sq_transit_h = torch.where(dead_slot, torch.zeros_like(self.sq_transit_h), self.sq_transit_h)
+            valid_sq = self.sq_reg >= 0
+            any_sq = valid_sq.any(dim=1)
+            first_s = valid_sq.float().argmax(dim=1)
+            ar = torch.arange(self.B, device=self.device)
+            self.active_clear_reg = torch.where(any_sq, self.sq_reg[ar, first_s], torch.full_like(self.active_clear_reg, -1))
+            min_tr = torch.where(valid_sq, self.sq_transit_h, torch.full_like(self.sq_transit_h, 999.0)).min(dim=1).values
+            self.squad_transit_h = torch.where(any_sq, min_tr, self.squad_transit_h)
+            return
+        if sub_b.numel() == 0:
+            return
+        adopt_s = (self.active_clear_reg[sub_b] >= 0) & (self.sq_reg[sub_b] < 0).all(dim=1) & (self.army[sub_b].sum(dim=1) >= 0.25)
+        if adopt_s.any():
+            ab = sub_b[adopt_s]
+            self.sq_reg[ab, 0] = self.active_clear_reg[ab]
+            self.sq_units[ab, 0] = self.army[ab].clamp(min=0.0)
+            self.sq_transit_h[ab, 0] = self.squad_transit_h[ab]
+        sq_u = self.sq_units[sub_b]
+        arm = self.army[sub_b].clamp(min=0.0)
+        dep = sq_u.sum(dim=1)
+        over = dep > (arm + 1e-5)
+        if over.any():
+            scale = torch.where(over, arm / dep.clamp(min=1e-5), torch.ones_like(dep))
+            self.sq_units[sub_b] = sq_u * scale.unsqueeze(1)
+        dead_slot = (self.sq_reg[sub_b] >= 0) & (self.sq_units[sub_b].sum(dim=-1) < 0.25)
+        if dead_slot.any():
+            self.sq_reg[sub_b] = torch.where(dead_slot, torch.full_like(self.sq_reg[sub_b], -1), self.sq_reg[sub_b])
+            self.sq_units[sub_b] = torch.where(dead_slot.unsqueeze(-1), torch.zeros_like(self.sq_units[sub_b]), self.sq_units[sub_b])
+            self.sq_transit_h[sub_b] = torch.where(dead_slot, torch.zeros_like(self.sq_transit_h[sub_b]), self.sq_transit_h[sub_b])
+        valid_sq = self.sq_reg[sub_b] >= 0
+        any_sq = valid_sq.any(dim=1)
+        first_s = valid_sq.float().argmax(dim=1)
+        ar = torch.arange(sub_b.numel(), device=self.device)
+        self.active_clear_reg[sub_b] = torch.where(any_sq, self.sq_reg[sub_b][ar, first_s], torch.full_like(self.active_clear_reg[sub_b], -1))
+        min_tr = torch.where(valid_sq, self.sq_transit_h[sub_b], torch.full_like(self.sq_transit_h[sub_b], 999.0)).min(dim=1).values
+        self.squad_transit_h[sub_b] = torch.where(any_sq, min_tr, self.squad_transit_h[sub_b])
+
+    def _dispatch_clear_squad(self, bi: torch.Tensor, dest_r: torch.Tensor) -> None:
+        """v23 Vectorized Free Multi-Squad Army Splitting (`K_SQUADS = 6`):
+        - If `dest_r` already has an active squad, reinforces it from free home reserves;
+        - Otherwise opens a new independent front (drawing 50% of free reserves if >=4, or min(2, free) if >=2,
+          or all free if >=1, or splitting 50% off the largest active squad if >=4) with exact formation transit time!"""
+        n = int(bi.numel())
+        if n == 0:
+            return
+        dev = self.device
+        ar = torch.arange(n, device=dev)
+        self._sync_squad_summaries(bi)
+
+        sq_r = self.sq_reg[bi]          # [n, K]
+        sq_u = self.sq_units[bi]        # [n, K, 4]
+        sq_sz = sq_u.sum(dim=-1)        # [n, K]
+        deployed = sq_u.sum(dim=1)      # [n, 4]
+        free_u = (self.army[bi] - deployed).clamp(min=0.0)  # [n, 4]
+        free_tot = free_u.sum(dim=1)    # [n]
+
+        same_m = sq_r == dest_r.unsqueeze(1)
+        has_same = same_m.any(dim=1)
+        same_slot = same_m.float().argmax(dim=1)
+
+        # Case 1: Reinforce existing front in `dest_r`
+        if has_same.any():
+            rl = torch.nonzero(has_same, as_tuple=False).squeeze(-1)
+            rb = bi[rl]
+            rs = same_slot[rl]
+            fu = free_u[rl]
+            ft = free_tot[rl]
+            frac = torch.where(ft >= 4.0, torch.full_like(ft, 0.50), (2.0 / ft.clamp(min=1.0)).clamp(max=1.0))
+            add_u = fu * frac.unsqueeze(1)
+            ok_r = add_u.sum(dim=1) >= 0.5
+            if ok_r.any():
+                self.sq_units[rb[ok_r], rs[ok_r]] += add_u[ok_r]
+
+        # Case 2: Open a new independent clearing front on `dest_r`
+        new_m = ~has_same
+        if new_m.any():
+            nl = torch.nonzero(new_m, as_tuple=False).squeeze(-1)
+            nb = bi[nl]
+            nd = dest_r[nl]
+            nsr = sq_r[nl]              # [nn, K]
+            nsu = sq_u[nl]              # [nn, K, 4]
+            nss = sq_sz[nl]             # [nn, K]
+            nfu = free_u[nl]            # [nn, 4]
+            nft = free_tot[nl]          # [nn]
+            nar = torch.arange(nl.numel(), device=dev)
+
+            empty_m = nsr < 0
+            has_empty = empty_m.any(dim=1)
+            empty_slot = empty_m.float().argmax(dim=1)
+            smallest_slot = nss.argmin(dim=1)
+            dst_slot = torch.where(has_empty, empty_slot, smallest_slot)
+
+            # If recycling the smallest active slot (all 6 slots full), release its units back to `nfu` first
+            rec = ~has_empty
+            if rec.any():
+                r_idx = nar[rec]
+                r_s = dst_slot[rec]
+                nfu[r_idx] = nfu[r_idx] + nsu[r_idx, r_s]
+                nft[r_idx] = nfu[r_idx].sum(dim=1)
+                self.sq_units[nb[rec], r_s] = 0.0
+                self.sq_reg[nb[rec], r_s] = -1
+                self.sq_transit_h[nb[rec], r_s] = 0.0
+                nsu[r_idx, r_s] = 0.0
+                nss[r_idx, r_s] = 0.0
+
+            use_free = nft >= 1.0
+            frac_f = torch.where(
+                nft >= 4.0,
+                torch.full_like(nft, 0.50),
+                torch.where(nft >= 2.0, (2.0 / nft.clamp(min=1.0)).clamp(max=1.0), torch.ones_like(nft)),
+            )
+            take_from_free = nfu * frac_f.unsqueeze(1)
+
+            # If free reserves < 1, split 50% off the largest active squad (if >= 4 units)
+            src_slot = nss.argmax(dim=1)
+            src_sz = nss[nar, src_slot]
+            can_peel = (~use_free) & (src_sz >= 4.0) & (src_slot != dst_slot)
+            take_from_sq = nsu[nar, src_slot] * 0.50
+            if can_peel.any():
+                self.sq_units[nb[can_peel], src_slot[can_peel]] -= take_from_sq[can_peel]
+
+            take_u = torch.where(use_free.unsqueeze(1), take_from_free, torch.where(can_peel.unsqueeze(1), take_from_sq, torch.zeros_like(take_from_free)))
+            ok_new = take_u.sum(dim=1) >= 0.5
+            if ok_new.any():
+                ob = nb[ok_new]
+                od = nd[ok_new]
+                oslot = dst_slot[ok_new]
+                otake = take_u[ok_new]
+                origin_r = torch.where(
+                    use_free[ok_new],
+                    self.home_reg[ob],
+                    nsr[nar[ok_new], src_slot[ok_new]].clamp(0, MAX_REGIONS - 1),
+                )
+                dist_c = torch.sqrt(self.reg_dist_sq[ob, origin_r, od])
+                tr_h = (dist_c / self._squad_speed_cells_per_hour(ob, otake)) * self.strictness
+                self.sq_reg[ob, oslot] = od
+                self.sq_units[ob, oslot] = otake
+                self.sq_transit_h[ob, oslot] = tr_h
+                self.squad_loc_reg[ob] = od
+
+        self._sync_squad_summaries(bi)
 
     def step(self, action_id: torch.Tensor, target_id: torch.Tensor) -> Tuple[EnvStepBatch, torch.Tensor, torch.Tensor, Dict[str, float]]:
         B = self.B
@@ -2155,17 +3052,46 @@ class BatchVanillaCoopEnv:
         reg_tgt = target_id.clamp(0, MAX_REGIONS - 1)
         chk_tgt = (target_id - MAX_REGIONS).clamp(0, MAX_CHOKEPOINTS - 1)
         is_a = lambda a: (action_id == a) & (~self.done)
-
-        # --- 0. Coupled Co-op Teammate Action (30% Self-Play + 70% FCP Personas + Encroachment) ---
-        if self.coop_interference:
-            self._step_coupled_teammate()
+        # v24 True 0-Hour Multi-Action Turn + 1h Event-Driven Clock (authentic TAB spacebar-pause parity!):
+        # - Every real command (!= ACT_WAIT_SAVE_GOLD) executes in 0 game hours (up to MAX_INSTANT_ACTIONS_PER_TICK=8
+        #   consecutive commands per timestamp), completely eliminating the 4h turn-economy distortion!
+        # - ACT_WAIT_SAVE_GOLD advances 1h..dt_decision stopping immediately at the exact 1h hour of ANY real event
+        #   (8h econ tick, build/tech finish, empty training queue, Mayor, wave<=24h/active, breach);
+        # - Hitting the K=8 consecutive command burst cap advances ONLY 1h (3.5s) and immediately hands control back!
+        is_wait_act = action_id == ACT_WAIT_SAVE_GOLD
+        hit_burst_cap = (~is_wait_act) & (self.consec_instant_steps >= (MAX_INSTANT_ACTIONS_PER_TICK - 1))
+        instant_step = (~self.done) & (~is_wait_act) & (~hit_burst_cap)
+        clock_adv = (~self.done) & (~instant_step)
+        self.consec_instant_steps = torch.where(instant_step, self.consec_instant_steps + 1, torch.zeros_like(self.consec_instant_steps))
 
         # --- 1. Dispatch Macro-Actions into Exact Vanilla Queues / Resource Reservations ---
         m = is_a(ACT_SCOUT_FRONTIER)
         if m.any():
-            cur_e = self.reg_explored[b_idx[m], reg_tgt[m]]
-            self.reg_explored[b_idx[m], reg_tgt[m]] = (cur_e + 0.50).clamp(max=1.0)
-            self.reg_staleness[b_idx[m], reg_tgt[m]] = 0.0
+            sb_sc, sr_sc = b_idx[m], reg_tgt[m]
+            self.last_scout_h[sb_sc] = self.hour[sb_sc]
+            cur_e = self.reg_explored[sb_sc, sr_sc]
+            self.reg_explored[sb_sc, sr_sc] = (cur_e + 0.35 * self.vis_mul[sb_sc]).clamp(max=1.0)
+            self.reg_staleness[sb_sc, sr_sc] = 0.0
+            is_home_sc = sr_sc == self.home_reg[sb_sc]
+            if self.spatial_sim is not None and is_home_sc.any():
+                hb_push = sb_sc[is_home_sc]
+                self.spatial_sim.home_cleared_r[hb_push] = (self.spatial_sim.home_cleared_r[hb_push] + 1.4).clamp(max=23.5)
+            if self.strictness > 0.05 and (~is_home_sc).any():
+                # Realistic light scouting friction when peeking dense outer T3/Doom/Mutant zones (`3%` Ranger scratch risk)
+                sb_out, sr_out = sb_sc[~is_home_sc], sr_sc[~is_home_sc]
+                rz_sc = self.reg_zombies[sb_out, sr_out]
+                danger_sc = (rz_sc[:, 3:6].sum(dim=-1) >= 6.0) | (self.reg_doom_pool[sb_out, sr_out] >= 15.0) | (self.reg_mutants[sb_out, sr_out] >= 0.5)
+                if danger_sc.any():
+                    db_sc = sb_out[danger_sc]
+                    dr_sc = sr_out[danger_sc]
+                    self.reg_noise[db_sc, dr_sc] = (self.reg_noise[db_sc, dr_sc] + 10.0 * self.noise_mul[db_sc]).clamp(max=420.0)
+                    hit_sc = torch.rand(db_sc.numel(), generator=self.gen, device=dev) < (0.03 * self.strictness)
+                    if hit_sc.any():
+                        hb_sc = db_sc[hit_sc]
+                        lost_sc = torch.minimum(self.army[hb_sc, 0], torch.full_like(self.army[hb_sc, 0], 1.0))
+                        self.army[hb_sc, 0] -= lost_sc
+                        self.units_lost[hb_sc] += lost_sc
+                        self.workers_free[hb_sc] += lost_sc
 
         m = is_a(ACT_BUILD_VISION_TOWER)
         if m.any():
@@ -2281,7 +3207,14 @@ class BatchVanillaCoopEnv:
             cap_s = torch.where(s1 > 0.01, torch.floor(self.stock[m, 2] / s1.clamp(min=0.01)), torch.full_like(cap_g, 99.0))
             cap_f = torch.floor(self.food_free[m] / fd1.clamp(min=0.1))
             cap_e = torch.floor(self.energy_free[m] / en1.clamp(min=0.05))
-            cnt = torch.minimum(rem_slots, torch.minimum(cap_g, torch.minimum(cap_w, torch.minimum(cap_s, torch.minimum(cap_f, cap_e))))).clamp(1.0, 6.0)
+            # v24 0h surgical housing batch (2 new Tents, 3 in-place upgrades, 2 new Cottages/StoneHouses; 1:1 with live!)
+            max_h_batch = torch.where(
+                can_upg_stn | can_upg_cot,
+                torch.full_like(em, 3.0),
+                torch.full_like(em, 2.0),
+            )
+            cnt = torch.minimum(rem_slots, torch.minimum(cap_g, torch.minimum(cap_w, torch.minimum(cap_s, torch.minimum(cap_f, cap_e))))).clamp(min=1.0)
+            cnt = torch.minimum(cnt, max_h_batch)
 
             # Reserve footprints / upgrade source counts immediately so queued actions cannot double-book
             self.reg_cottages[bi, ri] = (self.reg_cottages[bi, ri] - torch.where(can_upg_stn, cnt, torch.zeros_like(cnt))).clamp(min=0.0)
@@ -2297,27 +3230,41 @@ class BatchVanillaCoopEnv:
 
         m = is_a(ACT_BUILD_FOOD)
         if m.any():
-            is_farm = self.econ_tech[m] >= 1
+            bi_f, ri_f = b_idx[m], reg_tgt[m]
+            is_farm = (
+                (self.econ_tech[m] >= 1)
+                & (self.stock[m, 0] >= FARM_COST[0])
+                & (self.stock[m, 1] >= FARM_COST[1])
+                & (self.energy_free[m] >= 4.0 * self.energy_mul[m])
+            )
             self.stock[m, 0] -= torch.where(is_farm, FARM_COST[0], HUNTER_COST[0])
             self.stock[m, 1] -= torch.where(is_farm, FARM_COST[1], HUNTER_COST[1])
             self.energy_free[m] -= torch.where(is_farm, 4.0, 1.0) * self.energy_mul[m]
-            self.reg_food_built[b_idx[m], reg_tgt[m]] += 1.0
+            self.reg_food_built[bi_f, ri_f] += 1.0
+            # Terrain-dependent yield scaling from region grassland score (`reg_static[:, :, 3]`)
+            grass_s = self.reg_static[bi_f, ri_f, 3]
+            farm_y = (36.0 + grass_s * 2.6).clamp(36.0, 62.0)
+            hunt_y = (11.0 + (grass_s * 0.6).clamp(0.0, 6.0)).clamp(11.0, 17.0)
             self._enqueue_build(
                 m,
                 torch.where(is_farm, FARM_BUILD_HOURS, HUNTER_BUILD_HOURS),
                 Q_FOOD,
                 reg_tgt,
-                val1=torch.where(is_farm, 54.0, 14.0),
+                val1=torch.where(is_farm, farm_y, hunt_y),
                 upkeep_g=torch.where(is_farm, FARM_GOLD_UPKEEP, HUNTER_GOLD_UPKEEP),
             )
 
         m = is_a(ACT_BUILD_WOOD)
         if m.any():
+            bi_w, ri_w = b_idx[m], reg_tgt[m]
             self.stock[m, 0] -= SAWMILL_COST[0]
             self.workers_free[m] -= 4.0
             self.energy_free[m] -= 4.0 * self.energy_mul[m]
-            self.reg_wood_built[b_idx[m], reg_tgt[m]] += 1.0
-            self._enqueue_build(m, SAWMILL_BUILD_HOURS, Q_WOOD, reg_tgt, val1=11.0, upkeep_g=SAWMILL_GOLD_UPKEEP)
+            self.reg_wood_built[bi_w, ri_w] += 1.0
+            # Terrain-dependent Sawmill yield (`7..15`, mean ~11) scaled from region tree tiles (`reg_static[:, :, 2]`)
+            tree_s = self.reg_static[bi_w, ri_w, 2]
+            wood_y = (7.0 + tree_s / 10.0).clamp(7.0, 15.0)
+            self._enqueue_build(m, SAWMILL_BUILD_HOURS, Q_WOOD, reg_tgt, val1=wood_y, upkeep_g=SAWMILL_GOLD_UPKEEP)
 
         m = is_a(ACT_BUILD_STONE)
         if m.any():
@@ -2406,6 +3353,7 @@ class BatchVanillaCoopEnv:
                 Q_POWER,
                 reg_tgt,
                 val1=pow_add,
+                val2=torch.where(is_pp, torch.zeros_like(m_cnt), m_cnt),
                 upkeep_g=torch.where(is_pp, POWERPLANT_GOLD_UPKEEP, MILL_GOLD_UPKEEP * m_cnt),
                 upkeep_w=torch.where(is_pp, POWERPLANT_WOOD_UPKEEP, 0.0),
             )
@@ -2443,7 +3391,9 @@ class BatchVanillaCoopEnv:
         if m.any():
             self.stock[m, 0] -= self.def_tech_cost_lut[self.def_tech[m].clamp(max=len(DEF_TECH_COSTS) - 1)]
             self.tech_researching[m] = True
-            self._enqueue_build(m, TECH_RESEARCH_HOURS, Q_DEF_TECH, self.home_reg)
+            # Exact vanilla unbundled duration: `def_tech == 1` combines `TechShockingTower` (8h) + `TechStoneWall` (8h) = 16.0h!
+            def_dur_h = torch.where(self.def_tech[m] == 1, torch.full((int(m.sum().item()),), TECH_RESEARCH_HOURS * 2.0, device=dev), torch.full((int(m.sum().item()),), TECH_RESEARCH_HOURS, device=dev))
+            self._enqueue_build(m, def_dur_h, Q_DEF_TECH, self.home_reg)
 
         m = is_a(ACT_RESEARCH_UNIT_TECH)
         if m.any():
@@ -2461,31 +3411,81 @@ class BatchVanillaCoopEnv:
         if m.any():
             st = self.mayor_stage[m]
             self.mayor_pending[m] = False
-            # Realistic vanilla Stage-1 Mayor (no guaranteed +25E/+25W bailout that hides E=0&W=0 soft-lock!)
-            self.food_free[m] += torch.where(st >= 4, 80.0, torch.where(st >= 3, 45.0, torch.where(st >= 2, 30.0, 10.0)))
-            self.energy_free[m] += torch.where(st >= 4, 80.0, torch.where(st >= 3, 90.0, torch.where(st >= 2, 25.0, 0.0)))
-            self.stock[m, 0] += torch.where(st >= 4, 1000.0, torch.where(st <= 1, 100.0, 0.0))
-            self.stock[m, 2] += torch.where(st == 3, 35.0, 0.0)
-            self.stock[m, 3] += torch.where(st == 2, 20.0, 0.0)
+            # Randomized authentic vanilla Economy/Infra Mayor pool per tier (3 realistic variants, zero deterministic bailout!)
+            v_l = torch.randint(0, 3, (st.numel(),), generator=self.gen, device=dev)
+            v0, v1, v2 = v_l == 0, v_l == 1, v_l == 2
+            self.food_free[m] += torch.where(
+                st >= 4, torch.where(v0, 80.0, 0.0),
+                torch.where(st == 3, torch.where(v0, 45.0, 0.0),
+                torch.where(st == 2, torch.where(v0, 30.0, 0.0), torch.where(v0, 10.0, 0.0))),
+            )
+            self.energy_free[m] += torch.where(
+                st >= 4, torch.where(v0, 80.0, torch.where(v2, 60.0, 0.0)),
+                torch.where(st == 3, torch.where(v0, 60.0, torch.where(v2, 30.0, 0.0)),
+                torch.where(st == 2, torch.where(v0, 25.0, 0.0), 0.0)),
+            )
+            self.stock[m, 0] += torch.where(
+                st >= 4, torch.where(v1, 1000.0, torch.where(v2, 400.0, 0.0)),
+                torch.where(st == 3, torch.where(v1, 300.0, 0.0),
+                torch.where(st == 2, torch.where(v1, 200.0, 0.0), torch.where(v2, 200.0, 100.0))),
+            )
+            self.stock[m, 1] += torch.where(
+                st == 2, torch.where(v2, 25.0, 0.0),
+                torch.where(st <= 1, torch.where(v1, 15.0, 0.0), 0.0),
+            )
+            self.stock[m, 2] += torch.where(
+                st >= 4, torch.where(v2, 40.0, 0.0),
+                torch.where(st == 3, torch.where(v1, 35.0, 0.0),
+                torch.where(st == 2, torch.where(v2, 25.0, 0.0), 0.0)),
+            )
+            self.stock[m, 3] += torch.where(
+                st >= 4, torch.where(v1, 30.0, 0.0),
+                torch.where(st == 3, torch.where(v2, 30.0, 0.0),
+                torch.where(st == 2, torch.where(v1, 20.0, 0.0), 0.0)),
+            )
 
         m = is_a(ACT_SELECT_MAYOR_RIGHT)
         if m.any():
             st = self.mayor_stage[m]
             self.mayor_pending[m] = False
-            # Realistic vanilla Stage-1 Mayor (no guaranteed +25 Stone skipping Stone Quarry on Day 1!)
-            self.army[m, 0] += torch.where(st <= 1, 1.0, 0.0)
-            self.army[m, 2] += torch.where(st == 2, 3.0, 0.0)
-            self.army[m, 3] += torch.where(st >= 4, 3.0, torch.where(st == 3, 2.0, 0.0))
-            self.sniper_speed_bonus[m] = torch.where(st == 2, torch.full_like(self.sniper_speed_bonus[m], 0.50), self.sniper_speed_bonus[m])
-            self.tower_aoe_bonus[m] = torch.where(st >= 4, torch.full_like(self.tower_aoe_bonus[m], 1.25), self.tower_aoe_bonus[m])
-            self.stock[m, 0] += torch.where(st <= 1, 100.0, 0.0)
-            self.stock[m, 4] += torch.where(st >= 3, 20.0, 0.0)
+            # Randomized authentic vanilla Military/Combat Mayor pool per tier (3 realistic variants!)
+            v_r = torch.randint(0, 3, (st.numel(),), generator=self.gen, device=dev)
+            v0, v1, v2 = v_r == 0, v_r == 1, v_r == 2
+            m_r = torch.where(st <= 1, torch.where(v0, 2.0, torch.where(v2, 1.0, 0.0)), 0.0)
+            m_s = torch.where(
+                st == 2, torch.where(v2, 2.0, 0.0),
+                torch.where(st <= 1, torch.where(v1, 1.0, 0.0), 0.0),
+            )
+            m_sn = torch.where(
+                st >= 4, torch.where(v2, 6.0, 0.0),
+                torch.where(st == 3, torch.where(v1, 4.0, 0.0),
+                torch.where(st == 2, torch.where(v0, 3.0, torch.where(v1, 2.0, 0.0)), 0.0)),
+            )
+            m_h = torch.where(
+                st >= 4, torch.where(v0, 3.0, torch.where(v1, 2.0, 0.0)),
+                torch.where(st == 3, torch.where(v0, 2.0, torch.where(v2, 1.0, 0.0)), 0.0),
+            )
+            self.army[m, 0] += m_r
+            self.army[m, 1] += m_s
+            self.army[m, 2] += m_sn
+            self.army[m, 3] += m_h
+            # Exact vanilla: Mayor-gifted units consume normal workers & food (preventing phantom refund inflation on death!)
+            self.workers_free[m] -= (m_r + m_s + m_sn + m_h)
+            self.food_free[m] -= (m_s + m_sn + 2.0 * m_h)
+            self.sniper_speed_bonus[m] = torch.where((st == 2) & v1, torch.full_like(self.sniper_speed_bonus[m], 0.50), self.sniper_speed_bonus[m])
+            self.tower_aoe_bonus[m] = torch.where((st >= 4) & (v1 | v2), torch.full_like(self.tower_aoe_bonus[m], 1.25), self.tower_aoe_bonus[m])
+            self.stock[m, 0] += torch.where(st <= 1, torch.where(v2, 120.0, 0.0), torch.where((st == 2) & v2, 150.0, 0.0))
+            self.stock[m, 4] += torch.where(
+                st >= 4, torch.where(v2, 25.0, 0.0),
+                torch.where(st == 3, torch.where(v2, 20.0, torch.where(v1, 15.0, 0.0)), 0.0),
+            )
 
         m = is_a(ACT_BUILD_MILITARY_PROD)
         if m.any():
             em = self.energy_mul[m]
+            eng_q_s = ((self.q_rem_h[m] > 0.0) & (self.q_kind[m] == Q_BARRACKS) & (self.q_val1[m] >= 1.5)).float().sum(dim=1)
             is_eng = (
-                (self.facility_tier[m] >= 3) & (self.unit_tech[m] >= 2) & (self.eng_center_count[m] < 2.0)
+                (self.facility_tier[m] >= 3) & (self.unit_tech[m] >= 2) & ((self.eng_center_count[m] + eng_q_s) < 2.0)
                 & (self.stock[m, 0] >= ENG_CENTER_SPEC[0]) & (self.stock[m, 2] >= ENG_CENTER_SPEC[2])
                 & (self.stock[m, 3] >= ENG_CENTER_SPEC[3]) & (self.stock[m, 4] >= ENG_CENTER_SPEC[4])
                 & (self.workers_free[m] >= ENG_CENTER_SPEC[5]) & (self.energy_free[m] >= ENG_CENTER_SPEC[6] * em)
@@ -2515,13 +3515,17 @@ class BatchVanillaCoopEnv:
         ):
             m = is_a(act_code)
             if m.any():
+                # v24 0h 5-slot queue batching: 1 Barracks and 2 Barracks have IDENTICAL batch cap (3 units, 2 Heavies),
+                # strictly bounded by exact 5*prod_cnt queue room & resources — ZERO fake multi-Barracks bonus AND
+                # keeps late-game 120-Sniper macro crisp without 120 redundant single-click steps!
                 if u_slot == 3:
                     prod_cnt = self.eng_center_count[m]
                     q_room = (prod_cnt * 5.0 - self.train_queued[m, 3]).clamp(min=1.0)
+                    rax_cap = torch.where(prod_cnt >= 2.0, torch.full_like(prod_cnt, 3.0), torch.full_like(prod_cnt, 2.0))
                 else:
                     prod_cnt = self.barracks_count[m]
                     q_room = (prod_cnt * 5.0 - self.train_queued[m, :3].sum(dim=1)).clamp(min=1.0)
-                rax_cap = prod_cnt.clamp(1.0, 5.0)
+                    rax_cap = torch.where(prod_cnt >= 3.0, torch.full_like(prod_cnt, 4.0), torch.full_like(prod_cnt, 3.0))
                 max_aff = torch.minimum(rax_cap, torch.minimum(q_room, torch.floor(self.stock[m, 0] / g_c)))
                 max_aff = torch.minimum(max_aff, torch.floor(self.workers_free[m]))
                 if f_c > 0:
@@ -2552,33 +3556,127 @@ class BatchVanillaCoopEnv:
             w_span = self.chk_static[bi, ci, 0].clamp(3.0, 18.0)
             cov = (8.5 / w_span).clamp(0.48, 1.0) * self.tower_aoe_bonus[m]
 
+            # Determine fortification doctrine mode for target choke `(bi, ci)`:
+            # 1) Wave-time Wave 1-2 TrapStakes carpet (`Q_TRAP_CHK`)
+            # 2) Peacetime standalone WatchTowerWood / Ballista / Shock / Exec outpost (`Q_OUTPOST_CHK`, NO wall!)
+            # 3) Wave-time temporary walling or pre-Final-Swarm (`prog >= 0.72`) full wall + turret (`Q_FORTIFY_CHK`)
+            hrs_w_f = (self.next_wave_hour[m] - self.hour[m]).clamp(min=0)
+            act_w_f = (
+                (self.spatial_sim.active_wave_remaining_btk[m] > 0.5)
+                if self.spatial_sim is not None
+                else torch.zeros_like(hrs_w_f, dtype=torch.bool)
+            )
+            wave_warn_f = (hrs_w_f <= 24) | act_w_f
+            eff_ang_f = torch.where(act_w_f, self.active_wave_angle[m], self.wave_angle[m])
+            hxy_f = self.reg_cent[bi, self.home_reg[bi]]
+            cxy_f = self.chk_static[bi, ci, 1:3] - hxy_f
+            cang_f = torch.atan2(cxy_f[:, 1], cxy_f[:, 0])
+            w_align_f = 0.5 + 0.5 * torch.cos(cang_f - eff_ang_f)
+            is_wave_flank_f = wave_warn_f & (w_align_f >= 0.65)
+            prog_f = (self.hour[m].float() / self.max_hours[m].float().clamp(min=1.0)).clamp(0.0, 1.0)
+            needs_wall_f = (prog_f >= 0.65) | is_wave_flank_f
+
+            trap_g_need = TRAP_STAKES_PATCH_COST[0] + torch.where(self.trap_tech_done[m], 0.0, TRAP_STAKES_TECH_GOLD)
+            do_trap = (
+                is_wave_flank_f
+                & (dt == 0)
+                & (self.wave_index[m] <= 2)
+                & (self.facility_tier[m] >= 1)
+                & (self.chk_trap_hp[bi, ci] < 300.0)
+                & (self.stock[m, 0] >= trap_g_need)
+                & (self.stock[m, 1] >= TRAP_STAKES_PATCH_COST[1])
+            )
+            cur_wt_f = self.chk_wall_tier[bi, ci]
+            max_wt_f = torch.where(dt == 0, 1.0, torch.where(dt == 1, 1.5, 3.0))
+            wall_already_maxed = cur_wt_f >= max_wt_f
+            do_outpost = ((~needs_wall_f) | wall_already_maxed) & (~do_trap)
+            do_wall_line = (~do_trap) & (~do_outpost)
+
+            # Exact span-scaled wall line costs (`WallWood=10G+3W`, `GateWood=50G+10W`, `WallStone=30G+3S`, `GateStone=200G+3W+6S`):
+            # ZERO free Stone Walls on Ballista/upgrades!
+            n_w_f = (w_span - 3.0).clamp(min=2.0)
+            n_w2_f = w_span.clamp(min=4.0)
+            has_sw_f = dt >= 2
+            paid_wall_tier_f = torch.where(
+                has_sw_f,
+                torch.where(cur_wt_f < 1.8, torch.full_like(cur_wt_f, 2.0), torch.full_like(cur_wt_f, 3.0)),
+                torch.where(cur_wt_f < 0.5, torch.full_like(cur_wt_f, 1.0), torch.full_like(cur_wt_f, 1.5)),
+            )
+            wall_g = torch.where(
+                do_wall_line,
+                torch.where(
+                    has_sw_f,
+                    torch.where(cur_wt_f < 1.8, GATE_STONE_COST[0] + n_w_f * WALL_STONE_TILE_COST[0], n_w2_f * WALL_STONE_TILE_COST[0]),
+                    torch.where(cur_wt_f < 0.5, GATE_WOOD_COST[0] + n_w_f * WALL_WOOD_TILE_COST[0], n_w2_f * WALL_WOOD_TILE_COST[0]),
+                ),
+                torch.zeros_like(w_span),
+            )
+            wall_w = torch.where(
+                do_wall_line,
+                torch.where(
+                    has_sw_f,
+                    torch.where(cur_wt_f < 1.8, torch.full_like(w_span, GATE_STONE_COST[1]), torch.zeros_like(w_span)),
+                    torch.where(cur_wt_f < 0.5, GATE_WOOD_COST[1] + n_w_f * WALL_WOOD_TILE_COST[1], n_w2_f * WALL_WOOD_TILE_COST[1]),
+                ),
+                torch.zeros_like(w_span),
+            )
+            wall_s = torch.where(
+                do_wall_line & has_sw_f,
+                torch.where(cur_wt_f < 1.8, GATE_STONE_COST[2] + n_w_f * WALL_STONE_TILE_COST[1], n_w2_f * WALL_STONE_TILE_COST[1]),
+                torch.zeros_like(w_span),
+            )
+
+            # Check turret affordability ON TOP OF any required wall line cost (so wall + turret never spends negative stock!)
+            rem_g_t = self.stock[m, 0] - wall_g
+            rem_w_t = self.stock[m, 1] - wall_w
+            rem_s_t = self.stock[m, 2] - wall_s
             can_exec = (
-                (dt >= 3) & (self.stock[m, 0] >= EXECUTOR_SPEC[0]) & (self.stock[m, 3] >= EXECUTOR_SPEC[3])
+                (dt >= 3) & (rem_g_t >= EXECUTOR_SPEC[0]) & (self.stock[m, 3] >= EXECUTOR_SPEC[3])
                 & (self.stock[m, 4] >= EXECUTOR_SPEC[4]) & (self.workers_free[m] >= EXECUTOR_SPEC[5])
                 & (self.energy_free[m] >= EXECUTOR_SPEC[6] * em)
             )
             can_shock = (
-                (~can_exec) & (dt >= 2) & (self.stock[m, 0] >= SHOCK_SPEC[0]) & (self.stock[m, 1] >= SHOCK_SPEC[1])
-                & (self.stock[m, 2] >= SHOCK_SPEC[2]) & (self.workers_free[m] >= SHOCK_SPEC[5])
+                (~can_exec) & (dt >= 2) & (rem_g_t >= SHOCK_SPEC[0]) & (rem_w_t >= SHOCK_SPEC[1])
+                & (rem_s_t >= SHOCK_SPEC[2]) & (self.workers_free[m] >= SHOCK_SPEC[5])
                 & (self.energy_free[m] >= SHOCK_SPEC[6] * em)
             )
             can_bal = (
                 (~can_exec) & (~can_shock) & (dt >= 1)
-                & (self.stock[m, 0] >= BALLISTA_SPEC[0]) & (self.stock[m, 1] >= BALLISTA_SPEC[1])
+                & (rem_g_t >= BALLISTA_SPEC[0]) & (rem_w_t >= BALLISTA_SPEC[1])
                 & (self.workers_free[m] >= BALLISTA_SPEC[5]) & (self.energy_free[m] >= BALLISTA_SPEC[6] * em)
             )
-            is_early_w = (self.chk_wall_tier[bi, ci] < 0.5) & (~(can_exec | can_shock | can_bal))
-            # Wider gaps cost more wood/stone (`3W/wall + 10W gate`) AND dilute single-tower radius coverage (`~8.5` cells)!
-            wall_mat = torch.where(is_early_w, torch.full_like(w_span, WALL_WOOD_LINE_COST[1]), (w_span * 1.80).clamp(16.0, 30.0))
-            g_cost = torch.where(is_early_w, WALL_WOOD_LINE_COST[0], torch.where(can_exec, EXECUTOR_SPEC[0], torch.where(can_shock, SHOCK_SPEC[0], BALLISTA_SPEC[0])))
-            w_cost = torch.where(is_early_w, WALL_WOOD_LINE_COST[1], torch.where(can_exec, EXECUTOR_SPEC[1], torch.where(can_shock, SHOCK_SPEC[1], BALLISTA_SPEC[1])))
-            s_cost = torch.where(is_early_w, 0.0, torch.where(can_exec, EXECUTOR_SPEC[2], torch.where(can_shock, SHOCK_SPEC[2], BALLISTA_SPEC[2])))
-            i_cost = torch.where(can_exec, EXECUTOR_SPEC[3], 0.0)
-            o_cost = torch.where(can_exec, EXECUTOR_SPEC[4], 0.0)
-            wk_cost = torch.where(is_early_w, 0.0, torch.where(can_exec, EXECUTOR_SPEC[5], torch.where(can_shock, SHOCK_SPEC[5], BALLISTA_SPEC[5])))
-            e_cost = torch.where(is_early_w, 0.0, torch.where(can_exec, EXECUTOR_SPEC[6], torch.where(can_shock, SHOCK_SPEC[6], BALLISTA_SPEC[6]))) * em
-            up_g = torch.where(is_early_w, 0.0, torch.where(can_exec, EXECUTOR_SPEC[7], torch.where(can_shock, SHOCK_SPEC[7], BALLISTA_SPEC[7])))
-            bh_f = torch.where(is_early_w, WALL_WOOD_BUILD_HOURS, BALLISTA_SPEC[8])
+            has_turret_f = can_exec | can_shock | can_bal
+            do_wt = do_outpost & (~has_turret_f)
+            is_wall_only = do_wall_line & (~has_turret_f)
+
+            g_tur = torch.where(can_exec, EXECUTOR_SPEC[0], torch.where(can_shock, SHOCK_SPEC[0], torch.where(can_bal, BALLISTA_SPEC[0], 0.0)))
+            w_tur = torch.where(can_exec, EXECUTOR_SPEC[1], torch.where(can_shock, SHOCK_SPEC[1], torch.where(can_bal, BALLISTA_SPEC[1], 0.0)))
+            s_tur = torch.where(can_exec, EXECUTOR_SPEC[2], torch.where(can_shock, SHOCK_SPEC[2], torch.where(can_bal, BALLISTA_SPEC[2], 0.0)))
+            i_tur = torch.where(can_exec, EXECUTOR_SPEC[3], 0.0)
+            o_tur = torch.where(can_exec, EXECUTOR_SPEC[4], 0.0)
+            wk_tur = torch.where(can_exec, EXECUTOR_SPEC[5], torch.where(can_shock, SHOCK_SPEC[5], torch.where(can_bal, BALLISTA_SPEC[5], 0.0)))
+            e_tur = torch.where(can_exec, EXECUTOR_SPEC[6], torch.where(can_shock, SHOCK_SPEC[6], torch.where(can_bal, BALLISTA_SPEC[6], 0.0))) * em
+            up_tur = torch.where(can_exec, EXECUTOR_SPEC[7], torch.where(can_shock, SHOCK_SPEC[7], torch.where(can_bal, BALLISTA_SPEC[7], 0.0)))
+
+            g_cost = torch.where(do_trap, trap_g_need, torch.where(do_wt, WATCH_TOWER_WOOD_COST[0], wall_g + g_tur))
+            w_cost = torch.where(do_trap, TRAP_STAKES_PATCH_COST[1], torch.where(do_wt, WATCH_TOWER_WOOD_COST[1], wall_w + w_tur))
+            s_cost = torch.where(do_trap | do_wt, 0.0, wall_s + s_tur)
+            i_cost = torch.where(do_trap | do_wt, 0.0, i_tur)
+            o_cost = torch.where(do_trap | do_wt, 0.0, o_tur)
+            wk_cost = torch.where(do_trap | do_wt, 0.0, wk_tur)
+            e_cost = torch.where(do_trap | do_wt, 0.0, e_tur)
+            up_g = torch.where(do_trap | do_wt, 0.0, up_tur)
+            # Full exact vanilla build & tech durations (`TechTrapStakes = 8.0h`, `Turrets = 12.0h`, `GateStone = 12.0h`, `GateWood = 8.0h`)
+            bh_trap = TRAP_STAKES_BUILD_HOURS + torch.where(self.trap_tech_done[m], 0.0, TECH_RESEARCH_HOURS)
+            bh_wall_only = torch.where(has_sw_f, torch.full_like(w_span, 42.0 / 3.5), torch.full_like(w_span, WALL_WOOD_BUILD_HOURS))
+            bh_f = torch.where(
+                do_trap, bh_trap,
+                torch.where(do_wt, WATCH_TOWER_BUILD_HOURS, torch.where(is_wall_only, bh_wall_only, BALLISTA_SPEC[8])),
+            )
+
+            if do_trap.any():
+                self.trap_tech_done[bi[do_trap]] = True
+
             self.stock[m, 0] -= g_cost
             self.stock[m, 1] = (self.stock[m, 1] - w_cost).clamp(min=0.0)
             self.stock[m, 2] = (self.stock[m, 2] - s_cost).clamp(min=0.0)
@@ -2586,21 +3684,67 @@ class BatchVanillaCoopEnv:
             self.stock[m, 4] = (self.stock[m, 4] - o_cost).clamp(min=0.0)
             self.workers_free[m] -= wk_cost
             self.energy_free[m] -= e_cost
-            add_aoe = torch.where(is_early_w, 0.2, torch.where(can_exec, 20.0, torch.where(can_shock, 24.0, torch.where(dt >= 1, 3.2, 0.8)))) * cov
-            add_sng = torch.where(is_early_w, 0.5, torch.where(can_exec, 5.0, torch.where(can_shock, 0.6, torch.where(dt >= 1, 3.8, 1.5)))) * cov
-            self._enqueue_build(m, bh_f, Q_FORTIFY_CHK, chk_tgt, val1=add_aoe, val2=add_sng, upkeep_g=up_g)
+
+            # Per-3.5s-hour turret firepower (exact 1.4x of 2.5s rates; wall-only adds 0 turret DPS!)
+            add_aoe = torch.where(
+                do_trap, TRAP_STAKES_PATCH_HP,
+                torch.where(
+                    do_wt, torch.full_like(w_span, -1.0),
+                    torch.where(
+                        is_wall_only, torch.zeros_like(w_span),
+                        torch.where(can_exec, 28.0, torch.where(can_shock, 33.6, torch.where(can_bal, 4.48, 0.0))),
+                    ) * cov,
+                ),
+            )
+            add_sng = torch.where(
+                do_trap | do_wt | is_wall_only, torch.zeros_like(w_span),
+                torch.where(can_exec, 7.0, torch.where(can_shock, 0.84, torch.where(can_bal, 5.32, 0.0))) * cov,
+            )
+            # Enqueue per exact completion payload (TrapStakes / Peacetime Outpost / Full Wall+Turret)
+            m_trap_full = torch.zeros(B, dtype=torch.bool, device=dev)
+            m_out_full = torch.zeros(B, dtype=torch.bool, device=dev)
+            m_wall_full = torch.zeros(B, dtype=torch.bool, device=dev)
+            m_trap_full[bi[do_trap]] = True
+            m_out_full[bi[do_outpost]] = True
+            m_wall_full[bi[(~do_trap) & (~do_outpost)]] = True
+            if m_trap_full.any():
+                sel_t = do_trap
+                self._enqueue_build(m_trap_full, bh_f[sel_t], Q_TRAP_CHK, chk_tgt, val1=add_aoe[sel_t], val2=add_sng[sel_t], upkeep_g=up_g[sel_t])
+            if m_out_full.any():
+                sel_o = do_outpost
+                self._enqueue_build(m_out_full, bh_f[sel_o], Q_OUTPOST_CHK, chk_tgt, val1=add_aoe[sel_o], val2=add_sng[sel_o], upkeep_g=up_g[sel_o])
+            if m_wall_full.any():
+                sel_w = (~do_trap) & (~do_outpost)
+                self._enqueue_build(
+                    m_wall_full, bh_f[sel_w], Q_FORTIFY_CHK, chk_tgt,
+                    val1=add_aoe[sel_w], val2=add_sng[sel_w], upkeep_g=up_g[sel_w], meta=paid_wall_tier_f[sel_w],
+                )
 
         m = is_a(ACT_GARRISON_CHOKEPOINT)
         if m.any():
             bi, ci = b_idx[m], chk_tgt[m]
-            # Move mobile squad to inner region of this chokepoint & mount garrison towers (NO phantom turret cloning!)
+            # During active/imminent waves, recall ALL clearing squads to the threatened choke; during peacetime,
+            # leave active offensive squads pushing and garrison free home reserves!
+            hrs_w_g = (self.next_wave_hour[bi] - self.hour[bi]).clamp(min=0)
+            since_w_g = self.hour[bi] - self.last_wave_hour[bi]
+            act_w_g = (
+                (self.spatial_sim.active_wave_remaining_btk[bi] > 0.5)
+                if self.spatial_sim is not None
+                else torch.zeros_like(hrs_w_g, dtype=torch.bool)
+            )
+            recall_all_g = (hrs_w_g <= 24) | act_w_g | ((self.last_wave_hour[bi] >= 0) & (since_w_g <= 12))
+            if recall_all_g.any():
+                rb_g = bi[recall_all_g]
+                self.sq_reg[rb_g] = -1
+                self.sq_units[rb_g] = 0.0
+                self.sq_transit_h[rb_g] = 0.0
+                self.active_clear_reg[rb_g] = -1
             u_c = self.chk_edges[bi, ci, 0].clamp(0, MAX_REGIONS - 1)
             v_c = self.chk_edges[bi, ci, 1].clamp(0, MAX_REGIONS - 1)
             dest_r = torch.where(self.reg_controlled[bi, u_c], u_c, v_c)
             d_cells = torch.sqrt(self.reg_dist_sq[bi, self.squad_loc_reg[bi], dest_r])
             self.squad_transit_h[bi] = (d_cells / self._army_speed_cells_per_hour(bi)) * self.strictness
             self.squad_loc_reg[bi] = dest_r
-            self.active_clear_reg[bi] = -1
             self.garrisoned_chk[bi] = ci
             self.last_garrison_h[bi] = self.hour[bi]
 
@@ -2614,82 +3758,93 @@ class BatchVanillaCoopEnv:
         m = is_a(ACT_CLEAR_REGION)
         if m.any():
             bi, dest_r = b_idx[m], reg_tgt[m]
-            self.garrisoned_chk[bi] = -1
-            changed = dest_r != self.squad_loc_reg[bi]
-            if changed.any():
-                cb = bi[changed]
-                cd = dest_r[changed]
-                dist_c = torch.sqrt(self.reg_dist_sq[cb, self.squad_loc_reg[cb], cd])
-                self.squad_transit_h[cb] = (dist_c / self._army_speed_cells_per_hour(cb)) * self.strictness
-                self.squad_loc_reg[cb] = cd
-            self.active_clear_reg[bi] = dest_r
+            self._dispatch_clear_squad(bi, dest_r)
 
         m = is_a(ACT_RETREAT_SILENCE)
         if m.any():
-            bi = b_idx[m]
-            cur_r = self.squad_loc_reg[bi]
-            was_fighting = (self.active_clear_reg[bi] >= 0) & (self.squad_transit_h[bi] <= 0.1) & (self.strictness > 0.05)
-            if was_fighting.any():
-                fb = bi[was_fighting]
-                fr = cur_r[was_fighting]
-                # Exact vanilla relative-speed pursuit physics (`vanilla_zxrules_full.json`):
-                # `6.0` Mutants, `5.0` Harpies, `4.0` Giants outrun human infantry; `1.75` Runners barely trail `1.8` Snipers!
-                v_sq_s = self._army_run_speed_per_sec(fb)
-                rz_f = self.reg_zombies[fb, fr]
-                v_enemy_s = torch.where(
-                    self.reg_mutants[fb, fr] >= 0.4,
-                    ENEMY_SPEED_MUTANT,
-                    torch.where(
-                        rz_f[:, 5] >= 1.0,
-                        ENEMY_SPEED_HARPY,
+            bi, tr_ret = b_idx[m], reg_tgt[m]
+            self.last_retreat_h[bi] = self.hour[bi]
+            self._sync_squad_summaries(bi)
+            # Pick the squad in `tr_ret` if present, otherwise the noisiest active squad!
+            sq_r_m = self.sq_reg[bi]
+            sq_v_m = sq_r_m >= 0
+            match_t = sq_v_m & (sq_r_m == tr_ret.unsqueeze(1))
+            sq_noi_m = torch.where(
+                sq_v_m,
+                torch.gather(self.reg_noise[bi], 1, sq_r_m.clamp(0, MAX_REGIONS - 1)),
+                torch.full((bi.numel(), K_SQUADS), -1.0, device=dev),
+            )
+            ret_slot = torch.where(match_t.any(dim=1), match_t.float().argmax(dim=1), sq_noi_m.argmax(dim=1))
+            ar_ret = torch.arange(bi.numel(), device=dev)
+            has_ret = sq_v_m[ar_ret, ret_slot]
+            if has_ret.any():
+                rb_all = bi[has_ret]
+                rs_all = ret_slot[has_ret]
+                rr_all = self.sq_reg[rb_all, rs_all]
+                was_fighting = (self.sq_transit_h[rb_all, rs_all] <= 0.1) & (self.strictness > 0.05)
+                if was_fighting.any():
+                    fb = rb_all[was_fighting]
+                    fs = rs_all[was_fighting]
+                    fr = rr_all[was_fighting]
+                    f_arm = self.sq_units[fb, fs]
+                    v_sq_s = self._squad_run_speed_per_sec(fb, f_arm)
+                    rz_f = self.reg_zombies[fb, fr]
+                    v_enemy_s = torch.where(
+                        self.reg_mutants[fb, fr] >= 0.4,
+                        ENEMY_SPEED_MUTANT,
                         torch.where(
-                            self.reg_giants[fb, fr] >= 0.4,
-                            ENEMY_SPEED_GIANT,
-                            torch.where((rz_f[:, 1] + rz_f[:, 2]) >= 2.0, ENEMY_SPEED_RUNNER, ENEMY_SPEED_WALKER),
+                            rz_f[:, 5] >= 1.0,
+                            ENEMY_SPEED_HARPY,
+                            torch.where(
+                                self.reg_giants[fb, fr] >= 0.4,
+                                ENEMY_SPEED_GIANT,
+                                torch.where((rz_f[:, 1] + rz_f[:, 2]) >= 2.0, ENEMY_SPEED_RUNNER, ENEMY_SPEED_WALKER),
+                            ),
                         ),
-                    ),
-                )
-                speed_deficit = (v_enemy_s - v_sq_s).clamp(min=0.0)
-                if (speed_deficit > 0.05).any():
-                    pb = fb[speed_deficit > 0.05]
-                    pr = fr[speed_deficit > 0.05]
-                    s_def = speed_deficit[speed_deficit > 0.05]
-                    fast_threat = (
-                        self.reg_mutants[pb, pr] * 18.0
-                        + self.reg_giants[pb, pr] * 14.0
-                        + self.reg_zombies[pb, pr, 5].clamp(max=12.0) * 3.5
-                        + (self.reg_zombies[pb, pr, 1] + self.reg_zombies[pb, pr, 2]).clamp(max=16.0) * 0.6
                     )
-                    pursuit_dmg = (s_def * fast_threat * 9.5).clamp(0.0, 480.0)
-                    self._apply_squad_damage(pb, pursuit_dmg, torch.zeros_like(pursuit_dmg))
-
-            dist_c = torch.sqrt(self.reg_dist_sq[bi, cur_r, self.home_reg[bi]])
-            self.squad_transit_h[bi] = (dist_c / self._army_speed_cells_per_hour(bi)) * 0.75 * self.strictness
-            self.squad_loc_reg[bi] = self.home_reg[bi]
-            self.active_clear_reg[m] = -1
-            self.reg_noise[m] *= 0.45
+                    speed_deficit = (v_enemy_s - v_sq_s).clamp(min=0.0)
+                    if (speed_deficit > 0.05).any():
+                        pm = speed_deficit > 0.05
+                        pb, ps, pr = fb[pm], fs[pm], fr[pm]
+                        s_def = speed_deficit[pm]
+                        fast_threat = (
+                            self.reg_mutants[pb, pr] * 18.0
+                            + self.reg_giants[pb, pr] * 14.0
+                            + self.reg_zombies[pb, pr, 5].clamp(max=12.0) * 3.5
+                            + (self.reg_zombies[pb, pr, 1] + self.reg_zombies[pb, pr, 2]).clamp(max=16.0) * 0.6
+                        )
+                        pursuit_dmg = (s_def * fast_threat * 9.5).clamp(0.0, 480.0)
+                        for s_i in range(K_SQUADS):
+                            sm_i = ps == s_i
+                            if sm_i.any():
+                                self._apply_sub_squad_damage(pb[sm_i], s_i, pursuit_dmg[sm_i], torch.zeros_like(pursuit_dmg[sm_i]))
+                # Recall ONLY that squad and damp noise in its region cleanly
+                self.sq_reg[rb_all, rs_all] = -1
+                self.sq_units[rb_all, rs_all] = 0.0
+                self.sq_transit_h[rb_all, rs_all] = 0.0
+                self.reg_noise[rb_all, rr_all] *= 0.45
+                self._sync_squad_summaries(rb_all)
 
         m = is_a(ACT_DISPATCH_SQUAD_TO_ALLY)
         if m.any():
             bi = b_idx[m]
             self.garrisoned_chk[bi] = -1
+            self.sq_reg[bi] = -1
+            self.sq_units[bi] = 0.0
+            self.sq_transit_h[bi] = 0.0
             dist_c = torch.sqrt(self.reg_dist_sq[bi, self.squad_loc_reg[bi], self.ally_reg[bi]])
             self.squad_transit_h[bi] = (dist_c / self._army_speed_cells_per_hour(bi)) * 0.80 * self.strictness
             self.active_clear_reg[bi] = -1
 
-            # 8-hour rescue battle output calibrated to exact vanilla unit kill capacities
+            # 8-hour rescue battle output calibrated to exact vanilla 3.5s/h unit kill capacities
             ai_power = (
-                self.army[bi, 0] * 5.6
-                + self.army[bi, 1] * 13.5
-                + self.army[bi, 2] * 13.5
-                + self.army[bi, 3] * 88.0
+                self.army[bi, 0] * 7.8
+                + self.army[bi, 1] * 18.9
+                + self.army[bi, 2] * 18.9
+                + self.army[bi, 3] * 123.2
             )
             threat = self.ally_threat_btk[bi].clamp(min=10.0)
 
-            # 3-Tier Triage Physics:
-            # - If `threat > ai_power * 1.35`, rushing in is a Tier-2 suicidal mistake -> heavy squad casualties!
-            # - If `ai_power >= threat / 1.35` and `~ally_exiled` -> Tier-1 Flash Save!
-            # - If `ai_power >= threat / 1.35` and `ally_exiled` -> Tier-3 Counter-Push & 14s CC Revival!
             suicidal = threat > (ai_power * 1.35)
             if suicidal.any():
                 sb_idx = bi[suicidal]
@@ -2697,6 +3852,7 @@ class BatchVanillaCoopEnv:
                 lost_u = self.army[sb_idx] * loss_frac.unsqueeze(-1)
                 self.army[sb_idx] -= lost_u
                 self.units_lost[sb_idx] += lost_u.sum(dim=1)
+                self._refund_lost_units(sb_idx, lost_u)
                 self.ally_threat_btk[sb_idx] = (self.ally_threat_btk[sb_idx] - 0.30 * ai_power[suicidal]).clamp(min=40.0)
                 self.squad_loc_reg[sb_idx] = self.home_reg[sb_idx]
 
@@ -2707,6 +3863,7 @@ class BatchVanillaCoopEnv:
                 lost_s = self.army[wb_idx] * scratch.unsqueeze(-1)
                 self.army[wb_idx] -= lost_s
                 self.units_lost[wb_idx] += lost_s.sum(dim=1)
+                self._refund_lost_units(wb_idx, lost_s)
                 self.killed_btk[wb_idx] += self.ally_threat_btk[wb_idx]
 
                 was_exiled = self.ally_exiled[wb_idx]
@@ -2766,33 +3923,58 @@ class BatchVanillaCoopEnv:
                 self.telescope_done[done_idx] = True
                 self.reg_explored[done_idx] = self.reg_valid[done_idx].float()
 
-        self.stock = self.stock.clamp(min=0.0)
+        m = is_a(ACT_PAUSE_FACILITY)
+        if m.any():
+            self._exec_pause_facility(b_idx[m], reg_tgt[m])
 
-        # --- 2. Hourly Simulation Loop (`dt_decision` hours) ---
+        m = is_a(ACT_RESUME_FACILITY)
+        if m.any():
+            self._exec_resume_facility(b_idx[m], reg_tgt[m])
+
+        self.stock = self.stock.clamp(min=0.0)
+        prev_inf_step = self.colonists_infected.clone()
+
+        # --- 2. Event-Driven 1h Hourly Simulation Loop (`0h` for instant commands; `1h..dt_decision` for Wait / burst cap!) ---
+        still_adv = clock_adv.clone()
         for _ in range(self.dt_decision):
-            active = ~self.done
+            active = (~self.done) & still_adv
             if not active.any():
                 break
             self.hour[active] += 1
             self.settle_accum_h[active] += 1.0
             self.reg_staleness[active] += 1.0
             self.squad_transit_h[active] = (self.squad_transit_h[active] - 1.0).clamp(min=0.0)
+            self.sq_transit_h[active] = (self.sq_transit_h[active] - 1.0).clamp(min=0.0)
+            self.pause_toggle_cd_h[active] = (self.pause_toggle_cd_h[active] - 1.0).clamp(min=0.0)
 
-            # 2a. Advance 12-Slot Construction & Research Countdown Queue
+            # 2a. Advance Construction & Research Countdown Queue (wake at 1h on major infra/tech completions only, not every Tent!)
+            ev_build = torch.zeros(B, dtype=torch.bool, device=dev)
             q_act = active.unsqueeze(1) & (self.q_rem_h > 0.0)
             if q_act.any():
                 self.q_rem_h[q_act] -= 1.0
                 just_fin = q_act & (self.q_rem_h <= 0.0)
                 if just_fin.any():
+                    k_fin = self.q_kind
+                    major_fin = just_fin & (
+                        (k_fin == Q_FACILITY)
+                        | (k_fin == Q_ECON_TECH)
+                        | (k_fin == Q_DEF_TECH)
+                        | (k_fin == Q_UNIT_TECH)
+                        | (k_fin == Q_COOP_TECH)
+                        | (k_fin == Q_BARRACKS)
+                        | (k_fin == Q_TESLA)
+                    )
+                    ev_build = major_fin.any(dim=1)
                     fb, fs = torch.nonzero(just_fin, as_tuple=True)
                     self._complete_queue_items(
                         fb, self.q_kind[fb, fs], self.q_tgt[fb, fs], self.q_val1[fb, fs], self.q_val2[fb, fs],
-                        self.q_upkeep_g[fb, fs], self.q_upkeep_w[fb, fs],
+                        self.q_upkeep_g[fb, fs], self.q_upkeep_w[fb, fs], self.q_meta[fb, fs],
                     )
                     self.q_kind[fb, fs] = Q_NONE
                     self.q_rem_h[fb, fs] = 0.0
                     self.q_upkeep_g[fb, fs] = 0.0
                     self.q_upkeep_w[fb, fs] = 0.0
+                    self.q_meta[fb, fs] = 0.0
 
             # 2b. Advance Sequential Per-Barracks (slots 0..2) & Per-EngCenter (slot 3) Training Timers
             rax_act = active.unsqueeze(1) & (self.train_queued[:, :3] > 0.0) & (self.barracks_count.unsqueeze(1) >= 1.0)
@@ -2821,7 +4003,9 @@ class BatchVanillaCoopEnv:
                 self.settle_accum_h[settle] -= ECON_TICK_HOURS
                 sb = b_idx[settle]
                 wh_mul = torch.where(self.warehouse_count[sb] >= 1.0, WAREHOUSE_EFF_RES_MUL, 1.0)
-                res_add = self.res_income_8h[sb] * wh_mul.unsqueeze(1)
+                # Exact Vanilla `SystemForBuildings` negative-energy brownout disables resource extractors proportionally!
+                brownout_mul = (1.0 + self.energy_free[sb].clamp(max=0.0) / 24.0).clamp(0.15, 1.0).unsqueeze(1)
+                res_add = self.res_income_8h[sb] * wh_mul.unsqueeze(1) * brownout_mul
                 res_add[:, 0] -= self.building_wood_upkeep_8h[sb]
 
                 # Exact Thanatos oil upkeep (`-1.0/tick`, halved with CoopTech Oil Conservation)
@@ -2840,25 +4024,28 @@ class BatchVanillaCoopEnv:
                     + overflow[:, 3] * MARKET_SELL_RATES[3]
                 ) * has_mkt
 
-                # Oil deficit disables/deserts heavy units
+                # Oil deficit disables/deserts heavy units (refunding their worker & 2 food slots!)
                 oil_def = new_res[:, 3] < 0.0
                 if oil_def.any():
                     odb = sb[oil_def]
                     lost_h = self.army[odb, 3] * 0.10
                     self.army[odb, 3] -= lost_h
                     self.units_lost[odb] += lost_h
+                    self.workers_free[odb] += lost_h
+                    self.food_free[odb] += lost_h * 2.0
 
                 self.stock[sb, 1:5] = torch.minimum(new_res.clamp(min=0.0), cap)
                 net_g = self._net_gold_8h(sb) + mkt_gold
                 new_g = self.stock[sb, 0] + net_g
 
-                # Negative gold desertion penalty
+                # Negative gold desertion penalty (refunding deserted unit workers & food!)
                 g_def = new_g < 0.0
                 if g_def.any():
                     gdb = sb[g_def]
                     lost_u = self.army[gdb] * 0.06
                     self.army[gdb] -= lost_u
                     self.units_lost[gdb] += lost_u.sum(dim=1)
+                    self._refund_lost_units(gdb, lost_u)
 
                 # Pure anti-waste guardrail: tiny negative feedback on capped gold overflow (`2000G` hoarding)
                 if self.milestone_shaping:
@@ -2908,7 +4095,8 @@ class BatchVanillaCoopEnv:
                     wave_distracted = (hrs_w_lb <= 18) | (since_w_lb <= 12)
 
                     squad_near = (in_r == self.squad_loc_reg[lb].unsqueeze(1)) & (~squad_busy.unsqueeze(1))
-                    open_unwalled = fr & (self.chk_wall_tier[lb] < 0.5) & (self.chk_single_dps[lb] < 1.5) & (ext_z > 1.0)
+                    pwr_lb = (self.energy_free[lb] >= 0.0).float().unsqueeze(1)
+                    open_unwalled = fr & (self.chk_wall_tier[lb] < 0.5) & ((self.chk_single_dps[lb] * pwr_lb) < 1.5) & (ext_z > 1.0)
                     n_open_fr = open_unwalled.float().sum(dim=1).clamp(min=1.0)
 
                     # Realistic TAB patrol coverage: 1.15 Rangers/choke suffices on Day 3-9 (slow T1 walkers only),
@@ -2961,29 +4149,31 @@ class BatchVanillaCoopEnv:
                         if no_patrol.any():
                             self.cc_hp[l_b[no_patrol]] = (self.cc_hp[l_b[no_patrol]] - 0.18).clamp(min=0.0)
 
-            # 2e. Noise Decay & Exact Vanilla Active Region Clearing (`1h = 2.5s` step once `squad_transit_h <= 0`!)
-            self.reg_noise[active] *= 0.62
-            clearing = active & (self.active_clear_reg >= 0) & (self.squad_transit_h <= 0.01)
-            if clearing.any():
+            # 2e. Exact Vanilla `LayerActivity >>= 1` every 2.0s (`0.5**(3.5/2.0) = 0.2973` per 3.5s colony hour!)
+            #     + v23 Independent Multi-Squad Combat Loop (`K_SQUADS = 6`) with Nearest-First 2D Particle Clearing!
+            self.reg_noise[active] *= 0.2973
+            if (self.sq_reg >= 0).any() or (self.active_clear_reg >= 0).any():
+                self._sync_squad_summaries()
+            for sq_s in range(K_SQUADS):
+                if not (self.sq_reg[:, sq_s] >= 0).any():
+                    continue
+                clearing = active & (self.sq_reg[:, sq_s] >= 0) & (self.sq_transit_h[:, sq_s] <= 0.01) & (self.sq_units[:, sq_s].sum(dim=1) >= 0.25)
+                if not clearing.any():
+                    continue
                 c_b = b_idx[clearing]
-                c_r = self.active_clear_reg[clearing]
-                arm_c = self.army[clearing]
+                c_r = self.sq_reg[clearing, sq_s]
+                arm_c = self.sq_units[clearing, sq_s]
                 rz = self.reg_zombies[c_b, c_r]
                 mut_c = self.reg_mutants[c_b, c_r]
                 gnt_c = self.reg_giants[c_b, c_r]
                 pre_btk = torch.matmul(rz, self.btk_weights) + mut_c * MUTANT_BTK_WEIGHT + gnt_c * GIANT_BTK_WEIGHT
 
-                # Exact decompiled `ZXRules.dat` per-hour (`2.5s`) noise (`Activity / AttackCycleTime`):
-                # - Ranger: Activity=1 @ 1.0s (1.0/s) -> 0.8 (silent bow!)
-                # - Soldier: Activity=3 @ 0.50s (6.0/s) -> 5.0 (Soldiers are LOUD per second!)
-                # - Sniper: Activity=10 @ 2.20s (4.55/s -> Vet 9.09/s) -> 4.5
-                # - Thanatos Rocket: Activity=500 @ 3.00s (166.7/s!) -> 24.0 (massive localized burst)
-                # With sub-linear saturation past 120 raw noise & target-activity gating.
+                # Exact decompiled `ZXRules.dat` per-hour (`3.5s`) noise (`Activity / AttackCycleTime`, 1.4x of 2.5s):
                 raw_w_noise = (
-                    arm_c[:, 0] * 0.8
-                    + arm_c[:, 1] * 5.0
-                    + arm_c[:, 2] * 4.5
-                    + arm_c[:, 3] * 24.0
+                    arm_c[:, 0] * 1.12
+                    + arm_c[:, 1] * 7.00
+                    + arm_c[:, 2] * 6.30
+                    + arm_c[:, 3] * 33.60
                 )
                 sat_noise = torch.where(
                     raw_w_noise <= 120.0,
@@ -2997,16 +4187,10 @@ class BatchVanillaCoopEnv:
                 self.reg_staleness[c_b, c_r] = 0.0
 
                 xi = 1.0 + (torch.rand(c_b.numel(), generator=self.gen, device=dev) * 2.0 - 1.0) * self.dr_scale
-                # Intra-region movement/push tempo (`0.84..1.12`): fast Rangers/Soldiers & speed-buffed Snipers
-                # sweep scattered pockets faster than unbuffed 1.8-speed Snipers!
-                v_sq_s = self._army_run_speed_per_sec(c_b)
+                v_sq_s = self._squad_run_speed_per_sec(c_b, arm_c)
                 push_tempo = (0.78 + 0.22 * (v_sq_s / 3.0)).clamp(0.84, 1.12)
 
-                # Exact per-hour (`2.5s`) unit kill capacities scaled by intra-region push tempo:
-                # - Splash AOE (Thanatos/Titan 16.5 flood BTK/h) clears swarm flood without overkill;
-                # - Single-target elite fire (`Sniper 2.35, Heavy 1.65, Soldier 1.55, Ranger 0.42`) hits T3/Bosses;
-                # - Leftover single-target fire onto 40-HP walkers is strictly overkill-capped (`Sniper <= 2.15/h`)!
-                aoe_flood_cap = ((arm_c[:, 3] * self.unit_flood_btk_h[3] + arm_c[:, 1] * 0.45) * push_tempo) / xi
+                aoe_flood_cap = ((arm_c[:, 3] * self.unit_flood_btk_h[3] + arm_c[:, 1] * 0.63) * push_tempo) / xi
                 sng_elite_cap = ((arm_c * self.unit_elite_btk_h.unsqueeze(0)).sum(dim=1) * push_tempo) / xi
                 sng_flood_max = (
                     (arm_c[:, 0] * self.unit_flood_btk_h[0] + arm_c[:, 1] * self.unit_flood_btk_h[1] + arm_c[:, 2] * self.unit_flood_btk_h[2])
@@ -3031,10 +4215,6 @@ class BatchVanillaCoopEnv:
                     rz = self.reg_zombies[c_b, c_r]
                     pre_btk = torch.matmul(rz, self.btk_weights) + mut_c * MUTANT_BTK_WEIGHT + gnt_c * GIANT_BTK_WEIGHT
 
-                # Intra-Region Spatial Gradient (Exact Vanilla Ring Physics):
-                # Near edge of a region has slow T1 Walkers (`rz[:, 0]`); deeper middle has T2 Runners (`rz[:, 1:3]`);
-                # far outer edge has T3 Chubbies/Venoms/Harpies (`rz[:, 3:6]`) & Bosses!
-                # Quiet Rangers only pull near-edge Walkers; loud gunfire (`reg_noise >= 90..150`) pulls deep T2/T3 early!
                 reg_non_boss_btk = torch.matmul(rz, self.btk_weights).clamp(min=0.1)
                 cur_noise = self.reg_noise[c_b, c_r]
                 front_budget = 6.0 + 0.42 * cur_noise
@@ -3042,26 +4222,22 @@ class BatchVanillaCoopEnv:
 
                 t1_rem = rz[:, 0]
                 t12_rem = rz[:, :3].sum(dim=1)
-                # Smooth spatial & acoustic T3 pull curve (avoids binary cliff where 4 Snipers teleport all far-edge Harpies!)
                 deep_penetration = (1.0 - (t12_rem / 75.0).clamp(0.0, 1.0))
                 noise_t3_pull = ((cur_noise - 140.0) / 240.0).clamp(0.0, 1.0)
                 t3_reach = torch.maximum(deep_penetration, noise_t3_pull)
                 t3_gate = front_frac * t3_reach
                 gnt_engaged = (gnt_c > 0.05) & ((t12_rem < 35.0) | (cur_noise >= 260.0))
 
-                # 1. AOE clears Weak/Med/Strong (`rz[:, :3]`) in the engaged front
                 flood_btk_tot = (rz[:, 0] * 1.0 + rz[:, 1] * 1.6 + rz[:, 2] * 1.8).clamp(min=1e-4)
                 front_flood_btk = flood_btk_tot * front_frac
                 aoe_killed_flood = torch.minimum(front_flood_btk, aoe_flood_cap)
 
-                # 2. Single-target prioritizes Frontline Chubbies (bullet sponge!) & Engaged Bosses, then Harpies & Venoms
                 front_chubby_btk = rz[:, 3] * 6.0 * t3_gate
                 front_venom_btk = rz[:, 4] * 3.0 * t3_gate
                 front_harpy_btk = rz[:, 5] * 3.0 * t3_gate
                 front_mut_btk = mut_c * MUTANT_BTK_WEIGHT * torch.where((t1_rem < 25.0) | (cur_noise >= 110.0), 1.0, 0.25)
                 front_gnt_btk = torch.where(gnt_engaged, gnt_c * GIANT_BTK_WEIGHT, torch.zeros_like(gnt_c))
 
-                # Chubby body-blocks up to 50% of single-target shots while alive in the front!
                 sng_rem = sng_elite_cap.clone()
                 chub_kill_btk = torch.minimum(front_chubby_btk, sng_rem * 0.55)
                 sng_rem = (sng_rem - chub_kill_btk).clamp(min=0.0)
@@ -3070,12 +4246,10 @@ class BatchVanillaCoopEnv:
                 boss_kill_btk = torch.minimum(front_mut_btk + front_gnt_btk, sng_rem * 0.70)
                 sng_rem = (sng_rem - boss_kill_btk).clamp(min=0.0)
 
-                # Fast Harpies (`5.0` spd) & Ranged Venoms (`4.5` rng) targeted next
                 hv_tot_btk = (front_harpy_btk + front_venom_btk).clamp(min=1e-5)
                 hv_kill_btk = torch.minimum(front_harpy_btk + front_venom_btk, sng_rem)
                 sng_rem = (sng_rem - hv_kill_btk).clamp(min=0.0)
 
-                # Extra leftover shots finish remaining front Chubbies/Bosses, then overkill-capped Flood
                 extra_chub = torch.minimum(front_chubby_btk - chub_kill_btk, sng_rem)
                 chub_kill_btk += extra_chub
                 sng_rem = (sng_rem - extra_chub).clamp(min=0.0)
@@ -3088,7 +4262,6 @@ class BatchVanillaCoopEnv:
                 sng_killed_flood = torch.minimum(front_flood_btk - aoe_killed_flood, sng_flood_max * spare_shot_ratio)
                 tot_flood_killed = aoe_killed_flood + sng_killed_flood
 
-                # Deduct killed zombies from region pools cleanly
                 f_drop = (tot_flood_killed / flood_btk_tot).clamp(0.0, 1.0)
                 rz[:, :3] *= (1.0 - f_drop).unsqueeze(-1)
                 rz[:, 3] = (rz[:, 3] - chub_kill_btk / 6.0).clamp(min=0.0)
@@ -3110,12 +4283,10 @@ class BatchVanillaCoopEnv:
                     + self.reg_mutants[c_b, c_r] * MUTANT_BTK_WEIGHT
                     + self.reg_giants[c_b, c_r] * GIANT_BTK_WEIGHT
                 )
-                self.killed_btk[c_b] += (pre_btk - post_btk).clamp(min=0.0)
+                killed_now_btk = (pre_btk - post_btk).clamp(min=0.0)
+                self.killed_btk[c_b] += killed_now_btk
 
-                # 3. Hourly Counter-Attack from Surviving Engaged Enemies (Speed Kiting + Weapon Range First-Strike + Armor vs Acid!)
                 if self.strictness > 0.05:
-                    # Exact vanilla weapon ranges (`vanilla_zxrules_full.json`):
-                    # Ranger=6.0, Soldier=5.0 (outranges 4.0-range Venom by 1.0), Sniper=8.0, Thanatos Rocket=10.0!
                     arm_tot_c = arm_c.sum(dim=1).clamp(min=1.0)
                     eff_range = (
                         arm_c[:, 0] * 6.0
@@ -3123,18 +4294,15 @@ class BatchVanillaCoopEnv:
                         + arm_c[:, 2] * 8.0
                         + arm_c[:, 3] * 10.0
                     ) / arm_tot_c
-                    range_adv = ((eff_range - 5.0) / 3.5).clamp(0.0, 1.15)  # 0.0=Soldier(5.0) -> 0.86=Sniper(8.0), 1.15=Thanatos(10.0)
+                    range_adv = ((eff_range - 5.0) / 3.5).clamp(0.0, 1.15)
                     venom_range_mul = (1.18 - 0.72 * range_adv).clamp(min=0.38)
                     harpy_range_mul = (1.15 - 0.50 * range_adv).clamp(min=0.55)
 
-                    # Near-edge T1 Walkers (`0.40/s`) are kited by ALL units (`92%` avoidance);
-                    # T2 Runners (`1.75/s`) are kited by `4.0` Rangers (`88%`), tightly matched vs `1.8` Snipers!
                     walker_share = (rz[:, 0] / (rz[:, :3].sum(dim=1).clamp(min=1.0))).clamp(0.0, 1.0)
                     runner_kite = ((v_sq_s - 1.80) / (4.00 - 1.80)).clamp(0.05, 0.88)
                     eff_flood_avoid = walker_share * 0.92 + (1.0 - walker_share) * runner_kite
 
                     surv_front_flood = (front_flood_btk - tot_flood_killed).clamp(min=0.0)
-                    # Slow T1 Walkers (`0.40/s`) cannot close ranged distance unless surviving flood exceeds ranged screen!
                     ranged_walker_screen = arm_c.sum(dim=1) * walker_share * 1.35 * (eff_range / 6.0)
                     melee_reaching_flood = (surv_front_flood - ranged_walker_screen).clamp(min=0.0)
                     surv_front_harpy = ((front_harpy_btk * (1.0 - hv_drop)) / 3.0).clamp(min=0.0)
@@ -3142,30 +4310,25 @@ class BatchVanillaCoopEnv:
                     surv_front_mut = ((front_mut_btk * (1.0 - b_drop)) / MUTANT_BTK_WEIGHT).clamp(min=0.0)
                     surv_front_gnt = ((front_gnt_btk * (1.0 - b_drop)) / GIANT_BTK_WEIGHT).clamp(min=0.0)
 
-                    # Mutant melee swipe generates secondary LayerActivity noise cascade (`Activity=200`)!
                     if (surv_front_mut > 0.05).any():
                         self.reg_noise[c_b, c_r] += surv_front_mut * 220.0 * self.noise_mul[clearing]
 
-                    # Exact vanilla counter-attack DPS (`vanilla_zxrules_full.json`, `1h = 2.5s`):
-                    # Harpy = 100 DPS (30@0.30s), Mutant = 60 DPS (30@0.50s, r=2.6), Giant = 200 DPS (160@0.80s, r=3.5), Venom = 15 DPS (30@2.0s, r=0.75)!
                     phys_dmg = (
-                        melee_reaching_flood * 3.8 * (1.0 - eff_flood_avoid)
-                        + surv_front_harpy * 135.0 * harpy_range_mul  # Harpy: 5.0 speed, 100 DPS melee (range pre-empts!)
-                        + surv_front_mut * 330.0                      # Mutant: 6.0 speed, 60 DPS x ~2.2 cleave targets
-                        + surv_front_gnt * 520.0                      # Giant: 4.0 speed, 200 DPS wide-cleave (3.33x Mutant!)
+                        melee_reaching_flood * 5.32 * (1.0 - eff_flood_avoid)
+                        + surv_front_harpy * 189.0 * harpy_range_mul
+                        + surv_front_mut * 462.0
+                        + surv_front_gnt * 728.0
                     ) * xi * self.strictness
                     acid_mul = torch.where(self.coop_tech[clearing] >= 4, 0.60, 1.00)
-                    acid_dmg = (surv_front_venom * 37.5 * venom_range_mul * acid_mul) * xi * self.strictness  # Venom: 15 DPS, 4.0 range!
+                    acid_dmg = (surv_front_venom * 52.5 * venom_range_mul * acid_mul) * xi * self.strictness
 
-                    loss_ratio = self._apply_squad_damage(c_b, phys_dmg, acid_dmg)
-                    # Auto-retreat if hourly casualties exceed 20% of squad (prevents feeding entire army one-by-one into a Giant!)
-                    routed = loss_ratio >= 0.20
+                    loss_ratio = self._apply_sub_squad_damage(c_b, sq_s, phys_dmg, acid_dmg)
+                    routed = (loss_ratio >= 0.25) | (self.sq_units[c_b, sq_s].sum(dim=1) < 0.25)
                     if routed.any():
                         rb = c_b[routed]
-                        dist_h = torch.sqrt(self.reg_dist_sq[rb, c_r[routed], self.home_reg[rb]])
-                        self.squad_transit_h[rb] = (dist_h / self._army_speed_cells_per_hour(rb)) * 0.75 * self.strictness
-                        self.active_clear_reg[rb] = -1
-                        self.squad_loc_reg[rb] = self.home_reg[rb]
+                        self.sq_reg[rb, sq_s] = -1
+                        self.sq_units[rb, sq_s] = 0.0
+                        self.sq_transit_h[rb, sq_s] = 0.0
 
                 cleared_now = (post_btk < 1.2) & (self.reg_doom_hp[c_b, c_r] <= 0.0)
                 if cleared_now.any():
@@ -3174,7 +4337,9 @@ class BatchVanillaCoopEnv:
                     self.reg_zombies[cb_win, cr_win] = 0.0
                     self.reg_mutants[cb_win, cr_win] = 0.0
                     self.reg_giants[cb_win, cr_win] = 0.0
-                    self.active_clear_reg[cb_win] = -1
+                    self.sq_reg[cb_win, sq_s] = -1
+                    self.sq_units[cb_win, sq_s] = 0.0
+                    self.sq_transit_h[cb_win, sq_s] = 0.0
                     nbs = self.reg_adj[cb_win, cr_win]
                     self.reg_explored[cb_win] = torch.where(
                         nbs & (self.reg_explored[cb_win] < 0.35),
@@ -3182,7 +4347,9 @@ class BatchVanillaCoopEnv:
                         self.reg_explored[cb_win],
                     )
                 if self.spatial_sim is not None:
-                    self.spatial_sim.sync_clear_region(c_b, c_r, post_btk / pre_btk.clamp(min=0.1), cleared_now)
+                    cc_xy_c = self.reg_cent[c_b, self.home_reg[c_b]]
+                    self.spatial_sim.sync_clear_particles_2d(c_b, c_r, killed_now_btk, cc_xy_c, cleared_now)
+            self._sync_squad_summaries()
 
             # 2f. Decompiled Vanilla `LayerActivity` Inverse-Square Noise Wake
             peak_A, peak_r = self.reg_noise.max(dim=1)
@@ -3200,7 +4367,7 @@ class BatchVanillaCoopEnv:
                     nr_is_ctrl = self.reg_controlled[nb, nr]
                     adj_wild = self.reg_adj[nb, nr] & (~self.reg_controlled[nb])
                     roam_src_mask = torch.where(nr_is_ctrl.unsqueeze(1), adj_wild.float(), (~self.reg_controlled[nb]).float())
-                    pulled_frac = (1.0 - torch.pow(1.0 - p_roam, 2.5)) * 0.35 * roam_src_mask
+                    pulled_frac = (1.0 - torch.pow(1.0 - p_roam, 3.5)) * 0.35 * roam_src_mask
                     pulled_z = self.reg_zombies[nb] * pulled_frac.unsqueeze(-1)
                     self.reg_zombies[nb] -= pulled_z
                     wild_dst = ~nr_is_ctrl
@@ -3449,12 +4616,14 @@ class BatchVanillaCoopEnv:
                     self.last_s1_econ[lost] = self._compute_stage1_econ_score()[lost]
                     if self.econ_focus_stage >= 2:
                         surv_l = (self.hour[lost].float() / self.max_hours[lost].float().clamp(min=1.0)).clamp(0.0, 1.0)
-                        fm_pen = 2.6 * (1.0 - 0.65 * surv_l)
+                        # v24.4 Semi-MDP Non-Negative Value Shift: strictly non-negative terminal returns (`V(s) >= 0`)
+                        # eliminate the `0.998 * V(s) > 1.000 * V(s)` Wait-spam discount sign-flip under 0h/1h clock!
+                        # Exact `R(win) - R(loss)` gap is preserved 1:1 via matching `+2.6/+3.0` shift on `survived`/`stage_cleared`.
                         is_fm_l = (self.ep_target_waves[lost] == 0) & (self.ep_phase_cap[lost] == 0)
-                        event_bonus[lost] -= torch.where(
+                        event_bonus[lost] += torch.where(
                             is_fm_l,
-                            fm_pen,
-                            torch.full_like(fm_pen, 3.0),
+                            1.69 * surv_l,
+                            torch.zeros_like(surv_l),
                         )
                     else:
                         event_bonus[lost] -= 2.5
@@ -3474,12 +4643,12 @@ class BatchVanillaCoopEnv:
                     s1_sc = self._compute_stage1_econ_score()[stage_cleared]
                     if self.econ_focus_stage >= 3:
                         pc_c = self.ep_phase_cap[stage_cleared]
-                        inf_den = torch.where(pc_c == 1, 220.0, torch.where(pc_c == 2, 480.0, 650.0))
-                        inf_mul = (1.0 - self.colonists_infected[stage_cleared] / inf_den).clamp(0.30, 1.0)
+                        inf_den = torch.where(pc_c == 1, 180.0, torch.where(pc_c == 2, 340.0, 480.0))
+                        inf_mul = (1.0 - self.colonists_infected[stage_cleared] / inf_den).clamp(0.25, 1.0)
                         wf = self.ep_waves_faced[stage_cleared].clamp(min=1.0)
                         wc_rate = ((wf - self.ep_waves_breached[stage_cleared]) / wf).clamp(0.0, 1.0)
                         def_mul = 0.72 + 0.28 * wc_rate
-                        base_b = torch.where(pc_c == 1, 2.0, torch.where(pc_c == 2, 2.2, 2.5))
+                        base_b = torch.where(pc_c == 1, 5.0, torch.where(pc_c == 2, 5.2, 5.5))
                         scale_b = torch.where(pc_c == 1, 3.4, torch.where(pc_c == 2, 3.6, 3.8))
                         event_bonus[stage_cleared] += base_b + scale_b * s1_sc * inf_mul * def_mul
                     elif self.econ_focus_stage >= 2:
@@ -3488,7 +4657,7 @@ class BatchVanillaCoopEnv:
                         wf = self.ep_waves_faced[stage_cleared].clamp(min=1.0)
                         wc_rate = ((wf - self.ep_waves_breached[stage_cleared]) / wf).clamp(0.0, 1.0)
                         def_mul = 0.72 + 0.28 * wc_rate
-                        event_bonus[stage_cleared] += 2.0 + 3.4 * s1_sc * inf_mul * def_mul
+                        event_bonus[stage_cleared] += 5.0 + 3.4 * s1_sc * inf_mul * def_mul
                     else:
                         clean_mul = (1.0 - self.colonists_infected[stage_cleared] / 250.0).clamp(0.45, 1.0)
                         event_bonus[stage_cleared] += 2.0 + 3.0 * s1_sc * clean_mul
@@ -3503,7 +4672,6 @@ class BatchVanillaCoopEnv:
                         tech_ready = (
                             (self.facility_tier[stage_cleared].float() * 0.22)
                             + (self.econ_tech[stage_cleared].float() * 0.18)
-                            + (self.barracks_count[stage_cleared].clamp(max=3.0) * 0.12)
                             + ((self.army[stage_cleared, 2] + self.army[stage_cleared, 3] * 2.5) / 25.0).clamp(max=0.50)
                         ).clamp(0.0, 1.25)
                         event_bonus[stage_cleared] += 0.65 + 0.95 * pace_sc.clamp(0.0, 1.45) + 0.45 * tech_ready
@@ -3515,10 +4683,10 @@ class BatchVanillaCoopEnv:
                 self.last_vanilla_score[survived] = self.compute_official_vanilla_score()[survived]
                 if self.econ_focus_stage >= 2:
                     s_fm = self._compute_stage1_econ_score()[survived]
-                    inf_mul = (1.0 - self.colonists_infected[survived] / 700.0).clamp(0.35, 1.0)
+                    inf_mul = (1.0 - self.colonists_infected[survived] / 550.0).clamp(0.25, 1.0)
                     off_bon = 0.25 * (self._compute_rl_official_raw_score()[survived] / 3000.0)
                     self.last_s1_econ[survived] = s_fm
-                    fm_win_base = 6.0 if self.econ_focus_stage >= 3 else 4.5
+                    fm_win_base = 8.6 if self.econ_focus_stage >= 3 else 7.1
                     event_bonus[survived] += fm_win_base + 3.0 * s_fm * inf_mul + off_bon
                 elif not self.pure_outcome_rewards:
                     if self.milestone_shaping:
@@ -3527,25 +4695,90 @@ class BatchVanillaCoopEnv:
                     else:
                         event_bonus[survived] += 2.2  # Official Victory Bonus on top of Survival^2 * Score
 
+            # 2j. v24 Exact 1h Event-Driven Wakeup: stop advancing `still_adv` immediately at this exact 1h mark
+            # whenever ANY high-signal game event lands (8h econ tick, major infra/tech finish, Mayor popup,
+            # imminent/active wave <=12h, breach/leak alert, or busy K=8 burst continuation)!
+            ev_wave_h = ((self.next_wave_hour - self.hour) <= 12) | (
+                (self.spatial_sim.active_wave_remaining_btk > 0.5)
+                if self.spatial_sim is not None
+                else torch.zeros(B, dtype=torch.bool, device=dev)
+            )
+            ev_breach_h = (
+                (self.spatial_sim.recent_breach_alert >= 0.75)
+                if self.spatial_sim is not None
+                else torch.zeros(B, dtype=torch.bool, device=dev)
+            )
+            wake_now = settle | ev_build | self.mayor_pending | ev_wave_h | ev_breach_h | hit_burst_cap
+            still_adv = still_adv & (~wake_now) & (~self.done)
+
+        # Batched Coupled Co-op Teammate Action (flushed ONCE every 4 steps for all arenas reaching `hour >= ally_next_act_h`
+        # — eliminates the 8x FCP neural-net call explosion caused by async `hour % 8 == 0` desynchronization!)
+        if self.coop_interference and clock_adv.any():
+            self._ally_batch_tick = (self._ally_batch_tick + 1) & 3
+            if self._ally_batch_tick == 0:
+                self._step_coupled_teammate()
+
+        # Refresh v23 real-zombie-position 32x32 progressive safe frontier ONCE per decision step (4x faster than hourly!)
+        if self.spatial_sim is not None and clock_adv.any():
+            ca_idx = torch.nonzero(clock_adv, as_tuple=False).squeeze(-1)
+            self.spatial_sim.compute_progressive_safe_grid(self, b_idx=ca_idx)
+            z_btk_h = torch.matmul(self.reg_zombies[ca_idx], self.btk_weights) + self.reg_mutants[ca_idx] * MUTANT_BTK_WEIGHT + self.reg_giants[ca_idx] * GIANT_BTK_WEIGHT
+            auto_ctrl = self.reg_valid[ca_idx] & (~self.reg_controlled[ca_idx]) & (~self.reg_ally_owned[ca_idx]) & (self.reg_safe_frac[ca_idx] >= 0.88) & (z_btk_h < 8.0) & (self.reg_doom_hp[ca_idx] <= 0.0)
+            if auto_ctrl.any():
+                self.reg_controlled[ca_idx] = self.reg_controlled[ca_idx] | auto_ctrl
+
         # Pure-outcome economy soft-lock penalty:
         # 1) 0 Sawmills built/queued, Wood < MillWood (20W), and Energy < Sawmill (4E * energy_mul) with no power queued.
         # 2) v12: `Wk < 1 & F < 4 & G >= 120` idle stall with no Food/Housing queued (eliminates v11's 7-day `Wait_SaveGold` loop!).
         q_act_m = self.q_rem_h > 0.0
         has_wood_q = (q_act_m & (self.q_kind == Q_WOOD)).any(dim=1)
         has_pow_q = (q_act_m & (self.q_kind == Q_POWER)).any(dim=1)
+        has_tesla_q = (q_act_m & (self.q_kind == Q_TESLA)).any(dim=1)
+        has_food_q_sl = (q_act_m & (self.q_kind == Q_FOOD)).any(dim=1)
+        has_house_q_sl = (q_act_m & (self.q_kind == Q_HOUSING)).any(dim=1)
         no_wood_prod = (self.reg_wood_built.sum(dim=1) < 0.5) & (~has_wood_q)
-        soft_locked = (~self.done) & no_wood_prod & (self.stock[:, 1] < MILL_COST[1]) & (self.energy_free < 4.0 * self.energy_mul) & (~has_pow_q)
+        need_tesla_for_wood = self.home_wood_needs_tesla & (self.reg_power_cov[b_idx, self.home_reg] < 0.70) & (~has_tesla_q)
+        soft_locked = clock_adv & no_wood_prod & (
+            ((self.stock[:, 1] < MILL_COST[1]) & (self.energy_free < 4.0 * self.energy_mul) & (~has_pow_q))
+            | (need_tesla_for_wood & (self.stock[:, 1] < TESLA_TOWER_COST[1]))
+        )
         if soft_locked.any():
             event_bonus[soft_locked] -= 0.25 if self.stage1_econ_focus else 0.08
+        # Energy-Worker deadlock (`E < 1*energy_mul` cannot build Tent + `Wk < 4` cannot build MillWood with none queued):
+        # Agent now has native `ACT_PAUSE_FACILITY` (ZX.Commands.PauseProduction) to immediately reclaim +4..10 Wk & E in 0h!
+        ew_locked = (
+            clock_adv
+            & (self.hour >= 24)
+            & (self.energy_free < 1.0 * self.energy_mul)
+            & (self.workers_free < 4.0)
+            & (~has_pow_q)
+            & (~has_house_q_sl)
+        )
+        if ew_locked.any():
+            event_bonus[ew_locked] -= 0.22 if self.stage1_econ_focus else 0.12
         if self.stage1_econ_focus:
-            has_food_q = (q_act_m & (self.q_kind == Q_FOOD)).any(dim=1)
-            has_house_q = (q_act_m & (self.q_kind == Q_HOUSING)).any(dim=1)
-            food_stall = (~self.done) & (self.hour >= 24) & (self.workers_free < 1.0) & (self.food_free < 4.0) & (self.stock[:, 0] >= 120.0) & (~has_food_q) & (~has_house_q)
+            food_stall = clock_adv & (self.hour >= 24) & (self.workers_free < 1.0) & (self.food_free < 4.0) & (self.stock[:, 0] >= 120.0) & (~has_food_q_sl) & (~has_house_q_sl)
             if food_stall.any():
                 event_bonus[food_stall] -= 0.10
+            # Calibrated immediate infection deterrence (complements authentic -10/colonist in official score
+            # without 4x over-penalizing midgame expansion!)
+            delta_inf_step = (self.colonists_infected - prev_inf_step).clamp(min=0.0)
+            if (delta_inf_step > 0.5).any():
+                event_bonus -= (delta_inf_step * 0.003).clamp(max=0.35)
 
         new_pot = self._compute_shaping_potential()
-        if self.stage1_econ_focus:
+        new_raw_score = self._compute_rl_official_raw_score()
+        r_official_delta = (new_raw_score - self.prev_raw_score) / 3000.0
+        self.prev_raw_score = new_raw_score
+
+        alpha = float(self.shaping_alpha)
+        if alpha <= 1e-6:
+            # Phase 2C: 100% Pure Telescoping Official Vanilla Score (zero PBRS, zero artificial event bonuses!)
+            new_s1 = self._compute_stage1_econ_score()
+            self.prev_s1_econ = new_s1
+            self.prev_potential = new_pot
+            reward = r_official_delta
+        elif self.stage1_econ_focus:
             new_s1 = self._compute_stage1_econ_score()
             raw_r_run = 0.45 * (new_s1 - self.prev_s1_econ)
             # On FullMatch (`ep_target_waves == 0`), cap catastrophic per-step collapse drop at `-0.08` so
@@ -3554,24 +4787,24 @@ class BatchVanillaCoopEnv:
             is_fm_arena = (self.ep_target_waves == 0) & (self.ep_phase_cap == 0)
             r_run = torch.where(is_fm_arena, raw_r_run.clamp(min=-0.08), raw_r_run)
             self.prev_s1_econ = new_s1
-            reward = r_run + event_bonus
+            r_shaped = r_run + event_bonus
+            reward = r_shaped if alpha >= 0.9999 else (alpha * r_shaped + (1.0 - alpha) * r_official_delta)
             self.prev_potential = new_pot
         elif self.pure_outcome_rewards:
-            # 1. Telescoping difficulty-normalized official vanilla TAB score delta (`S_REF = 3000.0`):
-            #    Full-match victory delivers the exact +10,000..+20,000 official win + cleanliness bonus.
-            new_raw_score = self._compute_rl_official_raw_score()
-            r_score = (new_raw_score - self.prev_raw_score) / 3000.0
-            self.prev_raw_score = new_raw_score
-            # 2. True Ng et al. (1999) PBRS bridge: zero `Phi(s')` ONLY on true terminal states (`done & ~truncated`)
-            #    so truncated wave-stage exits preserve `Phi(s')` consistently with critic bootstrapping `V(s_T)`.
+            # True Ng et al. (1999) PBRS bridge: zero `Phi(s')` ONLY on true terminal states (`done & ~truncated`)
+            # so truncated wave-stage exits preserve `Phi(s')` consistently with critic bootstrapping `V(s_T)`.
             true_term = self.done & (~self.truncated)
             next_pot_eff = torch.where(true_term, torch.zeros_like(new_pot), new_pot)
             r_shape = 0.35 * (self.shaping_gamma * next_pot_eff - self.prev_potential)
-            reward = r_score + r_shape + event_bonus
+            reward = r_official_delta + alpha * (r_shape + event_bonus)
             self.prev_potential = next_pot_eff
         else:
-            reward = (new_pot - self.prev_potential) + event_bonus
+            r_shaped = (new_pot - self.prev_potential) + event_bonus
+            reward = r_shaped if alpha >= 0.9999 else (alpha * r_shaped + (1.0 - alpha) * r_official_delta)
             self.prev_potential = new_pot
+
+        if self.midgame_fork_prob > 0.0:
+            self._capture_midgame_snapshots()
 
         info = {
             "win_rate": float(self.won[self.done].float().mean().item()) if self.done.any() else 0.0,
@@ -3583,6 +4816,60 @@ class BatchVanillaCoopEnv:
         }
         obs = self.observe()
         return obs, reward, self.done.clone(), info
+
+    def _apply_sub_squad_damage(
+        self,
+        sub_b: torch.Tensor,
+        slot_s: int,
+        phys_dmg: torch.Tensor,
+        acid_dmg: torch.Tensor,
+    ) -> torch.Tensor:
+        """Applies physical + armor-ignoring acid damage strictly to offensive squad `slot_s`,
+        deducting losses identically from BOTH `sq_units[sub_b, slot_s]` and `army[sub_b]`."""
+        if sub_b.numel() == 0:
+            return torch.zeros(0, dtype=torch.float32, device=self.device)
+        arm = torch.minimum(self.sq_units[sub_b, slot_s].clamp(min=0.0), self.army[sub_b].clamp(min=0.0))
+        tot_before = arm.sum(dim=1).clamp(min=1e-4)
+
+        front_so_hp = arm[:, 1] * self.unit_eff_hp[1]
+        front_hv_hp = arm[:, 3] * self.unit_eff_hp[3]
+        front_pool = front_so_hp + front_hv_hp
+        back_pool_raw = arm[:, 0] * self.unit_eff_hp[0] + arm[:, 2] * self.unit_eff_hp[2]
+        sustain_shield = front_pool * 0.12
+
+        has_back = back_pool_raw >= 20.0
+        has_front = front_pool >= 20.0
+        so_acid_share = front_so_hp / front_pool.clamp(min=1.0)
+        front_vdf = so_acid_share * self.unit_venom_f[1] + (1.0 - so_acid_share) * self.unit_venom_f[3]
+        front_acid = acid_dmg * torch.where(has_back, 0.55, 0.88) * front_vdf
+        back_acid = acid_dmg * torch.where(has_front, 0.35, 0.85)
+
+        net_front_dmg = (phys_dmg * torch.where(has_back, 0.82, 1.00) + front_acid - sustain_shield).clamp(min=0.0)
+        front_absorbed = torch.minimum(front_pool * 0.72, net_front_dmg)
+        back_spill_phys = (net_front_dmg - front_absorbed) + torch.where(has_back, phys_dmg * 0.18, torch.zeros_like(phys_dmg))
+
+        if (front_absorbed > 0.5).any():
+            so_share = front_so_hp / front_pool.clamp(min=1.0)
+            lost_so = torch.minimum(arm[:, 1], (front_absorbed * so_share) / self.unit_eff_hp[1])
+            lost_hv = torch.minimum(arm[:, 3], (front_absorbed * (1.0 - so_share)) / self.unit_eff_hp[3])
+        else:
+            lost_so = torch.zeros_like(arm[:, 1])
+            lost_hv = torch.zeros_like(arm[:, 3])
+
+        back_shield = arm[:, 0] * 7.0 + arm[:, 2] * 18.0
+        back_tot_dmg = (back_spill_phys + back_acid - back_shield).clamp(min=0.0)
+        back_pool = back_pool_raw.clamp(min=1.0)
+        r_share = (arm[:, 0] * self.unit_eff_hp[0]) / back_pool
+        lost_r = torch.minimum(arm[:, 0], (back_tot_dmg * r_share) / self.unit_eff_hp[0])
+        lost_sn = torch.minimum(arm[:, 2], (back_tot_dmg * (1.0 - r_share)) / self.unit_eff_hp[2])
+
+        lost_vec = torch.minimum(torch.stack([lost_r, lost_so, lost_sn, lost_hv], dim=1).clamp(min=0.0), self.army[sub_b].clamp(min=0.0))
+        self.sq_units[sub_b, slot_s] = (arm - lost_vec).clamp(min=0.0)
+        self.army[sub_b] = (self.army[sub_b] - lost_vec).clamp(min=0.0)
+        lost_sum = lost_vec.sum(dim=1)
+        self.units_lost[sub_b] += lost_sum
+        self._refund_lost_units(sub_b, lost_vec)
+        return (lost_sum / tot_before).clamp(0.0, 1.0)
 
     def _apply_squad_damage(
         self,
@@ -3640,7 +4927,13 @@ class BatchVanillaCoopEnv:
         self.army[sub_b] = (arm - lost_vec).clamp(min=0.0)
         lost_sum = lost_vec.sum(dim=1)
         self.units_lost[sub_b] += lost_sum
+        self._refund_lost_units(sub_b, lost_vec)
         return (lost_sum / tot_before).clamp(0.0, 1.0)
+
+    def _refund_lost_units(self, sub_b: torch.Tensor, lost_vec: torch.Tensor) -> None:
+        """Exact vanilla economy refund on unit death: frees `WorkersNeeded` (1 each) and `FoodNeeded` (0/1/1/2)."""
+        self.workers_free[sub_b] += lost_vec.sum(dim=1)
+        self.food_free[sub_b] += lost_vec[:, 1] + lost_vec[:, 2] + lost_vec[:, 3] * 2.0
 
     def _adjudicate_final_swarm_360(self, sub_b: torch.Tensor, base_final_btk: torch.Tensor) -> None:
         """Exact 360° All-Direction Final Swarm: awakens remaining wild zombies/DoomPools/Mutants/Giants
@@ -3790,12 +5083,12 @@ class BatchVanillaCoopEnv:
             self.ep_waves_walled[sub_b] += has_wall_pre.float()
             self.ep_waves_garrisoned[sub_b] += is_garrisoned_here.float()
 
-        # Unprepared surprise scatter: neither walled, garrisoned, nor turreted against a real wave (`>= 45 BTK`)
-        unprepared = (~has_wall_pre) & (~is_garrisoned_here) & ((self.chk_single_dps[sub_b, hit_c] + self.chk_aoe_dps[sub_b, hit_c]) < 2.0) & (incoming_btk >= 45.0) & (self.strictness > 0.05)
+        # Exact Vanilla brownout (`DisableWithoutEnergy: true` on Ballista, ShockingTower, AND Executor -> 0.0 DPS!)
+        pwr_ok = torch.where(self.energy_free[sub_b] >= 0.0, 1.0, 0.0)
+        # Unprepared surprise scatter: neither walled, garrisoned, nor powered-turreted against a real wave (`>= 45 BTK`)
+        unprepared = (~has_wall_pre) & (~is_garrisoned_here) & (((self.chk_single_dps[sub_b, hit_c] + self.chk_aoe_dps[sub_b, hit_c]) * pwr_ok) < 2.0) & (incoming_btk >= 45.0) & (self.strictness > 0.05)
         if unprepared.any():
             self._damage_houses_in_region(sub_b[unprepared], inner_r[unprepared], 0.14)
-
-        pwr_ok = torch.where(self.energy_free[sub_b] >= 0.0, 1.0, 0.25)
         xi = 1.0 + (torch.rand(n, generator=self.gen, device=dev) * 2.0 - 1.0) * self.dr_scale
         arm = self.army[sub_b]
 
@@ -3822,15 +5115,15 @@ class BatchVanillaCoopEnv:
 
         # 1. AOE Splash (ShockTower/Executor + Thanatos/Titan) vaporizes Flood without overkill cap
         tower_aoe_h = self.chk_aoe_dps[sub_b, hit_c] * pwr_ok
-        unit_aoe_h = eff_march * (arm[:, 3] * self.unit_flood_btk_h[3] + arm[:, 1] * 0.35)
+        unit_aoe_h = eff_march * (arm[:, 3] * self.unit_flood_btk_h[3] + arm[:, 1] * 0.49)
         tot_aoe_cap = ((tower_aoe_h + unit_aoe_h) * clash_hours) / xi
         aoe_killed_flood = torch.minimum(flood_btk, tot_aoe_cap)
         spare_aoe = (tot_aoe_cap - aoe_killed_flood).clamp(min=0.0)
         # ShockTower/Thanatos splash also kills 120-HP Harpies/Venoms in range (`35%` splash overlap), barely tickles Chubby/Boss!
         aoe_chip_hv = spare_aoe * 0.35
 
-        # 2. Single-Target Volley (Towers + Snipers/Soldiers/Rangers): Chubbies & Bosses soak shots first!
-        tower_sng_h = self.chk_single_dps[sub_b, hit_c]
+        # 2. Single-Target Volley (Towers + Snipers/Soldiers/Rangers): Ballista ALSO shuts off in brownout (`* pwr_ok`)!
+        tower_sng_h = self.chk_single_dps[sub_b, hit_c] * pwr_ok
         unit_sng_elite_h = eff_march * (arm * self.unit_elite_btk_h.unsqueeze(0)).sum(dim=1)
         sng_elite_cap = ((tower_sng_h + unit_sng_elite_h) * clash_hours) / xi
 
@@ -3888,10 +5181,10 @@ class BatchVanillaCoopEnv:
         w_tier = self.chk_wall_tier[sub_b, hit_c]
         acid_mul = torch.where(self.coop_tech[sub_b] >= 4, 0.60, 1.00)
 
-        # - Venoms spit armor-ignoring acid over walls at defenders & towers!
+        # - Venoms spit armor-ignoring acid over walls at defenders & towers (exact 3.5s/h rate)!
         if (rem_venom > 1.0).any() and self.strictness > 0.05:
             vb = sub_b[rem_venom > 1.0]
-            v_acid = rem_venom[rem_venom > 1.0] * 12.0 * acid_mul[rem_venom > 1.0] * eff_march[rem_venom > 1.0]
+            v_acid = rem_venom[rem_venom > 1.0] * 16.8 * acid_mul[rem_venom > 1.0] * eff_march[rem_venom > 1.0]
             self._apply_squad_damage(vb, torch.zeros_like(v_acid), v_acid)
 
         # - Harpies (`Spd=5.0`) VAULT straight over Tier-1 single walls (`w_tier < 1.8`) without breaking the wall!
@@ -3899,14 +5192,15 @@ class BatchVanillaCoopEnv:
         wall_harpy_btk = rem_harpy - vaulted_harpy_btk
 
         # - CoopTech_ShockSuppression (`-30%` enemy attack speed -> `10/7 = 1.428x` effective wall hold; Spire extends to Bosses!)
-        has_powered_shock = (self.chk_aoe_dps[sub_b, hit_c] >= 12.0) & (self.energy_free[sub_b] >= 0.0) & (self.coop_tech[sub_b] >= 2)
+        #   Threshold `>= 16.0` (1 ShockingTower at cov>=0.48 = 16.13, prevents 3 Ballistas = 13.44 from false-triggering!)
+        has_powered_shock = (self.chk_aoe_dps[sub_b, hit_c] >= 16.0) & (self.energy_free[sub_b] >= 0.0) & (self.coop_tech[sub_b] >= 2)
         non_boss_suppress = torch.where(has_powered_shock, 0.70, 1.00)
         boss_suppress = torch.where(has_powered_shock & self.telescope_done[sub_b], 0.70, 1.00)
 
         wall_dmg = (
-            (rem_flood * 5.2 + rem_chub * 6.8 + wall_harpy_btk * 10.5) * non_boss_suppress * xi
-            + rem_venom * 9.5 * acid_mul
-            + rem_boss * 14.5 * boss_suppress * xi
+            (rem_flood * 7.28 + rem_chub * 9.52 + wall_harpy_btk * 14.70) * non_boss_suppress * xi
+            + rem_venom * 13.30 * acid_mul
+            + rem_boss * 20.30 * boss_suppress * xi
         )
 
         cur_whp = self.chk_wall_hp[sub_b, hit_c]
@@ -3919,7 +5213,7 @@ class BatchVanillaCoopEnv:
             hr_in = inner_r[harpy_vault_hit]
             v_h_btk = vaulted_harpy_btk[harpy_vault_hit]
             self._damage_houses_in_region(hb, hr_in, 0.25)
-            self._apply_squad_damage(hb, v_h_btk * 28.0, torch.zeros_like(v_h_btk))
+            self._apply_squad_damage(hb, v_h_btk * 39.2, torch.zeros_like(v_h_btk))
 
         breached = wall_dmg > cur_whp
         if breached.any():
@@ -3928,10 +5222,13 @@ class BatchVanillaCoopEnv:
                 self.ep_waves_breached[bb] += 1.0
             br = inner_r[breached]
             bc = hit_c[breached]
-            over_btk = (wall_dmg[breached] - cur_whp[breached]) / 5.8 + vaulted_harpy_btk[breached]
+            over_btk = (wall_dmg[breached] - cur_whp[breached]) / 8.12 + vaulted_harpy_btk[breached]
             self.chk_wall_tier[bb, bc] = 0.0
+            lost_sng_b = self.chk_single_dps[bb, bc] * 0.65
+            lost_aoe_b = self.chk_aoe_dps[bb, bc] * 0.65
             self.chk_single_dps[bb, bc] *= 0.35
             self.chk_aoe_dps[bb, bc] *= 0.35
+            self._refund_breached_turrets(bb, lost_sng_b, lost_aoe_b)
 
             lost_col = self._damage_houses_in_region(bb, br, 0.65)
             ally_enc_inf = (self.reg_ally_house_grab[bb, br] * 0.55).clamp(min=0.0)
@@ -3939,16 +5236,16 @@ class BatchVanillaCoopEnv:
             self.energy_free[bb] -= 10.0 * self.energy_mul[bb]
             avalanche_btk = over_btk + lost_col * 0.9 + ally_enc_inf * 4.0
 
-            # Surviving mobile army engages the post-breach avalanche (using exact 8h combat equivalents)
+            # Surviving mobile army engages the post-breach avalanche (using exact 8h @ 3.5s/h combat equivalents)
             army_buf = (
-                self.army[bb, 0] * 5.2
-                + self.army[bb, 1] * 13.0
-                + self.army[bb, 2] * 12.5
-                + self.army[bb, 3] * 85.0
+                self.army[bb, 0] * 7.3
+                + self.army[bb, 1] * 18.2
+                + self.army[bb, 2] * 17.5
+                + self.army[bb, 3] * 119.0
             ) * eff_march[breached]
             unstopped = (avalanche_btk - army_buf).clamp(min=0.0)
             melee_mul = torch.where(has_wall_pre[breached], 1.0, 1.60)
-            self._apply_squad_damage(bb, avalanche_btk * 7.5 * melee_mul, rem_venom[breached] * 10.0)
+            self._apply_squad_damage(bb, avalanche_btk * 10.5 * melee_mul, rem_venom[breached] * 14.0)
 
             hit_cc = (br == self.home_reg[bb]) | (unstopped > 30.0)
             if hit_cc.any():
@@ -3962,7 +5259,7 @@ class BatchVanillaCoopEnv:
         )
 
     def _damage_houses_in_region_vec(self, b_sub: torch.Tensor, r_sub: torch.Tensor, frac_vec: torch.Tensor) -> torch.Tensor:
-        """Vectorized dwelling infection with per-batch `frac_vec` in `[0..1]`."""
+        """Vectorized dwelling infection with per-batch `frac_vec` in `[0..1]` + exact vanilla ledger updates."""
         t_lost = self.reg_tents[b_sub, r_sub] * frac_vec
         c_lost = self.reg_cottages[b_sub, r_sub] * frac_vec
         s_lost = self.reg_stonehouses[b_sub, r_sub] * frac_vec
@@ -3972,11 +5269,186 @@ class BatchVanillaCoopEnv:
         self.reg_houses[b_sub, r_sub] = (self.reg_houses[b_sub, r_sub] - (t_lost + c_lost + s_lost)).clamp(min=0.0)
 
         lost_col = t_lost * TENT_COLONISTS + c_lost * COTTAGE_COLONISTS + s_lost * STONEHOUSE_COLONISTS
+        lost_wkr = t_lost * TENT_WORKERS + c_lost * COTTAGE_WORKERS + s_lost * STONEHOUSE_WORKERS
+        mkt_fm = torch.where(self.market_built[b_sub], MARKET_EFF_FOOD_MUL, 1.0)
+        freed_food = (t_lost * TENT_FOOD_NEED + c_lost * COTTAGE_FOOD_NEED + s_lost * STONEHOUSE_FOOD_NEED) * mkt_fm
+        freed_eng = (t_lost * TENT_ENERGY_NEED + c_lost * COTTAGE_ENERGY_NEED + s_lost * STONEHOUSE_ENERGY_NEED) * self.energy_mul[b_sub]
         lost_gold = t_lost * TENT_GOLD_8H + c_lost * COTTAGE_GOLD_8H + s_lost * STONEHOUSE_GOLD_8H
-        self.colonists[b_sub] = (self.colonists[b_sub] - lost_col).clamp(min=4.0)
-        self.colonists_infected[b_sub] += lost_col + 2.0
+
+        self.colonists[b_sub] = (self.colonists[b_sub] - lost_col).clamp(min=CC_INIT_COLONISTS)
+        self.colonists_infected[b_sub] += lost_col
+        self.workers_free[b_sub] -= lost_wkr
+        self.food_free[b_sub] += freed_food
+        self.energy_free[b_sub] += freed_eng
         self.housing_gold_8h[b_sub] = (self.housing_gold_8h[b_sub] - lost_gold).clamp(min=0.0)
+
+        # Authentic Vanilla Power Vulnerability: raids hitting a region with unprotected `MillWood` windmills can
+        # destroy a windmill (`-30 E`, `+4 Wk`, `-6 G/8h`), reproducing real live `E: 30 -> 0/-20` brownout shocks!
+        if self.strictness > 0.05 and (self.reg_mills[b_sub, r_sub] >= 0.99).any():
+            p_mill = (frac_vec * 0.80).clamp(0.0, 0.50) * (self.reg_mills[b_sub, r_sub] >= 0.99).float()
+            mill_hit = torch.rand(p_mill.shape, generator=self.gen, device=self.device) < p_mill
+            if mill_hit.any():
+                mb = b_sub[mill_hit]
+                mr = r_sub[mill_hit]
+                self.reg_mills[mb, mr] = (self.reg_mills[mb, mr] - 1.0).clamp(min=0.0)
+                self.energy_free.index_add_(0, mb, torch.full((mb.numel(),), -30.0, dtype=torch.float32, device=self.device))
+                self.workers_free.index_add_(0, mb, torch.full((mb.numel(),), 4.0, dtype=torch.float32, device=self.device))
+                self.building_upkeep_8h.index_add_(0, mb, torch.full((mb.numel(),), -MILL_GOLD_UPKEEP, dtype=torch.float32, device=self.device))
+                self.building_upkeep_8h.clamp_(min=0.0)
         return lost_col
+
+    def _top_facility_pause_specs(self) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Returns `(workers, energy_eff, gold_upkeep)` of the top completed tech workshop (`WW=1, SW=2, Foundry>=3`)."""
+        ft = self.facility_tier
+        z = torch.zeros_like(self.workers_free)
+        wk = torch.where(ft >= 3, torch.full_like(z, FOUNDRY_SPEC[5]), torch.where(ft == 2, torch.full_like(z, STONE_WORKSHOP_SPEC[5]), torch.where(ft == 1, torch.full_like(z, WOOD_WORKSHOP_SPEC[5]), z)))
+        en_b = torch.where(ft >= 3, torch.full_like(z, FOUNDRY_SPEC[6]), torch.where(ft == 2, torch.full_like(z, STONE_WORKSHOP_SPEC[6]), torch.where(ft == 1, torch.full_like(z, WOOD_WORKSHOP_SPEC[6]), z)))
+        up = torch.where(ft >= 3, torch.full_like(z, FOUNDRY_SPEC[7]), torch.where(ft == 2, torch.full_like(z, STONE_WORKSHOP_SPEC[7]), torch.where(ft == 1, torch.full_like(z, WOOD_WORKSHOP_SPEC[7]), z)))
+        return wk, en_b * self.energy_mul, up
+
+    def _exec_pause_facility(self, sub_b: torch.Tensor, sub_r: torch.Tensor) -> None:
+        """Executes vanilla `ZX.Commands.PauseProduction` on 1 active Quarry / Sawmill / OilPlatform in `(sub_b, sub_r)`
+        (exact `ZXRules.dat` `CanBeDisabled=Y` set: Quarry/AdvancedQuarry, Sawmill, OilPlatform ONLY).
+        """
+        if sub_b.numel() == 0:
+            return
+        rb, rr = sub_b, sub_r
+        tot_q = self.reg_stone_built[rb, rr] + self.reg_iron_built[rb, rr] + self.reg_gold_built[rb, rr]
+        act_q = tot_q - self.reg_quarry_paused[rb, rr]
+        do_q = act_q >= 0.99
+        if do_q.any():
+            qb, qr = rb[do_q], rr[do_q]
+            aq = act_q[do_q].clamp(min=1.0)
+            # Proportional single-quarry share of region Stone (6/tick), Iron (5/tick), Gold (48/tick) active output
+            tot_st_y = (self.reg_stone_built[qb, qr] * 6.0 - self.reg_paused_stone_y8h[qb, qr]).clamp(min=0.0)
+            tot_ir_y = (self.reg_iron_built[qb, qr] * 5.0 - self.reg_paused_iron_y8h[qb, qr]).clamp(min=0.0)
+            tot_gd_y = (self.reg_gold_built[qb, qr] * GOLD_QUARRY_YIELD_8H - self.reg_paused_gold_y8h[qb, qr]).clamp(min=0.0)
+            ds_y = torch.minimum(self.res_income_8h[qb, 1], tot_st_y / aq)
+            di_y = torch.minimum(self.res_income_8h[qb, 2], tot_ir_y / aq)
+            dg_y = torch.minimum(self.gold_mine_income_8h[qb], tot_gd_y / aq)
+            self.res_income_8h[qb, 1] = (self.res_income_8h[qb, 1] - ds_y).clamp(min=0.0)
+            self.res_income_8h[qb, 2] = (self.res_income_8h[qb, 2] - di_y).clamp(min=0.0)
+            self.gold_mine_income_8h[qb] = (self.gold_mine_income_8h[qb] - dg_y).clamp(min=0.0)
+            self.reg_paused_stone_y8h[qb, qr] += ds_y
+            self.reg_paused_iron_y8h[qb, qr] += di_y
+            self.reg_paused_gold_y8h[qb, qr] += dg_y
+            self.reg_quarry_paused[qb, qr] += 1.0
+            self.workers_free[qb] += 4.0
+            self.energy_free[qb] += 4.0 * self.energy_mul[qb]
+            self.building_upkeep_8h[qb] = (self.building_upkeep_8h[qb] - QUARRY_GOLD_UPKEEP).clamp(min=0.0)
+            self.paused_upkeep_8h[qb] += QUARRY_GOLD_UPKEEP
+            self.pause_toggle_cd_h[qb] = 4.0
+
+        rem_w = ~do_q
+        if not rem_w.any():
+            return
+        wb0, wr0 = rb[rem_w], rr[rem_w]
+        act_w = self.reg_wood_built[wb0, wr0] - self.reg_wood_paused[wb0, wr0]
+        do_w = act_w >= 0.99
+        if do_w.any():
+            wb, wr = wb0[do_w], wr0[do_w]
+            tree_s = self.reg_static[wb, wr, 2]
+            per_w_y = (7.0 + tree_s / 10.0).clamp(7.0, 15.0)
+            dw_y = torch.minimum(self.res_income_8h[wb, 0], per_w_y)
+            self.res_income_8h[wb, 0] = (self.res_income_8h[wb, 0] - dw_y).clamp(min=0.0)
+            self.reg_paused_wood_y8h[wb, wr] += dw_y
+            self.reg_wood_paused[wb, wr] += 1.0
+            self.workers_free[wb] += 4.0
+            self.energy_free[wb] += 4.0 * self.energy_mul[wb]
+            self.building_upkeep_8h[wb] = (self.building_upkeep_8h[wb] - SAWMILL_GOLD_UPKEEP).clamp(min=0.0)
+            self.paused_upkeep_8h[wb] += SAWMILL_GOLD_UPKEEP
+            self.pause_toggle_cd_h[wb] = 4.0
+
+        rem_o = ~do_w
+        if not rem_o.any():
+            return
+        ob0, or0 = wb0[rem_o], wr0[rem_o]
+        act_o = self.reg_oil_built[ob0, or0] - self.reg_oil_paused[ob0, or0]
+        do_o = act_o >= 0.99
+        if do_o.any():
+            ob, or_i = ob0[do_o], or0[do_o]
+            do_y = torch.minimum(self.res_income_8h[ob, 3], torch.full_like(self.res_income_8h[ob, 3], 10.0))
+            self.res_income_8h[ob, 3] = (self.res_income_8h[ob, 3] - do_y).clamp(min=0.0)
+            self.reg_oil_paused[ob, or_i] += 1.0
+            self.workers_free[ob] += 10.0
+            self.energy_free[ob] += 30.0 * self.energy_mul[ob]
+            self.building_upkeep_8h[ob] = (self.building_upkeep_8h[ob] - OIL_PLATFORM_GOLD_UPKEEP).clamp(min=0.0)
+            self.paused_upkeep_8h[ob] += OIL_PLATFORM_GOLD_UPKEEP
+            self.pause_toggle_cd_h[ob] = 4.0
+
+    def _exec_resume_facility(self, sub_b: torch.Tensor, sub_r: torch.Tensor) -> None:
+        """Executes vanilla `ZX.Commands.ResumeProduction` on 1 paused Sawmill / Quarry / OilPlatform in `(sub_b, sub_r)`."""
+        if sub_b.numel() == 0:
+            return
+        aff_4 = (self.workers_free[sub_b] >= 4.0) & (self.energy_free[sub_b] >= 4.0 * self.energy_mul[sub_b])
+        do_w = (self.reg_wood_paused[sub_b, sub_r] >= 0.99) & aff_4
+        if do_w.any():
+            wb, wr = sub_b[do_w], sub_r[do_w]
+            pw_cnt = self.reg_wood_paused[wb, wr].clamp(min=1.0)
+            dw_y = self.reg_paused_wood_y8h[wb, wr] / pw_cnt
+            self.res_income_8h[wb, 0] += dw_y
+            self.reg_paused_wood_y8h[wb, wr] = (self.reg_paused_wood_y8h[wb, wr] - dw_y).clamp(min=0.0)
+            self.reg_wood_paused[wb, wr] = (self.reg_wood_paused[wb, wr] - 1.0).clamp(min=0.0)
+            self.workers_free[wb] -= 4.0
+            self.energy_free[wb] -= 4.0 * self.energy_mul[wb]
+            self.building_upkeep_8h[wb] += SAWMILL_GOLD_UPKEEP
+            self.paused_upkeep_8h[wb] = (self.paused_upkeep_8h[wb] - SAWMILL_GOLD_UPKEEP).clamp(min=0.0)
+            self.pause_toggle_cd_h[wb] = 4.0
+
+        rem_q = ~do_w
+        if not rem_q.any():
+            return
+        rb, rr = sub_b[rem_q], sub_r[rem_q]
+        aff_4q = (self.workers_free[rb] >= 4.0) & (self.energy_free[rb] >= 4.0 * self.energy_mul[rb])
+        do_q = (self.reg_quarry_paused[rb, rr] >= 0.99) & aff_4q
+        if do_q.any():
+            qb, qr = rb[do_q], rr[do_q]
+            pq_cnt = self.reg_quarry_paused[qb, qr].clamp(min=1.0)
+            ds_y = self.reg_paused_stone_y8h[qb, qr] / pq_cnt
+            di_y = self.reg_paused_iron_y8h[qb, qr] / pq_cnt
+            dg_y = self.reg_paused_gold_y8h[qb, qr] / pq_cnt
+            self.res_income_8h[qb, 1] += ds_y
+            self.res_income_8h[qb, 2] += di_y
+            self.gold_mine_income_8h[qb] += dg_y
+            self.reg_paused_stone_y8h[qb, qr] = (self.reg_paused_stone_y8h[qb, qr] - ds_y).clamp(min=0.0)
+            self.reg_paused_iron_y8h[qb, qr] = (self.reg_paused_iron_y8h[qb, qr] - di_y).clamp(min=0.0)
+            self.reg_paused_gold_y8h[qb, qr] = (self.reg_paused_gold_y8h[qb, qr] - dg_y).clamp(min=0.0)
+            self.reg_quarry_paused[qb, qr] = (self.reg_quarry_paused[qb, qr] - 1.0).clamp(min=0.0)
+            self.workers_free[qb] -= 4.0
+            self.energy_free[qb] -= 4.0 * self.energy_mul[qb]
+            self.building_upkeep_8h[qb] += QUARRY_GOLD_UPKEEP
+            self.paused_upkeep_8h[qb] = (self.paused_upkeep_8h[qb] - QUARRY_GOLD_UPKEEP).clamp(min=0.0)
+            self.pause_toggle_cd_h[qb] = 4.0
+
+        rem_o = ~do_q
+        if not rem_o.any():
+            return
+        ob0, or0 = rb[rem_o], rr[rem_o]
+        aff_oil = (self.workers_free[ob0] >= 10.0) & (self.energy_free[ob0] >= 30.0 * self.energy_mul[ob0])
+        do_o = (self.reg_oil_paused[ob0, or0] >= 0.99) & aff_oil
+        if do_o.any():
+            ob, or_i = ob0[do_o], or0[do_o]
+            self.res_income_8h[ob, 3] += 10.0
+            self.reg_oil_paused[ob, or_i] = (self.reg_oil_paused[ob, or_i] - 1.0).clamp(min=0.0)
+            self.workers_free[ob] -= 10.0
+            self.energy_free[ob] -= 30.0 * self.energy_mul[ob]
+            self.building_upkeep_8h[ob] += OIL_PLATFORM_GOLD_UPKEEP
+            self.paused_upkeep_8h[ob] = (self.paused_upkeep_8h[ob] - OIL_PLATFORM_GOLD_UPKEEP).clamp(min=0.0)
+            self.pause_toggle_cd_h[ob] = 4.0
+
+    def _refund_breached_turrets(self, b_sub: torch.Tensor, lost_sng: torch.Tensor, lost_aoe: torch.Tensor) -> None:
+        """Proportionally refunds upkeep/workers/energy when a chokepoint wall breach destroys turrets."""
+        if b_sub.numel() == 0:
+            return
+        est_bal = (lost_sng / 4.5).clamp(min=0.0)
+        est_hvy = ((lost_aoe - est_bal * 3.5).clamp(min=0.0) / 24.0).clamp(min=0.0)
+        up_ref = est_bal * BALLISTA_SPEC[7] + est_hvy * SHOCK_SPEC[7]
+        wk_ref = est_bal * BALLISTA_SPEC[5] + est_hvy * SHOCK_SPEC[5]
+        en_ref = (est_bal * BALLISTA_SPEC[6] + est_hvy * SHOCK_SPEC[6]) * self.energy_mul[b_sub]
+        self.building_upkeep_8h.index_add_(0, b_sub, -up_ref)
+        self.building_upkeep_8h.clamp_(min=0.0)
+        self.workers_free.index_add_(0, b_sub, wk_ref)
+        self.energy_free.index_add_(0, b_sub, en_ref)
 
     def _adjudicate_corridor_spillover(self, sub_b: torch.Tensor, spill_btk: torch.Tensor) -> None:
         """Routes collapse spillover from an exiled teammate onto AI's own frontier chokepoint facing `ally_reg`!"""
@@ -3997,12 +5469,12 @@ class BatchVanillaCoopEnv:
         v_c = self.chk_edges[sub_b, hit_c, 1].clamp(0, MAX_REGIONS - 1)
         inner_r = torch.where(self.reg_controlled[sub_b, u_c], u_c, torch.where(self.reg_controlled[sub_b, v_c], v_c, self.home_reg[sub_b]))
 
-        pwr_ok = torch.where(self.energy_free[sub_b] >= 0.0, 1.0, 0.25)
-        cor_def = (self.chk_aoe_dps[sub_b, hit_c] * pwr_ok * 7.5 + self.chk_single_dps[sub_b, hit_c] * 6.5)
+        pwr_ok = torch.where(self.energy_free[sub_b] >= 0.0, 1.0, 0.0)
+        cor_def = (self.chk_aoe_dps[sub_b, hit_c] * 7.5 + self.chk_single_dps[sub_b, hit_c] * 6.5) * pwr_ok
         rem_spill = (spill_btk - cor_def).clamp(min=0.0)
         self.killed_btk[sub_b] += (spill_btk - rem_spill).clamp(min=0.0)
 
-        wall_dmg = rem_spill * 5.5
+        wall_dmg = rem_spill * 7.7
         cur_whp = self.chk_wall_hp[sub_b, hit_c]
         self.chk_wall_hp[sub_b, hit_c] = (cur_whp - wall_dmg).clamp(min=0.0)
         breached = wall_dmg > cur_whp
@@ -4010,10 +5482,10 @@ class BatchVanillaCoopEnv:
             bb = sub_b[breached]
             bc = hit_c[breached]
             br = inner_r[breached]
-            over_btk = (wall_dmg[breached] - cur_whp[breached]) / 5.5
+            over_btk = (wall_dmg[breached] - cur_whp[breached]) / 7.7
             self.chk_wall_tier[bb, bc] = 0.0
             lost_col = self._damage_houses_in_region(bb, br, 0.45)
-            army_buf = self.army[bb, 0] * 5.0 + self.army[bb, 1] * 12.5 + self.army[bb, 2] * 12.0 + self.army[bb, 3] * 82.0
+            army_buf = self.army[bb, 0] * 7.0 + self.army[bb, 1] * 17.5 + self.army[bb, 2] * 16.8 + self.army[bb, 3] * 114.8
             unstopped = (over_btk + lost_col * 0.8 - army_buf).clamp(min=0.0)
             if (unstopped > 25.0).any():
                 ccb = bb[unstopped > 25.0]
@@ -4090,11 +5562,19 @@ class BatchVanillaCoopEnv:
             target_mask=tm,
         )
 
-    def _step_coupled_teammate(self) -> None:
-        """Executes 1 macro-turn of the coupled Co-op Teammate every 8 game hours (cuts FCP inference cost by 50%)."""
-        live = (~self.done) & (~self.ally_exiled) & ((self.hour % 8) == 0) & (self.has_ally_cc | (self.encroachment_scale > 0.0))
+    def _step_coupled_teammate(self, active_mask: Optional[torch.Tensor] = None) -> None:
+        """Executes 1 batched macro-turn of the coupled Co-op Teammate per 8 game hours (`hour >= ally_next_act_h`)."""
+        base_live = active_mask if active_mask is not None else (~self.done)
+        live = (
+            base_live
+            & (~self.done)
+            & (~self.ally_exiled)
+            & (self.hour >= self.ally_next_act_h)
+            & (self.has_ally_cc | (self.encroachment_scale > 0.0))
+        )
         if not live.any():
             return
+        self.ally_next_act_h[live] = self.hour[live] + 8
         dev = self.device
         B = self.B
         b_idx = torch.arange(B, device=dev)

@@ -147,13 +147,14 @@ class MasterBlueprint:
         yy, xx = np.mgrid[0:size, 0:size]
         wx = xx + x0
         wy = yy + y0
-        r2 = float(AURA_RADIUS * AURA_RADIUS)
+        ar_i = float(int(math.floor(AURA_RADIUS)))
 
         for ch in self.city_hubs:
             mx, my = ch.market_xy
             bx, by = ch.bank_xy
-            in_m = ((wx - mx) ** 2 + (wy - my) ** 2) <= r2
-            in_b = ((wx - bx) ** 2 + (wy - by) ** 2) <= r2
+            # Exact vanilla `EnhancerCellArea = CellArea.Enlarge(12)` on 3x3 = 27x27 square (`max(|dx|,|dy|) <= 13`)!
+            in_m = (np.abs(wx - mx) <= ar_i) & (np.abs(wy - my) <= ar_i)
+            in_b = (np.abs(wx - bx) <= ar_i) & (np.abs(wy - by) <= ar_i)
             base = np.where(in_m & in_b, 0.48, np.where(in_m | in_b, 0.25, 0.0)).astype(np.float32)
             out[0] = np.maximum(out[0], base)
             for cx, cy in ((mx, my), (bx, by)):
@@ -176,7 +177,7 @@ class MasterBlueprint:
 
         for wh in self.warehouse_hubs:
             ux, uy = wh.xy
-            in_w = ((wx - ux) ** 2 + (wy - uy) ** 2) <= r2
+            in_w = (np.abs(wx - ux) <= ar_i) & (np.abs(wy - uy) <= ar_i)
             out[1, in_w] = 1.0
             sx0, sx1 = max(0, ux - 1 - x0), min(size, ux + 2 - x0)
             sy0, sy1 = max(0, uy - 1 - y0), min(size, uy + 2 - y0)
@@ -1072,7 +1073,8 @@ def solve_oracle_blueprint(
         kf[0, 0, 0, :] = 0.0
         kf[0, 0, :, 0] = 0.0
         kf[0, 0, 3:5, 3:5] = 0.0  # exact vanilla 6x6 - 2x2 = 32 tilled tiles around top-left (y, x)
-        k_d13 = _disk_kernel(AURA_RADIUS, dev)
+        _ar_sq = 2 * int(math.floor(AURA_RADIUS)) + 1
+        k_d13 = torch.ones((1, 1, _ar_sq, _ar_sq), dtype=torch.float32, device=dev)
         k_saw = _disk_kernel(3.8, dev)
         k_ore = torch.zeros((1, 1, 5, 5), dtype=torch.float32, device=dev)
         k_ore[0, 0, 1, 2:4] = 1.0; k_ore[0, 0, 4, 2:4] = 1.0
@@ -1120,8 +1122,9 @@ def solve_oracle_blueprint(
     # Keep-out masks updated incrementally across T1 -> T2 -> T3
     reserved_3x3 = cc_mask.copy()
     claimed_city_dual = np.zeros((H, W), dtype=bool)
+    claimed_houses = np.zeros((H, W), dtype=bool)
     city_hubs: List[CityHub] = []
-    r2 = float(AURA_RADIUS * AURA_RADIUS)
+    ar_sq = float(int(math.floor(AURA_RADIUS)))
 
     # --- STEP A: Hierarchical City Hubs (T1 near CC, T2 mid, T3 outer) ---
     # Prefer dirt pockets with strong natural cliff/lake backing & high exact 2xN StoneHouse capacity
@@ -1177,17 +1180,17 @@ def solve_oracle_blueprint(
                 x0b, x1b = max(0, min(mx, bx) - r_box), min(W, max(mx, bx) + r_box)
                 lx_g = xx_np[y0b:y1b, x0b:x1b]
                 ly_g = yy_np[y0b:y1b, x0b:x1b]
-                # Evaluate dual/single aura at 2x2 house center (x+0.5, y+0.5) for symmetric packing
-                in_m_h = ((lx_g + 0.5 - mx) ** 2 + (ly_g + 0.5 - my) ** 2) <= r2
-                in_b_h = ((lx_g + 0.5 - bx) ** 2 + (ly_g + 0.5 - by) ** 2) <= r2
+                # Evaluate dual/single aura with exact vanilla 27x27 square (`max(|dx|, |dy|) <= 13`) at 2x2 center!
+                in_m_h = (np.abs(lx_g + 0.5 - mx) <= ar_sq) & (np.abs(ly_g + 0.5 - my) <= ar_sq)
+                in_b_h = (np.abs(lx_g + 0.5 - bx) <= ar_sq) & (np.abs(ly_g + 0.5 - by) <= ar_sq)
                 elig = (~claimed_city_dual[y0b:y1b, x0b:x1b]) & own_zone[y0b:y1b, x0b:x1b]
                 dual_h = in_m_h & in_b_h & elig
                 single_h = (in_m_h ^ in_b_h) & elig
 
                 h_ok_loc = ok_2x2[y0b:y1b, x0b:x1b].copy()
                 sh_h, sw_h = h_ok_loc.shape
-                # Clear any 2x2 top-left touching existing reserved_3x3 (CC/earlier hubs) Enlarge(1) margin ring
-                res_sub = reserved_3x3[y0b:y1b, x0b:x1b]
+                # Clear any 2x2 top-left touching existing reserved_3x3 (CC/earlier hubs) OR earlier city houses' street ring
+                res_sub = reserved_3x3[y0b:y1b, x0b:x1b] | claimed_houses[y0b:y1b, x0b:x1b]
                 if res_sub.any():
                     rys, rxs = np.nonzero(res_sub)
                     for ry_i, rx_i in zip(rys, rxs):
@@ -1221,8 +1224,8 @@ def solve_oracle_blueprint(
                 val = econ_val + back_bonus - meadow_pen - dist_pen
                 if val > best_hub_val:
                     best_hub_val = val
-                    in_m_px = ((lx_g - mx) ** 2 + (ly_g - my) ** 2) <= r2
-                    in_b_px = ((lx_g - bx) ** 2 + (ly_g - by) ** 2) <= r2
+                    in_m_px = (np.abs(lx_g - mx) <= ar_sq) & (np.abs(ly_g - my) <= ar_sq)
+                    in_b_px = (np.abs(lx_g - bx) <= ar_sq) & (np.abs(ly_g - by) <= ar_sq)
                     dual_px = in_m_px & in_b_px & elig
                     best_bbox = (y0b, y1b, x0b, x1b, dual_px)
                     world_pts = [(int(cx0 + x0b + hx_l), int(cy0 + y0b + hy_l)) for hx_l, hy_l in loc_pts]
@@ -1253,7 +1256,7 @@ def solve_oracle_blueprint(
             # Prune any dead-end 2x2 house anchor lacking >= 2 free orthogonal perimeter tiles (real street access)
             y0b, y1b, x0b, x1b, dual_px = best_bbox
             sh, sw = y1b - y0b, x1b - x0b
-            occ_loc = (~walk[y0b:y1b, x0b:x1b]) | reserved_3x3[y0b:y1b, x0b:x1b]
+            occ_loc = (~walk[y0b:y1b, x0b:x1b]) | reserved_3x3[y0b:y1b, x0b:x1b] | claimed_houses[y0b:y1b, x0b:x1b]
             for wx_c, wy_c in (best_hub.market_xy, best_hub.bank_xy):
                 lx_c, ly_c = wx_c - cx0 - x0b, wy_c - cy0 - y0b
                 occ_loc[max(0, ly_c - 1) : min(sh, ly_c + 2), max(0, lx_c - 1) : min(sw, lx_c + 2)] = True
@@ -1284,6 +1287,7 @@ def solve_oracle_blueprint(
             claimed_city_dual[y0b:y1b, x0b:x1b] |= dual_px
             for hx_w, hy_w in best_hub.house_anchors:
                 claimed_city_dual[hy_w - cy0 : hy_w - cy0 + 2, hx_w - cx0 : hx_w - cx0 + 2] = True
+                claimed_houses[hy_w - cy0 : hy_w - cy0 + 2, hx_w - cx0 : hx_w - cx0 + 2] = True
             for wx_c, wy_c in (best_hub.market_xy, best_hub.bank_xy):
                 lx_c, ly_c = wx_c - cx0, wy_c - cy0
                 reserved_3x3[ly_c - 1 : ly_c + 2, lx_c - 1 : lx_c + 2] = True
@@ -1402,7 +1406,7 @@ def solve_oracle_blueprint(
                     nd_c, ns_c = ch.est_houses, ch.est_single_houses
                     ch.est_gold_8h = round(float(nd_c * STONEHOUSE_GOLD_8H * BANK_AURA_GOLD_MUL + 0.5 * ns_c * STONEHOUSE_GOLD_8H * (BANK_AURA_GOLD_MUL + 1.0)), 1)
                     ch.est_food_need = round(float((nd_c + 0.5 * ns_c) * STONEHOUSE_FOOD_NEED * MARKET_AURA_FOOD_MUL + 0.5 * ns_c * STONEHOUSE_FOOD_NEED), 1)
-        in_w = ((xx_np - wx_c) ** 2 + (yy_np - wy_c) ** 2) <= r2
+        in_w = (np.abs(xx_np - wx_c) <= ar_sq) & (np.abs(yy_np - wy_c) <= ar_sq)
         m_new = in_w & (~wh_covered)
         wh_hubs.append(
             WarehouseHub(
@@ -1456,7 +1460,7 @@ def solve_oracle_blueprint(
     for ch in city_hubs:
         mx_l, my_l = ch.market_xy[0] - cx0, ch.market_xy[1] - cy0
         bx_l, by_l = ch.bank_xy[0] - cx0, ch.bank_xy[1] - cy0
-        in_d = (((xx_np - mx_l) ** 2 + (yy_np - my_l) ** 2) <= r2) & (((xx_np - bx_l) ** 2 + (yy_np - by_l) ** 2) <= r2)
+        in_d = (np.abs(xx_np - mx_l) <= ar_sq) & (np.abs(yy_np - my_l) <= ar_sq) & (np.abs(xx_np - bx_l) <= ar_sq) & (np.abs(yy_np - by_l) <= ar_sq)
         for hx_w, hy_w in ch.house_anchors:
             in_d[hy_w - cy0 : hy_w - cy0 + 2, hx_w - cx0 : hx_w - cx0 + 2] = True
         if ch.tier == 1:
@@ -1563,7 +1567,7 @@ def solve_oracle_blueprint(
     # Food from planned farms (with +20% if inside any WareHouse aura) + 20 CC base + ~60 Hunter/Fisherman
     tot_f_prod = 20.0 + 60.0
     for fx_w, fy_w, fyld in farm_spots:
-        in_any_w = any((fx_w - wh.xy[0]) ** 2 + (fy_w - wh.xy[1]) ** 2 <= r2 for wh in wh_hubs)
+        in_any_w = any((abs(fx_w - wh.xy[0]) <= ar_sq and abs(fy_w - wh.xy[1]) <= ar_sq) for wh in wh_hubs)
         tot_f_prod += fyld * (WAREHOUSE_AURA_RES_MUL if in_any_w else 1.0)
     eff_fph = tot_f_need / max(1.0, float(tot_h + tot_hs))
     sust_pop = min(float(tot_h + tot_hs), tot_f_prod / max(8.0, eff_fph)) * STONEHOUSE_COLONISTS
@@ -1651,18 +1655,18 @@ def render_blueprint_png(
             ally_m = play & (d_my > d_al)
             img[ally_m] = (img[ally_m].astype(np.int32) * 55 // 100).astype(np.uint8)
 
-        r2 = float(AURA_RADIUS * AURA_RADIUS)
+        ar_viz = float(int(math.floor(AURA_RADIUS)))
         # 1. WareHouse auras (soft emerald)
         for wh in bp.warehouse_hubs:
-            in_w = play & (((wx - wh.xy[0]) ** 2 + (wy - wh.xy[1]) ** 2) <= r2)
+            in_w = play & (np.abs(wx - wh.xy[0]) <= ar_viz) & (np.abs(wy - wh.xy[1]) <= ar_viz)
             img[in_w] = ((img[in_w].astype(np.int32) * 3 + np.array([70, 230, 150])) // 4).astype(np.uint8)
 
         # 2. City Market∩Bank dual auras (T1 gold, T2 violet, T3 sky)
         tier_cols = {1: np.array([255, 215, 70]), 2: np.array([205, 130, 255]), 3: np.array([100, 200, 255])}
         for ch in bp.city_hubs:
             tc = tier_cols.get(ch.tier, np.array([255, 215, 70]))
-            in_m = play & (((wx - ch.market_xy[0]) ** 2 + (wy - ch.market_xy[1]) ** 2) <= r2)
-            in_b = play & (((wx - ch.bank_xy[0]) ** 2 + (wy - ch.bank_xy[1]) ** 2) <= r2)
+            in_m = play & (np.abs(wx - ch.market_xy[0]) <= ar_viz) & (np.abs(wy - ch.market_xy[1]) <= ar_viz)
+            in_b = play & (np.abs(wx - ch.bank_xy[0]) <= ar_viz) & (np.abs(wy - ch.bank_xy[1]) <= ar_viz)
             dual = in_m & in_b
             sing = in_m ^ in_b
             img[sing] = ((img[sing].astype(np.int32) * 5 + tc) // 6).astype(np.uint8)
@@ -2090,7 +2094,7 @@ def summarize_blueprint_for_regions(
         d2 = ((arr[:, None, :] - v_xy[None, :, :]) ** 2).sum(axis=-1)
         return v_idx[np.argmin(d2, axis=1)]
 
-    t1_h = float(bp.city_hubs[0].est_houses) if bp.city_hubs else 0.0
+    t1_h = float(bp.city_hubs[0].est_houses) if (bp.city_hubs and bp.city_hubs[0].tier == 1) else 0.0
     tot_dual = float(sum(c.est_houses for c in bp.city_hubs))
     tot_farms = float(len(bp.farm_spots))
     t1_wt = float(sum(max(1, int(w.span)) for w in bp.wall_segments if int(w.tier) == 1))

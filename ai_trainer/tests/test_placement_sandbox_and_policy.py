@@ -127,13 +127,13 @@ class TestPlacementSandboxAndPolicy(unittest.TestCase):
             self.assertTrue(bool(env.b_house[0, 28:30, 22:24].all().item()))
             self.assertFalse(bool(env.b_house[0, 27, 22].item()))
             self.assertFalse(bool(env.b_house[0, 28, 21].item()))
-            self.assertAlmostEqual(float(env.total_gold_8h[0].item()), 400.0 + HOUSE_BASE_GOLD_8H, places=2)
+            self.assertAlmostEqual(float(env.total_gold_8h[0].item()), 200.0 + HOUSE_BASE_GOLD_8H, places=2)
 
             # 2. Place 3x3 Bank at (y=29, x=26) -> retroactively adds +30% gold to the existing house!
             self.assertTrue(bool(env._cached_legal[0, 29, 26].item()))
             env.step(torch.full((2,), 29 * PATCH_SIZE + 26, dtype=torch.long))
             self.assertTrue(bool(env.b_func[0, 28:31, 25:28].all().item()))
-            self.assertAlmostEqual(float(env.total_gold_8h[0].item()), 400.0 + HOUSE_BASE_GOLD_8H * 1.30, places=2)
+            self.assertAlmostEqual(float(env.total_gold_8h[0].item()), 200.0 + HOUSE_BASE_GOLD_8H * 1.30, places=2)
 
             # 3. Place 3x3 Market at (y=29, x=18) -> retroactively saves 20% food (2.0) on existing house!
             env.step(torch.full((2,), 29 * PATCH_SIZE + 18, dtype=torch.long))
@@ -255,11 +255,11 @@ class TestPlacementSandboxAndPolicy(unittest.TestCase):
             rets = {}
             for name in ("random", "greedy", "human"):
                 env = BatchPlacementSandbox(
-                    npz, batch_size=8, device="cpu", seed=99, augment_d4=False, fog_progressive=False, ally_interference_prob=0.0
+                    npz, batch_size=32, device="cpu", seed=99, augment_d4=False, fog_progressive=False, ally_interference_prob=0.0
                 )
                 grid, cond, legal = env.reset()
-                acc = torch.zeros(8)
-                seen = torch.zeros(8, dtype=torch.bool)
+                acc = torch.zeros(32)
+                seen = torch.zeros(32, dtype=torch.bool)
                 for _ in range(MAX_SEQ_LEN + 8):
                     if name == "random":
                         a = random_legal_actions(env, legal)
@@ -334,7 +334,15 @@ class TestPlacementSandboxAndPolicy(unittest.TestCase):
 
     def test_fused_macro_placement_zero_init_bridge_and_single_onnx_export(self) -> None:
         from tab_ai_prep.model_gat import FusedMacroPlacementPolicy, VanillaCoopGraphPolicy, export_fused_policy_to_onnx
-        from tab_ai_prep.surrogate_env import CHOKE_FEAT_DIM, GLOBAL_FEAT_DIM, NUM_MACRO_ACTIONS, NUM_POINTER_TARGETS, REGION_FEAT_DIM
+        from tab_ai_prep.surrogate_env import (
+            CHOKE_FEAT_DIM,
+            GLOBAL_FEAT_DIM,
+            MAP_GRID_CHANNELS,
+            MAP_GRID_RES,
+            NUM_MACRO_ACTIONS,
+            NUM_POINTER_TARGETS,
+            REGION_FEAT_DIM,
+        )
         from tab_ai_prep.topology_preprocess import MAX_CHOKEPOINTS, MAX_REGIONS
 
         torch.manual_seed(0)
@@ -373,7 +381,7 @@ class TestPlacementSandboxAndPolicy(unittest.TestCase):
         with torch.no_grad():
             fused.placement.stem.film.weight.fill_(0.25)
             _, _, fp_base, _, _ = fused(gf, rf, cf, ce, am, tm, lg, cv, lm)
-            fused.placement.macro_ctx_proj.weight.fill_(0.15)
+            fused.placement.macro_ctx_proj.weight.normal_(0.0, 0.25)
             _, _, fp2, _, _ = fused(gf, rf, cf, ce, am, tm, lg, cv, lm)
         self.assertGreater(float((fp2 - fp_base).abs().max().item()), 1e-3)
 
@@ -397,6 +405,7 @@ class TestPlacementSandboxAndPolicy(unittest.TestCase):
                     local_grid=np.random.randn(bs, GRID_CHANNELS, PATCH_SIZE, PATCH_SIZE).astype(np.float32),
                     cond_vec=np.zeros((bs, COND_DIM), dtype=np.float32),
                     legal_mask=np.ones((bs, PATCH_SIZE, PATCH_SIZE), dtype=bool),
+                    map_grid=np.random.rand(bs, MAP_GRID_CHANNELS, MAP_GRID_RES, MAP_GRID_RES).astype(np.float32),
                 )
                 oa, ot, ov = sess.run(["action_logits", "target_logits", "state_value"], full_feed)
                 self.assertEqual(oa.shape, (bs, NUM_MACRO_ACTIONS))
@@ -416,6 +425,7 @@ class TestPlacementSandboxAndPolicy(unittest.TestCase):
                         torch.from_numpy(full_feed["local_grid"]),
                         torch.from_numpy(full_feed["cond_vec"]),
                         torch.from_numpy(full_feed["legal_mask"]),
+                        torch.from_numpy(full_feed["map_grid"]),
                     )
                 self.assertLess(float(np.max(np.abs(ptp.numpy() - op))), 2e-3)
 
@@ -685,16 +695,16 @@ class TestPlacementSandboxAndPolicy(unittest.TestCase):
         )
         from tab_ai_prep.topology_preprocess import MAX_CHOKEPOINTS, MAX_REGIONS
 
-        self.assertEqual((GLOBAL_FEAT_DIM, REGION_FEAT_DIM), (54, 32))
+        self.assertEqual((GLOBAL_FEAT_DIM, REGION_FEAT_DIM, CHOKE_FEAT_DIM), (66, 34, 20))
         torch.manual_seed(11)
         m_full = VanillaCoopGraphPolicy().eval()
-        # Simulate a legacy (48/28) checkpoint by slicing the two input projection matrices
-        sd_leg = {k: v.clone() for k, v in m_full.state_dict().items()}
+        # Simulate a legacy (48/28, pre-v19 no spatial_encoder) checkpoint and verify <1e-6 step-0 parity even with random map_grid!
+        sd_leg = {k: v.clone() for k, v in m_full.state_dict().items() if not k.startswith("spatial_")}
         sd_leg["global_proj.0.weight"] = sd_leg["global_proj.0.weight"][:, :48].clone()
         sd_leg["region_proj.0.weight"] = sd_leg["region_proj.0.weight"][:, :28].clone()
         m_loaded = VanillaCoopGraphPolicy().eval()
         self.assertTrue(load_macro_weights_compat(m_loaded, sd_leg))
-        # Zero out the new columns on `m_full` too and verify exact parity even with arbitrary blueprint values
+        # Zero out the new columns on `m_full` too and verify exact parity even with arbitrary blueprint & map_grid values
         with torch.no_grad():
             m_full.global_proj[0].weight[:, 48:].zero_()
             m_full.region_proj[0].weight[:, 28:].zero_()
@@ -706,8 +716,9 @@ class TestPlacementSandboxAndPolicy(unittest.TestCase):
             ce = torch.zeros(2, MAX_CHOKEPOINTS, 2, dtype=torch.long)
             am = torch.ones(2, NUM_MACRO_ACTIONS, dtype=torch.bool)
             tm = torch.ones(2, NUM_MACRO_ACTIONS, NUM_POINTER_TARGETS, dtype=torch.bool)
-            a0, t0, v0 = m_full(gf, rf, cf, ce, am, tm)
-            a1, t1, v1 = m_loaded(gf, rf, cf, ce, am, tm)
+            mg = torch.rand(2, 12, 32, 32)
+            a0, t0, v0 = m_full(gf, rf, cf, ce, am, tm, None)
+            a1, t1, v1 = m_loaded(gf, rf, cf, ce, am, tm, mg)
         torch.testing.assert_close(a0, a1, atol=1e-6, rtol=1e-6)
         torch.testing.assert_close(t0, t1, atol=1e-6, rtol=1e-6)
         torch.testing.assert_close(v0, v1, atol=1e-6, rtol=1e-6)
@@ -733,8 +744,15 @@ class TestPlacementSandboxAndPolicy(unittest.TestCase):
         if tg.exists() and (ROOT / "data" / "oracle_blueprints.npz").exists():
             ev = BatchVanillaCoopEnv(tg, batch_size=8, device="cpu", seed=13)
             obs = ev.reset()
-            self.assertEqual(obs.global_feat.shape, (8, 54))
-            self.assertEqual(obs.region_feat.shape, (8, 36, 32))
+            self.assertEqual(obs.global_feat.shape, (8, GLOBAL_FEAT_DIM))
+            self.assertEqual(obs.region_feat.shape, (8, 36, 34))
+            self.assertIsNotNone(obs.map_grid)
+            self.assertEqual(obs.map_grid.shape, (8, 12, 32, 32))
+            # Fog honesty on 32x32 map_grid: unexplored bins (`exp32 == 0`) must have strictly 0.0 terrain & zombie heat!
+            unexp_m = obs.map_grid[:, 6] < 1e-5
+            if bool(unexp_m.any().item()):
+                for ch in (0, 1, 2, 3, 4, 5, 10):
+                    self.assertAlmostEqual(float(obs.map_grid[:, ch][unexp_m].abs().max().item()), 0.0, places=5)
             self.assertGreater(float(obs.global_feat[:, 48].min().item()), 0.1)
             # Fog honesty: expanding exploration to 100% strictly increases visible total blueprint houses (`g[:, 49]`)
             vis_start = float(obs.global_feat[:, 49].mean().item())
@@ -772,6 +790,344 @@ class TestPlacementSandboxAndPolicy(unittest.TestCase):
             env._refresh_legal_and_preview()
             self.assertFalse(bool(env._cached_legal[1, 20, 23].item()))
             self.assertTrue(bool(env._cached_legal[1, 20, 24].item()))
+
+    def test_phase1_3x3_reservation_and_early_runner_fog_buffer(self) -> None:
+        import base64
+        from tab_ai_prep.live_placement_controller import NeuralPlacementController
+        from tab_ai_prep.placement_sandbox import B_HOUSE
+
+        net = SpatialPlacementUNet().eval()
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "live_p1.onnx"
+            export_placement_onnx(net, p)
+            ctrl = NeuralPlacementController(p)
+
+            S = PATCH_SIZE
+            terr = np.full((S, S), TERRAIN_EARTH, dtype=np.uint8)
+            objs = np.full((S, S), 1, dtype=np.uint8)  # OBJ_MOUNTAIN everywhere except one 5x5 pocket!
+            # Carve ONE exact 5x5 walkable & powered pocket at local [14:19, 22:27] (center=(16, 24), dist ~8 from CC at 24,24)
+            objs[14:19, 22:27] = 0
+            flags = np.full((S, S), 1 | 2, dtype=np.uint8)  # explored + playable
+            flags[14:19, 22:27] |= 4  # energy in pocket
+            # Raw query coords shifted by (+1, +1): mark raw legal inside pocket
+            flags[16, 24] |= 8
+            flags[17, 25] |= 8
+            ybuf = np.zeros((S, S), dtype=np.uint8)
+            oil = np.zeros((S, S), dtype=np.uint8)
+
+            probe = {
+                "ok": True,
+                "x0": 100,
+                "y0": 100,
+                "sizeW": 2,
+                "sizeH": 2,
+                "gridN": 256,
+                "legalCount": 2,
+                "terrainB64": base64.b64encode(terr.tobytes()).decode("ascii"),
+                "objectsB64": base64.b64encode(objs.tobytes()).decode("ascii"),
+                "flagsB64": base64.b64encode(flags.tobytes()).decode("ascii"),
+                "yieldB64": base64.b64encode(ybuf.tobytes()).decode("ascii"),
+                "oilB64": base64.b64encode(oil.tobytes()).decode("ascii"),
+            }
+            # With 8 existing tents and 0 WoodWorkshop / 0 SoldiersCenter, the ONLY 5x5 pocket MUST be protected!
+            tents_8 = [{"x": float(105 + k), "y": 135.0} for k in range(8)]
+            parsed = {
+                "buildings": {
+                    "CommandCenter": [{"x": 124.5, "y": 124.5}],
+                    "TentHouse": tents_8,
+                }
+            }
+            obs = {"colonyDay": 6, "economy": {"foodFree": 12.0}, "visibleEnemies": []}
+            _g, _c, leg_reserved = ctrl.build_inputs(probe, B_HOUSE, parsed, obs)
+            self.assertFalse(bool(leg_reserved.any()), "Last 3x3 facility pocket must NOT be choked by an 9th TentHouse!")
+
+            # Once WoodWorkshop + SoldiersCenter exist, that pocket becomes legal for housing!
+            parsed["buildings"]["WoodWorkshop"] = [{"x": 110.0, "y": 110.0}]
+            parsed["buildings"]["SoldiersCenter"] = [{"x": 110.0, "y": 116.0}]
+            _g2, _c2, leg_freed = ctrl.build_inputs(probe, B_HOUSE, parsed, obs)
+            self.assertTrue(bool(leg_freed.any()))
+
+            # Early Day 2 Runner & black-fog standoff test: near-Runner cell masked while safe inner cell stays legal
+            objs2 = np.zeros((S, S), dtype=np.uint8)
+            flags2 = np.full((S, S), 1 | 2 | 4, dtype=np.uint8)
+            flags2[20, 20] |= 8  # safe inner spot near CC (124.5, 124.5)
+            flags2[18, 36] |= 8  # exposed spot near Runner at (140, 118)
+            probe2 = dict(
+                probe,
+                objectsB64=base64.b64encode(objs2.tobytes()).decode("ascii"),
+                flagsB64=base64.b64encode(flags2.tobytes()).decode("ascii"),
+            )
+            obs_d2 = {"colonyDay": 2, "economy": {"foodFree": 12.0}, "visibleEnemies": [[1, 140.0, 118.0, 1]]}
+            _g3, _c3, leg_d2 = ctrl.build_inputs(probe2, B_HOUSE, parsed, obs_d2)
+            self.assertTrue(bool(leg_d2[0, 19, 19]))
+            self.assertFalse(bool(leg_d2[0, 17, 35]))
+
+    def test_global_audit_gate_3cell_seal_mill_margin_and_tesla_safety(self) -> None:
+        """Regression test for global-audit fixes in `live_placement_controller.py`, `oracle_blueprint.py`, and `run_live_ai_match.py`."""
+        import base64
+        from scripts.run_live_ai_match import _cur_colony_hours
+        from tab_ai_prep.live_placement_controller import NeuralPlacementController, find_anchored_wall_line
+        from tab_ai_prep.oracle_blueprint import CityHub, MasterBlueprint, summarize_blueprint_for_regions
+
+        # 1) Exact 1.4x vanilla colony hours (`84,000 ms/day`, `3,500 ms/hour`)
+        self.assertAlmostEqual(_cur_colony_hours({"gameTimeMs": 84000}), 24.0, places=4)
+        self.assertAlmostEqual(_cur_colony_hours({"gameTimeMs": 84000, "colonyHours": 25.5}), 25.5, places=4)
+
+        # 2) Blueprint Tier-2-only summary reports t1_houses == 0.0 (never mislabels T2 as T1)
+        bp_t2 = MasterBlueprint(
+            grid_n=256, survival_ncells=256, theme_id=1, cc_xy=(128, 128), slot=0,
+            city_hubs=[CityHub(tier=2, market_xy=(160, 128), bank_xy=(164, 128), est_houses=40, est_single_houses=4, est_gold_8h=1200.0, est_food_need=300.0, grass_used=0, geo_dist=32.0)],
+        )
+        rc = np.zeros((36, 2), dtype=np.float32); rv = np.zeros(36, dtype=bool); rc[0] = (128, 128); rv[0] = True
+        bg_t2, _ = summarize_blueprint_for_regions(bp_t2, rc, rv)
+        self.assertEqual(float(bg_t2[0]), 0.0)
+        self.assertEqual(float(bg_t2[1]), 40.0)
+
+        net = SpatialPlacementUNet().eval()
+        with tempfile.TemporaryDirectory() as td:
+            op = Path(td) / "audit_place.onnx"
+            export_placement_onnx(net, op)
+            ctrl = NeuralPlacementController(op)
+            S = PATCH_SIZE
+            x0, y0 = 104, 104
+
+            # 3) Horizontal GateWood (3x1) seals 3-tile gap in south wall -> outside TentHouse MUST be masked!
+            objs_box = np.zeros((S, S), dtype=np.uint8)
+            objs_box[12, 12:36] = OBJ_MOUNTAIN
+            objs_box[35, 12:21] = OBJ_MOUNTAIN
+            objs_box[35, 26:36] = OBJ_MOUNTAIN
+            objs_box[12:36, 12] = OBJ_MOUNTAIN
+            objs_box[12:36, 35] = OBJ_MOUNTAIN
+            flags_g = np.full((S, S), 1 | 2 | 4, dtype=np.uint8)
+            flags_g[29, 23] |= 8  # inside -> (28, 22)
+            flags_g[41, 23] |= 8  # outside -> (40, 22)
+            probe_g = {
+                "ok": True, "x0": x0, "y0": y0, "sizeW": 2, "sizeH": 2, "gridN": 256, "legalCount": 2,
+                "terrainB64": base64.b64encode(np.full((S, S), TERRAIN_EARTH, dtype=np.uint8).tobytes()).decode("ascii"),
+                "objectsB64": base64.b64encode(objs_box.tobytes()).decode("ascii"),
+                "flagsB64": base64.b64encode(flags_g.tobytes()).decode("ascii"),
+                "yieldB64": base64.b64encode(np.zeros((S, S), dtype=np.uint8).tobytes()).decode("ascii"),
+                "oilB64": base64.b64encode(np.zeros((S, S), dtype=np.uint8).tobytes()).decode("ascii"),
+            }
+            # Walls at x=21 & x=25, GateWood centered at x=23 (covers 22, 23, 24!)
+            parsed_gate = {
+                "buildings": {
+                    "CommandCenter": [{"x": 128.5, "y": 128.5}],
+                    "WallWood": [
+                        {"x": float(x0 + 21) + 0.5, "y": float(y0 + 35) + 0.5},
+                        {"x": float(x0 + 25) + 0.5, "y": float(y0 + 35) + 0.5},
+                    ],
+                    "GateWood": [{"x": float(x0 + 23) + 0.5, "y": float(y0 + 35) + 0.5}],
+                }
+            }
+            _, _, leg_gate = ctrl.build_inputs(probe_g, B_HOUSE, parsed_gate, {"colonyDay": 8, "economy": {"foodFree": 10}})
+            self.assertTrue(bool(leg_gate[0, 28, 22]))
+            self.assertFalse(bool(leg_gate[0, 40, 22]), "3x1 GateWood must seal flood-fill so outside house is masked!")
+
+            # 4) `find_anchored_wall_line` allows walls over TrapStakes and includes `+ shift` in `mid_x`/`mid_y`
+            probe_w = dict(
+                probe_g,
+                sizeW=1, sizeH=1, legalCount=100,
+                flagsB64=base64.b64encode(np.full((S, S), 1 | 2 | 4 | 8, dtype=np.uint8).tobytes()).decode("ascii"),
+            )
+            parsed_trap = {
+                "buildings": {
+                    "CommandCenter": [{"x": 128.5, "y": 128.5}],
+                    "TrapStakes": [{"x": float(x0 + 23) + 0.5, "y": float(y0 + 35) + 0.5}],
+                }
+            }
+            seg_t = find_anchored_wall_line(probe_w, parsed_trap, 128.0, 140.0, (128.5, 128.5))
+            self.assertIsNotNone(seg_t, "Walls must be allowed to overwrite TrapStakes!")
+            self.assertEqual(seg_t["mid_x"], 0.5 * (seg_t["x1"] + seg_t["x2"]))
+            self.assertEqual(seg_t["mid_y"], 0.5 * (seg_t["y1"] + seg_t["y2"]))
+
+            # 5) Optimistic MillWood enforces SameBuildingMargin=4 & never silently falls back on empty leg_clean!
+            flags_m = np.full((S, S), 1 | 2 | 4, dtype=np.uint8)
+            flags_m[20, 20] |= 8  # shifts to (19, 19) -> within 4 tiles of optimistic MillWood at (19, 21)!
+            probe_m = dict(
+                probe_g,
+                objectsB64=base64.b64encode(np.zeros((S, S), dtype=np.uint8).tobytes()).decode("ascii"),
+                flagsB64=base64.b64encode(flags_m.tobytes()).decode("ascii"),
+                legalCount=1,
+            )
+            parsed_mill = {"buildings": {"MillWood": [{"id": -1, "type": "MillWood", "x": float(x0 + 22), "y": float(y0 + 20)}]}}
+            pick_m = ctrl.select_spot(probe_m, "ZX.Entities.MillWood", parsed_mill, {"colonyDay": 5, "economy": {}})
+            self.assertIsNotNone(pick_m)
+            self.assertFalse(bool(pick_m.get("found")))
+            self.assertTrue(bool(pick_m.get("rejected_by_safety")))
+
+            # 6) Unsafe early B_TESLA returns rejected_by_safety=True (zero silent bypass of tes_safe!)
+            flags_t = np.full((S, S), 1 | 2 | 4, dtype=np.uint8)
+            flags_t[25, 36] |= 8  # shifts to (24, 35) -> d_cc=11.0 >= 8.5, but Runner is right next to it!
+            probe_t = dict(
+                probe_g,
+                objectsB64=base64.b64encode(np.zeros((S, S), dtype=np.uint8).tobytes()).decode("ascii"),
+                flagsB64=base64.b64encode(flags_t.tobytes()).decode("ascii"),
+                legalCount=1,
+            )
+            parsed_t = {
+                "buildings": {"CommandCenter": [{"x": 128.5, "y": 128.5}], "Sawmill": [{"x": 120.0, "y": 128.0}]},
+                "units": {"Ranger": [{"id": 1}, {"id": 2}, {"id": 3}, {"id": 4}], "Soldier": [{"id": 5}], "Sniper": [], "Heavy": []},
+            }
+            obs_t = {"colonyDay": 3, "economy": {"woodProd": 10.0}, "visibleEnemies": [[1, float(x0 + 38), float(y0 + 24), 1]]}
+            pick_t = ctrl.select_spot(probe_t, "ZX.Entities.EnergyWoodTower", parsed_t, obs_t)
+            self.assertIsNotNone(pick_t)
+            self.assertFalse(bool(pick_t.get("found")))
+            self.assertTrue(bool(pick_t.get("rejected_by_safety")))
+
+            # 7) Gate centered 1 tile outside the patch border (lx = -1) still stamps its arm at x=0!
+            objs_edge = np.zeros((S, S), dtype=np.uint8)
+            flags_edge = np.full((S, S), 1 | 2 | 4 | 8, dtype=np.uint8)
+            probe_edge = dict(
+                probe_g,
+                objectsB64=base64.b64encode(objs_edge.tobytes()).decode("ascii"),
+                flagsB64=base64.b64encode(flags_edge.tobytes()).decode("ascii"),
+                legalCount=100,
+            )
+            parsed_edge_gate = {
+                "buildings": {
+                    "CommandCenter": [{"x": 128.5, "y": 128.5}],
+                    "GateWood": [{"x": float(x0 - 1) + 0.5, "y": float(y0 + 20) + 0.5}],
+                    "Market": [{"x": float(x0 + 20) + 0.5, "y": float(y0 + 20) + 0.5}],
+                    "Bank": [{"x": float(x0 + 24) + 0.5, "y": float(y0 + 20) + 0.5}],
+                    "WareHouse": [{"x": float(x0 + 20) + 0.5, "y": float(y0 + 26) + 0.5}],
+                }
+            }
+            self.assertEqual(ctrl.k_aura13.shape, (27, 27))
+            self.assertEqual(len(ctrl.disk_13), 2)
+            self.assertEqual(int(ctrl.disk_13[0].size), 729)
+            g_edge, _, _ = ctrl.build_inputs(probe_edge, B_HOUSE, parsed_edge_gate, {"colonyDay": 8, "economy": {}})
+            self.assertGreater(float(g_edge[0, 12, 20, 0]), 0.5, "Gate centered at lx=-1 must stamp inner arm at x=0!")
+            # Market/Bank/WareHouse 27x27 square corner at (+13, +13) from (20, 20) = (33, 33) must be stamped!
+            self.assertGreater(float(g_edge[0, 16, 33, 33]), 0.5, "Market 27x27 square corner (+13,+13) must be covered!")
+
+    def test_v20_square_enhancer_aura_tesla_radius_and_seeded_random(self) -> None:
+        """Verifies exact 27x27 square EnhancerCellArea (729 cells), expansion Tesla r=9.0, and deterministic env.rng."""
+        with tempfile.TemporaryDirectory() as td:
+            npz = Path(td) / "v20_place.npz"
+            _make_synthetic_patch_npz(npz, n=4)
+            # Mark patch 0 as expansion patch (`has_cc = 0`)
+            raw = dict(np.load(npz))
+            raw["has_cc"][0] = 0
+            np.savez_compressed(npz, **raw)
+
+            env = BatchPlacementSandbox(
+                npz, batch_size=2, device="cpu", seed=2020, augment_d4=False,
+                fog_progressive=False, ally_interference_prob=0.0, sequential_eval=True,
+            )
+            env.reset()
+            # 1) Exact 27x27 square EnhancerCellArea (`CellArea.Enlarge(12)` on 3x3 = 729 cells, NOT circular disk!)
+            self.assertEqual(tuple(env.k_aura_13.shape), (1, 1, 27, 27))
+            self.assertAlmostEqual(float(env.k_aura_13.sum().item()), 729.0, places=1)
+            # Corner at (+13, +13) MUST be covered inside the 27x27 square!
+            self.assertAlmostEqual(float(env.k_aura_13[0, 0, 0, 0].item()), 1.0, places=3)
+
+            # 2) Expansion patch anchor Tesla grants `r <= 9.0` (NOT 13.0!)
+            # Patch 0 has anchor Tesla near (23, 23); distance 11.5 (e.g. x=35, y=23) must NOT be powered!
+            self.assertFalse(bool(env.energy[0, 23, 35].item()), "Expansion Tesla must use TESLA_ENERGY_R=9.0, not 13.0!")
+            self.assertTrue(bool(env.energy[0, 23, 28].item()), "Cell at d=5 from expansion Tesla must be powered!")
+
+            # 3) `random_legal_actions` uses `env.rng` (100% deterministic across global torch seed changes!)
+            torch.manual_seed(1)
+            env.rng.manual_seed(777)
+            a1 = random_legal_actions(env, env._cached_legal)
+            torch.manual_seed(999999)
+            env.rng.manual_seed(777)
+            a2 = random_legal_actions(env, env._cached_legal)
+            self.assertTrue(torch.equal(a1, a2), "random_legal_actions must use env.rng, not global torch RNG!")
+
+    def test_v22_29ch_defended_control_field_zero_ballista_stone_tesla_and_aggro_outcome(self) -> None:
+        """Verifies Placement v22:
+        1) `GRID_CHANNELS == 29` (`ch28 = defended_control_field`) & exact `<1e-6` step-0 zero-expansion from 28-ch;
+        2) `NeuralPlacementController` unlocks `r = 18.0` Tesla bridging to Stone with ZERO Ballistas (`tower_pts == []`)
+           once explored & clear of live zombies, and stamps Ranger control aura into `ch28`;
+        3) `BatchPlacementSandbox.step()` destroys an unguarded Quarry dropped next to live zombies outside troop cover,
+           while rewarding full Stone yield inside the troop-cleared focus wedge with 0 Ballistas.
+        """
+        import base64
+        from tab_ai_prep.live_placement_controller import NeuralPlacementController
+        from tab_ai_prep.placement_policy import load_placement_weights_compat
+
+        self.assertEqual(GRID_CHANNELS, 29)
+
+        # 1) 28-ch -> 29-ch step-0 exact zero-expansion parity!
+        net28 = SpatialPlacementUNet(in_channels=28).eval()
+        net29 = SpatialPlacementUNet(in_channels=29).eval()
+        expanded = load_placement_weights_compat(net29, net28.state_dict())
+        self.assertEqual(len(expanded), 3)
+        g29 = torch.randn(3, 29, PATCH_SIZE, PATCH_SIZE)
+        cv = torch.zeros(3, COND_DIM)
+        cv[:, B_QUARRY_STONE] = 1.0
+        lm = torch.ones(3, PATCH_SIZE, PATCH_SIZE, dtype=torch.bool)
+        with torch.no_grad():
+            l28, v28 = net28(g29[:, :28], cv, lm)
+            l29, v29 = net29(g29, cv, lm)
+        self.assertTrue(torch.allclose(l28, l29, atol=1e-6))
+        self.assertTrue(torch.allclose(v28, v29, atol=1e-6))
+
+        # 2) Live controller: 0 Ballistas (`tower_pts == []`), 4R+1S with a Ranger guarding a cleared Stone pocket at r=18.0!
+        S = PATCH_SIZE
+        x0, y0 = 104, 104
+        flags = np.full((S, S), 1 | 2 | 4, dtype=np.uint8)
+        # Candidate Tesla at local (24, 42) -> shifted anchor (23, 41) -> d_cc = 17.5 > old 15.5 hard cap!
+        flags[24, 42] |= 8
+        probe29 = {
+            "ok": True,
+            "x0": x0,
+            "y0": y0,
+            "sizeW": 2,
+            "sizeH": 2,
+            "legalCount": 1,
+            "terrainB64": base64.b64encode(np.full((S, S), TERRAIN_EARTH, dtype=np.uint8).tobytes()).decode("ascii"),
+            "objectsB64": base64.b64encode(np.zeros((S, S), dtype=np.uint8).tobytes()).decode("ascii"),
+            "flagsB64": base64.b64encode(flags.tobytes()).decode("ascii"),
+            "yieldB64": base64.b64encode(np.zeros((S, S), dtype=np.uint8).tobytes()).decode("ascii"),
+            "oilB64": base64.b64encode(np.zeros((S, S), dtype=np.uint8).tobytes()).decode("ascii"),
+        }
+        with tempfile.TemporaryDirectory() as td:
+            p29 = Path(td) / "place_v22_29.onnx"
+            export_placement_onnx(net29, p29)
+            ctrl29 = NeuralPlacementController(p29)
+            self.assertEqual(ctrl29.expected_grid_ch, 29)
+            parsed_no_bal = {
+                "buildings": {"CommandCenter": [{"x": 128.5, "y": 128.5}], "Sawmill": [{"x": 120.0, "y": 128.0}]},
+                "units": {
+                    "Ranger": [{"id": 10, "x": float(x0 + 42), "y": float(y0 + 24)}],
+                    "Soldier": [{"id": 11, "x": 128.0, "y": 128.0}],
+                    "Sniper": [],
+                    "Heavy": [],
+                },
+            }
+            g_out, _, leg_out = ctrl29.build_inputs(
+                probe29, B_TESLA, parsed_no_bal, {"colonyDay": 3, "economy": {"woodProd": 12.0}, "visibleEnemies": []}
+            )
+            self.assertEqual(g_out.shape, (1, 29, S, S))
+            self.assertTrue(bool(leg_out[0, 23, 41]), "Cleared r=17.5 Stone Tesla MUST be legal with 0 Ballistas!")
+            self.assertGreater(float(g_out[0, 28, 23, 41]), 0.75, "Ranger control aura must populate ch28 >= 0.75!")
+
+            # 3) Sandbox outcome: unguarded Quarry dropped right next to live zombie_heat outside troop control gets destroyed!
+            npz = Path(td) / "aggro.npz"
+            _make_synthetic_patch_npz(npz, n=2)
+            env = BatchPlacementSandbox(
+                npz, batch_size=2, device="cpu", seed=22, augment_d4=False, fog_progressive=False, ally_interference_prob=0.0
+            )
+            env.reset()
+            env.energy[:] = True
+            env.cur_type.fill_(B_QUARRY_STONE)
+            # Arena 0: troops focused East (+x, angle 0.0 -> covers East r=15.6 Stone Quarry at y=22, x=39 adjacent to stone 36..38!)
+            # Arena 1: troops focused West (angle pi), leaving East r=15.6 Quarry at (22, 39) UNGUARDED with live zombies at (22, 42)!
+            env.ctrl_focus_ang[0] = 0.0
+            env.ctrl_lag_ang[0] = 3.14159
+            env.ctrl_focus_ang[1] = 3.14159
+            env.ctrl_lag_ang[1] = 0.0
+            env.zombie_heat[:, 22, 42] = 0.90  # Live zombie pack 3 cells East of Quarry anchor (22, 39)!
+            env._refresh_legal_and_preview()
+            self.assertTrue(bool(env._cached_legal[:, 22, 39].all().item()))
+            _, rew_q, _, _ = env.step(torch.full((2,), 22 * PATCH_SIZE + 39, dtype=torch.long))
+            self.assertGreater(float(rew_q[0].item()), 0.35, "Troop-cleared East Stone Quarry (0 Ballistas) must earn positive yield!")
+            self.assertGreater(float(env.total_res_prod[0].item()), 2.0)
+            self.assertLess(float(rew_q[1].item()), -1.5, "Unguarded Quarry next to live zombies must suffer aggro destruction loss!")
+            self.assertAlmostEqual(float(env.total_res_prod[1].item()), 0.0, places=3)
 
 
 if __name__ == "__main__":

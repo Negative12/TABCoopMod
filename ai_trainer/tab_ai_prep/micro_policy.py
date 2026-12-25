@@ -18,6 +18,7 @@ Architecture (CTDE: Centralized Training, Decentralized Execution):
 from __future__ import annotations
 
 from pathlib import Path
+import math
 from typing import Tuple
 import torch
 import torch.nn as nn
@@ -110,8 +111,26 @@ class TacticalMicroPolicyNet(nn.Module):
             nn.GELU(),
         )
 
-        # Base 13 micro actions + bilinear pointer heads over visible enemies & exposed buildings
-        self.actor_head = nn.Linear(d_model, NUM_BASE_ACTIONS)
+        # Base 13 micro actions + bilinear pointer heads over visible enemies & exposed buildings:
+        # - 5 scalar actions: [Hold(0), AtkNear(1), SetStrongest(10), SetNearest(11), MoveGoal(12)]
+        # - 8 compass moves (2..9): SO(2) Equivariant Attention-Vector Head! Instead of unstructured
+        #   linear rows (which suffer catastrophic single-direction mode collapse in RL), the desired
+        #   2D movement vector `v_move` is synthesized ONLY from attention-weighted radial/tangential
+        #   unit vectors to enemies, allies, buildings, CC, goal, and alert — making fixed-direction
+        #   collapse mathematically impossible while giving instant 360-degree kiting & obstacle dodging!
+        self.d_vec = max(16, d_model // 4)
+        self.scalar_head = nn.Linear(d_model, 5)
+        self.move_gate_head = nn.Linear(d_model, 1)
+        self.move_pass_head = nn.Linear(d_model, 1)
+        self.move_e_q = nn.Linear(d_model, self.d_vec * 3)
+        self.move_e_k = nn.Linear(d_model, self.d_vec * 3)
+        self.move_a_q = nn.Linear(d_model, self.d_vec * 3)
+        self.move_a_k = nn.Linear(d_model, self.d_vec * 3)
+        self.move_b_q = nn.Linear(d_model, self.d_vec * 3)
+        self.move_b_k = nn.Linear(d_model, self.d_vec * 3)
+        self.move_self_coef = nn.Linear(d_model, 5)
+        angles8 = torch.arange(8, dtype=torch.float32) * (math.pi / 4.0)
+        self.register_buffer("dir8_t", torch.stack([torch.cos(angles8), torch.sin(angles8)], dim=0))  # [2, 8]
         self.enemy_ptr_q = nn.Linear(d_model, d_model)
         self.enemy_ptr_k = nn.Linear(d_model, d_model)
         self.bldg_ptr_q = nn.Linear(d_model, d_model)
@@ -124,12 +143,49 @@ class TacticalMicroPolicyNet(nn.Module):
         )
 
         # Small near-zero orthogonal init on all actor output heads for clean initial exploration
-        nn.init.orthogonal_(self.actor_head.weight, gain=0.02)
-        nn.init.zeros_(self.actor_head.bias)
+        nn.init.orthogonal_(self.scalar_head.weight, gain=0.02)
+        nn.init.zeros_(self.scalar_head.bias)
+        nn.init.orthogonal_(self.move_gate_head.weight, gain=0.02)
+        nn.init.zeros_(self.move_gate_head.bias)
+        nn.init.orthogonal_(self.move_pass_head.weight, gain=0.02)
+        nn.init.constant_(self.move_pass_head.bias, 0.5)
+        for lin in (self.move_e_q, self.move_a_q, self.move_b_q):
+            nn.init.orthogonal_(lin.weight, gain=0.12)
+            nn.init.zeros_(lin.bias)
+        nn.init.orthogonal_(self.move_self_coef.weight, gain=0.05)
+        nn.init.zeros_(self.move_self_coef.bias)
         nn.init.orthogonal_(self.enemy_ptr_q.weight, gain=0.15)
         nn.init.zeros_(self.enemy_ptr_q.bias)
         nn.init.orthogonal_(self.bldg_ptr_q.weight, gain=0.15)
         nn.init.zeros_(self.bldg_ptr_q.bias)
+
+    @staticmethod
+    def _unit_and_perp(rel_xy: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        inv_r = torch.rsqrt((rel_xy * rel_xy).sum(dim=-1, keepdim=True) + 1e-6)
+        u = rel_xy * inv_r
+        p = torch.stack([-u[..., 1], u[..., 0]], dim=-1)
+        return u, p
+
+    def _equivariant_vec_pool(
+        self,
+        emb: torch.Tensor,
+        kv: torch.Tensor,
+        rel_xy: torch.Tensor,
+        mask: torch.Tensor,
+        q_proj: nn.Linear,
+        k_proj: nn.Linear,
+    ) -> torch.Tensor:
+        k_len = kv.shape[1]
+        q = q_proj(emb).view(-1, 1, 3, self.d_vec)
+        k = k_proj(kv).view(-1, k_len, 3, self.d_vec)
+        s = (q * k).sum(dim=-1) * (self.d_vec ** -0.5)  # [N, K, 3]
+        any_v = mask.any(dim=-1, keepdim=True)
+        safe_m = mask | (~any_v)
+        att = F.softmax(s[:, :, 0].masked_fill(~safe_m, -1e4), dim=-1) * any_v.float()
+        w_rad = att * torch.tanh(s[:, :, 1]) * 4.0
+        w_tan = att * torch.tanh(s[:, :, 2]) * 4.0
+        r_u, r_p = self._unit_and_perp(rel_xy)
+        return (w_rad.unsqueeze(-1) * r_u + w_tan.unsqueeze(-1) * r_p).sum(dim=1)  # [N, 2]
 
     def encode_and_logits_flat(
         self,
@@ -141,7 +197,7 @@ class TacticalMicroPolicyNet(nn.Module):
         bt: torch.Tensor,
         bm: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Pure dynamic-N `[N, ...]` encoder + masked pointer logits (100% TorchScript ONNX safe!)."""
+        """Pure dynamic-N `[N, ...]` encoder + SO(2) equivariant move & pointer logits (100% ONNX safe!)."""
         h_self = self.self_enc(sf)
         e_kv = self.enemy_enc(et)
         a_kv = self.ally_enc(at)
@@ -155,7 +211,28 @@ class TacticalMicroPolicyNet(nn.Module):
         emb = self.trunk(fused)
 
         scale = self.d_model ** -0.5
-        base_logits = self.actor_head(emb)  # [N, 13]
+        s_logits = self.scalar_head(emb)  # [N, 5]: Hold(0), AtkNear(1), SetStrong(10), SetNear(11), MoveGoal(12)
+
+        # SO(2) Equivariant 2D movement vector synthesized purely from entity & global unit vectors!
+        v_e = self._equivariant_vec_pool(emb, e_kv, et[:, :, 0:2], em, self.move_e_q, self.move_e_k)
+        v_a = self._equivariant_vec_pool(emb, a_kv, at[:, :, 0:2], am, self.move_a_q, self.move_a_k)
+        v_b = self._equivariant_vec_pool(emb, b_kv, bt[:, :, 0:2], bm, self.move_b_q, self.move_b_k)
+
+        r_cc, r_cc_p = self._unit_and_perp(sf[:, 10:12])
+        r_gl, r_gl_p = self._unit_and_perp(sf[:, 25:27])
+        r_al, _ = self._unit_and_perp(sf[:, 29:31])
+        ws = torch.tanh(self.move_self_coef(emb)) * 4.0  # [N, 5]
+        v_self = (
+            ws[:, 0:1] * r_cc
+            + ws[:, 1:2] * r_cc_p
+            + ws[:, 2:3] * r_gl
+            + ws[:, 3:4] * r_gl_p
+            + ws[:, 4:5] * r_al
+        )
+        v_move = v_e + v_a + v_b + v_self  # [N, 2]
+        pass_scale = F.softplus(self.move_pass_head(emb))  # [N, 1] >= 0
+        move_logits = self.move_gate_head(emb) + torch.matmul(v_move, self.dir8_t) + pass_scale * (sf[:, 13:21] - 1.0)
+        base_logits = torch.cat([s_logits[:, :2], move_logits, s_logits[:, 2:]], dim=-1)  # [N, 13]
 
         eq = self.enemy_ptr_q(emb).unsqueeze(1)  # [N, 1, D]
         ek = self.enemy_ptr_k(e_kv)              # [N, 16, D]

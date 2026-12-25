@@ -117,5 +117,13 @@ namespace TABCoopMod.Tests
             Assert.Equal(mtiBefore, mtiAfter);
             Assert.Equal(mtBefore, mtAfter);
         }
+
+        [Fact]
+        public void HeadlessNoRender_ShouldSkipSceneDraw_NeverSkipsWhenDisabledOrOffscreen()
+        {
+            Assert.False(SilentBackgroundState.ShouldSkipHeadlessSceneDraw(null));
+            var tmpScene = new DXScene { DrawingToImage = true };
+            Assert.False(SilentBackgroundState.ShouldSkipHeadlessSceneDraw(tmpScene));
+        }
     }
 }

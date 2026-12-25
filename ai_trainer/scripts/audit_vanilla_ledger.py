@@ -60,10 +60,10 @@ SURROGATE_ENTITY_TABLE: Dict[str, Dict[str, Any]] = {
     "Sniper": {"cost": (300, 2, 0, 2, 0, 1, 1, 0), "gold_gen": -5, "build_h": vz.UNIT_SNIPER_TRAIN_H, "speed": 1.8, "vdf": vz.UNIT_VENOM_DMG_FACTOR[2], "eff_hp": vz.UNIT_EFF_HP[2]},
     "Thanatos": {"cost": (600, 0, 0, 10, 20, 2, 1, 0), "gold_gen": -16, "oil_gen": -vz.UNIT_THANATOS_OIL_UPKEEP, "build_h": vz.UNIT_HEAVY_TRAIN_H, "speed": 1.8, "vdf": vz.UNIT_VENOM_DMG_FACTOR[3], "eff_hp": vz.UNIT_EFF_HP[3]},
     "Titan": {"cost": (2000, 0, 0, 40, 40, 2, 1, 0), "speed": 3.0},
-    "WallWood": {"life": vz.WALL_WOOD_HP, "armor": vz.WALL_ARMOR},
-    "WallStone": {"life": vz.WALL_STONE_HP, "armor": vz.WALL_ARMOR},
-    "GateWood": {"life": vz.GATE_WOOD_HP, "armor": vz.WALL_ARMOR},
-    "GateStone": {"life": vz.GATE_STONE_HP, "armor": vz.WALL_ARMOR},
+    "WallWood": {"cost": (int(vz.WALL_WOOD_TILE_COST[0]), int(vz.WALL_WOOD_TILE_COST[1]), 0, 0, 0, 0, 0, 0), "life": vz.WALL_WOOD_HP, "armor": vz.WALL_ARMOR},
+    "WallStone": {"cost": (int(vz.WALL_STONE_TILE_COST[0]), 0, int(vz.WALL_STONE_TILE_COST[1]), 0, 0, 0, 0, 0), "life": vz.WALL_STONE_HP, "armor": vz.WALL_ARMOR},
+    "GateWood": {"cost": (int(vz.GATE_WOOD_COST[0]), int(vz.GATE_WOOD_COST[1]), 0, 0, 0, 0, 0, 0), "life": vz.GATE_WOOD_HP, "armor": vz.WALL_ARMOR, "build_h": vz.WALL_WOOD_BUILD_HOURS},
+    "GateStone": {"cost": (int(vz.GATE_STONE_COST[0]), int(vz.GATE_STONE_COST[1]), int(vz.GATE_STONE_COST[2]), 0, 0, 0, 0, 0), "life": vz.GATE_STONE_HP, "armor": vz.WALL_ARMOR},
     "ZombieWeakA": {"speed": vz.ENEMY_SPEED_WALKER},
     "ZombieWeakB": {"speed": vz.ENEMY_SPEED_WALKER},
     "ZombieWeakC": {"speed": vz.ENEMY_SPEED_WALKER},
@@ -92,9 +92,11 @@ SURROGATE_TECH_COSTS: Dict[str, float] = {
     "TechPowerPlant": vz.ECON_TECH_COSTS[2],
     "TechStoneHouse": vz.ECON_TECH_COSTS[3],
     "TechBallista": vz.DEF_TECH_COSTS[0],
-    "TechShockingTower": vz.DEF_TECH_COSTS[1],
+    "TechStoneWall": vz.TECH_STONE_WALL_GOLD,
     "TechExecutor": vz.DEF_TECH_COSTS[2],
     "TechSniper": vz.UNIT_TECH_COSTS[0],
+    "TechAdvancedUnitCenter": vz.UNIT_TECH_COSTS[1],
+    "TechThanatos": vz.UNIT_TECH_COSTS[2],
 }
 
 COST_KEYS = ("gold", "wood", "stone", "iron", "oil", "food", "workers", "energy")
@@ -107,12 +109,13 @@ SURROGATE_UPGRADES: Dict[str, Tuple[int, int, int, int, int, int, int, int]] = {
 THEME_CODE_TO_ID = {"BR": 1, "TM": 2, "AL": 3, "DS": 4, "FA": 5, "VO": 6}
 
 
-# --- Run 18 Exact Live Golden Trace (Seed 20261216, BR, D00H00..D03H15) ---
+# --- Run 18 Exact Live Golden Trace (Seed 20261216, BR, D00H00..D03H15 raw pre-1.4x timestamps) ---
 # Source: `ai_trainer/runs/live_match_v9_fused/live_match_report.json` L109-L128.
-# Every economy tick occurs at `k * 11.2h` (28.0s / 2.5s = 11.2h):
-#   k=1: 11.2h (D00H11.2), k=2: 22.4h (D00H22.4), k=3: 33.6h (D01H09.6),
-#   k=4: 44.8h (D01H20.8), k=5: 56.0h (D02H08.0), k=6: 67.2h (D02H19.2),
-#   k=7: 78.4h (D03H06.4).
+# NOTE: Run 18 was logged on 2026-12-16 BEFORE `ControlServer.cs` applied `ZXLevelState`'s exact
+# 1.4x clock divisor (`GameTimeInt / 1.4f`), so its raw logged hour numbers are 1.4x true vanilla
+# colony hours (`11.2 raw = 8.0 true colony hours = 28.0 real seconds`). `simulate_golden_trace`
+# normalizes the raw log hours by `RUN18_RAW_CLOCK_SCALE = 1.4` to exact vanilla colony hours!
+RUN18_RAW_CLOCK_SCALE = 1.4
 # Tuple: (hour_placed, kind, count, food_yield_on_finish)
 RUN18_PLACEMENTS: List[Tuple[float, str, int, int]] = [
     (0.0, "tent", 3, 0),
@@ -168,17 +171,19 @@ def simulate_golden_trace(
     upkeep_on_place: bool,
     food_offset_h: float = 0.0,
 ) -> Dict[str, Any]:
-    """Replay Run 18 D00H00..D03H15 placements under exact discrete-event rules."""
+    """Replay Run 18 D00H00..D03H15 placements under exact discrete-event rules (normalized to true 3.5s/h colony clock)."""
     events: List[Tuple[float, int, str, Any]] = []
     for h_obs in [o[1] for o in RUN18_OBSERVATIONS]:
-        events.append((h_obs, 0, "obs", h_obs))
+        events.append((h_obs / RUN18_RAW_CLOCK_SCALE, 0, "obs", h_obs))
     for h_p, kind, cnt, fy in RUN18_PLACEMENTS:
         # Order at exact same timestamp: tick (-1) < obs (0) < place (1) < finish (2)
-        events.append((h_p, 1, "place", (kind, cnt, fy)))
+        h_p_true = h_p / RUN18_RAW_CLOCK_SCALE
+        events.append((h_p_true, 1, "place", (kind, cnt, fy)))
         bh = build_h[kind] + (food_offset_h if kind == "food" else 0.0)
-        events.append((h_p + bh, 2, "finish", (kind, cnt, fy)))
+        events.append((h_p_true + bh, 2, "finish", (kind, cnt, fy)))
     k = 1
-    while k * tick_h <= 87.5:
+    max_true_h = 87.5 / RUN18_RAW_CLOCK_SCALE
+    while k * tick_h <= max_true_h:
         events.append((k * tick_h, -1, "tick", k))
         k += 1
     events.sort(key=lambda x: (x[0], x[1]))
@@ -247,10 +252,10 @@ def simulate_golden_trace(
 def _extract_build_h(params: Dict[str, Any]) -> Optional[float]:
     bt = params.get("BuildingTime")
     if bt is not None and float(bt) > 0:
-        return round(float(bt) / 2.5, 2)
+        return float(bt) / vz.SECONDS_PER_COLONY_HOUR
     btf = params.get("BuildingTimeFactor")
     if btf is not None and float(btf) > 0:
-        return round(round(1.4 * float(btf) * 20.0) / 2.5, 2)
+        return round(1.4 * float(btf) * 20.0) / vz.SECONDS_PER_COLONY_HOUR
     return None
 
 
@@ -331,7 +336,7 @@ def audit_rules_json(rules_path: Path) -> Tuple[List[str], int]:
                     if abs(vbh - sbh) > 0.25:
                         mismatches += 1
                         ratio = vbh / max(0.1, sbh)
-                        lines.append(f"| `{ename}` | `BuildHours` (`BT/2.5`) | {vbh:.2f}h ({params.get('BuildingTime')}s) | {sbh:.2f}h | vanilla is {ratio:.2f}x |")
+                        lines.append(f"| `{ename}` | `BuildHours` (`BT/{vz.SECONDS_PER_COLONY_HOUR:g}`) | {vbh:.2f}h ({params.get('BuildingTime')}s) | {sbh:.2f}h | vanilla is {ratio:.2f}x |")
     lines.append("")
 
     # 2. Full BuildTime & Upkeep Reference Table (when params present)
@@ -394,14 +399,14 @@ def audit_rules_json(rules_path: Path) -> Tuple[List[str], int]:
                 lines.append(f"| `{tname}` | {gc:g} | {sgc:g} | {bts} | {'OK' if ok else 'MISMATCH'} |")
             else:
                 lines.append(f"| `{tname}` | {gc:g} | *(optional/bundled)* | {bts} | info |")
-        # Check bundled `TechAdvancedUnitCenter + TechThanatos` == `UNIT_TECH_COSTS[1]`
-        if "TechAdvancedUnitCenter" in techs and "TechThanatos" in techs:
-            v_hvy_tech = float(techs["TechAdvancedUnitCenter"].get("GoldCost", 0)) + float(techs["TechThanatos"].get("GoldCost", 0))
-            s_hvy_tech = float(vz.UNIT_TECH_COSTS[1])
-            ok_h = abs(v_hvy_tech - s_hvy_tech) < 1e-3
-            if not ok_h:
+        # Check bundled `TechShockingTower + TechStoneWall` == `DEF_TECH_COSTS[1]`
+        if "TechShockingTower" in techs and "TechStoneWall" in techs:
+            v_def2 = float(techs["TechShockingTower"].get("GoldCost", 0)) + float(techs["TechStoneWall"].get("GoldCost", 0))
+            s_def2 = float(vz.DEF_TECH_COSTS[1])
+            ok_d2 = abs(v_def2 - s_def2) < 1e-3
+            if not ok_d2:
                 mismatches += 1
-            lines.append(f"| `TechAdvancedUnitCenter+TechThanatos` | {v_hvy_tech:g} | {s_hvy_tech:g} | 56s / 22.4h | {'OK' if ok_h else 'MISMATCH'} |")
+            lines.append(f"| `TechShockingTower + TechStoneWall` | {v_def2:g} | {s_def2:g} | 56s / 16.00h | {'OK' if ok_d2 else 'MISMATCH'} |")
         lines.append("")
 
     # 5. Themes (ScoreFactor + Exact Live Mods -> `map_schema.VANILLA_THEMES`)
@@ -476,6 +481,7 @@ def audit_rules_json(rules_path: Path) -> Tuple[List[str], int]:
                 ("EffectRadius", float(atk.get("EffectRadius", 0)), float(sp[8])),
                 ("WatchRange", float(p.get("WatchRange", 0)), float(sp[9])),
                 ("VenomDmgFactor", float(p.get("VenomDamageFactor", 0)), float(sp[10])),
+                ("LifeRegenFactor", float(p.get("LifeRegenFactor", 0)), float(sp[11])),
             ]
             for ck, vv, sv in checks_f:
                 ok = abs(vv - sv) <= 0.02
@@ -489,6 +495,8 @@ def audit_rules_json(rules_path: Path) -> Tuple[List[str], int]:
             (2, "ZombieStrongA"),
             (3, "ZombieVenom"),
             (4, "ZombieHarpy"),
+            (5, "ZombieMutant"),
+            (6, "ZombieGiant"),
         ]
         for idx, ename in e_map:
             er = entities.get(ename) or {}
@@ -506,7 +514,7 @@ def audit_rules_json(rules_path: Path) -> Tuple[List[str], int]:
                 ("EffectRadius", float(atk.get("EffectRadius", 0)), float(sp[8])),
                 ("Armor", float(p.get("Armor", 0)), float(sp[10])),
             ]
-            if ename == "ZombieVenom":
+            if ename in ("ZombieVenom", "ZombieMutant", "ZombieGiant"):
                 checks_e.append(("ActionRange", float(atk.get("ActionRange", 0)), float(sp[2])))
             for ck, vv, sv in checks_e:
                 ok = abs(vv - sv) <= 0.05
@@ -574,12 +582,12 @@ def audit_rules_json(rules_path: Path) -> Tuple[List[str], int]:
     lines.append("| # | Subsystem | Vanilla (`TheyAreBillions.exe v1.0.14.29`) | Simulator Status |")
     lines.append("|---:|---|---|---|")
     structural = [
-        ("1", "Economy tick & BuildTime", "28s = 11.2h tick, `BT/2.5h`, upkeep on completion", "EXACT (Run 18 golden ΔG=0, ΔWk=0)"),
+        ("1", "Economy tick & BuildTime", "28s = 8.0h tick (`3.5s/h`), `BT/3.5h`, upkeep on completion", "EXACT (Run 18 golden ΔG=0, ΔWk=0)"),
         ("2", "Market overflow sell (1 Mkt)", "1.0 / 2.0 / 4.0 / 8.0 G per unit", "EXACT (`MARKET_SELL_RATES`)"),
         ("3", "Housing upgrade delta", "`max(0, tgt - src)`: 90G/12W & 180G/0W/10S", "EXACT (`UPG_*` constants)"),
         ("4", "Storage & Gold cap", "CC=50 (2000G), WareHouse=+50 (+2000G) ONLY", "EXACT (`CC_BASE_STORAGE`, `WAREHOUSE_STORAGE_ADD`)"),
         ("5", "WareHouse / Bank / Market aura", "Local enhancer radius `CellArea.Enlarge(12)` (~13.5 half-width)", "EXACT in `placement_sandbox.py`; inner-plaza effective mul (`1.14 / 1.22 / 0.84`) in macro"),
-        ("6", "Facility unlock chain & Tech costs", "WoodWk -> Market (450+400) -> StoneWk (500+1000) -> WareHouse (400+400) -> Bank (800+1000) -> TechFoundry (1000) -> Foundry (3000)", "EXACT (`TechFoundry` split from `Foundry`!)"),
+        ("6", "Facility unlock chain & Tech costs", "WoodWk -> Market (450+400) -> StoneWk (500+1000) -> WareHouse (0 tech + 400) -> Bank (800+1000) -> TechFoundry (1000) -> Foundry (3000)", "EXACT (`TechFoundry` split from `Foundry`; `WareHouse` has 0 tech fee!)"),
         ("7", "OilPlatform & LookoutTower tech prereqs", "`TechOilPlatform=1200G` (Foundry); `TechLookoutTower=300G` (WoodWorkshop)", "EXACT (charged on 1st build + gated on `facility_tier`)"),
         ("8", "Engineering Center (`AdvancedUnitCenter`)", "3000G/40S/40I/20O/30Wk/50E required + sequential queue", "EXACT (`eng_center_count` & oil production train gate)"),
         ("9", "Wall HP & Armor (`CLife.cs`)", "WallWood=400, WallStone=1000, BOTH `Armor=0.0` (no stone armor)", "EXACT (2-cell focal 800/2000/4000 HP, fictional stone armor removed)"),
@@ -599,9 +607,9 @@ def audit_rules_json(rules_path: Path) -> Tuple[List[str], int]:
 
 
 def run_golden_report(build_h_override: Optional[Dict[str, float]] = None) -> Tuple[List[str], int]:
-    """Compare exact vanilla vs current surrogate vs legacy 400G/8h against Run 18 D00-D03."""
-    exact_bh = build_h_override or {"tent": 8.4, "tesla": 11.2, "food": 11.2}
-    res_exact = simulate_golden_trace(cc_gold=200.0, tick_h=11.2, build_h=exact_bh, upkeep_on_place=False)
+    """Compare exact vanilla vs current surrogate vs legacy 400G/8h against Run 18 D00-D03 (normalized to true 3.5s/h clock)."""
+    exact_bh = build_h_override or {"tent": 20.0 / vz.SECONDS_PER_COLONY_HOUR, "tesla": 8.0, "food": 8.0}
+    res_exact = simulate_golden_trace(cc_gold=200.0, tick_h=8.0, build_h=exact_bh, upkeep_on_place=False)
     curr_bh = {"tent": float(vz.TENT_BUILD_HOURS), "tesla": float(vz.TESLA_BUILD_HOURS), "food": float(vz.HUNTER_BUILD_HOURS)}
     res_curr = simulate_golden_trace(
         cc_gold=vz.CC_GOLD_INCOME_8H,
@@ -611,8 +619,8 @@ def run_golden_report(build_h_override: Optional[Dict[str, float]] = None) -> Tu
     )
     res_old = simulate_golden_trace(
         cc_gold=400.0,
-        tick_h=8.0,
-        build_h={"tent": 5.0, "tesla": 6.0, "food": 5.0},
+        tick_h=8.0 / RUN18_RAW_CLOCK_SCALE,
+        build_h={"tent": 5.0 / RUN18_RAW_CLOCK_SCALE, "tesla": 6.0 / RUN18_RAW_CLOCK_SCALE, "food": 5.0 / RUN18_RAW_CLOCK_SCALE},
         upkeep_on_place=True,
     )
 
@@ -620,7 +628,7 @@ def run_golden_report(build_h_override: Optional[Dict[str, float]] = None) -> Tu
     lines.append("## Run 18 Golden-Trace Differential Check (D00H00–D03H15, 7 Economy Ticks)")
     lines.append("")
     lines.append(
-        f"- **Exact Vanilla (`200G / 11.2h`, `BT={exact_bh}`, upkeep on completion)**: "
+        f"- **Exact Vanilla (`200G / 8.0h` @ `3.5s/h`, `BT={exact_bh}`, upkeep on completion)**: "
         f"max |ΔGold| = **`{res_exact['max_g_err']}`**, max |ΔWorkers| = **`{res_exact['max_wk_err']}`**"
     )
     lines.append(
@@ -643,7 +651,7 @@ def run_golden_report(build_h_override: Optional[Dict[str, float]] = None) -> Tu
                 f"{ro_row[2]} ({ro_row[3]:+d}) | {re_row[10]} | {re_row[11]} ({re_row[12]:+d}) | {rc_row[11]} ({rc_row[12]:+d}) |"
             )
     lines.append("")
-    return lines, max(res_exact["max_g_err"], res_exact["max_wk_err"])
+    return lines, max(res_exact["max_g_err"], res_exact["max_wk_err"], res_curr["max_g_err"], res_curr["max_wk_err"])
 
 
 def main() -> None:
@@ -694,7 +702,7 @@ def main() -> None:
         p.write_text(text, encoding="utf-8")
         print(f"\n[Audit] Saved markdown report -> {p}")
     print(f"\n[Audit] Summary: golden_max_err={golden_err}, table_mismatches={mismatches}")
-    if golden_err != 0:
+    if golden_err != 0 or mismatches != 0:
         sys.exit(2)
 
 

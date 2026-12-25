@@ -13,7 +13,9 @@ param(
     [string]$MicroOnnxPath = "",
     [string]$DumpRulesOut = "",
     [string]$RecordVideo = "",
-    [switch]$Deterministic
+    [switch]$Deterministic,
+    [switch]$HeadlessTurbo,
+    [switch]$ExpPhysics
 )
 
 $ErrorActionPreference = "Stop"
@@ -34,30 +36,64 @@ foreach ($f in $origFiles) {
 }
 Write-Host ("[Safety] Backed up {0} save files to {1}" -f $origFiles.Count, $BackupDir)
 
-Get-Process *TheyAreBillions* -ErrorAction SilentlyContinue | Stop-Process -Force
-Start-Sleep -Milliseconds 500
+$existingTab = @(Get-Process *TheyAreBillions* -ErrorAction SilentlyContinue)
+if ($existingTab.Count -gt 0) {
+    Write-Host ("[Yield] External TheyAreBillions process active (PID={0}); refusing to kill sibling session." -f ($existingTab.Id -join ","))
+    exit 3
+}
 Remove-Item $LogFile -Force -ErrorAction SilentlyContinue
 
 $proc = $null
 try {
-    # 2. Launch TheyAreBillions.exe in 100% SilentBackground mode (0 flicker, 0 focus steal, muted BASS)
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = $ExePath
-    $psi.WorkingDirectory = $GameDir
-    $psi.UseShellExecute = $false
-    $psi.EnvironmentVariables["TABCOOP_SILENT_BG"] = "1"
-    $psi.EnvironmentVariables["TABCOOP_BG_HETERO"] = "0"
-    $psi.EnvironmentVariables["TABCOOP_BG_SIZE"] = "1600x900"
-    $psi.EnvironmentVariables["TABCOOP_BG_FPS"] = "60"
-    $psi.EnvironmentVariables["TABCOOP_BG_FOCUS"] = "1"
-    $psi.EnvironmentVariables["TABCOOP_BG_AUDIO"] = "bass_muted"
-    $psi.EnvironmentVariables["TABCOOP_CONTROL_PORT"] = "$Port"
-    $psi.EnvironmentVariables["TABCOOP_AUTO_SHOT"] = "0"
-    $psi.EnvironmentVariables["TABCOOP_LOG_NAME"] = "TABCoopMod.live_ai.log"
-    $psi.EnvironmentVariables["TABCOOP_PERF_DIAG"] = "1"
+    # 2. Auto-verify loopback TCP port availability (avoids Windows Hyper-V excluded port range collisions!)
+    $probeListener = $null
+    try {
+        $probeListener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, $Port)
+        $probeListener.Start()
+        $probeListener.Stop()
+    }
+    catch {
+        $fallbackListener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+        $fallbackListener.Start()
+        $newPort = ([System.Net.IPEndPoint]$fallbackListener.LocalEndpoint).Port
+        $fallbackListener.Stop()
+        Write-Host ("[PortCheck] Port {0} unavailable on host OS; auto-selected free loopback port {1}" -f $Port, $newPort)
+        $Port = $newPort
+    }
+
+    # 3. Launch TheyAreBillions.exe in 100% SilentBackground mode (0 flicker, 0 focus steal, muted BASS)
+    $env:TABCOOP_SILENT_BG = "1"
+    $env:TABCOOP_BG_HETERO = "0"
+    if ($HeadlessTurbo) {
+        $env:TABCOOP_HEADLESS_NO_RENDER = "1"
+        $env:TABCOOP_DET_SOLO = "1"
+        $env:TABCOOP_EXP_PAR_LOGIC = "1"
+        $env:TABCOOP_DET_PHYSICS = if ($ExpPhysics) { "1" } else { "0" }
+        $env:TABCOOP_PARALLEL_WORKERS = "4"
+        $env:TABCOOP_BG_SIZE = "640x360"
+        $env:TABCOOP_BG_FPS = "0"
+        $env:TABCOOP_BG_AUDIO = "null"
+    }
+    else {
+        Remove-Item Env:TABCOOP_HEADLESS_NO_RENDER -ErrorAction SilentlyContinue
+        Remove-Item Env:TABCOOP_DET_SOLO -ErrorAction SilentlyContinue
+        Remove-Item Env:TABCOOP_EXP_PAR_LOGIC -ErrorAction SilentlyContinue
+        Remove-Item Env:TABCOOP_DET_PHYSICS -ErrorAction SilentlyContinue
+        $env:TABCOOP_BG_SIZE = "1600x900"
+        $env:TABCOOP_BG_FPS = "60"
+        $env:TABCOOP_BG_AUDIO = "bass_muted"
+    }
+    $env:TABCOOP_BG_FOCUS = "1"
+    $env:TABCOOP_CONTROL_PORT = "$Port"
+    $env:TABCOOP_AUTO_SHOT = "0"
+    $env:TABCOOP_LOG_NAME = "TABCoopMod.live_ai.log"
+    $env:TABCOOP_PERF_DIAG = "1"
+    Remove-Item Env:TABCOOP_TEST -ErrorAction SilentlyContinue
+    Remove-Item Env:TABCOOP_REPLAY_SAVE -ErrorAction SilentlyContinue
+    Remove-Item Env:TABCOOP_AUTO_LOAD_SAVE -ErrorAction SilentlyContinue
 
     Write-Host ("[Launch] Starting silent background TheyAreBillions.exe on 127.0.0.1:{0}..." -f $Port)
-    $proc = [System.Diagnostics.Process]::Start($psi)
+    $proc = Start-Process -FilePath $ExePath -WorkingDirectory $GameDir -PassThru
 
     # 3. Drive live match via ONNX policy sidecar
     $pyArgs = @(
@@ -71,6 +107,7 @@ try {
         "--max-minutes", "$MaxMinutes"
     )
     if ($Deterministic) { $pyArgs += "--deterministic" }
+    if ($HeadlessTurbo) { $pyArgs += @("--no-shots", "--bp-device", "cpu") }
     if (-not [string]::IsNullOrWhiteSpace($OutDir)) { $pyArgs += @("--out-dir", $OutDir) }
     if (-not [string]::IsNullOrWhiteSpace($OnnxPath)) { $pyArgs += @("--onnx", $OnnxPath) }
     if (-not [string]::IsNullOrWhiteSpace($PlacementOnnxPath)) { $pyArgs += @("--placement-onnx", $PlacementOnnxPath) }
@@ -84,9 +121,8 @@ try {
 }
 finally {
     if ($proc -and -not $proc.HasExited) {
-        try { $proc.Kill() } catch {}
+        try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch {}
     }
-    Get-Process *TheyAreBillions* -ErrorAction SilentlyContinue | Stop-Process -Force
     Start-Sleep -Milliseconds 500
 
     # Verify GameBridge & Harmony injection health in log

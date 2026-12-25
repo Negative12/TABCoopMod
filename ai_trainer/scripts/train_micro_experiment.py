@@ -66,11 +66,22 @@ def evaluate_micro_policy(
     sn_tot = torch.zeros(B, dtype=torch.float32, device=val_env.device)
     ptr_e_cnt = torch.zeros(B, dtype=torch.float32, device=val_env.device)
     ptr_b_cnt = torch.zeros(B, dtype=torch.float32, device=val_env.device)
+    pickups = torch.zeros(B, dtype=torch.float32, device=val_env.device)
+    haz_woken = torch.zeros(B, dtype=torch.float32, device=val_env.device)
+    outer_sea_w = torch.zeros(B, dtype=torch.float32, device=val_env.device)
+    outward_kite = torch.zeros(B, dtype=torch.float32, device=val_env.device)
+    stuck_s = torch.zeros(B, dtype=torch.float32, device=val_env.device)
+    move8_cnt = torch.zeros(8, dtype=torch.float32, device=val_env.device)
     scens = val_env.scenario_id.clone()
     ep_ret = torch.zeros(B, dtype=torch.float32, device=val_env.device)
 
     for _ in range(max_steps):
         acts = action_fn(val_env, obs)
+        ua_act = val_env.u_alive & (~done_seen).unsqueeze(-1)
+        is_m8 = ua_act & (acts >= 2) & (acts < 10)
+        if is_m8.any():
+            m8_idx = (acts[is_m8] - 2).clamp(0, 7)
+            move8_cnt.scatter_add_(0, m8_idx, torch.ones_like(m8_idx, dtype=torch.float32))
         obs, rew, dones, info = val_env.step(acts)
         active = ~done_seen
         ep_ret += torch.where(active, rew.sum(dim=-1), torch.zeros_like(ep_ret))
@@ -87,6 +98,16 @@ def evaluate_micro_policy(
             sn_tot = torch.where(newly_done, info["sniper_total_shots"], sn_tot)
             ptr_e_cnt = torch.where(newly_done, info["ptr_enemy_acts"], ptr_e_cnt)
             ptr_b_cnt = torch.where(newly_done, info["ptr_bldg_acts"], ptr_b_cnt)
+            if "pickups_collected" in info:
+                pickups = torch.where(newly_done, info["pickups_collected"], pickups)
+            if "hazards_woken" in info:
+                haz_woken = torch.where(newly_done, info["hazards_woken"], haz_woken)
+            if "outer_sea_woken" in info:
+                outer_sea_w = torch.where(newly_done, info["outer_sea_woken"], outer_sea_w)
+            if "outward_kite_steps" in info:
+                outward_kite = torch.where(newly_done, info["outward_kite_steps"], outward_kite)
+            if "stuck_steps" in info:
+                stuck_s = torch.where(newly_done, info["stuck_steps"], stuck_s)
             done_seen |= newly_done
             if done_seen.all():
                 break
@@ -97,6 +118,8 @@ def evaluate_micro_policy(
         per_scen_wr[SCENARIO_NAMES[sc]] = round(float(wins[m].mean().item()), 4) if m.any() else 0.0
 
     sn_tot_sum = float(sn_tot.sum().item())
+    m8_tot = float(move8_cnt.sum().item())
+    m8_max_pct = round(100.0 * float(move8_cnt.max().item()) / max(1.0, m8_tot), 1) if m8_tot > 0.5 else 0.0
     return {
         "win_rate": round(float(wins.mean().item()), 4),
         "per_scenario_wr": per_scen_wr,
@@ -106,10 +129,18 @@ def evaluate_micro_policy(
         "mean_units_lost": round(float(u_lost.mean().item()), 2),
         "mean_bldgs_lost": round(float(b_lost.mean().item()), 2),
         "mean_woken_sleepers": round(float(woken.mean().item()), 2),
+        "mean_hazards_woken": round(float(haz_woken.mean().item()), 2),
+        "mean_outer_sea_woken": round(float(outer_sea_w.mean().item()), 2),
+        "mean_outward_kite_steps": round(float(outward_kite.mean().item()), 2),
+        "mean_stuck_steps": round(float(stuck_s.mean().item()), 2),
+        "mean_pickups_collected": round(float(pickups.mean().item()), 2),
         "mean_windup_cancels": round(float(cancels.mean().item()), 2),
         "sniper_strongest_pct": round(100.0 * float(sn_str.sum().item()) / max(1.0, sn_tot_sum), 1),
         "mean_ptr_enemy_acts": round(float(ptr_e_cnt.mean().item()), 1),
         "mean_ptr_bldg_acts": round(float(ptr_b_cnt.mean().item()), 1),
+        "move8_total": int(m8_tot),
+        "move8_max_pct": m8_max_pct,
+        "move8_counts": [int(x) for x in move8_cnt.cpu().tolist()],
     }
 
 
@@ -153,11 +184,16 @@ def main() -> None:
     parser.add_argument("--gae-lambda", type=float, default=0.95)
     parser.add_argument("--ent-coef", type=float, default=0.015)
     parser.add_argument("--d-model", type=int, default=96)
-    parser.add_argument("--s2-prob", type=float, default=0.20, help="Training sampling probability for S2_Specials")
-    parser.add_argument("--s3-prob", type=float, default=0.22, help="Training sampling probability for S3_WaveFlank")
-    parser.add_argument("--s4-prob", type=float, default=0.30, help="Training sampling probability for S4_EarlyExpand5Flank")
+    parser.add_argument("--s2-prob", type=float, default=0.09, help="Training sampling probability for S2_Specials")
+    parser.add_argument("--s3-prob", type=float, default=0.09, help="Training sampling probability for S3_WaveFlank")
+    parser.add_argument("--s4-prob", type=float, default=0.16, help="Training sampling probability for S4_GreedyBoom5Flank")
+    parser.add_argument("--s5-prob", type=float, default=0.14, help="Training sampling probability for S5_SoldierBurstNoise")
+    parser.add_argument("--s6-prob", type=float, default=0.12, help="Training sampling probability for S6_Wave1_KiteTrapOrBallista")
+    parser.add_argument("--s7-prob", type=float, default=0.11, help="Training sampling probability for S7_PickupKite")
+    parser.add_argument("--s8-prob", type=float, default=0.11, help="Training sampling probability for S8_PeaceExpandClear")
+    parser.add_argument("--s9-prob", type=float, default=0.24, help="Training sampling probability for S9_PerimeterScreenAndQuarryClear")
     parser.add_argument("--init-checkpoint", type=str, default="", help="Optional .pt state_dict to warm-start from")
-    parser.add_argument("--run-name", type=str, default="exp_micro_v2_5")
+    parser.add_argument("--run-name", type=str, default="exp_micro_v4_0")
     args = parser.parse_args()
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -165,19 +201,40 @@ def main() -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
     onnx_out = ROOT / "models" / f"tab_{args.run_name}.onnx"
 
-    s2_p = float(np.clip(args.s2_prob, 0.05, 0.40))
-    s3_p = float(np.clip(args.s3_prob, 0.05, 0.45))
-    s4_p = float(np.clip(args.s4_prob, 0.05, 0.50))
-    rem_p = max(0.08, 1.0 - s2_p - s3_p - s4_p)
+    s2_p = float(np.clip(args.s2_prob, 0.03, 0.35))
+    s3_p = float(np.clip(args.s3_prob, 0.03, 0.35))
+    s4_p = float(np.clip(args.s4_prob, 0.04, 0.35))
+    s5_p = float(np.clip(args.s5_prob, 0.00, 0.35))
+    s6_p = float(np.clip(args.s6_prob, 0.00, 0.35))
+    s7_p = float(np.clip(args.s7_prob, 0.00, 0.35))
+    s8_p = float(np.clip(args.s8_prob, 0.00, 0.35))
+    s9_p = float(np.clip(args.s9_prob, 0.00, 0.45))
+    rem_p = max(0.06, 1.0 - s2_p - s3_p - s4_p - s5_p - s6_p - s7_p - s8_p - s9_p)
     s01_p = rem_p / 2.0
-    train_probs = (s01_p, s01_p, s2_p, s3_p, s4_p)
-    env = BatchMicroSandbox(batch_size=args.batch_size, device=device, seed=20261219, scenario_probs=train_probs)
-    val_env = BatchMicroSandbox(batch_size=320, device=device, seed=99991, scenario_probs=None)
+    train_probs = (s01_p, s01_p, s2_p, s3_p, s4_p, s5_p, s6_p, s7_p, s8_p, s9_p)
+    env = BatchMicroSandbox(batch_size=args.batch_size, device=device, seed=20261223, scenario_probs=train_probs)
+    val_env = BatchMicroSandbox(batch_size=600, device=device, seed=99991, scenario_probs=None)
 
     policy = TacticalMicroPolicyNet(d_model=args.d_model, n_heads=4).to(device)
     if args.init_checkpoint and Path(args.init_checkpoint).exists():
-        policy.load_state_dict(torch.load(args.init_checkpoint, map_location=device, weights_only=True))
-        print(f"[MicroExp] Warm-started weights from {args.init_checkpoint}", flush=True)
+        raw_sd = torch.load(args.init_checkpoint, map_location=device, weights_only=True)
+        if "actor_head.weight" in raw_sd and "scalar_head.weight" not in raw_sd:
+            # Smart warm-start from legacy unstructured `actor_head` -> preserve 99.5% of backbone + scalar actions [0,1,10,11,12],
+            # while cleanly initializing the new geometric `move_vec_head`/`move_gate_head` to wipe out legacy single-dir collapse!
+            cur_sd = policy.state_dict()
+            transferred = 0
+            for k, v in raw_sd.items():
+                if k in cur_sd and cur_sd[k].shape == v.shape:
+                    cur_sd[k] = v
+                    transferred += 1
+            sc_idx = torch.tensor([0, 1, 10, 11, 12], dtype=torch.long, device=device)
+            cur_sd["scalar_head.weight"] = raw_sd["actor_head.weight"][sc_idx].clone()
+            cur_sd["scalar_head.bias"] = raw_sd["actor_head.bias"][sc_idx].clone()
+            policy.load_state_dict(cur_sd)
+            print(f"[MicroExp] Migrated legacy actor_head -> geometric move_vec_head ({transferred} tensors from {args.init_checkpoint})", flush=True)
+        else:
+            policy.load_state_dict(raw_sd)
+            print(f"[MicroExp] Warm-started weights from {args.init_checkpoint}", flush=True)
     n_params = sum(p.numel() for p in policy.parameters())
     print(f"[MicroExp] Device={device}, Batch={args.batch_size}, Params={n_params:,}, Updates={args.updates} x H={args.horizon}", flush=True)
 
@@ -218,6 +275,27 @@ def main() -> None:
             o["ally_tokens"], o["ally_mask"], o["bldg_tokens"], o["bldg_mask"], o["unit_alive"],
         )
         return logits.argmax(dim=-1)
+
+    if args.init_checkpoint and Path(args.init_checkpoint).exists():
+        policy.eval()
+        ev0 = evaluate_micro_policy(val_env, neural_greedy_fn)
+        comp0 = (
+            ev0["win_rate"] * 100.0
+            + ev0["mean_return"] * 0.45
+            - ev0["mean_units_lost"] * 3.0
+            - ev0["mean_bldgs_lost"] * 6.0
+            - ev0.get("mean_outer_sea_woken", 0.0) * 0.35
+        )
+        print(
+            f"[MicroPPO   0/{args.updates}] INIT | "
+            f"wr={ev0['win_rate']:.3f} ret={ev0['mean_return']:6.1f} kills={ev0['mean_kills']:4.1f} "
+            f"u_lost={ev0['mean_units_lost']:.2f} b_lost={ev0['mean_bldgs_lost']:.2f} "
+            f"pk={ev0['mean_pickups_collected']:.2f} hazW={ev0['mean_hazards_woken']:.2f} "
+            f"seaW={ev0.get('mean_outer_sea_woken', 0.0):.2f} fogK={ev0.get('mean_outward_kite_steps', 0.0):.1f} stk={ev0.get('mean_stuck_steps', 0.0):.1f} "
+            f"ptrE={ev0['mean_ptr_enemy_acts']:4.0f} ptrB={ev0['mean_ptr_bldg_acts']:4.0f} "
+            f"m8max={ev0['move8_max_pct']:4.1f}% sn_str={ev0['sniper_strongest_pct']:4.1f}% comp={comp0:5.1f} | {ev0['per_scenario_wr']}",
+            flush=True,
+        )
 
     for upd in range(1, args.updates + 1):
         # Cosine LR decay + gentle entropy annealing
@@ -337,7 +415,13 @@ def main() -> None:
             policy.eval()
             ev = evaluate_micro_policy(val_env, neural_greedy_fn)
             # Composite tactical score: win rate + low losses + low woken sleepers
-            comp = ev["win_rate"] * 100.0 + ev["mean_return"] * 0.45 - ev["mean_units_lost"] * 3.0 - ev["mean_bldgs_lost"] * 6.0
+            comp = (
+                ev["win_rate"] * 100.0
+                + ev["mean_return"] * 0.45
+                - ev["mean_units_lost"] * 3.0
+                - ev["mean_bldgs_lost"] * 6.0
+                - ev.get("mean_outer_sea_woken", 0.0) * 0.35
+            )
             star = ""
             if comp > best_score:
                 best_score = comp
@@ -351,9 +435,10 @@ def main() -> None:
                 f"[MicroPPO {upd:3d}/{args.updates}] steps={steps_done:,} ({elapsed:5.1f}s) | "
                 f"wr={ev['win_rate']:.3f} ret={ev['mean_return']:6.1f} kills={ev['mean_kills']:4.1f} "
                 f"u_lost={ev['mean_units_lost']:.2f} b_lost={ev['mean_bldgs_lost']:.2f} "
-                f"woken={ev['mean_woken_sleepers']:4.1f} cancels={ev['mean_windup_cancels']:4.1f} "
+                f"pk={ev['mean_pickups_collected']:.2f} hazW={ev['mean_hazards_woken']:.2f} "
+                f"seaW={ev.get('mean_outer_sea_woken', 0.0):.2f} fogK={ev.get('mean_outward_kite_steps', 0.0):.1f} stk={ev.get('mean_stuck_steps', 0.0):.1f} "
                 f"ptrE={ev['mean_ptr_enemy_acts']:4.0f} ptrB={ev['mean_ptr_bldg_acts']:4.0f} "
-                f"sn_str={ev['sniper_strongest_pct']:4.1f}% comp={comp:5.1f}{star} | {ev['per_scenario_wr']}",
+                f"m8max={ev['move8_max_pct']:4.1f}% sn_str={ev['sniper_strongest_pct']:4.1f}% comp={comp:5.1f}{star} | {ev['per_scenario_wr']}",
                 flush=True,
             )
 

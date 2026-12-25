@@ -28,12 +28,18 @@ from .map_schema import (
     BOSS_KIND_GIANT,
     BOSS_KIND_MUTANT,
     NUM_ZOMBIE_TIERS,
+    OBJ_IRON,
+    OBJ_STONE,
+    OBJ_TREE,
+    TERRAIN_GRASS,
     TabMapSnapshot,
     read_tabmap_bin,
 )
 from .topology_preprocess import MAX_PLAYERS, MAX_REGIONS
 
 FLOW_RES = 64
+MAP_GRID_RES = 32
+MAP_STATIC_CHANNELS = 6
 K_INDIV_ROAM = 32
 K_PACK_ROAM = 24
 K_NEAR = K_INDIV_ROAM + K_PACK_ROAM  # 56
@@ -461,6 +467,207 @@ def _match_snapshots_to_graphs(
     return matched
 
 
+def compute_cc_res_needs_tesla(
+    snap: TabMapSnapshot,
+    cc_x: float,
+    cc_y: float,
+) -> np.ndarray:
+    """Computes exact `[wood_needs_tesla, stone_needs_tesla, iron_needs_tesla]` booleans inside CC's
+    exact vanilla `EnergyTransferRadius = 10` around its `5x5` footprint.
+
+    Returns bool `[3]`: True means NO legal `2x2` Sawmill (`>=5` wood) / Stone Quarry (`>=2` stone) /
+    Iron Quarry (`>=2` iron) exists within CC's initial energy grid, so at least 1 Tesla Tower is required.
+    """
+    gn = int(snap.grid_n)
+    cx = int(round(cc_x))
+    cy = int(round(cc_y))
+    r_box = 14
+    x0 = max(3, cx - r_box)
+    x1 = min(gn - 5, cx + r_box)
+    y0 = max(3, cy - r_box)
+    y1 = min(gn - 5, cy + r_box)
+    if x1 <= x0 or y1 <= y0:
+        return np.array([False, True, True], dtype=bool)
+
+    free = snap.walkable_mask.astype(bool)
+    # 2x2 top-left buildable grid in the local window [y0..y1, x0..x1]
+    ys = np.arange(y0, y1)
+    xs = np.arange(x0, x1)
+    yy, xx = np.meshgrid(ys, xs, indexing="ij")
+
+    # Outside CC's 5x5 footprint + 1-cell BuildingMargin (i.e. 7x7 exclusion `[cx-3..cx+3, cy-3..cy+3]`)
+    excl_cc = (xx + 1 >= cx - 3) & (xx <= cx + 3) & (yy + 1 >= cy - 3) & (yy <= cy + 3)
+    # Euclidean distance from 2x2 center `(xx+0.5, yy+0.5)` to nearest cell of CC's 5x5 `[cx-2..cx+2, cy-2..cy+2]` <= 10.0
+    dx_cc = np.maximum(0.0, np.maximum((cx - 2) - (xx + 0.5), (xx + 0.5) - (cx + 2)))
+    dy_cc = np.maximum(0.0, np.maximum((cy - 2) - (yy + 0.5), (yy + 0.5) - (cy + 2)))
+    in_cc_energy = (dx_cc * dx_cc + dy_cc * dy_cc) <= (10.25 * 10.25)
+
+    ok_2x2 = (
+        free[yy, xx]
+        & free[yy, xx + 1]
+        & free[yy + 1, xx]
+        & free[yy + 1, xx + 1]
+        & (~excl_cc)
+        & in_cc_energy
+    )
+    cand_ys, cand_xs = np.nonzero(ok_2x2)
+    if len(cand_ys) == 0:
+        return np.array([True, True, True], dtype=bool)
+
+    has_wood = False
+    has_stone = False
+    has_iron = False
+    objs = snap.objects
+    for dy_i, dx_i in zip(cand_ys.tolist(), cand_xs.tolist()):
+        py = y0 + dy_i
+        px = x0 + dx_i
+        if not has_wood:
+            # Sawmill: ResourceCollectionRadius=3 around 2x2 -> [py-3..py+4, px-3..px+4], >=10 trees -> >=5 wood
+            if int((objs[py - 3 : py + 5, px - 3 : px + 5] == OBJ_TREE).sum()) >= 10:
+                has_wood = True
+        if not has_stone or not has_iron:
+            patch = objs[py - 2 : py + 4, px - 2 : px + 4]
+            if not has_stone and int((patch == OBJ_STONE).sum()) >= 4:
+                has_stone = True
+            if not has_iron and int((patch == OBJ_IRON).sum()) >= 4:
+                has_iron = True
+        if has_wood and has_stone and has_iron:
+            break
+
+    return np.array([not has_wood, not has_stone, not has_iron], dtype=bool)
+
+
+def compute_map_static_32(snap: TabMapSnapshot, res: int = MAP_GRID_RES) -> np.ndarray:
+    """Computes `[6, 32, 32]` uint8 (`0..255`) static terrain & resource density grid aligned 1:1 with live `exp32/eng32`.
+
+    Channels (normalized `0..1` when divided by `255.0`):
+      0: blocked fraction (`~walkable_mask`: mountains, water, unplayable)
+      1: fertile grass fraction (`terrain == TERRAIN_GRASS`)
+      2: forest density (`min(1.0, tree_frac * 4.0)`)
+      3: stone vein density (`min(1.0, stone_frac * 12.0)`)
+      4: iron vein density (`min(1.0, iron_frac * 12.0)`)
+      5: oil pool presence (`1.0` if any oil source falls in the bin)
+    """
+    gn = int(snap.grid_n)
+    bh = max(1, gn // res)
+    bw = max(1, gn // res)
+    h_use, w_use = bh * res, bw * res
+
+    blocked = (~snap.walkable_mask[:h_use, :w_use]).astype(np.float32).reshape(res, bh, res, bw).mean(axis=(1, 3))
+    grass = (snap.terrain[:h_use, :w_use] == TERRAIN_GRASS).astype(np.float32).reshape(res, bh, res, bw).mean(axis=(1, 3))
+    objs = snap.objects[:h_use, :w_use]
+    tree = np.clip((objs == OBJ_TREE).astype(np.float32).reshape(res, bh, res, bw).mean(axis=(1, 3)) * 4.0, 0.0, 1.0)
+    stone = np.clip((objs == OBJ_STONE).astype(np.float32).reshape(res, bh, res, bw).mean(axis=(1, 3)) * 12.0, 0.0, 1.0)
+    iron = np.clip((objs == OBJ_IRON).astype(np.float32).reshape(res, bh, res, bw).mean(axis=(1, 3)) * 12.0, 0.0, 1.0)
+    oil = np.zeros((res, res), dtype=np.float32)
+    if len(snap.oil_sources) > 0:
+        ox = np.clip((snap.oil_sources[:, 0] * res) // max(1, gn), 0, res - 1)
+        oy = np.clip((snap.oil_sources[:, 1] * res) // max(1, gn), 0, res - 1)
+        oil[oy, ox] = 1.0
+
+    stacked = np.stack([blocked, grass, tree, stone, iron, oil], axis=0)
+    return np.clip(np.rint(stacked * 255.0), 0.0, 255.0).astype(np.uint8)
+
+
+def compute_reg_id_32(
+    grid_n: int,
+    reg_cent: np.ndarray,
+    reg_valid: np.ndarray,
+    res: int = MAP_GRID_RES,
+) -> np.ndarray:
+    """Assigns each `[res, res]` coarse cell center to its nearest valid region id (`0..MAX_REGIONS-1`)."""
+    valid_ids = np.nonzero(reg_valid.astype(bool))[0]
+    if len(valid_ids) == 0:
+        return np.zeros((res, res), dtype=np.int8)
+    cents = reg_cent[valid_ids].astype(np.float32)  # [V, 2]
+    coords = (np.arange(res, dtype=np.float32) + 0.5) * (float(grid_n) / float(res))
+    gy, gx = np.meshgrid(coords, coords, indexing="ij")
+    pts = np.stack([gx.reshape(-1), gy.reshape(-1)], axis=-1)  # [R*R, 2]
+    d2 = ((pts[:, None, :] - cents[None, :, :]) ** 2).sum(axis=-1)
+    best = valid_ids[d2.argmin(axis=1)]
+    return best.reshape(res, res).astype(np.int8)
+
+
+def backfill_map_grid_32(
+    graphs_npz_path: str | Path,
+    maps_dir: str | Path,
+    spatial_npz_path: Optional[str | Path] = None,
+) -> Path:
+    """Fast in-place backfill of `map_static_32 [N, 6, 32, 32]` and `reg_id_32 [N, 32, 32]` into `*_spatial.npz`."""
+    g_path = Path(graphs_npz_path)
+    sp_path = (
+        Path(spatial_npz_path)
+        if spatial_npz_path is not None
+        else g_path.with_name(g_path.name.replace("_graphs.npz", "_spatial.npz"))
+    )
+    graphs = np.load(g_path)
+    snaps = _match_snapshots_to_graphs(graphs, Path(maps_dir))
+    reg_valid = graphs["region_valid"]
+    reg_cent = graphs["region_centroids"]
+    n_maps = len(snaps)
+
+    map_static = np.zeros((n_maps, MAP_STATIC_CHANNELS, MAP_GRID_RES, MAP_GRID_RES), dtype=np.uint8)
+    reg_id_32 = np.zeros((n_maps, MAP_GRID_RES, MAP_GRID_RES), dtype=np.int8)
+    for m_i, snap in enumerate(snaps):
+        map_static[m_i] = compute_map_static_32(snap, res=MAP_GRID_RES)
+        reg_id_32[m_i] = compute_reg_id_32(int(snap.grid_n), reg_cent[m_i], reg_valid[m_i], res=MAP_GRID_RES)
+
+    with np.load(sp_path) as existing:
+        payload = {k: existing[k] for k in existing.files}
+    payload["map_static_32"] = map_static
+    payload["reg_id_32"] = reg_id_32
+    np.savez_compressed(sp_path, **payload)
+    means = map_static.astype(np.float32).mean(axis=(0, 2, 3)) / 255.0
+    print(
+        f"[SpatialPrep] Backfilled map_static_32 + reg_id_32 into {sp_path.name} (N={n_maps}): "
+        f"blk={means[0]:.2f}, grass={means[1]:.2f}, tree={means[2]:.2f}, stn={means[3]:.3f}, irn={means[4]:.3f}, oil={means[5]:.4f}",
+        flush=True,
+    )
+    return sp_path
+
+
+def backfill_cc_res_needs_tesla(
+    graphs_npz_path: str | Path,
+    maps_dir: str | Path,
+    spatial_npz_path: Optional[str | Path] = None,
+) -> Tuple[Path, np.ndarray]:
+    """Fast in-place backfill of exact `cc_res_needs_tesla [N, 3, 3]` into an existing `*_spatial.npz`."""
+    g_path = Path(graphs_npz_path)
+    sp_path = (
+        Path(spatial_npz_path)
+        if spatial_npz_path is not None
+        else g_path.with_name(g_path.name.replace("_graphs.npz", "_spatial.npz"))
+    )
+    graphs = np.load(g_path)
+    snaps = _match_snapshots_to_graphs(graphs, Path(maps_dir))
+    cc_regions = graphs["cc_regions"]
+    cc_coords = graphs["cc_coords"]
+    n_maps = len(snaps)
+    cc_needs = np.zeros((n_maps, MAX_PLAYERS, 3), dtype=bool)
+    for m_i, snap in enumerate(snaps):
+        for slot in range(MAX_PLAYERS):
+            h_reg = int(cc_regions[m_i, slot])
+            if h_reg < 0 or (cc_coords[m_i, slot, 0] <= 0.1 and cc_coords[m_i, slot, 1] <= 0.1):
+                if slot > 0:
+                    cc_needs[m_i, slot] = cc_needs[m_i, 0]
+                continue
+            cc_needs[m_i, slot] = compute_cc_res_needs_tesla(
+                snap, float(cc_coords[m_i, slot, 0]), float(cc_coords[m_i, slot, 1])
+            )
+
+    with np.load(sp_path) as existing:
+        payload = {k: existing[k] for k in existing.files}
+    payload["cc_res_needs_tesla"] = cc_needs
+    np.savez_compressed(sp_path, **payload)
+    rates = cc_needs[:, 0, :].mean(axis=0) * 100.0
+    print(
+        f"[SpatialPrep] Backfilled cc_res_needs_tesla into {sp_path.name} (N={n_maps}): "
+        f"wood_needs_tesla={rates[0]:.1f}%, stone={rates[1]:.1f}%, iron={rates[2]:.1f}%",
+        flush=True,
+    )
+    return sp_path, cc_needs
+
+
 def build_spatial_companion(
     graphs_npz_path: str | Path,
     maps_dir: str | Path,
@@ -500,12 +707,17 @@ def build_spatial_companion(
 
     doom_xy = np.zeros((n_maps, K_DOOM, 2), dtype=np.float16)
     doom_reg = np.full((n_maps, K_DOOM), -1, dtype=np.int8)
+    cc_needs_arr = np.zeros((n_maps, MAX_PLAYERS, 3), dtype=bool)
+    map_static_32 = np.zeros((n_maps, MAP_STATIC_CHANNELS, MAP_GRID_RES, MAP_GRID_RES), dtype=np.uint8)
+    reg_id_32 = np.zeros((n_maps, MAP_GRID_RES, MAP_GRID_RES), dtype=np.int8)
 
     for m_i, snap in enumerate(snaps):
         gn = int(snap.grid_n)
         grid_n_arr[m_i] = gn
         wc = downsample_walkable(snap.walkable_mask, res=FLOW_RES)
         walk_arr[m_i] = wc
+        map_static_32[m_i] = compute_map_static_32(snap, res=MAP_GRID_RES)
+        reg_id_32[m_i] = compute_reg_id_32(gn, reg_cent[m_i], reg_valid[m_i], res=MAP_GRID_RES)
         dxy, drg = extract_doom_clusters(snap, reg_cent[m_i], reg_valid[m_i])
         doom_xy[m_i] = dxy
         doom_reg[m_i] = drg
@@ -522,12 +734,14 @@ def build_spatial_companion(
                     init_boss[m_i, slot] = init_boss[m_i, 0]
                     init_reg[m_i, slot] = init_reg[m_i, 0]
                     init_state[m_i, slot] = init_state[m_i, 0]
+                    cc_needs_arr[m_i, slot] = cc_needs_arr[m_i, 0]
                 continue
 
             cx, cy = float(cc_coords[m_i, slot, 0]), float(cc_coords[m_i, slot, 1])
             fl, gd = compute_flow_field_64(wc, cx, cy, gn, res=FLOW_RES)
             flow_arr[m_i, slot] = fl
             geo_arr[m_i, slot] = gd
+            cc_needs_arr[m_i, slot] = compute_cc_res_needs_tesla(snap, cx, cy)
 
             pxy, pcnt, pbos, prg, pst = extract_initial_particles_for_slot(
                 snap,
@@ -557,6 +771,9 @@ def build_spatial_companion(
         init_state=init_state,
         doom_xy=doom_xy,
         doom_reg=doom_reg,
+        cc_res_needs_tesla=cc_needs_arr,
+        map_static_32=map_static_32,
+        reg_id_32=reg_id_32,
     )
     dt = time.perf_counter() - t0
     sz_mb = out_path.stat().st_size / (1024.0 * 1024.0)

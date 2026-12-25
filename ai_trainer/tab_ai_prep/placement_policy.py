@@ -141,9 +141,11 @@ class SpatialPlacementUNet(nn.Module):
         self.up1 = _UpBlock(c1, c1, c1, c_emb)
 
         # Decoupled pixel-pointer heads: concatenate raw [preview(21), zheat(17), choke(22)] +
-        # optional 5 persistent blueprint channels (23..27) for sharp 1-cell precision on reserved cores & walls!
+        # optional 5 persistent blueprint channels (23..27) + optional defended_control_field (28)!
         self.has_bp_channels = self.in_channels >= 28
-        head_in = c1 + (8 if self.has_bp_channels else 3)
+        self.has_ctrl_channel = self.in_channels >= 29
+        extra_ch = (5 if self.has_bp_channels else 0) + (1 if self.has_ctrl_channel else 0)
+        head_in = c1 + 3 + extra_ch
         self.econ_head = nn.Sequential(
             nn.Conv2d(head_in, 16, kernel_size=1),
             nn.GELU(),
@@ -185,7 +187,9 @@ class SpatialPlacementUNet(nn.Module):
         u1 = self.up1(u2, s1, c)        # [N, c1, 48, 48]
 
         raw_cue = torch.stack([local_grid[:, 21], local_grid[:, 17], local_grid[:, 22]], dim=1)
-        if self.has_bp_channels:
+        if self.has_ctrl_channel:
+            hf = torch.cat([u1, raw_cue, local_grid[:, 23:29]], dim=1)
+        elif self.has_bp_channels:
             hf = torch.cat([u1, raw_cue, local_grid[:, 23:28]], dim=1)
         else:
             hf = torch.cat([u1, raw_cue], dim=1)

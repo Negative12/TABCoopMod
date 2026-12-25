@@ -31,22 +31,30 @@ UNIT_MAX_HP: Dict[str, int] = {
     "Ranger": 60,
     "SoldierRegular": 120,
     "Sniper": 150,
-    "Lucifer": 400,
+    "Lucifer": 500,
     "Thanatos": 250,
     "Titan": 800,
 }
 
-# Building emergency-demolish thresholds (completed `enabled == True` buildings actively bitten by adjacent zombies)
+# Building emergency breach thresholds (completed `enabled == True` buildings actively bitten by adjacent zombies)
 BUILDING_DEMOLISH_HP_THRESH: Dict[str, int] = {
-    "TentHouse": 54,       # max 60
-    "CottageHouse": 118,   # max 140
-    "StoneHouse": 210,     # max 260
-    "Sawmill": 45,         # max 150 (prevents 4 infected workers spawning inside perimeter)
-    "MillWood": 45,        # max 150
-    "Quarry": 45,          # max 150
-    "HunterCottage": 36,   # max 120
-    "FishermanCottage": 36,
-    "Farm": 60,
+    "TentHouse": 54,       # vanilla max 60
+    "CottageHouse": 118,   # vanilla max 200
+    "StoneHouse": 210,     # vanilla max 500
+    "Sawmill": 55,         # vanilla max 200 (prevents 4 infected workers spawning inside perimeter)
+    "MillWood": 55,        # vanilla max 200
+    "Quarry": 55,          # vanilla max 200
+    "HunterCottage": 45,   # vanilla max 160
+    "FishermanCottage": 45,# vanilla max 160
+    "Farm": 80,            # vanilla max 300
+}
+
+# Only high-cascade civil housing may be legally demolished to cut an infection firewall
+# (strictly NEVER workshops, barracks, power, walls, or turrets).
+FIREWALL_DEMOLISH_NAMES: Set[str] = {
+    "TentHouse",
+    "CottageHouse",
+    "StoneHouse",
 }
 
 # Threat priority weights per enemy category (`zt` from `AiLiveObsTool`: 0..7 zombies, 8 nest)
@@ -86,6 +94,8 @@ TURRET_BUILDING_TYPES: Set[str] = {
     "ZX.Entities.Ballista",
     "ZX.Entities.ShockingTower",
     "ZX.Entities.Executor",
+    "ZX.Entities.WatchTowerWood",
+    "ZX.Entities.WatchTowerStone",
 }
 
 RESOURCE_BUILDING_TYPES: Set[str] = {
@@ -130,6 +140,8 @@ class PerimeterSector:
     nearest_enemy_r: float = 999.0
     has_wall: bool = False
     has_tower: bool = False
+    civil_bldg_cnt: int = 0
+    house_cnt: int = 0
     patrol_p1: Tuple[float, float] = (0.0, 0.0)
     patrol_p2: Tuple[float, float] = (0.0, 0.0)
     assigned_unit_ids: List[int] = field(default_factory=list)
@@ -178,6 +190,8 @@ class UnlimitedTacticalMicro:
         self.priority_assigned_ids: Set[int] = set()
         self.retreating_ids: Set[int] = set()
         self.demolished_ids: Set[int] = set()
+        self._demolish_sent_t: Dict[int, float] = {}
+        self._last_game_t: Optional[float] = None
         self.unit_sector_map: Dict[int, int] = {}            # unit_id -> sector_id
         self.unit_last_cmd_t: Dict[int, float] = {}          # unit_id -> wall time of last micro cmd
         self.unit_last_goal: Dict[int, Tuple[str, float, float]] = {}  # unit_id -> (kind, gx, gy)
@@ -188,8 +202,33 @@ class UnlimitedTacticalMicro:
         self.last_cluster_count: int = 0
         self.peak_active_groups: int = 0
 
-        # Diagnostic telemetry counters
+        # Diagnostic telemetry counters & structured breach/death/demolish logs
         self.stats: Counter[str] = Counter()
+        self.breach_events: List[Dict[str, Any]] = []
+        self.unit_deaths: List[Dict[str, Any]] = []
+        self.demolish_events: List[Dict[str, Any]] = []
+        self.pickup_events: List[Dict[str, Any]] = []
+        self._prev_bldg_meta: Dict[int, Dict[str, Any]] = {}
+        self._prev_unit_meta: Dict[int, Dict[str, Any]] = {}
+        self._cur_day: int = 0
+        self._cur_hour: int = 0
+        self._last_dem_skip_t: float = -1e9
+        self._breach_event_ids: Set[int] = set()
+        self._breach_cut_history: List[Tuple[float, float, float, int]] = []  # (bx, by, last_t, total_cuts)
+
+    def _reset_clock_state(self) -> None:
+        self.unit_last_cmd_t.clear()
+        self.unit_last_goal.clear()
+        self.macro_busy_until.clear()
+        self.prev_bldg_hp.clear()
+        self.demolished_ids.clear()
+        self._demolish_sent_t.clear()
+        self._prev_bldg_meta.clear()
+        self._prev_unit_meta.clear()
+        self._last_dem_skip_t = -1e9
+        self._breach_event_ids.clear()
+        self._breach_cut_history.clear()
+        self._last_game_t = None
 
     def _discover_sectors(
         self,
@@ -305,28 +344,51 @@ class UnlimitedTacticalMicro:
             sec.nearest_enemy_r = 999.0
             sec.has_wall = False
             sec.has_tower = False
+            sec.civil_bldg_cnt = 0
+            sec.house_cnt = 0
 
         for b_name, b_list in parsed["buildings"].items():
             if b_name == "CommandCenter":
                 continue
             is_def = b_name in DEFENSE_BUILDING_NAMES
             is_twr = b_name in TOWER_DEFENSE_NAMES
+            is_house = b_name in ("TentHouse", "CottageHouse", "StoneHouse")
             for b in b_list:
                 bx, by = float(b["x"]), float(b["y"])
                 dist = math.hypot(bx - hx, by - hy)
                 if dist < 2.0 or dist > 38.0:
                     continue
                 ang = math.atan2(by - hy, bx - hx)
+                matched_any = False
                 for sec in self.sectors:
                     if abs(_angle_diff(ang, sec.angle)) <= wedge_half:
+                        matched_any = True
                         if is_def:
                             if b.get("enabled", True):
                                 sec.has_wall = True
                                 if is_twr:
                                     sec.has_tower = True
                         else:
+                            sec.civil_bldg_cnt += 1
+                            if is_house:
+                                sec.house_cnt += 1
                             if dist > sec.max_bldg_r:
                                 sec.max_bldg_r = dist
+                # Guarantee zero angular-crack blind spots: a building sitting in the seam between two
+                # >78 deg sectors MUST still register on its nearest sector so guards cover it!
+                if (not matched_any) and self.sectors:
+                    near_sec = min(self.sectors, key=lambda s: abs(_angle_diff(ang, s.angle)))
+                    if is_def:
+                        if b.get("enabled", True):
+                            near_sec.has_wall = True
+                            if is_twr:
+                                near_sec.has_tower = True
+                    else:
+                        near_sec.civil_bldg_cnt += 1
+                        if is_house:
+                            near_sec.house_cnt += 1
+                        if dist > near_sec.max_bldg_r:
+                            near_sec.max_bldg_r = dist
 
         for ex, ey, _zt, _wat in enemies:
             dist = math.hypot(ex - hx, ey - hy)
@@ -349,9 +411,14 @@ class UnlimitedTacticalMicro:
             sec_max_r = max_guard_r
             if total_army < 10 and sec.max_bldg_r > 14.5:
                 sec_max_r = max(max_guard_r, min(21.0, sec.max_bldg_r + 2.5))
-            desired_r = max(11.0, sec.max_bldg_r + 3.2)
-            safe_cap = max(min(sec_max_r, sec.max_bldg_r + 1.8), min(sec_max_r, sec.nearest_enemy_r - 3.8))
-            choke_cap = max(min(sec_max_r, sec.max_bldg_r + 2.0), sec.choke_dist - 1.5)
+            # Give exposed unwalled housing blocks (>= 4 houses) a genuine +3.0..+4.2 cell standoff buffer
+            # so patrolling Rangers intercept Roaming Weak/Medium walkers BEFORE they reach 60-HP tents!
+            is_exposed_housing = (not sec.has_wall) and sec.house_cnt >= 4
+            standoff_pad = 4.2 if ((not sec.has_wall) and sec.house_cnt >= 6) else (3.8 if is_exposed_housing else 3.2)
+            min_bldg_clear = 3.0 if is_exposed_housing else 1.8
+            desired_r = max(11.0, sec.max_bldg_r + standoff_pad)
+            safe_cap = max(min(sec_max_r, sec.max_bldg_r + min_bldg_clear), min(sec_max_r, sec.nearest_enemy_r - 3.8))
+            choke_cap = max(min(sec_max_r, sec.max_bldg_r + max(2.0, min_bldg_clear)), sec.choke_dist - 1.5)
             guard_r = float(np.clip(desired_r, 11.0, min(safe_cap, choke_cap, sec_max_r)))
             self._compute_sector_arc(sec, guard_r)
 
@@ -498,22 +565,149 @@ class UnlimitedTacticalMicro:
         self,
         parsed: Dict[str, Any],
         enemies: List[Tuple[float, float, int, int]],
+        now_t: Optional[float] = None,
     ) -> None:
+        """Option A — Legal Firewall Demolish (100% vanilla-compliant with `Structure.HasNearEnemies`, radius 4):
+        Never wastes rejected `Destroy` orders on buildings with zombies within <= 4 cells.
+        Instead, when a building is actively bitten below its breach threshold AND has no friendly
+        defender within <= 6.5 cells to rescue it, legally demolishes up to 2 adjacent civil houses
+        (`2.0..7.5` cells behind the breach) that are safely `>= 5.2` cells from ALL visible zombies,
+        cutting an authentic human-style firebreak to halt infection cascades."""
+        self.last_demolished_pts: List[Tuple[float, float]] = []
+        self.last_breached_pts: List[Tuple[float, float]] = []
+        cur_t = float(now_t) if now_t is not None else (float(self._last_game_t) if self._last_game_t is not None else float(time.time()))
+        if self.demolished_ids:
+            alive_b_ids = {int(b["id"]) for bl in (parsed.get("buildings") or {}).values() for b in bl}
+            for bid in list(self.demolished_ids):
+                sent_t = self._demolish_sent_t.get(bid)
+                if bid not in alive_b_ids or (sent_t is not None and (cur_t - sent_t) >= 3.0):
+                    self.demolished_ids.discard(bid)
+                    self._demolish_sent_t.pop(bid, None)
         if not enemies:
             return
-        bitten_ids: List[int] = []
+
+        all_units = self._collect_all_units(parsed)
+        unit_pts = [(float(u["x"]), float(u["y"])) for u in all_units]
+        enemy_pts = [(float(ex), float(ey)) for ex, ey, _zt, _w in enemies]
+
+        # 1. Detect actively bitten, unrescued buildings (zombie <= 4.5 cells, no defender <= 6.5 cells)
+        doomed_breaches: List[Tuple[int, float, float]] = []
         for b_name, hp_thresh in BUILDING_DEMOLISH_HP_THRESH.items():
             for b in (parsed["buildings"].get(b_name) or []):
                 bid = int(b["id"])
-                if b.get("enabled") and 0 < int(b["hp"]) < hp_thresh and bid not in self.demolished_ids:
-                    bx, by = float(b["x"]), float(b["y"])
-                    if any((ex - bx) ** 2 + (ey - by) ** 2 <= 25.0 for ex, ey, _zt, _w in enemies):
-                        bitten_ids.append(bid)
-                        self.demolished_ids.add(bid)
-        if bitten_ids:
-            self.dispatch("issue_command", {"type": 1, "commandName": "ZX.Commands.Destroy", "ids": bitten_ids})
-            self.stats["emergency_demolishes"] += len(bitten_ids)
-            self.stats["cmds_dispatched"] += 1
+                if not b.get("enabled") or not (0 < int(b["hp"]) < hp_thresh):
+                    continue
+                bx, by = float(b["x"]), float(b["y"])
+                if not any((ex - bx) ** 2 + (ey - by) ** 2 <= 20.25 for ex, ey in enemy_pts):  # <= 4.5 cells
+                    continue
+                self.last_breached_pts.append((bx, by))
+                # If a friendly unit is already within 6.5 cells fighting/rescuing, do NOT tear down neighbor housing!
+                if any((ux - bx) ** 2 + (uy - by) ** 2 <= 42.25 for ux, uy in unit_pts):
+                    continue
+                doomed_breaches.append((bid, bx, by))
+
+        if not doomed_breaches:
+            if self.last_breached_pts and len(self.demolish_events) < 25 and (cur_t - self._last_dem_skip_t) >= 2.0:
+                self._last_dem_skip_t = cur_t
+                self.demolish_events.append({
+                    "day": self._cur_day,
+                    "hour": self._cur_hour,
+                    "game_t": round(cur_t, 2),
+                    "breach_xy": [round(self.last_breached_pts[0][0], 1), round(self.last_breached_pts[0][1], 1)],
+                    "cut_ids": [],
+                    "cut_count": 0,
+                    "skip_reason": "defender_within_6.5",
+                })
+            return
+
+        # Prune expired per-breach firebreak budgets (30s game time per breach zone; max 2 houses per breach!)
+        self._breach_cut_history = [row for row in self._breach_cut_history if (cur_t - row[2]) < 30.0]
+
+        def _budget_remaining(bx_c: float, by_c: float) -> int:
+            for hx_b, hy_b, _ht, used in self._breach_cut_history:
+                if (hx_b - bx_c) ** 2 + (hy_b - by_c) ** 2 <= 100.0:  # <= 10.0 cells = same breach zone
+                    return max(0, 2 - used)
+            return 2
+
+        eligible_breaches = [b for b in doomed_breaches if _budget_remaining(b[1], b[2]) > 0]
+        if not eligible_breaches:
+            if len(self.demolish_events) < 25 and (cur_t - self._last_dem_skip_t) >= 2.0:
+                self._last_dem_skip_t = cur_t
+                self.demolish_events.append({
+                    "day": self._cur_day,
+                    "hour": self._cur_hour,
+                    "game_t": round(cur_t, 2),
+                    "breach_xy": [round(doomed_breaches[0][1], 1), round(doomed_breaches[0][2], 1)],
+                    "cut_ids": [],
+                    "cut_count": 0,
+                    "skip_reason": "breach_budget_exhausted_max2",
+                })
+            return
+
+        # 2. Find legal firewall housing candidates adjacent to the doomed breach (`2.0..7.5` cells)
+        #    that are strictly `>= 5.2` cells from EVERY visible enemy (guarantees `Structure.HasNearEnemies == false`, r=4!).
+        doomed_ids = {b[0] for b in doomed_breaches}
+        max_cut_now = min(2, max(_budget_remaining(b[1], b[2]) for b in eligible_breaches))
+        fw_cands: List[Tuple[float, int, float, float]] = []
+        for b_name in FIREWALL_DEMOLISH_NAMES:
+            for b in (parsed["buildings"].get(b_name) or []):
+                bid = int(b["id"])
+                if bid in doomed_ids or bid in self.demolished_ids or not b.get("enabled"):
+                    continue
+                cx, cy = float(b["x"]), float(b["y"])
+                min_b_d2 = min((cx - bx) ** 2 + (cy - by) ** 2 for _dbid, bx, by in eligible_breaches)
+                if min_b_d2 < 4.0 or min_b_d2 > 56.25:  # strictly within [2.0, 7.5] cells of breach
+                    continue
+                min_e_d2 = min((ex - cx) ** 2 + (ey - cy) ** 2 for ex, ey in enemy_pts)
+                if min_e_d2 < 27.04:  # < 5.2 cells -> vanilla HasNearEnemies (r=4 + 2x2 cell offset) would reject!
+                    continue
+                fw_cands.append((min_b_d2, bid, cx, cy))
+
+        if not fw_cands:
+            if len(self.demolish_events) < 25 and (cur_t - self._last_dem_skip_t) >= 2.0:
+                self._last_dem_skip_t = cur_t
+                self.demolish_events.append({
+                    "day": self._cur_day,
+                    "hour": self._cur_hour,
+                    "game_t": round(cur_t, 2),
+                    "breach_xy": [round(eligible_breaches[0][1], 1), round(eligible_breaches[0][2], 1)],
+                    "cut_ids": [],
+                    "cut_count": 0,
+                    "skip_reason": "no_legal_cut_ge_5.2c",
+                })
+            return
+
+        fw_cands.sort(key=lambda r: r[0])
+        chosen = fw_cands[:max_cut_now]  # Surgical cut: max 2 houses TOTAL per breach zone per 30s!
+        fw_ids = [bid for _d2, bid, _cx, _cy in chosen]
+        for _d2, bid, cx, cy in chosen:
+            self.demolished_ids.add(bid)
+            self._demolish_sent_t[bid] = cur_t
+            self.last_demolished_pts.append((cx, cy))
+
+        b_ref_x, b_ref_y = eligible_breaches[0][1], eligible_breaches[0][2]
+        merged_hist = False
+        for idx_h, (hx_b, hy_b, _ht, used) in enumerate(self._breach_cut_history):
+            if (hx_b - b_ref_x) ** 2 + (hy_b - b_ref_y) ** 2 <= 100.0:
+                self._breach_cut_history[idx_h] = (hx_b, hy_b, cur_t, used + len(fw_ids))
+                merged_hist = True
+                break
+        if not merged_hist:
+            self._breach_cut_history.append((b_ref_x, b_ref_y, cur_t, len(fw_ids)))
+
+        self.dispatch("issue_command", {"type": 1, "commandName": "ZX.Commands.Destroy", "ids": fw_ids})
+        self.stats["emergency_demolishes"] += len(fw_ids)
+        self.stats["cmds_dispatched"] += 1
+        if len(self.demolish_events) < 25:
+            self.demolish_events.append({
+                "day": self._cur_day,
+                "hour": self._cur_hour,
+                "game_t": round(cur_t, 2),
+                "breach_xy": [round(b_ref_x, 1), round(b_ref_y, 1)],
+                "cut_ids": fw_ids,
+                "cut_count": len(fw_ids),
+                "skip_reason": "executed",
+            })
 
     def _handle_wounded_pullbacks(
         self,
@@ -603,17 +797,32 @@ class UnlimitedTacticalMicro:
         for sec in self.sectors:
             sec.assigned_unit_ids.clear()
 
-        # Re-populate surviving assignments (drop assignment if sector is now fully walled+towered)
+        # Re-populate surviving assignments (drop assignment if sector is now fully walled+towered,
+        # or if an early-game inner goalkeeper Soldier can be relieved by enough Rangers to cover all open sectors)
+        rangers_avail_cnt = sum(1 for u in all_units if int(u["id"]) not in retreating_ids and u["type"] == "Ranger")
+        open_sec_cnt = sum(1 for s in self.sectors if not (s.has_wall and s.has_tower))
         for uid, sid in list(self.unit_sector_map.items()):
-            if 0 <= sid < len(self.sectors) and not (self.sectors[sid].has_wall and self.sectors[sid].has_tower):
+            u_obj = alive_by_id.get(uid)
+            relieve_early_sol = (
+                u_obj is not None
+                and u_obj["type"] == "SoldierRegular"
+                and len(all_units) <= 10
+                and rangers_avail_cnt >= open_sec_cnt
+            )
+            if (not relieve_early_sol) and 0 <= sid < len(self.sectors) and not (self.sectors[sid].has_wall and self.sectors[sid].has_tower):
                 self.sectors[sid].assigned_unit_ids.append(uid)
             else:
                 self.unit_sector_map.pop(uid, None)
 
-        # Determine required guards per open sector: 1 guard per open sector (or 2 if enemy close and spare units exist)
+        # P1 Meso-Coordination: weight sector urgency by unwalled civil/housing exposure so sparse Rangers
+        # ALWAYS prioritize exposed tent blocks over bare wasteland approaches!
+        def _sec_risk_margin(s: PerimeterSector) -> float:
+            expo_bonus = min(14.0, s.house_cnt * 0.90 + s.civil_bldg_cnt * 0.35) if (not s.has_wall) else 0.0
+            return min(s.nearest_enemy_r, 40.0) - 0.85 * s.max_bldg_r - expo_bonus
+
+        # Determine required guards per open sector: 1 guard per open sector (or 2 if exposed housing / close enemy)
         open_sectors = [s for s in self.sectors if not (s.has_wall and s.has_tower)]
-        # Prioritize sectors with closer enemies or larger outward building footprint
-        open_sectors.sort(key=lambda s: (s.nearest_enemy_r - 0.5 * s.max_bldg_r, s.choke_dist))
+        open_sectors.sort(key=lambda s: (_sec_risk_margin(s), s.choke_dist))
 
         # Outer perimeter patrol MUST use silent Rangers only (noise = 1)!
         # Putting the noisy SoldierRegular (noise = 8) on an outer Day 0-5 patrol arc pulls runner packs!
@@ -653,8 +862,8 @@ class UnlimitedTacticalMicro:
             need_s = [s for s in open_sectors if len(s.assigned_unit_ids) < cap_per_sec]
             if not need_s:
                 break
-            # Fill fewest-guarded high-risk sector first
-            need_s.sort(key=lambda s: (len(s.assigned_unit_ids), min(s.nearest_enemy_r, 40.0) - 0.85 * s.max_bldg_r))
+            # Fill fewest-guarded high-exposure/high-risk sector first
+            need_s.sort(key=lambda s: (len(s.assigned_unit_ids), _sec_risk_margin(s)))
             sec = need_s[0]
             mx = 0.5 * (sec.patrol_p1[0] + sec.patrol_p2[0])
             my = 0.5 * (sec.patrol_p1[1] + sec.patrol_p2[1])
@@ -664,12 +873,58 @@ class UnlimitedTacticalMicro:
             sec.assigned_unit_ids.append(uid)
             self.unit_sector_map[uid] = sec.sector_id
 
-        # Pass 2: if open sectors outnumber Rangers (e.g. 5 sectors, 4 starting Rangers), re-balance a Ranger
-        # with hysteresis onto any newly exposed/expanded unguarded sector (e.g. outer Mill/Quarry/Tent) instead
-        # of leaving the 5th sector permanently blind once all 4 Day-0 slots were locked.
-        def _sec_risk_margin(s: PerimeterSector) -> float:
-            # Lower value = more urgent to guard (closer enemy or farther outward building footprint)
-            return min(s.nearest_enemy_r, 40.0) - 0.85 * s.max_bldg_r
+        # Pass 2: if open sectors outnumber Rangers (e.g. 5 sectors, 4 starting Rangers), first station an idle
+        # early-game Soldier as a conservative INNER goalkeeper on the 5th uncovered flank (never pushing out into
+        # sleeper aggro range!); then re-balance spare Rangers with hysteresis if any outer sector remains blind.
+
+        unguarded_init = [s for s in open_sectors if not s.assigned_unit_ids]
+        if unguarded_init and len(all_units) <= 10:
+            idle_soldiers = [
+                u for u in all_units
+                if int(u["id"]) not in retreating_ids
+                and int(u["id"]) not in self.unit_sector_map
+                and u["type"] == "SoldierRegular"
+            ]
+            unguarded_init.sort(key=_sec_risk_margin)
+            for need_sec in unguarded_init:
+                if not idle_soldiers:
+                    break
+                sol = idle_soldiers.pop(0)
+                suid = int(sol["id"])
+                need_sec.assigned_unit_ids.append(suid)
+                self.unit_sector_map[suid] = need_sec.sector_id
+
+        # P1++ Soldier-Ranger Exposed-Housing Swap (5-sector / 4R+1S maps like BR16!):
+        # Never leave a growing unwalled housing block (house_cnt >= 2 or max_bldg_r > 11.0) guarded ONLY by
+        # the inner-goalkeeper Soldier (who must stay <= 11c to avoid waking packs) while a silent Ranger
+        # patrols an empty bare sector! Swap them so Rangers ALWAYS shield exposed tents from the front!
+        if len(all_units) <= 10:
+            sol_exposed_secs = [
+                s for s in open_sectors
+                if (not s.has_wall)
+                and (s.house_cnt >= 2 or s.max_bldg_r > 11.0)
+                and len(s.assigned_unit_ids) == 1
+                and alive_by_id.get(s.assigned_unit_ids[0], {}).get("type") == "SoldierRegular"
+            ]
+            if sol_exposed_secs:
+                ranger_bare_secs = [
+                    s for s in open_sectors
+                    if len(s.assigned_unit_ids) == 1
+                    and alive_by_id.get(s.assigned_unit_ids[0], {}).get("type") == "Ranger"
+                    and (s.house_cnt < 2 and s.max_bldg_r <= 11.5)
+                ]
+                sol_exposed_secs.sort(key=_sec_risk_margin)
+                ranger_bare_secs.sort(key=lambda s: (s.house_cnt, s.civil_bldg_cnt, -_sec_risk_margin(s)))
+                for exp_s, bare_s in zip(sol_exposed_secs, ranger_bare_secs):
+                    sol_uid = exp_s.assigned_unit_ids[0]
+                    rng_uid = bare_s.assigned_unit_ids[0]
+                    exp_s.assigned_unit_ids[0] = rng_uid
+                    bare_s.assigned_unit_ids[0] = sol_uid
+                    self.unit_sector_map[rng_uid] = exp_s.sector_id
+                    self.unit_sector_map[sol_uid] = bare_s.sector_id
+                    # Clear stale patrol goals so both immediately re-station on their swapped sectors
+                    self.unit_last_goal.pop(rng_uid, None)
+                    self.unit_last_goal.pop(sol_uid, None)
 
         unguarded = [s for s in open_sectors if not s.assigned_unit_ids and (s.max_bldg_r > 10.5 or s.nearest_enemy_r < 20.0)]
         unguarded.sort(key=_sec_risk_margin)
@@ -786,18 +1041,28 @@ class UnlimitedTacticalMicro:
             p1x, p1y = sec.patrol_p1
             p2x, p2y = sec.patrol_p2
             mx, my = 0.5 * (p1x + p2x), 0.5 * (p1y + p2y)
+            # Early-game loud Soldier covering a 5th open sector acts as a conservative INNER goalkeeper
+            # (`<= 11.0` cells from CC and `>= 7.5` cells clear of any known sleeper) so it never wakes packs!
+            is_early_inner_sol = (u["type"] == "SoldierRegular") and (len(all_units) <= 10)
+            if is_early_inner_sol:
+                hx, hy = self.home_xy
+                inner_r = min(11.0, max(6.5, sec.max_bldg_r + 1.0))
+                if sec.nearest_enemy_r < 900.0:
+                    inner_r = min(inner_r, max(4.5, sec.nearest_enemy_r - 7.5))
+                mx, my = self._clamp_pt(hx + math.cos(sec.angle) * inner_r, hy + math.sin(sec.angle) * inner_r)
 
             prev = self.unit_last_goal.get(uid)
             prev_r = self.sector_last_guard_r.get(sec.sector_id, -999.0)
-            radius_pushed = abs(sec.guard_r - prev_r) >= 3.5
-            drifted_away = math.hypot(ux - mx, uy - my) > 12.5
+            radius_pushed = (not is_early_inner_sol) and abs(sec.guard_r - prev_r) >= 3.5
+            drifted_away = math.hypot(ux - mx, uy - my) > (5.0 if is_early_inner_sol else 12.5)
             needs_init = prev is None or prev[0] != "patrol"
 
             if needs_init or radius_pushed or drifted_away:
                 cd_s = 1.5 if needs_init else (4.0 if radius_pushed else 8.0)
                 if self._can_issue_unit_cmd(uid, "patrol", mx, my, now_t, cooldown_s=cd_s, goal_tol=3.0):
                     # Use Patrol (which auto-engages enemies along the path — never passive move_units!)
-                    # for Rangers; Soldiers/Snipers/Heavies hold steady Attack-Move perimeter posts.
+                    # for Rangers; early inner goalkeeper Soldier walks silently (`move_units`) to inner post;
+                    # mid/late Soldiers/Snipers/Heavies hold steady Attack-Move perimeter posts.
                     if u["type"] == "Ranger":
                         d1 = (ux - p1x) ** 2 + (uy - p1y) ** 2
                         d2 = (ux - p2x) ** 2 + (uy - p2y) ** 2
@@ -811,10 +1076,16 @@ class UnlimitedTacticalMicro:
                             {"type": 2, "commandName": "ZX.Commands.Patrol", "ids": [uid], "x": b_pt[0], "y": b_pt[1], "shift": True},
                         )
                         self.stats["cmds_dispatched"] += 2
+                    elif is_early_inner_sol:
+                        self.dispatch(
+                            "move_units",
+                            {"ids": [uid], "x": round(mx, 1), "y": round(my, 1)},
+                        )
+                        self.stats["cmds_dispatched"] += 1
                     else:
                         self.dispatch(
                             "issue_command",
-                            {"type": 2, "commandName": "ZX.Commands.Patrol", "ids": [uid], "x": round(mx, 1), "y": round(my, 1)},
+                            {"type": 2, "commandName": "ZX.Commands.Attack", "ids": [uid], "x": round(mx, 1), "y": round(my, 1)},
                         )
                         self.stats["cmds_dispatched"] += 1
                     self._record_unit_cmds([uid], "patrol", mx, my, now_t)
@@ -826,7 +1097,17 @@ class UnlimitedTacticalMicro:
 
     def step(self, obs: Dict[str, Any], parsed: Dict[str, Any], now_t: Optional[float] = None) -> Dict[str, int]:
         """Runs one fast reactive micro tick (~0.25s cadence). Returns active dynamic group counts."""
-        t = float(now_t if now_t is not None else time.time())
+        if now_t is not None:
+            t = float(now_t)
+        elif obs.get("gameTimeMs") is not None:
+            t = float(obs["gameTimeMs"]) / 1000.0
+        else:
+            t = float(time.time())
+        if self._last_game_t is not None and t < self._last_game_t:
+            self._reset_clock_state()
+        if obs.get("paused"):
+            return {"groups": 0, "clusters": 0, "retreating": len(self.retreating_ids), "guards": 0}
+        self._last_game_t = t
         all_units = self._collect_all_units(parsed)
         if not all_units:
             return {"groups": 0, "clusters": 0, "retreating": 0, "guards": 0}
@@ -845,7 +1126,7 @@ class UnlimitedTacticalMicro:
         self._assign_target_priorities(all_units)
 
         # 1. Emergency bitten-building demolish
-        self._emergency_demolish_bitten_buildings(parsed, enemies)
+        self._emergency_demolish_bitten_buildings(parsed, enemies, now_t=t)
 
         # 2. Update live outward building envelope & wall/tower status per open sector
         self._update_sector_envelopes(parsed, enemies)
@@ -868,14 +1149,16 @@ class UnlimitedTacticalMicro:
             if cid in self.prev_bldg_hp and chp < self.prev_bldg_hp[cid]:
                 damaged_bldg_pts.append((float(cc_ent["x"]), float(cc_ent["y"])))
                 self.stats["damage_reflex_alerts"] += 1
-        for b_list in parsed["buildings"].values():
+        for b_name, b_list in parsed["buildings"].items():
+            if b_name == "CommandCenter":
+                continue
             for b in b_list:
                 bid = int(b["id"])
                 bhp = int(b["hp"])
                 bx, by = float(b["x"]), float(b["y"])
                 bldg_pts.append((bx, by))
                 cur_bldg_hp[bid] = bhp
-                if b.get("enabled") and bid in self.prev_bldg_hp and bhp < self.prev_bldg_hp[bid]:
+                if bid in self.prev_bldg_hp and bhp < self.prev_bldg_hp[bid]:
                     damaged_bldg_pts.append((bx, by))
                     self.stats["damage_reflex_alerts"] += 1
         self.prev_bldg_hp = cur_bldg_hp
@@ -951,7 +1234,12 @@ class UnlimitedTacticalMicro:
         return squad
 
     def notify_macro_order(self, unit_ids: List[int], duration_s: float = 6.0, now_t: Optional[float] = None) -> None:
-        t = float(now_t if now_t is not None else time.time())
+        if now_t is not None:
+            t = float(now_t)
+        elif self._last_game_t is not None:
+            t = float(self._last_game_t)
+        else:
+            return  # Avoid poisoning game-time `macro_busy_until` with wall-clock `time.time()` before first step!
         for uid in unit_ids:
             self.macro_busy_until[int(uid)] = max(self.macro_busy_until.get(int(uid), 0.0), t + duration_s)
 
@@ -968,7 +1256,7 @@ class UnlimitedTacticalMicro:
 
         if building_type in HOUSING_BUILDING_TYPES:
             # Fragile 60-HP Tents/Cottages: keep strictly tucked inside the guarded inner perimeter
-            # (`r <= 17`, `>= 13.5` primary / `>= 11.0` fallback from explored zombies) to prevent chain infection!
+            # (`r <= 17`, `>= 13.5` primary / `>= 11.5` fallback from explored zombies) to prevent chain infection!
             tight_r = min(default_max_r, 17) if (total_army <= 10 and walled_sectors < 2) else default_max_r
             primary = {
                 "maxRadius": tight_r,
@@ -977,24 +1265,23 @@ class UnlimitedTacticalMicro:
             }
             fallback = {
                 "maxRadius": default_max_r,
-                "minEnemyClearance": 11.0,
+                "minEnemyClearance": 11.5,
                 "preferSafeInner": True,
             }
             return primary, fallback
 
         if building_type in CORE_INFRA_BUILDING_TYPES:
-            # Sturdy 150-400 HP 2x2/3x3 core buildings (WoodWorkshop, SoldiersCenter, MillWood, Foundry, Market, Bank):
-            # prefer the safe inner core (`>= 10.5`), but allow a `6.5`-cell fallback so tight VO 900% / DS maps
-            # never deadlock on WoodWorkshop or Barracks placement!
+            # Sturdy 2x2/3x3 core buildings (WoodWorkshop, SoldiersCenter, MillWood, Foundry, Market, Bank):
+            # keep >= 8.0 cells clear of visible zombies (strictly outside vanilla Runner WatchRange = 6.0 + footprint!).
             tight_r = min(default_max_r, 17) if (total_army <= 10 and walled_sectors < 2) else default_max_r
             primary = {
                 "maxRadius": tight_r,
-                "minEnemyClearance": 10.5,
+                "minEnemyClearance": 11.0,
                 "preferSafeInner": True,
             }
             fallback = {
                 "maxRadius": default_max_r,
-                "minEnemyClearance": 6.5,
+                "minEnemyClearance": 8.0,
                 "preferSafeInner": True,
             }
             return primary, fallback
@@ -1007,17 +1294,17 @@ class UnlimitedTacticalMicro:
             )
 
         if building_type in RESOURCE_BUILDING_TYPES:
-            # While the army is small (`< 8`), first try resource veins inside the protected inner ring (`r <= 17`)
-            # with `>= 9.5` clearance; then fall back to `default_max_r` (`8.5` clearance for exposed Quarry/OilPlatform
-            # mines, `4.5` for forest-edge Sawmills / Hunters / Fishermen / Farms so early wood/food never lock out).
+            # Vanilla Runners (`ZombieMedium/Worker/Dressed`) have `WatchRange = 6.0`!
+            # While army < 10, keep fallback clearance strictly >= 7.2 cells so brand-new 20-HP Sawmills /
+            # HunterCottages / Quarries NEVER drop inside a visible Runner's aggro radius and trigger D1-6 breaches.
             tight_r = min(default_max_r, 17) if total_army < 8 else default_max_r
-            # Stone/Iron Quarries (300 HP) are prerequisites for SoldiersCenter (`20 Stone`); using 8.5 fallback
-            # while army < 8 creates a circular stone->barracks deadlock, so use 5.5 fallback (matching Tesla)
-            # while keeping 8.5 strictly for late OilPlatforms!
-            fb_clear = 8.5 if (total_army < 8 and building_type == "ZX.Entities.OilPlatform") else (5.5 if (total_army < 8 and building_type == "ZX.Entities.Quarry") else 4.5)
+            if total_army < 10:
+                fb_clear = 9.0 if building_type == "ZX.Entities.OilPlatform" else 7.2
+            else:
+                fb_clear = 5.5
             primary = {
                 "maxRadius": tight_r,
-                "minEnemyClearance": 9.5,
+                "minEnemyClearance": 10.0,
             }
             fallback = {
                 "maxRadius": default_max_r,
@@ -1026,7 +1313,9 @@ class UnlimitedTacticalMicro:
             return primary, fallback
 
         if building_type == "ZX.Entities.EnergyWoodTower":
-            return {"maxRadius": default_max_r, "minEnemyClearance": 9.0}, {"maxRadius": default_max_r, "minEnemyClearance": 5.5}
+            # Early Tesla Towers must also stay outside Runner `WatchRange = 6.0` (`>= 7.5` fallback while army < 10)!
+            fb_tes = 7.5 if total_army < 10 else 6.0
+            return {"maxRadius": default_max_r, "minEnemyClearance": 10.0}, {"maxRadius": default_max_r, "minEnemyClearance": fb_tes}
 
         return {"maxRadius": default_max_r, "minEnemyClearance": 9.0}, None
 
@@ -1037,5 +1326,11 @@ class UnlimitedTacticalMicro:
             "sector_walled": [bool(s.has_wall) for s in self.sectors],
             "peak_active_groups": self.peak_active_groups,
             "stats": dict(self.stats),
+            "first_breach": self.breach_events[0] if self.breach_events else None,
+            "breach_events": list(self.breach_events),
+            "first_unit_death": self.unit_deaths[0] if self.unit_deaths else None,
+            "unit_deaths": list(self.unit_deaths),
+            "demolish_events": list(self.demolish_events),
+            "pickup_events": list(self.pickup_events),
         }
 

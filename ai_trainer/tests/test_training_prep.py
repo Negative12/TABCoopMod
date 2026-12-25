@@ -221,6 +221,9 @@ class TestTrainingPrepPipeline(unittest.TestCase):
             env.reg_stonehouses[b_idx, hr] = 0.0
             env.colonists.fill_(20.0 + 32.0)
             env.econ_tech.fill_(2)  # Cottage unlocked
+            env.warehouse_count.fill_(3)  # Allow 200 wood/stone storage across 8.0h econ ticks
+            env.storage_cap.fill_(200.0)
+            env.gold_cap.fill_(8000.0)
             env.stock[:, 0] = 2000.0
             env.stock[:, 1] = 200.0
             env.stock[:, 2] = 200.0
@@ -229,16 +232,16 @@ class TestTrainingPrepPipeline(unittest.TestCase):
 
             obs = env.observe()
             self.assertTrue(bool(obs.target_mask[b_idx, ACT_EXPAND_HOUSING, hr].all().item()))
-            env.step(torch.full((env.B,), ACT_EXPAND_HOUSING, dtype=torch.long), hr)
-            env.step(torch.full((env.B,), ACT_EXPAND_HOUSING, dtype=torch.long), hr)
+            for _ in range(3):  # v24 0h in-place upgrade batch cap = 3 (3 + 3 + 2 = 8)
+                env.step(torch.full((env.B,), ACT_EXPAND_HOUSING, dtype=torch.long), hr)
             self.assertTrue(bool((env.reg_houses[b_idx, hr] == 8.0).all().item()))
             self.assertTrue(bool((env.reg_cottages[b_idx, hr] == 8.0).all().item()))
 
             env.econ_tech.fill_(4)  # StoneHouse unlocked
             env.stock[:, 0] = 2500.0
             env.stock[:, 2] = 200.0
-            env.step(torch.full((env.B,), ACT_EXPAND_HOUSING, dtype=torch.long), hr)
-            env.step(torch.full((env.B,), ACT_EXPAND_HOUSING, dtype=torch.long), hr)
+            for _ in range(3):
+                env.step(torch.full((env.B,), ACT_EXPAND_HOUSING, dtype=torch.long), hr)
             self.assertTrue(bool((env.reg_houses[b_idx, hr] == 8.0).all().item()))
             self.assertTrue(bool((env.reg_stonehouses[b_idx, hr] == 8.0).all().item()))
             self.assertGreaterEqual(float(env.colonists.min().item()), 20.0 + 128.0)
@@ -410,18 +413,17 @@ class TestTrainingPrepPipeline(unittest.TestCase):
             self.assertAlmostEqual(float(env.energy_free[0].item()), 30.0, places=2)
             self.assertAlmostEqual(float(obs0.region_feat[0, hr[0], 5].item()), 0.45, places=3)
 
-            # 2. Exact Vanilla Tent cost (`30G, 0W, 4F, 1E`): placing Tents deducts 1E each & 0W!
+            # 2. Exact Vanilla Tent cost (`30G, 0W, 4F, 1E`): v24 0h surgical batch places 2 Tents -> 0W & exact 2E deducted (`20 -> 18`)!
             env.stock[:, 0] = 300.0
             env.stock[:, 1] = 20.0
-            env.food_free.fill_(16.0)   # 16F / 4F = 4 tents (`+16 col -> 26 < 30`, keeps Mayor #1 popup out of step 3)
+            env.food_free.fill_(16.0)
             env.energy_free.fill_(20.0)
             env.step(torch.full((env.B,), ACT_EXPAND_HOUSING, dtype=torch.long), hr)
-            # 4 tents placed -> 0W deducted (`20W`) and exact 4E deducted (`20 -> 16`)!
             self.assertAlmostEqual(float(env.stock[0, 1].item()), 20.0, places=2)
-            self.assertAlmostEqual(float(env.energy_free[0].item()), 16.0, places=2)
+            self.assertAlmostEqual(float(env.energy_free[0].item()), 18.0, places=2)
 
             # 3. When `home_stone_needs_tesla=True`, Stone Quarry AND Chokepoint Fortify are blocked at cov=0.45
-            # until explicit `ACT_EXPAND_TESLA` (`200G, 10W, 6h`) completes and raises `reg_power_cov` to `0.90`!
+            # until explicit `ACT_EXPAND_TESLA` (`200G, 10W, 8.0h`) completes and raises `reg_power_cov` to `0.90`!
             env.home_stone_needs_tesla.fill_(True)
             env.reg_static[b_idx, hr, 4] = 3.0  # Ensure Stone deposits exist in home_reg
             env.reg_explored.fill_(1.0)
@@ -434,22 +436,27 @@ class TestTrainingPrepPipeline(unittest.TestCase):
             self.assertFalse(bool(obs_pre.action_mask[:, ACT_FORTIFY_CHOKEPOINT].any().item()))
             self.assertTrue(bool(obs_pre.target_mask[b_idx, ACT_EXPAND_TESLA, hr].all().item()))
 
-            # Execute `ACT_EXPAND_TESLA` (`200G, 10W, 11.2h`) + wait 2 steps (4+4=8h still pending, 12h >= 11.2h complete!)
+            # Execute `ACT_EXPAND_TESLA` (`200G, 10W, 8.0h` @ 3.5s/h) -> 0h placement (pending), completes at 8h!
             env.step(torch.full((env.B,), ACT_EXPAND_TESLA, dtype=torch.long), hr)
             self.assertAlmostEqual(float(env.stock[0, 1].item()), 30.0, places=2)
-            env.step(torch.full((env.B,), 2, dtype=torch.long), hr)
             self.assertAlmostEqual(float(env.reg_power_cov[0, hr[0]].item()), 0.45, places=3)
             self.assertAlmostEqual(float(env.building_upkeep_8h[0].item()), 0.0, places=2)
-            env.step(torch.full((env.B,), 2, dtype=torch.long), hr)
+            for _ in range(4):
+                if float(env.reg_power_cov[0, hr[0]].item()) >= 0.89:
+                    break
+                env.step(torch.full((env.B,), 2, dtype=torch.long), hr)
             self.assertAlmostEqual(float(env.reg_power_cov[0, hr[0]].item()), 0.90, places=3)
             self.assertAlmostEqual(float(env.building_upkeep_8h[0].item()), 4.0, places=2)
 
             env.stock[:, 0] = 350.0
-            env.stock[:, 1] = 35.0
-            env.energy_free.fill_(0.0)  # Early WoodWall+Gate (`def_tech=0`) needs 110G + 28W + 0 Energy!
+            env.stock[:, 1] = 65.0
+            env.energy_free.fill_(0.0)  # Early WoodWall+Gate (`def_tech=0`) needs span-scaled Wood+Gold during wave window!
+            env.next_wave_hour.copy_(env.hour + 16)
             obs_post = env.observe()
             self.assertTrue(bool(obs_post.action_mask[:, ACT_FORTIFY_CHOKEPOINT].all().item()))
             env.energy_free.fill_(10.0)
+            if env.spatial_sim is not None:
+                env.spatial_sim.home_cleared_r.fill_(18.0)  # Ensure outer stone pocket is cleared past r=16.2 after 8h VO build
             obs_post2 = env.observe()
             self.assertTrue(bool(obs_post2.target_mask[b_idx, ACT_BUILD_STONE, hr].all().item()))
 
@@ -539,7 +546,7 @@ class TestTrainingPrepPipeline(unittest.TestCase):
             env.prev_raw_score.copy_(env._compute_rl_official_raw_score())
             hr = env.home_reg
             settled = False
-            for _ in range(12):  # 12 * 4h = 48h -> crosses Wave 2 + 24h settle buffer!
+            for _ in range(48):  # v24 1h wave-warning wakeup: 48 steps comfortably crosses Wave 2 + 24h settle buffer!
                 _obs, rew_st, done, info_st = env.step(torch.full((env.B,), 2, dtype=torch.long), hr)
                 if done.all():
                     settled = True
@@ -607,7 +614,7 @@ class TestTrainingPrepPipeline(unittest.TestCase):
             self.assertGreater(float(rl_sc[2].item()), float(rl_sc[1].item()))
             self.assertGreater(float(rl_sc[4].item()), float(rl_sc[3].item()) * 4.0)
 
-            # Military infra capital (Foundry + OilPlatform + Barracks + pending) boosts `_army_and_defense_value()`
+            # Military infra capital (Foundry + OilPlatform + 1st Barracks capped at 450G, zero empty-barracks #2..4 hack!)
             env.reset()
             env.hour.fill_(1440)
             env.colonists.fill_(1000.0)
@@ -617,7 +624,7 @@ class TestTrainingPrepPipeline(unittest.TestCase):
             env.reg_oil_built[1, 0] = 2.0
             env.barracks_count[1] = 3.0
             _, _, inf_v = env._army_and_defense_value()
-            self.assertAlmostEqual(float(inf_v[1].item() - inf_v[0].item()), 7950.0 + 3800.0 + 2850.0, places=1)
+            self.assertAlmostEqual(float(inf_v[1].item() - inf_v[0].item()), 7950.0 + 3800.0 + 450.0, places=1)
             pot_inf = env._compute_shaping_potential()
             self.assertGreater(float(pot_inf[1].item()), float(pot_inf[0].item()))
 
@@ -626,6 +633,8 @@ class TestTrainingPrepPipeline(unittest.TestCase):
             env.max_hours.fill_(1920)
             env.hour.fill_(1916)
             env.colonists.fill_(1500.0)
+            env.mayor_stage.fill_(4)
+            env.next_mayor_col.fill_(99999.0)
             env.housing_gold_8h.fill_(2200.0)
             env.next_wave_hour.fill_(99999)
             env.reg_zombies.zero_()
@@ -674,10 +683,10 @@ class TestTrainingPrepPipeline(unittest.TestCase):
             _, rew_sl, _, _ = env.step(torch.full((env.B,), 2, dtype=torch.long), env.home_reg)
             self.assertLess(float(rew_sl[0].item()), float(rew_sl[1].item()) - 0.04)
 
-            # 5. Exact 200G / 11.2h vanilla economy tick (`CResourceGenerator = 28000ms`) & Stage-1 econ sprint reward
+            # 5. Exact 200G / 8.0h vanilla economy tick (`28000ms / 3500ms = 8.0h`) & Stage-1 econ sprint reward
             from tab_ai_prep.vanilla_zxrules import CC_GOLD_INCOME_8H, ECON_TICK_HOURS
             self.assertAlmostEqual(CC_GOLD_INCOME_8H, 200.0, places=2)
-            self.assertAlmostEqual(ECON_TICK_HOURS, 11.2, places=2)
+            self.assertAlmostEqual(ECON_TICK_HOURS, 8.0, places=2)
             env.set_wave_stage(1, lookahead_prob=0.0, fullmatch_prob=0.0, milestone_shaping=True, pure_outcome_rewards=False, stage1_econ_focus=True)
             env.reset()
             env.next_wave_hour.fill_(99999)
@@ -685,11 +694,10 @@ class TestTrainingPrepPipeline(unittest.TestCase):
             env.reg_mutants.zero_()
             env.reg_giants.zero_()
             env.reg_controlled[:] = True
-            # Verify no tick at 8h, exact +193G tick (`200 - 4*1 - 1*3`) at 12h (crossing 11.2h)
+            # Verify no tick at 4h, exact +193G tick (`200 - 4*1 - 1*3`) at 8h (crossing 8.0h)
             env.step(torch.full((env.B,), 2, dtype=torch.long), env.home_reg)  # 4h
-            env.step(torch.full((env.B,), 2, dtype=torch.long), env.home_reg)  # 8h
             self.assertAlmostEqual(float(env.stock[0, 0].item()), 100.0, places=1)
-            env.step(torch.full((env.B,), 2, dtype=torch.long), env.home_reg)  # 12h >= 11.2h
+            env.step(torch.full((env.B,), 2, dtype=torch.long), env.home_reg)  # 8h >= 8.0h
             self.assertAlmostEqual(float(env.stock[0, 0].item()), 293.0, places=1)
             # Stage-1 true terminal at Wave 2 + 24h: truncated=False, boom win >> slow win >> defeat
             env.reset()
@@ -703,6 +711,8 @@ class TestTrainingPrepPipeline(unittest.TestCase):
             env.cc_hp[0] = 0.0  # defeat
             env.colonists[1], env.housing_gold_8h[1] = 80.0, 120.0   # slow win
             env.colonists[2], env.housing_gold_8h[2] = 450.0, 650.0  # boom win
+            env.mayor_stage.fill_(4)
+            env.next_mayor_col.fill_(99999.0)
             env.prev_s1_econ.copy_(env._compute_stage1_econ_score())
             _, r_s1, d_s1, inf_s1 = env.step(torch.full((env.B,), 2, dtype=torch.long), env.home_reg)
             self.assertTrue(bool(d_s1[:3].all().item()))
@@ -717,6 +727,7 @@ class TestTrainingPrepPipeline(unittest.TestCase):
             ACT_BUILD_TECH_FACILITY,
             ACT_BUILD_VISION_TOWER,
             ACT_RESEARCH_ECON_TECH,
+            ACT_RESEARCH_UNIT_TECH,
             ACT_TRAIN_HEAVY_AOE,
             ACT_TRAIN_RANGER,
             ACT_TRAIN_SOLDIER,
@@ -753,6 +764,7 @@ class TestTrainingPrepPipeline(unittest.TestCase):
 
             env.econ_tech.fill_(4)
             env.reg_cottages[b_idx, hr] = 1.0
+            env.settle_accum_h.zero_()  # Isolate single-step upgrade cost from 8.0h econ tick
             env.stock[:, 0] = 200.0
             env.stock[:, 1] = 0.0
             env.stock[:, 2] = 10.0
@@ -822,13 +834,14 @@ class TestTrainingPrepPipeline(unittest.TestCase):
             self.assertAlmostEqual(float(env.building_wood_upkeep_8h[0].item()), 10.0, places=2)
             env.reg_explored.fill_(0.0)
             env.reg_explored[b_idx, hr] = 1.0
+            env.settle_accum_h.zero_()  # Isolate single-step LookoutTower wood cost from PowerPlant 8.0h wood upkeep tick
             w_before, wk_before = float(env.stock[0, 1].item()), float(env.workers_free[0].item())
             env.step(torch.full((env.B,), ACT_BUILD_VISION_TOWER, dtype=torch.long), hr)
             self.assertAlmostEqual(float(env.stock[0, 1].item()), w_before - 10.0, places=2)
             self.assertAlmostEqual(float(env.workers_free[0].item()), wk_before - 1.0, places=2)
             self.assertAlmostEqual(float(env.building_upkeep_8h[0].item()), 40.0, places=2)
 
-            # 6. Heavy AOE requires AdvancedUnitCenter AND OilProduction >= 1.0
+            # 6. Heavy AOE requires AdvancedUnitCenter, TechThanatos (`unit_tech >= 3`), AND OilProduction >= 1.0
             env.facility_tier.fill_(3)
             env.unit_tech.fill_(2)
             env.barracks_count.fill_(2.0)
@@ -839,8 +852,14 @@ class TestTrainingPrepPipeline(unittest.TestCase):
             env.workers_free.fill_(50.0)
             env.food_free.fill_(20.0)
             env.res_income_8h[:, 3] = 10.0
+            # TechThanatos CANNOT even be researched until AdvancedUnitCenter is built!
+            self.assertFalse(bool(env.observe().action_mask[:, ACT_RESEARCH_UNIT_TECH].any().item()))
             self.assertFalse(bool(env.observe().action_mask[:, ACT_TRAIN_HEAVY_AOE].any().item()))
             env.eng_center_count.fill_(1.0)
+            # Now TechThanatos becomes researchable, while Thanatos training still waits for `unit_tech >= 3`!
+            self.assertTrue(bool(env.observe().action_mask[:, ACT_RESEARCH_UNIT_TECH].all().item()))
+            self.assertFalse(bool(env.observe().action_mask[:, ACT_TRAIN_HEAVY_AOE].any().item()))
+            env.unit_tech.fill_(3)
             env.res_income_8h[:, 3] = 0.0
             self.assertFalse(bool(env.observe().action_mask[:, ACT_TRAIN_HEAVY_AOE].any().item()))
             env.res_income_8h[:, 3] = 1.0
@@ -895,10 +914,9 @@ class TestTrainingPrepPipeline(unittest.TestCase):
             env.chk_wall_tier[32:] = 1.0
             env.chk_wall_hp[32:] = 1500.0
             env.garrisoned_chk.fill_(-1)
-            for _ in range(3):
+            for _ in range(12):  # v24 1h wave-warning wakeup: 12 x 1h crosses multiple 4h stray-leak checks!
                 env.step(torch.full((64,), 2, dtype=torch.long), env.home_reg)
-                env.hour.fill_(160)
-                env.next_wave_hour.fill_(172)
+                env.next_wave_hour.copy_(env.hour + 12)
                 env.done.fill_(False)
             self.assertGreater(float(env.ep_stray_leaks[:32].sum().item()), 0.0)
             self.assertEqual(float(env.ep_stray_leaks[32:].sum().item()), 0.0)
@@ -969,7 +987,10 @@ class TestTrainingPrepPipeline(unittest.TestCase):
             env.reg_noise[:, 1] = 110.0
             obs_n = env.observe()
             self.assertTrue(bool(obs_n.action_mask[:, ACT_RETREAT_SILENCE].all().item()))
-            env.next_wave_hour.fill_(130)  # 30h <= 48h wave warning -> unlocks Garrison even while clearing!
+            env.next_wave_hour.fill_(130)  # 30h > honest 24h wave warning -> still masked while clearing!
+            obs_w30 = env.observe()
+            self.assertFalse(bool(obs_w30.action_mask[:, ACT_GARRISON_CHOKEPOINT].any().item()))
+            env.next_wave_hour.fill_(120)  # 20h <= honest 24h wave warning -> unlocks Garrison even while clearing!
             obs_w = env.observe()
             self.assertTrue(bool(obs_w.action_mask[:, ACT_GARRISON_CHOKEPOINT].any().item()))
             # 7. Wave-aligned Garrison lock: once garrisoned on the incoming wave-front choke, never ping-pong off it!
@@ -1060,6 +1081,7 @@ class TestTrainingPrepPipeline(unittest.TestCase):
             env.market_built.fill_(True)
             env.bank_built.fill_(True)
             env.foundry_tech_done.fill_(False)
+            env.settle_accum_h.zero_()  # Isolate single-step TechFoundry gold cost from 8.0h econ tick
             env.stock[:, 0] = 1000.0
             env.step(torch.full((2,), ACT_BUILD_TECH_FACILITY, dtype=torch.long), hr)
             self.assertTrue(bool(env.foundry_tech_done.all().item()))
@@ -1085,6 +1107,488 @@ class TestTrainingPrepPipeline(unittest.TestCase):
             env.step(torch.full((2,), ACT_BUILD_OIL, dtype=torch.long), hr)
             self.assertTrue(bool(env.oil_tech_done.all().item()))
             self.assertAlmostEqual(float(env.stock[0, 0].item()), 0.0, places=1)
+
+    def test_phase2_perimeter_seal_midgame_fork_pure_alpha_and_dual_critic(self) -> None:
+        """Verifies Phase-2 weakest-link perimeter seal, midgame snapshot forking, shaping_alpha=0 pure telescoping score, and dual-critic PPO."""
+        from tab_ai_prep.train_pipeline import TrainConfig, run_training_pipeline
+
+        graphs = [extract_map_graph(generate_procedural_vanilla_map(seed=9300 + i, grid_n=128)) for i in range(4)]
+        with tempfile.TemporaryDirectory() as td:
+            npz_path = Path(td) / "p2.npz"
+            pack_graphs_to_npz(graphs, npz_path)
+
+            # 1. Perimeter Weakest-Link Seal vs Single-Choke Turret Stacking
+            env = BatchVanillaCoopEnv(
+                npz_path, batch_size=8, device="cpu", domain_rand_scale=0.0, strictness_level=1.0, coop_interference=False, seed=77
+            )
+            env.set_wave_stage(3, lookahead_prob=0.0, fullmatch_prob=0.0, milestone_shaping=True, pure_outcome_rewards=False, econ_focus_stage=3)
+            env.set_phase2_options(map_group_size=4)
+            env.reset()
+            # Map group size = 4: arenas [0..3] share map_idx[0], arenas [4..7] share map_idx[4]
+            self.assertTrue(bool((env.map_idx[:4] == env.map_idx[0]).all().item()))
+            self.assertTrue(bool((env.map_idx[4:8] == env.map_idx[4]).all().item()))
+
+            # Find active frontier chokes on arena 0 & arena 1 (identical map!)
+            u_e = env.chk_edges[0, :, 0].clamp(0, 35)
+            v_e = env.chk_edges[0, :, 1].clamp(0, 35)
+            fr_m = env.chk_valid[0] & (env.reg_controlled[0, u_e] ^ env.reg_controlled[0, v_e])
+            fr_ids = torch.nonzero(fr_m, as_tuple=False).squeeze(-1)
+            self.assertGreaterEqual(int(fr_ids.numel()), 2)
+            k_fr = int(fr_ids.numel())
+            # Arena 0 stacks all k_fr*20 DPS + k_fr*2000 wall HP on ONE choke (leaving k_fr-1 chokes naked);
+            # Arena 1 distributes 20 DPS + 2000 stone wall HP evenly across ALL k_fr frontier chokes!
+            env.chk_wall_tier[0, fr_ids[0]] = 2.0
+            env.chk_wall_max_hp[0, fr_ids[0]] = 1.0 + 2000.0 * k_fr
+            env.chk_aoe_dps[0, fr_ids[0]] = 20.0 * k_fr
+            for cid in fr_ids:
+                env.chk_wall_tier[1, cid] = 2.0
+                env.chk_wall_max_hp[1, cid] = 2001.0
+                env.chk_aoe_dps[1, cid] = 20.0
+            s3_stacked = float(env._compute_stage1_econ_score()[0].item())
+            s3_sealed = float(env._compute_stage1_econ_score()[1].item())
+            self.assertGreater(s3_sealed, s3_stacked + 0.10, "Sealing 100% of active frontier chokes must beat single-choke stacking!")
+
+            # 2. Pure Official Telescoping Score at `shaping_alpha = 0.0` (even when `econ_focus_stage = 3`)
+            env.set_wave_stage(0, lookahead_prob=0.0, fullmatch_prob=1.0, milestone_shaping=True, pure_outcome_rewards=False, econ_focus_stage=3)
+            env.set_phase2_options(shaping_alpha=0.0, midgame_fork_prob=0.50, map_group_size=1)
+            env.reset()
+            env.next_wave_hour.fill_(9999)
+            env.reg_doom_pool.zero_()
+            s0 = env._compute_rl_official_raw_score().clone()
+            cum_r = torch.zeros(8)
+            for step_i in range(6):
+                if step_i == 3:
+                    # Inject healthy Day-42 state so midgame snapshot capture fills the pool (>= 16 after 2 steps)
+                    env.hour.fill_(1008)
+                    env.colonists.fill_(520.0)
+                    env.facility_tier.fill_(1)
+                _o, r_t, d_t, _inf = env.step(torch.zeros(8, dtype=torch.long), env.home_reg)
+                cum_r += r_t
+                self.assertFalse(bool(d_t.any().item()))
+            s_end = env._compute_rl_official_raw_score()
+            expected_telescoped = (s_end - s0) / 3000.0
+            self.assertLess(float((cum_r - expected_telescoped).abs().max().item()), 1e-5)
+
+            # Top up midgame snapshot pool to >= 16 entries and verify partial reset forking (`midgame_fork_prob = 1.0`)
+            for _ in range(3):
+                env.ep_snap_captured.fill_(False)
+                env.hour.fill_(1020)
+                env.colonists.fill_(540.0)
+                env.facility_tier.fill_(2)
+                env._capture_midgame_snapshots()
+            self.assertGreaterEqual(env._mid_pool_size, 16)
+            env.set_phase2_options(midgame_fork_prob=1.0)
+            rst_mask = torch.tensor([True, True, True, True, False, False, False, False])
+            env.reset(rst_mask)
+            self.assertTrue(bool((env.hour[:4] >= 864).all().item()), "Forked FullMatch arenas must resume at midgame hour >= 864!")
+            self.assertTrue(bool(env.ep_snap_captured[:4].all().item()), "Forked arenas must mark ep_snap_captured=True to block inbreeding!")
+
+            # 3. End-to-end mini PPO pipeline with dual critic + group relative advantage + alpha annealing + ONNX export
+            out_run = Path(td) / "p2_run"
+            cfg = TrainConfig(
+                npz_corpus_path=str(npz_path),
+                out_dir=str(out_run),
+                device="cpu",
+                env_batch_size=16,
+                synth_rollout_steps=16,
+                bc_epochs=1,
+                bc_minibatch_size=64,
+                ppo_updates=2,
+                ppo_horizon=8,
+                ppo_epochs=1,
+                ppo_minibatch_size=64,
+                econ_focus_stage=3,
+                wave_fullmatch_prob=0.50,
+                stage1_mix_prob=0.15,
+                stage2_mix_prob=0.15,
+                stage3_mix_prob=0.20,
+                shaping_alpha_start=1.0,
+                shaping_alpha_end=0.2,
+                midgame_fork_prob=0.25,
+                map_group_size=4,
+                group_adv_coef=0.30,
+                dual_win_critic_coef=0.30,
+                coop_interference=False,
+            )
+            res = run_training_pipeline(cfg)
+            self.assertEqual(len(res["ppo_history"]), 2)
+            self.assertTrue((out_run / "tab_teammate_vanilla.onnx").exists())
+
+    def test_phase3_human_doctrine_infection_traps_outposts_and_wave_alert(self) -> None:
+        """Verifies Phase 3 authentic infection penalty, 24h honest wave window, peacetime outposts vs wave TrapStakes/walls, and live waveAlert parsing."""
+        from tab_ai_prep.surrogate_env import (
+            ACT_FORTIFY_CHOKEPOINT,
+            TRAP_STAKES_PATCH_HP,
+            WATCH_TOWER_WOOD_COST,
+        )
+
+        g = extract_map_graph(generate_procedural_vanilla_map(seed=9404, theme_id=THEME_VO, grid_n=128))
+        with tempfile.TemporaryDirectory() as td:
+            npz_path = Path(td) / "p3.npz"
+            pack_graphs_to_npz([g], npz_path)
+            env = BatchVanillaCoopEnv(
+                npz_path, batch_size=4, device="cpu", domain_rand_scale=0.0, strictness_level=0.0, coop_interference=False, seed=33
+            )
+            env.set_wave_stage(3, lookahead_prob=0.0, fullmatch_prob=0.50, milestone_shaping=True, pure_outcome_rewards=False, econ_focus_stage=3)
+            env.reset()
+
+            # 1. Honest 24h wave warning window: direction hidden at 36h, revealed at 20h!
+            env.hour.copy_(env.next_wave_hour - 36)
+            obs36 = env.observe()
+            self.assertAlmostEqual(float(obs36.global_feat[:, 8:10].abs().max().item()), 0.0, places=5)
+            env.hour.copy_(env.next_wave_hour - 20)
+            obs20 = env.observe()
+            self.assertGreater(float(obs20.global_feat[:, 8:10].norm(dim=1).min().item()), 0.95)
+
+            # 2. Authentic infection penalty (-10/colonist) & zeroed colonists on defeat
+            env.hour.fill_(960)
+            env.max_hours.fill_(1920)
+            env.killed_btk.zero_()
+            env.colonists.fill_(800.0)
+            env.colonists_infected[0] = 0.0
+            env.colonists_infected[1] = 50.0  # -500 pts exact!
+            env.colonists_infected[2] = 0.0
+            env.done[2] = True
+            env.won[2] = False  # Defeat zeros surviving colonists (-400 pts!)
+            rl_sc = env._compute_rl_official_raw_score()
+            self.assertAlmostEqual(float(rl_sc[0] - rl_sc[1]), 500.0, places=2)
+            self.assertAlmostEqual(float(rl_sc[0] - rl_sc[2]), 400.0, places=2)
+
+            # 3. Day-1 WatchTowerWood wood-lock guard (0 Sawmills / 20W / 5 units MUST NOT unlock WatchTowerWood!),
+            #    then peacetime standalone WatchTowerWood (`def_tech=0`, >=1 Sawmill, >=30W, >=8 army) & standalone Ballista (`def_tech=1`) leave chk_wall_tier == 0!
+            env.reset()
+            env.strictness = 0.0
+            env.hour.fill_(200)
+            env.next_wave_hour.fill_(500)  # Peacetime (300h to wave, prog < 0.65)
+            env.reg_explored.fill_(1.0)
+            env.reg_power_cov.fill_(1.0)
+            env.stock[:, 0] = 2000.0
+            env.stock[:, 1] = 20.0
+            env.workers_free.fill_(20.0)
+            env.energy_free.fill_(40.0)
+            env.def_tech[:] = 0
+            obs_d1 = env.observe()
+            self.assertFalse(bool(obs_d1.action_mask[0, ACT_FORTIFY_CHOKEPOINT].item()), "Day-1 0-Sawmill 20W MUST NOT unlock WatchTowerWood!")
+            env.reg_wood_built[torch.arange(4), env.home_reg] = 1.0
+            env.army[:, 0] = 8.0
+            env.stock[:, 1] = 100.0
+            obs_pt = env.observe()
+            self.assertTrue(bool(obs_pt.action_mask[0, ACT_FORTIFY_CHOKEPOINT].item()))
+            fc = int(torch.nonzero(obs_pt.target_mask[0, ACT_FORTIFY_CHOKEPOINT, MAX_REGIONS:], as_tuple=False)[0].item())
+            # Arena 0: def_tech=0 -> WatchTowerWood (120G+10W, +1.6 sng_dps, wall_tier stays 0.0!)
+            # Arena 1: def_tech=1 -> standalone Ballista (500G+20W, +sng/aoe dps, wall_tier stays 0.0!)
+            env.def_tech[0] = 0
+            env.def_tech[1] = 1
+            # Arena 2: Wave 1 warning aligned on fc + WW built (ft=1, def_tech=0) -> TrapStakes carpet (1500 HP)!
+            env.def_tech[2] = 0
+            env.facility_tier[2] = 1
+            env.wave_index[2] = 1
+            env.next_wave_hour[2] = 212
+            c_xy = env.chk_static[2, fc, 1:3] - env.reg_cent[2, env.home_reg[2]]
+            env.wave_angle[2] = float(torch.atan2(c_xy[1], c_xy[0]).item())
+            # Arena 3: Pre-Final-Swarm (`prog >= 0.72`, def_tech=1) -> full Wall + Ballista (`wall_tier >= 1.0`)!
+            env.def_tech[3] = 1
+            env.hour[3] = int(env.max_hours[3].item() * 0.78)
+            env.next_wave_hour[3] = env.hour[3] + 200
+
+            g_before = env.stock[:, 0].clone()
+            env.step(torch.full((4,), ACT_FORTIFY_CHOKEPOINT, dtype=torch.long), torch.full((4,), MAX_REGIONS + fc, dtype=torch.long))
+            self.assertAlmostEqual(float(env.chk_wall_tier[0, fc].item()), 0.0, places=3, msg="Peacetime WatchTowerWood must NOT fake wall_tier!")
+            self.assertAlmostEqual(float(env.chk_wt_cnt[0, fc].item()), 1.0, places=3, msg="WatchTowerWood must increment chk_wt_cnt!")
+            self.assertAlmostEqual(float(env.chk_single_dps[0, fc].item()), 0.0, places=3, msg="WatchTowerWood must have ZERO unmanned DPS!")
+            self.assertAlmostEqual(float(g_before[0] - env.stock[0, 0]), WATCH_TOWER_WOOD_COST[0], places=1)
+            self.assertAlmostEqual(float(env.chk_wall_tier[1, fc].item()), 0.0, places=3, msg="Peacetime Ballista must NOT fake wall_tier!")
+            self.assertGreater(float(env.chk_single_dps[1, fc].item()), 1.5)
+            self.assertGreater(float(env.chk_trap_hp[2, fc].item()), 1200.0, msg="Wave-1 TrapStakes carpet must install ~1500 HP (allowing live roamer shred during the 4h step)!")
+            self.assertLessEqual(float(env.chk_trap_hp[2, fc].item()), TRAP_STAKES_PATCH_HP)
+            self.assertTrue(bool(env.trap_tech_done[2].item()))
+            self.assertGreaterEqual(float(env.chk_wall_tier[3, fc].item()), 1.0, msg="Late-game (prog>=0.72) Fortify must build walls!")
+
+            # 4. Peacetime perim_seal_val rewards outer outposts WITHOUT rewarding premature midgame walls!
+            env.reset()
+            env.hour.fill_(600)  # Day 25 (prog ~ 0.31 < 0.65 -> late_seal_w == 0.0!)
+            env.ep_phase_cap.fill_(3)
+            env.chk_wall_tier[0, fc] = 1.0
+            env.chk_wall_max_hp[0, fc] = 800.0
+            env.chk_single_dps[1, fc] = 3.8
+            sc_wall_only = float(env._compute_stage1_econ_score()[0].item())
+            sc_outpost = float(env._compute_stage1_econ_score()[1].item())
+            self.assertGreater(sc_outpost, sc_wall_only, "Midgame peacetime standalone Ballista outpost must score strictly higher than wall-only!")
+
+            # 5. Sim-to-Real P1/P2 Parity Checks:
+            #    (a) WareHouse costs exact 400G (no fictional 400G TechWareHouse!);
+            #    (b) ACT_BUILD_FOOD falls back to HunterCottage (80G, 0W) post-TechFarms when wood < 30;
+            #    (c) home_wood_needs_tesla & home_iron_needs_tesla gate Sawmill/Iron Quarry until cov >= 0.70;
+            #    (d) Terrain-scaled Sawmill & Farm yields depend cleanly on reg_static tree/grass scores!
+            from tab_ai_prep.surrogate_env import ACT_BUILD_TECH_FACILITY, ACT_BUILD_WOOD
+            env.reset()
+            env.strictness = 0.0
+            b_idx4 = torch.arange(4)
+            hr4 = env.home_reg
+            env.next_wave_hour.fill_(99999)
+            env.facility_tier.fill_(2)
+            env.market_built.fill_(True)
+            env.warehouse_count.zero_()
+            env.stock[:, 0] = 450.0  # Enough for exact 400G WareHouse, NOT old 800G!
+            env.stock[:, 1] = 50.0
+            env.stock[:, 2] = 50.0
+            env.workers_free.fill_(20.0)
+            env.energy_free.fill_(20.0)
+            self.assertTrue(bool(env.observe().action_mask[:, ACT_BUILD_TECH_FACILITY].all().item()), "WareHouse must cost 400G with zero TechWareHouse fee!")
+            env.step(torch.full((4,), ACT_BUILD_TECH_FACILITY, dtype=torch.long), hr4)
+            self.assertEqual(int(env.warehouse_count[0].item()), 1)
+            self.assertAlmostEqual(float(env.stock[0, 0].item()), 50.0, places=1)
+
+            # Post-TechFarms HunterCottage fallback at wood=0
+            env.econ_tech.fill_(1)
+            env.reg_food_built[b_idx4, hr4] = 0.0
+            env.reg_static[b_idx4, hr4, 3] = 4.0
+            env.settle_accum_h.zero_()  # Isolate single-step HunterCottage cost from 8.0h econ tick
+            env.stock[:, 0] = 150.0
+            env.stock[:, 1] = 0.0  # Cannot afford 30W Farm, CAN afford 80G 0W HunterCottage!
+            env.energy_free.fill_(5.0)
+            self.assertTrue(bool(env.observe().target_mask[b_idx4, ACT_BUILD_FOOD, hr4].all().item()))
+            f_before = float(env.food_free[0].item())
+            env.step(torch.full((4,), ACT_BUILD_FOOD, dtype=torch.long), hr4)
+            self.assertGreater(float(env.food_free[0].item()), f_before + 10.0)
+            self.assertAlmostEqual(float(env.stock[0, 0].item()), 70.0, places=1)
+
+            # home_wood_needs_tesla & home_iron_needs_tesla Tesla gating
+            env.strictness = 1.0
+            env.reset()
+            env.reg_power_cov[b_idx4, env.home_reg] = 0.45
+            env.home_wood_needs_tesla[0] = True
+            env.home_wood_needs_tesla[1] = False
+            env.home_iron_needs_tesla[0] = True
+            env.home_iron_needs_tesla[1] = False
+            env.reg_static[b_idx4, env.home_reg, 2] = 40.0
+            env.reg_static[b_idx4, env.home_reg, 5] = 2.0
+            env.stock[:, 0] = 500.0
+            env.stock[:, 1] = 40.0
+            env.workers_free.fill_(10.0)
+            env.energy_free.fill_(20.0)
+            obs_cc = env.observe()
+            self.assertFalse(bool(obs_cc.target_mask[0, ACT_BUILD_WOOD, env.home_reg[0]].item()))
+            self.assertTrue(bool(obs_cc.target_mask[1, ACT_BUILD_WOOD, env.home_reg[1]].item()))
+            self.assertFalse(bool(obs_cc.target_mask[0, ACT_BUILD_IRON, env.home_reg[0]].item()))
+            self.assertTrue(bool(obs_cc.target_mask[1, ACT_BUILD_IRON, env.home_reg[1]].item()))
+
+            # Terrain-scaled Sawmill yield (sparse trees < dense forest!)
+            env.strictness = 0.0
+            env.reg_static[0, env.home_reg[0], 2] = 10.0  # Sparse trees -> ~8 wood
+            env.reg_static[1, env.home_reg[1], 2] = 90.0  # Lush forest -> 15 wood
+            env.home_wood_needs_tesla[:] = False
+            env.res_income_8h.zero_()
+            env.step(torch.full((4,), ACT_BUILD_WOOD, dtype=torch.long), env.home_reg)
+            self.assertGreater(float(env.res_income_8h[1, 0].item()), float(env.res_income_8h[0, 0].item()) + 4.0)
+
+            # 6. v19 Energy-Worker deadlock penalty (`E < 1` & `Wk < 4` with no power/house queued)
+            env.set_wave_stage(1, lookahead_prob=0.0, fullmatch_prob=0.0, milestone_shaping=True, pure_outcome_rewards=False, econ_focus_stage=3)
+            env.reset()
+            env.hour.fill_(48)
+            env.next_wave_hour.fill_(99999)
+            env.reg_wood_built[:, 0] = 1.0  # Has sawmill so wood_sl is False
+            env.stock[:, 0] = 500.0
+            env.stock[:, 1] = 40.0
+            env.food_free.fill_(20.0)
+            env.energy_free[0], env.workers_free[0] = 0.0, 2.0   # Deadlocked!
+            env.energy_free[1], env.workers_free[1] = 10.0, 10.0  # Healthy!
+            env.prev_potential.copy_(env._compute_shaping_potential())
+            env.prev_raw_score.copy_(env._compute_rl_official_raw_score())
+            _, r_ew, _, _ = env.step(torch.full((4,), 2, dtype=torch.long), env.home_reg)
+            self.assertLess(float(r_ew[0].item()), float(r_ew[1].item()) - 0.05)
+
+    def test_v20_simulator_vanilla_parity_fixes(self) -> None:
+        """Verifies all v20 simulator-vs-vanilla parity fixes in `vanilla_zxrules`, `surrogate_env`, and `spatial_zombie_sim`."""
+        from tab_ai_prep.map_schema import THEME_BR, THEME_DS
+        from tab_ai_prep.spatial_zombie_sim import GIANT_SPEED_1H, MUTANT_SPEED_1H, TIER_SPEED_1H
+        from tab_ai_prep.surrogate_env import (
+            ACT_FORTIFY_CHOKEPOINT,
+            ACT_GARRISON_CHOKEPOINT,
+            ACT_RESEARCH_DEFENSE_TECH,
+            BatchVanillaCoopEnv,
+        )
+        from tab_ai_prep.vanilla_zxrules import (
+            ECON_TICK_HOURS,
+            SECONDS_PER_COLONY_HOUR,
+            TECH_RESEARCH_HOURS,
+            WOOD_WORKSHOP_SPEC,
+        )
+
+        # 1. Exact 1.4x vanilla clock (3500ms/h, 84s/day, 8.0h econ tick, 24.0h WoodWorkshop, 3.5s/h zombie speeds)
+        self.assertAlmostEqual(SECONDS_PER_COLONY_HOUR, 3.5, places=3)
+        self.assertAlmostEqual(ECON_TICK_HOURS, 8.0, places=3)
+        self.assertAlmostEqual(TECH_RESEARCH_HOURS, 8.0, places=3)
+        self.assertAlmostEqual(WOOD_WORKSHOP_SPEC[8], 24.0, places=3)
+        self.assertAlmostEqual(TIER_SPEED_1H[0], 1.40, places=2)
+        self.assertAlmostEqual(TIER_SPEED_1H[1], 6.125, places=3)
+        self.assertAlmostEqual(MUTANT_SPEED_1H, 21.0, places=2)
+        self.assertAlmostEqual(GIANT_SPEED_1H, 14.0, places=2)
+
+        g_br = extract_map_graph(generate_procedural_vanilla_map(seed=20201, theme_id=THEME_BR, grid_n=128))
+        g_ds = extract_map_graph(generate_procedural_vanilla_map(seed=20202, theme_id=THEME_DS, grid_n=128))
+        with tempfile.TemporaryDirectory() as td:
+            npz_path = Path(td) / "v20.npz"
+            pack_graphs_to_npz([g_br, g_ds], npz_path)
+            env = BatchVanillaCoopEnv(
+                npz_path, batch_size=4, device="cpu", domain_rand_scale=0.0, strictness_level=1.0,
+                coop_interference=False, seed=42, spatial_zombie_sim=False,
+            )
+            env.reset()
+            # 2. Exact DS WatchRange * 1.1 theme multiplier
+            env.map_idx[:] = torch.tensor([0, 1, 0, 1], dtype=torch.long)
+            env.reset()
+            for bi in range(4):
+                expected_vis = 1.10 if int(env.c_meta[env.map_idx[bi], 0].item()) == THEME_DS else 1.00
+                self.assertAlmostEqual(float(env.vis_mul[bi].item()), expected_vis, places=3)
+
+            # 3. Exact brownout (`energy_free < 0` -> pwr_ok = 0.0 on ALL powered turrets, both sng & aoe!)
+            env.reset()
+            env.reg_controlled[:] = True
+            env.reg_explored[:] = 1.0
+            env.army[:] = 0.0
+            vc = int(torch.nonzero(env.chk_valid[0], as_tuple=False)[0].item())
+            env.chk_wall_tier[:, vc] = 2.0
+            env.chk_wall_hp[:, vc] = 2000.0
+            env.chk_single_dps[:, vc] = 50.0  # Massive Ballista DPS
+            env.chk_aoe_dps[:, vc] = 50.0     # Massive ShockTower DPS
+            env.energy_free[0] = 10.0         # Powered
+            env.energy_free[1] = -5.0         # Brownout -> 0.0 DPS!
+            env.killed_btk[:] = 0.0
+            env._adjudicate_chokepoint_clash(
+                torch.tensor([0, 1], dtype=torch.long),
+                torch.tensor([vc, vc], dtype=torch.long),
+                torch.tensor([60.0, 60.0], dtype=torch.float32),
+                clash_hours=4.0,
+                is_mutant_rush=False,
+                is_final_swarm=False,
+                army_split_mul=torch.ones(2),
+            )
+            self.assertGreater(float(env.killed_btk[0].item()), 59.0, "Powered turrets must clear 60 BTK!")
+            self.assertAlmostEqual(float(env.killed_btk[1].item()), 0.0, places=3, msg="Brownout must shut off BOTH single & AOE turrets (0.0 DPS)!")
+
+            # 4. Exact WallStone stone cost (zero free Stone Walls when def_tech >= 2!) & unbundled def_tech=1 16h duration
+            env.reset()
+            env.facility_tier.fill_(2)
+            env.def_tech.fill_(1)
+            env.stock[:, 0] = 3000.0
+            env.step(torch.full((4,), ACT_RESEARCH_DEFENSE_TECH, dtype=torch.long), env.home_reg)
+            # v24 0h research click preserves full exact 16h bundled duration (`q_rem_h == 16.0` > 8h single tech!)
+            self.assertAlmostEqual(float(env.q_rem_h[0, 0].item()), 16.0, places=2)
+
+            env.reset()
+            env.reg_controlled[:] = True
+            env.reg_explored[:] = 1.0
+            env.reg_power_cov[:] = 1.0
+            env.def_tech.fill_(2)
+            env.next_wave_hour.copy_(env.hour + 12)
+            env.stock[:, 0] = 2500.0
+            env.stock[:, 1] = 100.0
+            env.stock[:, 2] = 0.0  # Zero stone -> CANNOT build Tier-2 Stone Wall!
+            env.workers_free.fill_(20.0)
+            env.energy_free.fill_(40.0)
+            vc_fr = int(torch.nonzero(env.chk_valid[0], as_tuple=False)[0].item())
+            u_c = int(env.chk_edges[0, vc_fr, 0].item())
+            v_c = int(env.chk_edges[0, vc_fr, 1].item())
+            env.reg_controlled[:, v_c] = False
+            env.hour.copy_(env.max_hours - 100)  # Late seal mode -> requires wall
+            self.assertFalse(bool(env.observe().target_mask[0, ACT_FORTIFY_CHOKEPOINT, 36 + vc_fr].item()), "Stone Wall must require real Stone!")
+            env.stock[:, 2] = 80.0
+            self.assertTrue(bool(env.observe().target_mask[0, ACT_FORTIFY_CHOKEPOINT, 36 + vc_fr].item()))
+            s_before = float(env.stock[0, 2].item())
+            env.step(torch.full((4,), ACT_FORTIFY_CHOKEPOINT, dtype=torch.long), torch.full((4,), 36 + vc_fr, dtype=torch.long))
+            self.assertLess(float(env.stock[0, 2].item()), s_before - 10.0, "Fortifying with Stone Wall must actually deduct Stone!")
+
+            # 5. Dead unit & destroyed house economy ledger refunds + zero phantom +2 infected when frac=0
+            env.reset()
+            env.army[0] = torch.tensor([2.0, 2.0, 2.0, 1.0])
+            w_pre, f_pre = float(env.workers_free[0].item()), float(env.food_free[0].item())
+            env._refund_lost_units(torch.tensor([0]), torch.tensor([[1.0, 1.0, 1.0, 1.0]]))
+            self.assertAlmostEqual(float(env.workers_free[0].item()), w_pre + 4.0, places=2)
+            self.assertAlmostEqual(float(env.food_free[0].item()), f_pre + 4.0, places=2)  # 0+1+1+2 = 4 food
+
+            env.reg_tents[0, 0] = 2.0
+            env.reg_houses[0, 0] = 2.0
+            env.colonists_infected[0] = 0.0
+            w_h0, f_h0, e_h0 = float(env.workers_free[0].item()), float(env.food_free[0].item()), float(env.energy_free[0].item())
+            env._damage_houses_in_region(torch.tensor([0]), torch.tensor([0]), 0.0)
+            self.assertAlmostEqual(float(env.colonists_infected[0].item()), 0.0, places=3, msg="0% damage must NOT add phantom +2 infected!")
+            env._damage_houses_in_region(torch.tensor([0]), torch.tensor([0]), 0.5)  # 1 Tent lost: -2 wkr, +4 food, +1*em eng
+            self.assertAlmostEqual(float(env.workers_free[0].item()), w_h0 - 2.0, places=2)
+            self.assertGreater(float(env.food_free[0].item()), f_h0 + 3.0)
+            self.assertGreater(float(env.energy_free[0].item()), e_h0 + 0.5)
+
+            # 6. Symmetric `inner_exp` in `gar_cand` when `v_ctrl & ~u_ctrl`
+            env.reset()
+            env.reg_controlled[:] = False
+            env.reg_explored[:] = 0.0
+            env.reg_controlled[:, v_c] = True
+            env.reg_explored[:, v_c] = 1.0   # Controlled side v_c explored; enemy side u_c is 0.0!
+            env.army[:, 0] = 8.0
+            env.hour.fill_(100)
+            env.last_garrison_h.fill_(0)
+            env.garrisoned_chk.fill_(-1)
+            obs_gar = env.observe()
+            self.assertTrue(bool(obs_gar.target_mask[0, ACT_GARRISON_CHOKEPOINT, 36 + vc_fr].item()), "gar_cand must check controlled inner_exp symmetrically!")
+
+            # 7. Exact vanilla 0.2973 `reg_noise` decay per 3.5s hour
+            env.reset()
+            env.next_wave_hour.fill_(99999)
+            env.reg_noise[0, 0] = 100.0
+            env.dt_decision = 1
+            env.step(torch.full((4,), 2, dtype=torch.long), env.home_reg)
+            self.assertAlmostEqual(float(env.reg_noise[0, 0].item()), 29.73, places=1)
+
+            # 8. Audit P0-1..P0-6 Regression Guards:
+            #    (a) Simultaneous same-env `_complete_queue_items` completions MUST accumulate via `index_add_` (no silent drop!)
+            from tab_ai_prep.surrogate_env import Q_FOOD, Q_OUTPOST_CHK
+            env.reset()
+            f0_dup = float(env.food_free[0].item())
+            env._complete_queue_items(
+                torch.tensor([0, 0], dtype=torch.long),
+                torch.tensor([Q_FOOD, Q_FOOD], dtype=torch.long),
+                torch.tensor([0, 0], dtype=torch.long),
+                torch.tensor([40.0, 14.0]),
+                torch.tensor([0.0, 0.0]),
+            )
+            self.assertAlmostEqual(float(env.food_free[0].item()), f0_dup + 54.0, places=2, msg="Duplicate-index queue completion must NOT drop Farm +40 food!")
+
+            #    (b) WatchTowerWood (`Q_OUTPOST_CHK`, v1=-1) MUST NOT write fake `chk_wall_hp` (prevents melee invincibility!)
+            env.chk_wall_hp.zero_()
+            env.chk_wall_tier.zero_()
+            env._complete_queue_items(
+                torch.tensor([0], dtype=torch.long),
+                torch.tensor([Q_OUTPOST_CHK], dtype=torch.long),
+                torch.tensor([vc_fr], dtype=torch.long),
+                torch.tensor([-1.0]),
+                torch.tensor([0.0]),
+            )
+            self.assertEqual(float(env.chk_wall_hp[0, vc_fr].item()), 0.0, "WatchTowerWood must NOT set chk_wall_hp!")
+            self.assertEqual(float(env.chk_wt_cnt[0, vc_fr].item()), 1.0)
+
+            #    (c) Unbundled `unit_tech` observation distinguishes 2 (`0.667`) vs 3 (`1.0`)!
+            env.unit_tech[0] = 2
+            env.unit_tech[1] = 3
+            obs_ut = env.observe()
+            self.assertAlmostEqual(float(obs_ut.global_feat[0, 28].item()), 2.0 / 3.0, places=3)
+            self.assertAlmostEqual(float(obs_ut.global_feat[1, 28].item()), 1.0, places=3)
+
+            #    (d) Fully walled choke (`tier=3.0`) at `prog >= 0.70` STILL allows adding Executors/turrets!
+            env.reg_controlled[:] = True
+            env.reg_controlled[:, v_c] = False
+            env.reg_explored[:] = 1.0
+            env.reg_power_cov[:] = 1.0
+            env.def_tech.fill_(3)
+            env.chk_wall_tier[:, vc_fr] = 3.0
+            env.chk_aoe_dps[:, vc_fr] = 0.0
+            env.chk_single_dps[:, vc_fr] = 0.0
+            env.hour.copy_(env.max_hours - 80)
+            env.stock[:, 0] = 3000.0
+            env.stock[:, 3] = 50.0
+            env.stock[:, 4] = 50.0
+            env.workers_free.fill_(30.0)
+            env.energy_free.fill_(50.0)
+            self.assertTrue(bool(env.observe().target_mask[0, ACT_FORTIFY_CHOKEPOINT, 36 + vc_fr].item()), "Full-walled choke must still allow adding turrets!")
 
 
 if __name__ == "__main__":

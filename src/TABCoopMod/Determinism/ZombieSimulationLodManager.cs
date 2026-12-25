@@ -1165,12 +1165,13 @@ namespace TABCoopMod.Determinism
             Array.Clear(_tileFlags, 0, needed);
             Array.Clear(_srcMask, 0, needed);
 
-            // 1. Stamp player Structures & Humans
+            // 1. Stamp player Structures & Humans (strictly WatchInterestMask = HasPeople | DeffensiveStructure,
+            // excluding neutral Ruins, ExplosiveBarrels, Villages of Doom, and ambient Colonists!)
             if (_tStructure != null && game.EntitiesOfType(_tStructure) is HashSet<DXEntity> structs)
             {
                 foreach (DXEntity e in structs)
                 {
-                    if (e != null && !e.Disposed)
+                    if (e != null && !e.Disposed && (e._BodyCategoryMask & ZombieWatcherCoarseGrid.WatchInterestMask) != 0u)
                         StampPlayerSourceFootprint(e);
                 }
             }
@@ -1178,7 +1179,7 @@ namespace TABCoopMod.Determinism
             {
                 foreach (DXEntity e in humans)
                 {
-                    if (e != null && !e.Disposed)
+                    if (e != null && !e.Disposed && (e._BodyCategoryMask & ZombieWatcherCoarseGrid.WatchInterestMask) != 0u)
                         StampPlayerSourceFootprint(e);
                 }
             }

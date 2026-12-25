@@ -207,6 +207,13 @@ namespace TABCoopMod.Testing
         /// </summary>
         public static bool SilentBackground { get; private set; }
 
+        /// <summary>
+        /// Opt-in zero-GPU headless simulation mode inside SilentBackground (TABCOOP_HEADLESS_NO_RENDER=1):
+        /// keeps hidden D3D9 device for level initialization and offscreen capture_panorama, but bypasses
+        /// in-level DXScene.RenderObject scene-graph traversal and DXScene.DrawScene GPU rendering/Present.
+        /// </summary>
+        public static bool HeadlessNoRender { get; private set; }
+
         /// <summary>Logical offscreen backbuffer width in SilentBackground mode (TABCOOP_BG_SIZE, default 1280 or per-slot hetero profile).</summary>
         public static int BackgroundWidth { get; private set; } = 1280;
 
@@ -391,6 +398,7 @@ namespace TABCoopMod.Testing
             }
 
             SilentBackground = ParseOptBool(Env("TABCOOP_SILENT_BG"), false);
+            HeadlessNoRender = SilentBackground && ParseOptBool(Env("TABCOOP_HEADLESS_NO_RENDER"), false);
             BackgroundHetero = ParseOptBool(Env("TABCOOP_BG_HETERO"), false);
             BackgroundSlot = ResolveBackgroundSlot(Env("TABCOOP_BG_SLOT"), Role, ReplayRun, ControlPort);
             BackgroundHoverSweep = ParseOptBool(Env("TABCOOP_BG_HOVER_SWEEP"), false);

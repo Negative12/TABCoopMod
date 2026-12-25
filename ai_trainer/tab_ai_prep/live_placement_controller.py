@@ -38,6 +38,7 @@ from .placement_sandbox import (
     B_HOUSE,
     B_HUNTER,
     B_MARKET,
+    B_MILL,
     B_OIL,
     B_QUARRY_IRON,
     B_QUARRY_STONE,
@@ -62,18 +63,58 @@ _LIVE_ZT_BTK = (1.0, 1.4, 1.8, 6.0, 3.0, 3.0, 65.0, 150.0, 45.0)
 _HOUSE_NAMES = {"TentHouse", "CottageHouse", "StoneHouse"}
 _PROD_NAMES = {"HunterCottage", "FishermanCottage", "Farm", "AdvancedFarm", "Sawmill", "Quarry", "AdvancedQuarry", "OilPlatform"}
 _POWER_NAMES = {"CommandCenter", "EnergyWoodTower", "EnergyIronTower"}
-_DEF_NAMES = {"WallWood", "WallStone", "GateWood", "GateStone", "Ballista", "Executor", "ShockingTower"}
+_DEF_NAMES = {"WallWood", "WallStone", "GateWood", "GateStone", "Ballista", "Executor", "ShockingTower", "TrapStakes", "TrapBlades"}
 _TOWER_NAMES = {"Ballista", "Executor", "ShockingTower"}
 _WALL_NAMES = {"WallWood", "WallStone", "GateWood", "GateStone"}
+_GATE_NAMES = {"GateWood", "GateStone"}
+_TRAP_NAMES = {"TrapStakes", "TrapBlades"}
 _SIZE3_NAMES = {"WoodWorkshop", "StoneWorkshop", "Foundry", "SoldiersCenter", "AdvancedUnitCenter", "Market", "Bank", "WareHouse", "PowerPlant"}
-_SIZE1_NAMES = {"WallWood", "WallStone", "GateWood", "GateStone"}
+_SIZE1_NAMES = {"WallWood", "WallStone", "GateWood", "GateStone", "TrapStakes", "TrapBlades"}
 _INSIDE_WALL_CATS = {B_HOUSE, B_MARKET, B_BANK, B_WORKSHOP, B_WAREHOUSE, B_BARRACKS}
 
 
-def _np_disk_offsets(radius: float) -> Tuple[np.ndarray, np.ndarray]:
-    r = int(math.ceil(radius))
+def _stamp_gate_span(
+    b_wall: np.ndarray,
+    gx: int,
+    gy: int,
+    b_def: Optional[np.ndarray] = None,
+) -> None:
+    """Stamps a 3x1 or 1x3 vanilla Gate footprint into `b_wall` (and optional `b_def`) aligned with adjacent walls."""
+    S = b_wall.shape[0]
+    if not (-1 <= gy <= S and -1 <= gx <= S):
+        return
+    h_nb = sum(1 for dx in (-2, -1, 1, 2) if 0 <= gy < S and 0 <= gx + dx < S and bool(b_wall[gy, gx + dx]))
+    v_nb = sum(1 for dy in (-2, -1, 1, 2) if 0 <= gx < S and 0 <= gy + dy < S and bool(b_wall[gy + dy, gx]))
+    if h_nb > v_nb:
+        if 0 <= gy < S:
+            x0g, x1g = max(0, gx - 1), min(S, gx + 2)
+            b_wall[gy, x0g:x1g] = True
+            if b_def is not None:
+                b_def[gy, x0g:x1g] = 1.0
+    elif v_nb > h_nb:
+        if 0 <= gx < S:
+            y0g, y1g = max(0, gy - 1), min(S, gy + 2)
+            b_wall[y0g:y1g, gx] = True
+            if b_def is not None:
+                b_def[y0g:y1g, gx] = 1.0
+    else:
+        # Orientation ambiguous (isolated gate): seal both 3-cell arms so flood-fill cannot leak through!
+        if 0 <= gy < S:
+            x0g, x1g = max(0, gx - 1), min(S, gx + 2)
+            b_wall[gy, x0g:x1g] = True
+            if b_def is not None:
+                b_def[gy, x0g:x1g] = 1.0
+        if 0 <= gx < S:
+            y0g, y1g = max(0, gy - 1), min(S, gy + 2)
+            b_wall[y0g:y1g, gx] = True
+            if b_def is not None:
+                b_def[y0g:y1g, gx] = 1.0
+
+
+def _np_disk_offsets(radius: float, center_offset: float = 0.0) -> Tuple[np.ndarray, np.ndarray]:
+    r = int(math.ceil(radius + abs(center_offset)))
     yy, xx = np.mgrid[-r : r + 1, -r : r + 1]
-    m = (xx * xx + yy * yy) <= (radius * radius)
+    m = np.hypot(xx - center_offset, yy - center_offset) <= radius
     return yy[m].astype(np.int32), xx[m].astype(np.int32)
 
 
@@ -239,16 +280,24 @@ def find_anchored_wall_line(
 
     b_wall = np.zeros((S, S), dtype=bool)
     b_forbid = np.zeros((S, S), dtype=bool)
+    gate_pts_wl: List[Tuple[int, int]] = []
     for tn, blist in (parsed.get("buildings") or {}).items():
         sz = _building_size(tn)
         for b in blist:
-            sy0, sy1, sx0, sx1, _, _ = _stamp_rect_trunc(float(b["x"]), float(b["y"]), sz, x0, y0)
+            sy0, sy1, sx0, sx1, aly, alx = _stamp_rect_trunc(float(b["x"]), float(b["y"]), sz, x0, y0)
+            if tn in _GATE_NAMES:
+                # Keep gates centered up to 1 cell outside patch border so their 3-cell arm still seals the edge!
+                if -1 <= alx <= S and -1 <= aly <= S:
+                    gate_pts_wl.append((alx, aly))
+                continue
             if sy1 <= sy0 or sx1 <= sx0:
                 continue
             if tn in _WALL_NAMES:
                 b_wall[sy0:sy1, sx0:sx1] = True
-            else:
+            elif tn not in _TRAP_NAMES:
                 b_forbid[sy0:sy1, sx0:sx1] = True
+    for gx_g, gy_g in gate_pts_wl:
+        _stamp_gate_span(b_wall, gx_g, gy_g)
 
     anchor = real_blocked | b_wall
     # `cx_world, cy_world` is a `place_building` query coord (so its sandbox cell is `round - x0 - shift`)
@@ -328,8 +377,8 @@ def find_anchored_wall_line(
             "y1": float(y0 + y1 + shift),
             "x2": float(x0 + x2 + shift),
             "y2": float(y0 + y2 + shift),
-            "mid_x": float(x0 + mid_x),
-            "mid_y": float(y0 + mid_y),
+            "mid_x": float(x0 + mid_x + shift),
+            "mid_y": float(y0 + mid_y + shift),
             "span": int(span),
             "legal_cells": int(leg_cnt),
         }
@@ -364,10 +413,13 @@ class NeuralPlacementController:
         self._yy = yy.astype(np.float32)
         self._xx = xx.astype(np.float32)
         self.dist_center = np.clip(np.hypot(xx - 23.5, yy - 23.5) / 24.0, 0.0, 1.5).astype(np.float32)
-        self.disk_13 = _np_disk_offsets(AURA_RADIUS)
-        self.disk_twr = _np_disk_offsets(TOWER_RANGE_R)
+        # Exact vanilla `EnhancerCellArea = CellArea.Enlarge(12)` on 3x3 Market/Bank/WareHouse = 27x27 square (`729` cells)!
+        _ar_i = int(math.floor(AURA_RADIUS))  # 13 -> [-13..+13] = 27x27 = 729 cells!
+        _sy, _sx = np.mgrid[-_ar_i : _ar_i + 1, -_ar_i : _ar_i + 1]
+        self.disk_13 = (_sy.reshape(-1), _sx.reshape(-1))
+        self.disk_twr = _np_disk_offsets(TOWER_RANGE_R, 0.5)
         self.k_tesla = _np_disk_kernel(TESLA_ENERGY_R, 0.5)
-        self.k_aura13 = _np_disk_kernel(AURA_RADIUS, 0.0)
+        self.k_aura13 = np.ones((2 * _ar_i + 1, 2 * _ar_i + 1), dtype=np.float32)
         self.k_tower = _np_disk_kernel(TOWER_RANGE_R, 0.5)
 
         # Legacy vs 28-channel blueprint-conditioned ONNX auto-detection (100% backward compatible with v11/v12!)
@@ -465,7 +517,9 @@ class NeuralPlacementController:
         playable = (flags & 2) > 0
         energy = (flags & 4) > 0
         legal_raw = (flags & 8) > 0
-        cur_sz = BLDG_FOOTPRINT[cat] if 0 <= cat < len(BLDG_FOOTPRINT) else 2
+        default_sz = BLDG_FOOTPRINT[cat] if 0 <= cat < len(BLDG_FOOTPRINT) else 2
+        probe_sz = int(probe.get("sizeW", 0) or 0)
+        cur_sz = probe_sz if probe_sz in (1, 2, 3, 5) else default_sz
         legal, ybuf, shift = _align_raw_probe_to_sandbox(legal_raw, ybuf_raw, cur_sz)
         self._last_shift = shift
         exp_f = explored.astype(np.float32)
@@ -496,7 +550,8 @@ class NeuralPlacementController:
         tower_pts: List[Tuple[int, int]] = []
         has_cc = 0.0
         cc_local_yx: Optional[Tuple[float, float]] = None
-        opt_rects: List[Tuple[int, int, int, int]] = []
+        opt_rects: List[Tuple[int, int, int, int, str]] = []
+        gate_pts_in: List[Tuple[int, int]] = []
 
         b_dict = parsed.get("buildings") or {}
         for tn, blist in b_dict.items():
@@ -517,10 +572,14 @@ class NeuralPlacementController:
                 elif tn in _TOWER_NAMES and -10 <= alx < S + 10 and -10 <= aly < S + 10:
                     tower_pts.append((aly, alx))
 
+                if tn in _GATE_NAMES:
+                    if -1 <= alx <= S and -1 <= aly <= S:
+                        gate_pts_in.append((alx, aly))
+                    continue
                 if sy1 <= sy0 or sx1 <= sx0:
                     continue
                 if int(b.get("id", 0)) < 0:
-                    opt_rects.append((sy0, sy1, sx0, sx1))
+                    opt_rects.append((sy0, sy1, sx0, sx1, tn))
                 if tn in _HOUSE_NAMES:
                     b_house[sy0:sy1, sx0:sx1] = 1.0
                     if 0 <= aly < S and 0 <= alx < S:
@@ -543,20 +602,24 @@ class NeuralPlacementController:
                 else:
                     b_func[sy0:sy1, sx0:sx1] = 1.0
 
+        for gx_g, gy_g in gate_pts_in:
+            _stamp_gate_span(b_wall, gx_g, gy_g, b_def=b_def)
+
         # Mask exact overlapping anchors for optimistically dispatched (`id < 0`) batched buildings so Tent #2/#3
-        # never see a contradictory `b_house=1, legal=1` cell before C# executes the async command (flush stays legal!).
+        # or Mill #2 never see a contradictory `legal=1` cell before C# executes the async command!
         if opt_rects:
             off_o = (cur_sz - 1) // 2
             leg_clean = legal.copy()
-            for oy0, oy1, ox0, ox1 in opt_rects:
-                by0 = max(0, oy0 - cur_sz + 1 + off_o)
-                by1 = min(S, oy1 + off_o)
-                bx0 = max(0, ox0 - cur_sz + 1 + off_o)
-                bx1 = min(S, ox1 + off_o)
+            for oy0, oy1, ox0, ox1, opt_tn in opt_rects:
+                # Vanilla MillWood enforces SameBuildingMargin = 4 around existing MillWood footprints!
+                pad_m = 4 if (cat == B_MILL and cur_sz == 2 and opt_tn == "MillWood") else 0
+                by0 = max(0, oy0 - cur_sz + 1 + off_o - pad_m)
+                by1 = min(S, oy1 + off_o + pad_m)
+                bx0 = max(0, ox0 - cur_sz + 1 + off_o - pad_m)
+                bx1 = min(S, ox1 + off_o + pad_m)
                 if by1 > by0 and bx1 > bx0:
                     leg_clean[by0:by1, bx0:bx1] = False
-            if leg_clean.any():
-                legal = leg_clean
+            legal = leg_clean
 
         # Pure graph-topology guard: keep civilian buildings inside any completed sealed wall surrounding the CC
         if cat in _INSIDE_WALL_CATS and cc_local_yx is not None and int(b_wall.sum()) >= 2:
@@ -565,6 +628,200 @@ class NeuralPlacementController:
                 inside = _flood_fill_inside_walls(real_blocked | b_wall, cc_cy, cc_cx)
                 if inside.any() and (legal & inside).any():
                     legal = legal & inside
+
+        cur_day_i = int(obs.get("colonyDay", 0))
+        b_occ = (b_house + b_prod + b_func + b_power + b_def) > 0.5
+        u_dict_obs = parsed.get("units") or {}
+        total_army_now = sum(len(v) for v in u_dict_obs.values()) if isinstance(u_dict_obs, dict) else 5
+
+        # Compute live friendly troop guard field `[48, 48]` (`Ranger r=8.5`, `Soldier r=7.0`, `Sniper/Heavy r=10.0`)
+        # so both safety boundaries and `SpatialPlacementUNet` v22 (`ch28: defended_control_field`) see true unit control!
+        unit_cov = np.zeros((S, S), dtype=np.float32)
+        if cc_local_yx is not None:
+            d_cc_u0 = np.hypot(self._xx + 0.5 - cc_local_yx[1], self._yy + 0.5 - cc_local_yx[0])
+            unit_cov = np.maximum(unit_cov, np.clip((12.5 - d_cc_u0) / 2.5, 0.0, 1.0).astype(np.float32))
+        if isinstance(u_dict_obs, dict):
+            u_r_map = {"Ranger": 8.5, "Soldier": 7.0, "Sniper": 10.0, "Heavy": 10.0}
+            for u_cat, u_list in u_dict_obs.items():
+                r_u_ctrl = u_r_map.get(u_cat, 8.0)
+                for u_ent in (u_list or []):
+                    if "x" not in u_ent or "y" not in u_ent:
+                        continue
+                    ux_l = float(u_ent["x"]) - x0 - 0.5
+                    uy_l = float(u_ent["y"]) - y0 - 0.5
+                    if -12.0 <= ux_l <= S + 12.0 and -12.0 <= uy_l <= S + 12.0:
+                        du_g = np.hypot(self._xx - ux_l, self._yy - uy_l)
+                        unit_cov = np.maximum(unit_cov, np.clip((r_u_ctrl + 1.5 - du_g) / 2.5, 0.0, 1.0).astype(np.float32))
+
+        # Fix 1: Inner-core 3x3 facility slot reservation (1 active 5x5 clear pocket at a time:
+        # reserve 1 slot for `WoodWorkshop` while `WoodWorkshop == 0`, or 1 slot for `SoldiersCenter`
+        # once `Quarry > 0` / `stone >= 14` while `SoldiersCenter == 0`).
+        if cat == B_HOUSE:
+            eco_obs = obs.get("economy") or {}
+            want_ww_slot = len(b_dict.get("WoodWorkshop") or []) == 0
+            want_rax_slot = (len(b_dict.get("SoldiersCenter") or []) == 0) and (
+                len(b_dict.get("Quarry") or []) > 0 or float(eco_obs.get("stone", 0.0)) >= 14.0 or not want_ww_slot
+            )
+            need_3x3 = 1 if (want_ww_slot or want_rax_slot) else 0
+            if need_3x3 > 0 and legal.any():
+                bp_dual = np.zeros((S, S), dtype=np.float32)
+                if self.blueprint is not None and self.expected_grid_ch >= 28:
+                    bp_dual = self.blueprint.rasterize_patch_channels(x0, y0, size=S)[0].astype(np.float32)
+                cands_3x3: List[Tuple[float, int, int]] = []
+                cc_ref_y, cc_ref_x = cc_local_yx if cc_local_yx is not None else (23.5, 23.5)
+                for cy3 in range(2, S - 2):
+                    for cx3 in range(2, S - 2):
+                        if not bool(energy[cy3 - 1 : cy3 + 2, cx3 - 1 : cx3 + 2].all()):
+                            continue
+                        if bool(blocked[cy3 - 2 : cy3 + 3, cx3 - 2 : cx3 + 3].any()):
+                            continue
+                        if bool(b_occ[cy3 - 2 : cy3 + 3, cx3 - 2 : cx3 + 3].any()):
+                            continue
+                        d_cc = math.hypot(cx3 - cc_ref_x, cy3 - cc_ref_y)
+                        if d_cc < 4.5 or d_cc > 16.5:
+                            continue
+                        brick_pen = float(bp_dual[cy3 - 1 : cy3 + 2, cx3 - 1 : cx3 + 2].mean()) * 8.0
+                        cands_3x3.append((brick_pen + abs(d_cc - 8.5) * 0.4, cy3, cx3))
+                cands_3x3.sort(key=lambda t: t[0])
+                chosen_3x3: List[Tuple[int, int]] = []
+                for _sc, cy3, cx3 in cands_3x3:
+                    if all(abs(cy3 - oy) >= 5 or abs(cx3 - ox) >= 5 for oy, ox in chosen_3x3):
+                        chosen_3x3.append((cy3, cx3))
+                        if len(chosen_3x3) >= need_3x3 + 2:
+                            break
+                if chosen_3x3:
+                    res_mask = np.zeros((S, S), dtype=bool)
+                    for cy3, cx3 in chosen_3x3[:need_3x3]:
+                        ry0, ry1 = max(0, cy3 - 3), min(S, cy3 + 3)
+                        rx0, rx1 = max(0, cx3 - 3), min(S, cx3 + 3)
+                        res_mask[ry0:ry1, rx0:rx1] = True
+                    total_houses_now = sum(len(b_dict.get(hn) or []) for hn in _HOUSE_NAMES)
+                    if (legal & (~res_mask)).any():
+                        legal = legal & (~res_mask)
+                    elif total_houses_now >= 8 and len(chosen_3x3) <= need_3x3:
+                        legal = legal & (~res_mask)
+
+        # Small-army (`< 10` units) fog-edge & unguarded-Runner safety buffer for fragile 60-HP Tents:
+        # Allows Tents anywhere inside inner CC ring (<=14.5), OR actively troop-screened space (`unit_cov >= 0.45`
+        # up to r<=21.0), OR defensive tower coverage, while staying off unexplored black fog & unguarded zombies!
+        if (cur_day_i <= 5 or total_army_now < 10) and cat == B_HOUSE and legal.any():
+            early_safe = np.ones((S, S), dtype=bool)
+            max_tent_cc_r = 14.5 if cur_day_i <= 4 else 16.0
+            outer_screen_r = 17.0 if total_army_now <= 5 else 21.0
+            if cc_local_yx is not None:
+                d_from_cc = np.hypot(self._xx + 0.5 - cc_local_yx[1], self._yy + 0.5 - cc_local_yx[0])
+                # Require sustained multi-unit coverage (`unit_cov >= 0.85`, i.e. >=2 Rangers or Soldier+Ranger)
+                # rather than `0.45` from a single transiently chasing Ranger before placing fragile 60-HP Tents outer!
+                radial_ok = (d_from_cc <= max_tent_cc_r) | ((unit_cov >= 0.85) & (d_from_cc <= outer_screen_r))
+                for tpy, tpx in tower_pts:
+                    radial_ok = radial_ok | (np.hypot(self._xx - tpx, self._yy - tpy) <= 10.5)
+                early_safe &= radial_ok
+            unexp = ~explored
+            if unexp.any():
+                fog_near = unexp.copy()
+                for _ in range(2):
+                    nb = fog_near.copy()
+                    nb[1:, :] |= fog_near[:-1, :]
+                    nb[:-1, :] |= fog_near[1:, :]
+                    nb[:, 1:] |= fog_near[:, :-1]
+                    nb[:, :-1] |= fog_near[:, 1:]
+                    fog_near = nb
+                early_safe &= ~fog_near
+            for row in (obs.get("visibleEnemies") or []):
+                zt_h = int(row[0])
+                zx_l = float(row[1]) - x0 - 0.5
+                zy_l = float(row[2]) - y0 - 0.5
+                dz_h = np.hypot(self._xx - zx_l, self._yy - zy_l)
+                req_d_h = 12.5 if zt_h >= 1 else 7.5
+                early_safe &= (dz_h >= req_d_h) | ((unit_cov >= 0.55) & (dz_h >= 7.5))
+            total_houses_now_f4 = sum(len(b_dict.get(hn) or []) for hn in _HOUSE_NAMES)
+            if (legal & early_safe).any():
+                legal = legal & early_safe
+            elif total_houses_now_f4 >= 10:
+                legal = legal & early_safe
+            elif cc_local_yx is not None:
+                core_hug = np.hypot(self._xx + 0.5 - cc_local_yx[1], self._yy + 0.5 - cc_local_yx[0]) <= 11.5
+                if (legal & core_hug).any():
+                    legal = legal & core_hug
+
+        # Prohibit wasting an EnergyWoodTower inside CC's own energy ring (`d < 8.5`), and enforce pure fog-honest
+        # zombie collision safety (ZERO `tower_pts` / Ballista dependency and ZERO `d <= 15.5` artificial radius lock —
+        # troop-cleared Stone/Wood deposits at r=16..25 are 100% buildable with 0 Ballistas!).
+        if cat == B_TESLA and cc_local_yx is not None and legal.any():
+            d_tes_cc = np.hypot(self._xx + 0.5 - cc_local_yx[1], self._yy + 0.5 - cc_local_yx[0])
+            legal = legal & (d_tes_cc >= 8.5)
+            if legal.any():
+                tes_safe = np.ones((S, S), dtype=bool)
+                unexp_t = ~explored
+                if unexp_t.any():
+                    fog_t1 = unexp_t.copy()
+                    nb1 = fog_t1.copy()
+                    nb1[1:, :] |= fog_t1[:-1, :]
+                    nb1[:-1, :] |= fog_t1[1:, :]
+                    nb1[:, 1:] |= fog_t1[:, :-1]
+                    nb1[:, :-1] |= fog_t1[:, 1:]
+                    tes_safe &= ~nb1
+                twr_guard_m = np.zeros((S, S), dtype=bool)
+                for tpy, tpx in tower_pts:
+                    twr_guard_m |= np.hypot(self._xx - tpx, self._yy - tpy) <= 9.5
+                defended_m = (unit_cov >= 0.50) | twr_guard_m
+                for row in (obs.get("visibleEnemies") or []):
+                    zt_t = int(row[0])
+                    zx_t = float(row[1]) - x0 - 0.5
+                    zy_t = float(row[2]) - y0 - 0.5
+                    dz_t = np.hypot(self._xx - zx_t, self._yy - zy_t)
+                    if zt_t >= 1:
+                        tes_safe &= (dz_t >= 11.0) | (defended_m & (dz_t >= 6.5))
+                    else:
+                        tes_safe &= (dz_t >= 7.0) | (defended_m & (dz_t >= 5.0))
+                legal = legal & tes_safe
+
+        # Fog-honest black-fog & unguarded-zombie safety for ALL non-wall/non-tower civil/economic structures
+        # (`MillWood`, `Hunter`, `Farm`, `Sawmill`, `Quarry`, `Workshop`, `Barracks`, etc.) when army < 14:
+        # prevents stamping a loud 3x3 MillWood or HunterCottage 1 tile from dark-fog zombies while still allowing
+        # troop-cleared Stone/Wood pockets (`unit_cov >= 0.45`, zero Ballista required!).
+        if (
+            (cur_day_i <= 10 or total_army_now < 14)
+            and cat not in (B_HOUSE, B_TESLA, B_WALL, B_TOWER)
+            and legal.any()
+        ):
+            econ_safe = np.ones((S, S), dtype=bool)
+            unexp_e = ~explored
+            if unexp_e.any():
+                fog_e = unexp_e.copy()
+                for _ in range(2):
+                    nbe = fog_e.copy()
+                    nbe[1:, :] |= fog_e[:-1, :]
+                    nbe[:-1, :] |= fog_e[1:, :]
+                    nbe[:, 1:] |= fog_e[:, :-1]
+                    nbe[:, :-1] |= fog_e[:, 1:]
+                    fog_e = nbe
+                econ_safe &= ~fog_e
+            twr_guard_e = np.zeros((S, S), dtype=bool)
+            for tpy, tpx in tower_pts:
+                twr_guard_e |= np.hypot(self._xx - tpx, self._yy - tpy) <= 10.0
+            defended_e = (unit_cov >= 0.45) | twr_guard_e
+            for row in (obs.get("visibleEnemies") or []):
+                zt_e = int(row[0])
+                zx_e = float(row[1]) - x0 - 0.5
+                zy_e = float(row[2]) - y0 - 0.5
+                dz_e = np.hypot(self._xx - zx_e, self._yy - zy_e)
+                if zt_e >= 1:
+                    econ_safe &= (dz_e >= 5.8) | (defended_e & (dz_e >= 5.0))
+                else:
+                    econ_safe &= (dz_e >= 5.2) | (defended_e & (dz_e >= 4.5))
+            if (legal & econ_safe).any():
+                legal = legal & econ_safe
+                # Early skeleton-defense perimeter discipline: keep solitary Fisherman/Hunter/Mill inside a compact
+                # defensible rim (`<= 19.5c` or actively troop/turret-covered `<= 24c`) whenever inner legal spots exist!
+                if cat in (B_HUNTER, B_MILL) and (cur_day_i <= 8 and total_army_now < 12) and cc_local_yx is not None:
+                    d_cc_e = np.hypot(self._xx + 0.5 - cc_local_yx[1], self._yy + 0.5 - cc_local_yx[0])
+                    compact_e = (d_cc_e <= 19.5) | (defended_e & (d_cc_e <= 24.0))
+                    if (legal & compact_e).any():
+                        legal = legal & compact_e
+            elif cc_local_yx is not None:
+                inner_e = np.hypot(self._xx + 0.5 - cc_local_yx[1], self._yy + 0.5 - cc_local_yx[0]) <= 12.0
+                legal = legal & inner_e
 
         market_aura = np.zeros((S, S), dtype=np.float32)
         bank_aura = np.zeros((S, S), dtype=np.float32)
@@ -620,11 +877,24 @@ class NeuralPlacementController:
             preview = (ybuf > 0).astype(np.float32)
         elif cat == B_TESLA:
             unpow = (~energy) & explored
+            eco_p = obs.get("economy") or {}
+            br_p = obs.get("buildCmdsReady") or {}
+            zero_saw_p = (len(b_dict.get("Sawmill") or []) == 0) and (float(eco_p.get("woodProd", 0.0)) <= 0.1)
+            ex_p = obs.get("executedTechs")
+            has_farm_tech = ("ZX.Commands.TechFarms" in ex_p) if ex_p is not None else (
+                bool(br_p.get("ZX.Entities.Farm", False)) or (len(b_dict.get("Farm") or []) > 0)
+            )
+            need_farm_grass = has_farm_tech and (len(b_dict.get("Farm") or []) < 2 or float(eco_p.get("foodFree", 20.0)) < 12.0)
+            need_st_boost = 6.5 if len(b_dict.get("Quarry") or []) == 0 else 2.2
+            need_wd_boost = 14.0 if zero_saw_p else (2.5 if len(b_dict.get("Sawmill") or []) < 2 else 0.6)
+            need_grass_boost = 3.5 if need_farm_grass else 0.5
+            open_w = 0.35 if zero_saw_p else 1.0
             val_tile = unpow.astype(np.float32) * (
-                (~blocked).astype(np.float32) * 1.0
-                + grass.astype(np.float32) * 0.5
-                + tree.astype(np.float32) * 0.6
-                + (stone | iron).astype(np.float32) * 1.8
+                (~blocked).astype(np.float32) * open_w
+                + grass.astype(np.float32) * need_grass_boost
+                + tree.astype(np.float32) * need_wd_boost
+                + stone.astype(np.float32) * need_st_boost
+                + iron.astype(np.float32) * 2.4
                 + oil * 3.0
             )
             preview = np.clip(_np_fft_conv_same(val_tile, self.k_tesla) / 220.0, 0.0, 1.0)
@@ -678,6 +948,11 @@ class NeuralPlacementController:
                 bp_arr = np.zeros((5, S, S), dtype=np.float32)
             for k_bp in range(5):
                 base_ch.append(bp_arr[k_bp])
+        if self.expected_grid_ch >= 29:
+            twr_f_c = (tower_cov > 0).astype(np.float32)
+            raw_ctrl_c = np.maximum(unit_cov, twr_f_c)
+            ctrl_field = np.clip(raw_ctrl_c - 0.75 * z_heat * (1.0 - twr_f_c), 0.0, 1.0).astype(np.float32) * exp_f
+            base_ch.append(ctrl_field)
         grid = np.stack(base_ch[: self.expected_grid_ch], axis=0)[None, :, :, :].astype(np.float32)
 
         # Build 42-dim conditioning vector
@@ -733,6 +1008,7 @@ class NeuralPlacementController:
         days_to_win: float = 80.0,
         top_k: int = 3,
         macro_ort_inputs: Optional[Dict[str, np.ndarray]] = None,
+        guard_sectors: Optional[List[Tuple[float, float, bool]]] = None,
     ) -> Optional[Dict[str, Any]]:
         self.calls += 1
         cat = LIVE_TYPE_TO_CAT.get(b_type)
@@ -744,8 +1020,9 @@ class NeuralPlacementController:
 
         grid, cond, legal = self.build_inputs(probe, cat, parsed, obs, days_to_win=days_to_win)
         if not bool(legal.any()):
-            self.fallbacks += 1
-            return None
+            # Raw C# probe had legal tiles, but our safety filters (3x3 reservation / small-army fog shield)
+            # intentionally rejected all candidates — signal caller NOT to bypass safety via C# FindBuildSpot!
+            return {"found": False, "rejected_by_safety": True}
 
         t0 = time.perf_counter()
         if self.is_fused:
@@ -761,6 +1038,52 @@ class NeuralPlacementController:
         self.infer_ms_list.append(dt_ms)
 
         flat_l = np.where(legal.reshape(-1), logits[0], -1e9)
+        # Legacy 23/28-ch models (or explicit `guard_sectors` unit-test callers) apply `guard_sectors`;
+        # 29-ch `Placement v22` in live matches passes `guard_sectors=None` and reads `local_grid[:, 28]` directly!
+        if cat == B_HOUSE and (self.expected_grid_ch < 29 or guard_sectors):
+            day_p1 = float(obs.get("colonyDay", 0.0))
+            u_dict_p1 = parsed.get("units") or {}
+            tot_arm_p1 = sum(len(v) for v in u_dict_p1.values()) if isinstance(u_dict_p1, dict) else 0
+            b_dict_p1 = parsed.get("buildings") or {}
+            has_static_def_p1 = any(
+                len(b_dict_p1.get(dn) or []) > 0
+                for dn in ("WallWood", "WallStone", "Ballista", "ShockingTower", "Executor")
+            )
+            cc_list_p1 = b_dict_p1.get("CommandCenter") or []
+            if day_p1 < 10.0 and tot_arm_p1 < 10 and cc_list_p1:
+                ccx_p1 = float(cc_list_p1[0]["x"])
+                ccy_p1 = float(cc_list_p1[0]["y"])
+                x0_p1 = int(probe["x0"])
+                y0_p1 = int(probe["y0"])
+                sh_p1 = int(getattr(self, "_last_shift", 0))
+                wx_g = x0_p1 + self._xx + sh_p1
+                wy_g = y0_p1 + self._yy + sh_p1
+                dx_g = wx_g - ccx_p1
+                dy_g = wy_g - ccy_p1
+                r_cc_g = np.hypot(dx_g, dy_g)
+                pen_total = np.zeros_like(r_cc_g, dtype=np.float32)
+                if guard_sectors:
+                    ang_g = np.arctan2(dy_g, dx_g)
+                    s_angs = np.array([float(s[0]) for s in guard_sectors], dtype=np.float32)
+                    # Even a Ballista/Wall sector only shields behind its own guard_r (capped <= 17.0 early);
+                    # NEVER treat 1 Ballista as infinite r=99 safe radius or tents will spawn at r=22 in wild fog!
+                    s_rads = np.array(
+                        [
+                            min(17.0, max(10.0, float(s[1]) - 1.0)) if bool(s[2]) else min(15.5, max(10.0, float(s[1]) - 2.0))
+                            for s in guard_sectors
+                        ],
+                        dtype=np.float32,
+                    )
+                    # Circular angular distance `[S, S, K_sec]` -> nearest sector safe radius per tile
+                    diff_a = np.abs(np.arctan2(np.sin(ang_g[:, :, None] - s_angs[None, None, :]), np.cos(ang_g[:, :, None] - s_angs[None, None, :])))
+                    near_si = np.argmin(diff_a, axis=-1)
+                    safe_r_g = s_rads[near_si]
+                    if bool((legal[0] & (r_cc_g <= safe_r_g + 0.5)).any()):
+                        pen_total += 2.5 * np.maximum(0.0, r_cc_g - safe_r_g)
+                if day_p1 < 10.0 and tot_arm_p1 < 10 and bool((legal[0] & (r_cc_g <= 14.5)).any()):
+                    pen_total += 0.35 * np.maximum(0.0, r_cc_g - 13.5)
+                if bool((pen_total > 0.0).any()):
+                    flat_l = np.where(legal.reshape(-1), flat_l - pen_total.reshape(-1), -1e9)
         legal_cnt = int(legal.sum())
         k = min(max(1, top_k), legal_cnt)
         top_idx = np.argpartition(flat_l, -k)[-k:]
