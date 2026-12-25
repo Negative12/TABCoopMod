@@ -871,11 +871,17 @@ def main() -> None:
             for m_name, st_id, coop_flag in eval_specs:
                 ev_t = BatchVanillaCoopEnv(test_graphs, batch_size=128, device=device, decision_interval_hours=4, strictness_level=1.0, coop_interference=coop_flag, seed=202699)
                 ev_t.set_wave_stage(st_id, lookahead_prob=0.0, fullmatch_prob=1.0 if st_id == 0 else 0.0, milestone_shaping=False, pure_outcome_rewards=False, econ_focus_stage=econ_focus_st if st_id > 0 else 0)
+                tr_res = evaluate_policy(v9_pol, ev_t, episodes_batches=1, difficulty=0.95)
+                del ev_t
                 ev_b = BatchVanillaCoopEnv(test_graphs, batch_size=128, device=device, decision_interval_hours=4, strictness_level=1.0, coop_interference=coop_flag, seed=202699)
                 ev_b.set_wave_stage(st_id, lookahead_prob=0.0, fullmatch_prob=1.0 if st_id == 0 else 0.0, milestone_shaping=False, pure_outcome_rewards=False, econ_focus_stage=econ_focus_st if st_id > 0 else 0)
+                bs_res = evaluate_policy(v8_pol, ev_b, episodes_batches=1, difficulty=0.95)
+                del ev_b
+                if device.type == "cuda":
+                    torch.cuda.empty_cache()
                 suite_eval[m_name] = {
-                    "trained_policy": evaluate_policy(v9_pol, ev_t, episodes_batches=1, difficulty=0.95),
-                    "baseline_policy": evaluate_policy(v8_pol, ev_b, episodes_batches=1, difficulty=0.95),
+                    "trained_policy": tr_res,
+                    "baseline_policy": bs_res,
                 }
         else:
             suite_eval = evaluate_v3_coop_and_solo_suite(v9_pol, v8_pol, test_graphs, runs_dir, device)
