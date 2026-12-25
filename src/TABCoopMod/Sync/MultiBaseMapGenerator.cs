@@ -134,6 +134,7 @@ namespace TABCoopMod.Sync
             var nestEntities = new List<DXEntity>();
             var existingBosses = new List<DXEntity>();
             var propEntities = new List<DXEntity>();
+            var staticObstacleEntities = new List<DXEntity>();
 
             for (int i = 0; i < extraEntities.Count; i++)
             {
@@ -150,8 +151,28 @@ namespace TABCoopMod.Sync
                 else if ((GameBridge.TypeZombieGiant != null && GameBridge.TypeZombieGiant.IsInstanceOfType(e)) ||
                          (GameBridge.TypeZombieMutant != null && GameBridge.TypeZombieMutant.IsInstanceOfType(e)))
                     existingBosses.Add(e);
-                else if (e.GetType().Name == "OilSource" || (GameBridge.TypePickableItem != null && GameBridge.TypePickableItem.IsInstanceOfType(e)))
-                    propEntities.Add(e);
+                else
+                {
+                    string typeName = e.GetType().Name;
+                    if (typeName == "OilSource" || (GameBridge.TypePickableItem != null && GameBridge.TypePickableItem.IsInstanceOfType(e)))
+                        propEntities.Add(e);
+
+                    // Block starter bases against ALL pre-placed static ExtraEntities (OldTowers +
+                    // barricades, food/energy supply buildings, treasure ruins, OilSource, PickableItem, etc.),
+                    // skipping only units, nests, zombies, edge CUnitGenerators, ambient birds/colonists, and local UI clones.
+                    if (ShouldBlockBaseForExtraEntity(
+                            GameBridge.IsCommandCenter(e),
+                            GameBridge.IsUnitEntity(e),
+                            GameBridge.IsInfectionNestEntity(e),
+                            GameBridge.IsZombieType(e.GetType()),
+                            GameBridge.HasUnitGeneratorComponent(e),
+                            (e.ID & 0x8000000000000000UL) != 0UL,
+                            typeName,
+                            GetSafeEntityCellArea(e)))
+                    {
+                        staticObstacleEntities.Add(e);
+                    }
+                }
             }
 
             if (cc1 == null)
@@ -168,7 +189,11 @@ namespace TABCoopMod.Sync
                 return false;
             }
 
-            var blockedCells = BuildBlockedPropCells(propEntities, gN);
+            var blockedCells = BuildBlockedPropCells(staticObstacleEntities, gN, pad: 2);
+            var staticObstacleFootprints = BuildBlockedPropCells(staticObstacleEntities, gN, pad: 0);
+            var staticObstacleAreas = new List<Rectangle>(staticObstacleEntities.Count);
+            for (int i = 0; i < staticObstacleEntities.Count; i++)
+                staticObstacleAreas.Add(GetSafeEntityCellArea(staticObstacleEntities[i]));
             bool allowLastResortRelax = rerollAttempt >= 3;
 
             // 3. Determine target CC spots for Clustered or Separated mode without altering terrain noise.
@@ -208,6 +233,12 @@ namespace TABCoopMod.Sync
                 return false;
             }
 
+            if (DoesAnyBaseOverlapBlockedArea(chosenSpots, staticObstacleAreas, ccHalfPad: 2, out Point overlapBase, out Rectangle overlapArea))
+            {
+                ModLogger.Warn($"[MultiBaseMapGen] Base ({overlapBase.X},{overlapBase.Y}) overlaps static obstacle {overlapArea} on seed={mapSeed}; requesting re-roll.");
+                return false;
+            }
+
             // 4. Relocate CC1 + starter units and create CC2..CCN + their starter units (only clearing pad trees, never filling water/mountains).
             List<DXEntity> placedCcs = ApplyStarterBases(
                 cc1,
@@ -216,6 +247,7 @@ namespace TABCoopMod.Sync
                 chosenSpots,
                 extraEntities,
                 mainWalkable,
+                staticObstacleFootprints,
                 layerTerrain,
                 layerObjects,
                 gN);
@@ -280,7 +312,7 @@ namespace TABCoopMod.Sync
             ModLogger.Info(
                 $"[MultiBaseMapGen] M4 complete: players={playerCount}, NCells={profile.TargetNCells}, " +
                 $"spawnMode={spawnMode}, tendency={tendency}, CCs=[{ccSummary}], doomClusters={clusters.Count}, " +
-                $"corridors={corridorsCarved}, closeDoomQuota={allowCloseDoomQuota}/{closeDoomExempted}({exemptedDoomEdgeDist:F1}), rerolls={rerollAttempt}.");
+                $"staticObstacles={staticObstacleEntities.Count}, corridors={corridorsCarved}, closeDoomQuota={allowCloseDoomQuota}/{closeDoomExempted}({exemptedDoomEdgeDist:F1}), rerolls={rerollAttempt}.");
             return true;
         }
 
@@ -366,18 +398,92 @@ namespace TABCoopMod.Sync
             return walkable;
         }
 
-        private static HashSet<long> BuildBlockedPropCells(List<DXEntity> props, int gN)
+        internal static bool ShouldBlockBaseForExtraEntity(
+            bool isCommandCenter,
+            bool isUnit,
+            bool isInfectionNest,
+            bool isZombie,
+            bool isUnitGenerator,
+            bool isLocalCosmeticId,
+            string typeName,
+            Rectangle cellArea)
+        {
+            if (isCommandCenter || isUnit || isInfectionNest || isZombie || isUnitGenerator || isLocalCosmeticId)
+                return false;
+            if (string.Equals(typeName, "Raven", StringComparison.Ordinal)
+                || string.Equals(typeName, "Colonist", StringComparison.Ordinal))
+                return false;
+            // Ignore unexpected map-wide trigger volumes (e.g. edge spawners) that are not buildings/props.
+            if (cellArea.Width >= 24 || cellArea.Height >= 24)
+                return false;
+            return true;
+        }
+
+        internal static void AddBlockedArea(HashSet<long> blocked, Rectangle area, int pad, int gN)
+        {
+            if (blocked == null || gN <= 0) return;
+            int right = Math.Max(area.Right, area.Left + 1);
+            int bottom = Math.Max(area.Bottom, area.Top + 1);
+            int x0 = Math.Max(0, area.Left - pad);
+            int y0 = Math.Max(0, area.Top - pad);
+            int x1 = Math.Min(gN, right + pad);
+            int y1 = Math.Min(gN, bottom + pad);
+            for (int x = x0; x < x1; x++)
+                for (int y = y0; y < y1; y++)
+                    blocked.Add(PackCell(x, y));
+        }
+
+        internal static bool DoesAnyBaseOverlapBlockedArea(
+            IList<Point> baseSpots,
+            IList<Rectangle> obstacleAreas,
+            int ccHalfPad,
+            out Point overlappingBase,
+            out Rectangle overlappingArea)
+        {
+            overlappingBase = default(Point);
+            overlappingArea = Rectangle.Empty;
+            if (baseSpots == null || obstacleAreas == null || obstacleAreas.Count == 0)
+                return false;
+
+            int side = ccHalfPad * 2 + 1;
+            for (int b = 0; b < baseSpots.Count; b++)
+            {
+                Point spot = baseSpots[b];
+                var ccRect = new Rectangle(spot.X - ccHalfPad, spot.Y - ccHalfPad, side, side);
+                for (int i = 0; i < obstacleAreas.Count; i++)
+                {
+                    Rectangle obs = obstacleAreas[i];
+                    if (obs.Width <= 0 || obs.Height <= 0)
+                        obs = new Rectangle(obs.Left, obs.Top, 1, 1);
+                    if (ccRect.IntersectsWith(obs))
+                    {
+                        overlappingBase = spot;
+                        overlappingArea = obs;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        private static Rectangle GetSafeEntityCellArea(DXEntity e)
+        {
+            Rectangle a = e.CellArea;
+            if (a.Width > 0 && a.Height > 0)
+                return a;
+            return new Rectangle(e.CellX, e.CellY, 1, 1);
+        }
+
+        private static HashSet<long> BuildBlockedPropCells(List<DXEntity> props, int gN, int pad = 2)
         {
             var blocked = new HashSet<long>();
-            void MarkArea(DXEntity e, int pad)
+            if (props == null) return blocked;
+            for (int i = 0; i < props.Count; i++)
             {
-                if (e == null) return;
-                var a = e.CellArea;
-                for (int x = Math.Max(0, a.Left - pad); x < Math.Min(gN, a.Right + pad); x++)
-                    for (int y = Math.Max(0, a.Top - pad); y < Math.Min(gN, a.Bottom + pad); y++)
-                        blocked.Add(PackCell(x, y));
+                var e = props[i];
+                if (e == null) continue;
+                AddBlockedArea(blocked, GetSafeEntityCellArea(e), pad, gN);
             }
-            for (int i = 0; i < props.Count; i++) MarkArea(props[i], 2);
             return blocked;
         }
 
@@ -921,6 +1027,7 @@ namespace TABCoopMod.Sync
             List<Point> spots,
             List<DXEntity> extraEntities,
             bool[,] mainWalkable,
+            HashSet<long> staticObstacleFootprints,
             DXGridLayerEnum<ZXMapLayerTerrainType> layerTerrain,
             DXGridLayerEnum<ZXMapLayerObjectType> layerObjects,
             int gN)
@@ -955,7 +1062,9 @@ namespace TABCoopMod.Sync
                 }
                 placedCcs.Add(cc);
 
-                var occupied = new HashSet<long>();
+                var occupied = staticObstacleFootprints != null
+                    ? new HashSet<long>(staticObstacleFootprints)
+                    : new HashSet<long>();
                 var area = cc.CellArea;
                 for (int x = area.Left; x < area.Right; x++)
                     for (int y = area.Top; y < area.Bottom; y++)

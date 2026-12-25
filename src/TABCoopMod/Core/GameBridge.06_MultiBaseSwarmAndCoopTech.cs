@@ -177,6 +177,11 @@ namespace TABCoopMod.Core
             return cfg != null ? (_propUnitGenConfigName.GetValue(cfg) as string ?? string.Empty) : string.Empty;
         }
 
+        public static bool HasUnitGeneratorComponent(DXEntity entity)
+        {
+            return entity != null && !entity.Disposed && _typeCUnitGenerator != null && FindComponent(entity, _typeCUnitGenerator) != null;
+        }
+
         public static IList GetAllEdgeUnitGenerators()
         {
             var game = DXGame.Current;

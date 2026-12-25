@@ -819,5 +819,59 @@ namespace TABCoopMod.Tests
             Assert.False(Check(float.NaN, 5f, 6f, 5f, terrainAndWallMask));
             Assert.False(Check(1f, 1f, 35f, 1f, terrainAndWallMask));
         }
+
+        [Fact]
+        public void MultiBaseMapGenerator_StaticExtraEntityBlocking_CoversOldTowersRuinsAndBarricades()
+        {
+            var smallRect = new Rectangle(100, 100, 3, 3);
+            var pointRect = new Rectangle(50, 50, 0, 0);
+            var hugeSpawnerRect = new Rectangle(10, 10, 350, 2);
+
+            // Pre-placed static map buildings/props must block base placement.
+            Assert.True(MultiBaseMapGenerator.ShouldBlockBaseForExtraEntity(false, false, false, false, false, false, "Executor", smallRect));
+            Assert.True(MultiBaseMapGenerator.ShouldBlockBaseForExtraEntity(false, false, false, false, false, false, "PowerPlant", smallRect));
+            Assert.True(MultiBaseMapGenerator.ShouldBlockBaseForExtraEntity(false, false, false, false, false, false, "WoodWall", new Rectangle(101, 99, 1, 1)));
+            Assert.True(MultiBaseMapGenerator.ShouldBlockBaseForExtraEntity(false, false, false, false, false, false, "Ruin", new Rectangle(80, 80, 4, 4)));
+            Assert.True(MultiBaseMapGenerator.ShouldBlockBaseForExtraEntity(false, false, false, false, false, false, "OilSource", new Rectangle(70, 70, 2, 2)));
+            Assert.True(MultiBaseMapGenerator.ShouldBlockBaseForExtraEntity(false, false, false, false, false, false, "PickableItem", pointRect));
+
+            // Non-obstacle entities and map-wide edge spawners must stay excluded.
+            Assert.False(MultiBaseMapGenerator.ShouldBlockBaseForExtraEntity(true, false, false, false, false, false, "CommandCenter", smallRect));
+            Assert.False(MultiBaseMapGenerator.ShouldBlockBaseForExtraEntity(false, true, false, false, false, false, "Ranger", pointRect));
+            Assert.False(MultiBaseMapGenerator.ShouldBlockBaseForExtraEntity(false, false, true, false, false, false, "InfectedBuilding", smallRect));
+            Assert.False(MultiBaseMapGenerator.ShouldBlockBaseForExtraEntity(false, false, false, true, false, false, "ZombieGiant", pointRect));
+            Assert.False(MultiBaseMapGenerator.ShouldBlockBaseForExtraEntity(false, false, false, false, true, false, "UnitGenerator", smallRect));
+            Assert.False(MultiBaseMapGenerator.ShouldBlockBaseForExtraEntity(false, false, false, false, false, true, "Decal", pointRect));
+            Assert.False(MultiBaseMapGenerator.ShouldBlockBaseForExtraEntity(false, false, false, false, false, false, "Raven", pointRect));
+            Assert.False(MultiBaseMapGenerator.ShouldBlockBaseForExtraEntity(false, false, false, false, false, false, "Colonist", pointRect));
+            Assert.False(MultiBaseMapGenerator.ShouldBlockBaseForExtraEntity(false, false, false, false, false, false, "TriggerZone", hugeSpawnerRect));
+
+            // AddBlockedArea pads 3x3 and 0x0 rectangles properly and clamps to map bounds.
+            var blocked = new HashSet<long>();
+            MultiBaseMapGenerator.AddBlockedArea(blocked, smallRect, pad: 2, gN: 256);
+            MultiBaseMapGenerator.AddBlockedArea(blocked, new Rectangle(0, 0, 0, 0), pad: 2, gN: 256);
+            long Pack(int x, int y) => ((long)x << 32) | (uint)y;
+            Assert.Contains(Pack(98, 98), blocked);
+            Assert.Contains(Pack(104, 104), blocked);
+            Assert.DoesNotContain(Pack(97, 98), blocked);
+            Assert.DoesNotContain(Pack(105, 104), blocked);
+            Assert.Contains(Pack(0, 0), blocked);
+            Assert.Contains(Pack(2, 2), blocked);
+            Assert.DoesNotContain(Pack(3, 0), blocked);
+
+            // Overlap guard flags a 5x5 CC intersecting an OldTower footprint and accepts cleared spots.
+            var obstacles = new List<Rectangle> { smallRect, new Rectangle(103, 100, 1, 1) };
+            Assert.True(MultiBaseMapGenerator.DoesAnyBaseOverlapBlockedArea(
+                new[] { new Point(101, 101) }, obstacles, ccHalfPad: 2, out Point hitBase, out Rectangle hitArea));
+            Assert.Equal(new Point(101, 101), hitBase);
+            Assert.Equal(smallRect, hitArea);
+
+            Assert.True(MultiBaseMapGenerator.DoesAnyBaseOverlapBlockedArea(
+                new[] { new Point(105, 100) }, obstacles, ccHalfPad: 2, out _, out Rectangle wallHit));
+            Assert.Equal(new Rectangle(103, 100, 1, 1), wallHit);
+
+            Assert.False(MultiBaseMapGenerator.DoesAnyBaseOverlapBlockedArea(
+                new[] { new Point(97, 101), new Point(106, 100) }, obstacles, ccHalfPad: 2, out _, out _));
+        }
     }
 }
