@@ -417,6 +417,8 @@ namespace TABCoopMod.Patches
         private static readonly ConcurrentQueue<object> _pendingDisposes = new ConcurrentQueue<object>();
         private static readonly FieldInfo FieldRemoveFromInstances =
             AccessTools.Field(typeof(DXImage), "_RemoveFromInstances");
+        private static readonly FieldInfo FieldBackingBitmap =
+            AccessTools.Field(typeof(DXImage), "_Bitmap");
         private static int _hasPending;
         private static int _hasPendingDisposes;
         private static int _totalDeferredCount;
@@ -514,6 +516,48 @@ namespace TABCoopMod.Patches
             _pendingDisposes.Enqueue(gpuTexture);
             System.Threading.Volatile.Write(ref _hasPendingDisposes, 1);
             Interlocked.Increment(ref _totalDeferredDisposeCount);
+        }
+
+        public static bool TryDeferOffThreadUnload(DXImage image, bool unloadBitmapIfConfigured = true)
+        {
+            if (image == null || !image.InGPU)
+                return false;
+
+            if (!ShouldDeferCurrentThread(
+                    Determinism.LockstepClock.MainThreadId,
+                    Thread.CurrentThread.ManagedThreadId,
+                    DXGame.Current))
+            {
+                return false;
+            }
+
+            object detachedTex = DetachGpuTextureForDeferredDispose(image);
+            if (detachedTex != null)
+                EnqueueDispose(detachedTex);
+
+            if (unloadBitmapIfConfigured
+                && image.HasBitmap
+                && image.InMemory
+                && image.BitmapLife == DXImage.TBitmapLife.DisposeWhenUnloadFromGPU)
+            {
+                image.UnloadBitmap();
+            }
+
+            return true;
+        }
+
+        internal static bool IsSameBackingBitmap(DXImage image, Bitmap candidate)
+        {
+            if (image == null || candidate == null || FieldBackingBitmap == null)
+                return false;
+            try
+            {
+                return ReferenceEquals(FieldBackingBitmap.GetValue(image), candidate);
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         public static int FlushPendingDisposesOnMainThread(Action<object> unloadAction = null)
@@ -752,40 +796,64 @@ namespace TABCoopMod.Patches
     }
 
     /// <summary>
-    /// Detaches GPUTexture on off-thread DXImage.UnloadFromGPU() calls (especially ~DXImage() on
-    /// the GC finalizer thread) and queues the raw texture handle for release on the main thread,
-    /// avoiding finalizer vs SyncDrawing deadlocks and off-thread D3D9 Texture.Dispose() calls.
+    /// Detaches GPUTexture on off-thread DXImage.Dispose() calls (especially ~DXImage() on the GC
+    /// finalizer thread) and queues the raw texture handle for release on the main thread, avoiding
+    /// finalizer vs DXGame.SyncDrawing deadlocks and off-thread D3D9 Texture.Dispose() calls.
+    /// Hooked on Dispose() rather than UnloadFromGPU() because UnloadFromGPU() contains a nested
+    /// C# exception filter (catch when) that MonoMod ILGenerator cannot rewrite.
     /// </summary>
     [HarmonyPatch]
-    public static class DxImageUnloadFromGpuDeferPatch
+    public static class DxImageDisposeUnloadDeferPatch
     {
         public static MethodBase TargetMethod()
         {
-            return AccessTools.Method(typeof(DXImage), nameof(DXImage.UnloadFromGPU), Type.EmptyTypes);
+            return AccessTools.Method(typeof(DXImage), nameof(DXImage.Dispose), Type.EmptyTypes);
         }
 
         [HarmonyPrefix]
         public static bool Prefix(DXImage __instance)
         {
-            if (__instance == null || !__instance.InGPU)
+            MiniMapTextureReloadQueue.TryDeferOffThreadUnload(__instance);
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Detaches the old GPUTexture on off-thread DXImage.SetBitmap(Bitmap) calls so the body skips
+    /// UnloadFromGPU() (which cannot be patched directly due to its catch-when exception filter),
+    /// then queues a main-thread LoadInGPU() in Postfix to preserve SetBitmap's reload behavior.
+    /// </summary>
+    [HarmonyPatch]
+    public static class DxImageSetBitmapUnloadDeferPatch
+    {
+        public static MethodBase TargetMethod()
+        {
+            return AccessTools.Method(typeof(DXImage), nameof(DXImage.SetBitmap), new[] { typeof(Bitmap) });
+        }
+
+        [HarmonyPrefix]
+        public static bool Prefix(DXImage __instance, Bitmap __0, out bool __state)
+        {
+            __state = false;
+            if (__instance == null || !__instance.HasBitmap || !__instance.InGPU)
                 return true;
 
-            if (!MiniMapTextureReloadQueue.ShouldDeferCurrentThread(
-                    Determinism.LockstepClock.MainThreadId,
-                    Thread.CurrentThread.ManagedThreadId,
-                    DXGame.Current))
-            {
-                return true;
-            }
+            bool unloadOldBitmap = !MiniMapTextureReloadQueue.IsSameBackingBitmap(__instance, __0);
+            __state = MiniMapTextureReloadQueue.TryDeferOffThreadUnload(__instance, unloadOldBitmap);
+            return true;
+        }
 
-            object detachedTex = MiniMapTextureReloadQueue.DetachGpuTextureForDeferredDispose(__instance);
-            if (detachedTex != null)
-                MiniMapTextureReloadQueue.EnqueueDispose(detachedTex);
+        [HarmonyPostfix]
+        public static void Postfix(DXImage __instance, bool __state)
+        {
+            if (!__state || __instance == null || __instance.InGPU)
+                return;
 
-            if (__instance.HasBitmap && __instance.InMemory && __instance.BitmapLife == DXImage.TBitmapLife.DisposeWhenUnloadFromGPU)
-                __instance.UnloadBitmap();
-
-            return false;
+            var scene = DXScene.Current;
+            if (scene != null)
+                __instance.LastTimeAccess = scene.VirtualTimeInt;
+            __instance.IsUsedInGPU = true;
+            MiniMapTextureReloadQueue.EnqueueLoad(__instance);
         }
     }
 

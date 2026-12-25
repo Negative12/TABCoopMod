@@ -307,18 +307,32 @@ namespace TABCoopMod.Tests
             try
             {
                 Assert.NotNull(DxImageLoadInGpuDeferPatch.TargetMethod());
-                Assert.NotNull(DxImageUnloadFromGpuDeferPatch.TargetMethod());
+                MethodBase disposeTarget = DxImageDisposeUnloadDeferPatch.TargetMethod();
+                MethodBase setBitmapTarget = DxImageSetBitmapUnloadDeferPatch.TargetMethod();
+                Assert.NotNull(disposeTarget);
+                Assert.NotNull(setBitmapTarget);
                 Assert.NotNull(DxImageClearGpuFlushPatch.TargetMethod());
+
+                // Neither replacement target may contain IL exception filters (which break MonoMod rewriting).
+                Assert.DoesNotContain(
+                    disposeTarget.GetMethodBody().ExceptionHandlingClauses,
+                    c => c.Flags == ExceptionHandlingClauseOptions.Filter);
+                Assert.DoesNotContain(
+                    setBitmapTarget.GetMethodBody().ExceptionHandlingClauses,
+                    c => c.Flags == ExceptionHandlingClauseOptions.Filter);
 
                 int mainTid = Thread.CurrentThread.ManagedThreadId;
                 int workerTid = mainTid + 1;
                 DXGame.Current = dummyGame;
 
-                // On main thread: LoadInGPU and UnloadFromGPU run immediately.
+                // On main thread: LoadInGPU, Dispose unload guard, and SetBitmap unload guard pass through.
                 mainTidSetter.Invoke(null, new object[] { mainTid });
                 imgUnload.GPUTexture = fakeTex;
                 Assert.True(DxImageLoadInGpuDeferPatch.Prefix(imgLoad));
-                Assert.True(DxImageUnloadFromGpuDeferPatch.Prefix(imgUnload));
+                Assert.True(DxImageDisposeUnloadDeferPatch.Prefix(imgUnload));
+                Assert.Same(fakeTex, imgUnload.GPUTexture);
+                Assert.True(DxImageSetBitmapUnloadDeferPatch.Prefix(imgUnload, null, out bool setBmpDeferredMain));
+                Assert.False(setBmpDeferredMain);
                 Assert.Same(fakeTex, imgUnload.GPUTexture);
                 Assert.Equal(0, MiniMapTextureReloadQueue.PendingCount);
                 Assert.Equal(0, MiniMapTextureReloadQueue.PendingDisposeCount);
@@ -341,8 +355,8 @@ namespace TABCoopMod.Tests
                 removeFlagField.SetValue(imgDisposed, true);
                 Assert.Equal(2, MiniMapTextureReloadQueue.PendingCount);
 
-                // UnloadFromGPU on worker thread detaches GPUTexture immediately and enqueues raw handle.
-                Assert.False(DxImageUnloadFromGpuDeferPatch.Prefix(imgUnload));
+                // Dispose() on worker thread detaches GPUTexture immediately and enqueues raw handle while letting Dispose finish.
+                Assert.True(DxImageDisposeUnloadDeferPatch.Prefix(imgUnload));
                 Assert.Null(imgUnload.GPUTexture);
                 Assert.Equal(1, MiniMapTextureReloadQueue.PendingDisposeCount);
                 Assert.Equal(1, MiniMapTextureReloadQueue.TotalDeferredDisposeCount);
@@ -370,10 +384,16 @@ namespace TABCoopMod.Tests
                 Assert.Equal(1, MiniMapTextureReloadQueue.TotalFlushedDisposeCount);
                 Assert.Equal(new[] { "dispose:fakeTex", "load:imgLoad" }, events);
 
-                // Main-thread ClearGPU flush guard drains any pending dispose cleanly (tested with direct flush).
+                // SetBitmap() on worker thread detaches old texture AND Postfix re-enqueues LoadInGPU on main thread.
                 imgUnload.GPUTexture = fakeTex;
-                Assert.False(DxImageUnloadFromGpuDeferPatch.Prefix(imgUnload));
+                Assert.True(DxImageSetBitmapUnloadDeferPatch.Prefix(imgUnload, null, out bool setBmpDeferredWorker));
+                Assert.True(setBmpDeferredWorker);
+                Assert.Null(imgUnload.GPUTexture);
                 Assert.Equal(1, MiniMapTextureReloadQueue.PendingDisposeCount);
+                DxImageSetBitmapUnloadDeferPatch.Postfix(imgUnload, setBmpDeferredWorker);
+                Assert.True(imgUnload.IsUsedInGPU);
+                Assert.Equal(1, MiniMapTextureReloadQueue.PendingCount);
+
                 var drained = new List<object>();
                 Assert.Equal(1, MiniMapTextureReloadQueue.FlushPendingDisposesOnMainThread(t => drained.Add(t)));
                 Assert.Single(drained);
