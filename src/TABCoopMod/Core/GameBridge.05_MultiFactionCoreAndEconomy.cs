@@ -378,11 +378,24 @@ namespace TABCoopMod.Core
             try { _fieldMapLayersEnergyLastIdx.SetValue(mapLayers, idx); } catch { }
         }
 
+        private static long _lastEnergyRebuildWarnTs;
+
         public static void RebuildEnergyGridNow()
         {
             var ml = GetMapLayersInstance();
             if (ml == null || _methodMapLayersRebuildEnergyGrid == null) return;
-            try { _methodMapLayersRebuildEnergyGrid.Invoke(ml, null); } catch { }
+            try
+            {
+                _methodMapLayersRebuildEnergyGrid.Invoke(ml, null);
+            }
+            catch (Exception ex)
+            {
+                var root = ex is TargetInvocationException tie && tie.InnerException != null ? tie.InnerException : ex;
+                ModLogger.WarnThrottled(
+                    ref _lastEnergyRebuildWarnTs,
+                    5000.0,
+                    $"[GameBridge] RebuildEnergyGridNow failed: {root.GetType().Name}: {root.Message}");
+            }
         }
 
         public static uint[,] GetMapLayersEnergyGrid(object mapLayers)

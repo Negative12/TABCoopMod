@@ -330,6 +330,34 @@ namespace TABCoopMod.Tests
         }
 
         [Fact]
+        public void EnergyGridMultiBasePatch_StampCircleAndCommitGuards_MatchProcessCells()
+        {
+            // DXHelper_Circle.ProcessCells(src, r + 1, ...) uses strict dx^2 + dy^2 < (r + 1)^2,
+            // whereas Point.InRange uses inclusive <=. Boundary ring dx^2 + dy^2 == (r + 1)^2 must be excluded.
+            var origin = new System.Drawing.Point(50, 50);
+            Assert.True(TABCoopMod.Patches.EnergyGridMultiBasePatch.IsCellWithinEnergyStampCircle(
+                new System.Drawing.Point(50, 50), origin, transferRadius: 8));
+            Assert.True(TABCoopMod.Patches.EnergyGridMultiBasePatch.IsCellWithinEnergyStampCircle(
+                new System.Drawing.Point(58, 54), origin, transferRadius: 8)); // 64 + 16 = 80 < 81
+            Assert.False(TABCoopMod.Patches.EnergyGridMultiBasePatch.IsCellWithinEnergyStampCircle(
+                new System.Drawing.Point(59, 50), origin, transferRadius: 8)); // 81 == 81 (excluded)
+            Assert.False(TABCoopMod.Patches.EnergyGridMultiBasePatch.IsCellWithinEnergyStampCircle(
+                new System.Drawing.Point(50, 50), origin, transferRadius: -1));
+
+            // Step 4a must reset disconnected non-CC buildings and active transferers below self+neighbor threshold (>=2).
+            Assert.False(TABCoopMod.Patches.EnergyGridMultiBasePatch.ShouldResetDisconnectedBuildingBeforeRefresh(
+                isCommandCenter: true, isActiveTransferer: true, cellValue: 0u));
+            Assert.True(TABCoopMod.Patches.EnergyGridMultiBasePatch.ShouldResetDisconnectedBuildingBeforeRefresh(
+                isCommandCenter: false, isActiveTransferer: false, cellValue: 0u));
+            Assert.False(TABCoopMod.Patches.EnergyGridMultiBasePatch.ShouldResetDisconnectedBuildingBeforeRefresh(
+                isCommandCenter: false, isActiveTransferer: false, cellValue: 1u));
+            Assert.True(TABCoopMod.Patches.EnergyGridMultiBasePatch.ShouldResetDisconnectedBuildingBeforeRefresh(
+                isCommandCenter: false, isActiveTransferer: true, cellValue: 1u));
+            Assert.False(TABCoopMod.Patches.EnergyGridMultiBasePatch.ShouldResetDisconnectedBuildingBeforeRefresh(
+                isCommandCenter: false, isActiveTransferer: true, cellValue: 2u));
+        }
+
+        [Fact]
         public void EntityRefListReadinessGuard_ProtectsPendingRefEntitiesWithoutMutatingBackingList()
         {
             var e1 = new DXVision.DXEntity { ID = 1001UL };

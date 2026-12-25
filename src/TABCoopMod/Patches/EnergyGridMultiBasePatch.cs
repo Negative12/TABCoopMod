@@ -40,6 +40,26 @@ namespace TABCoopMod.Patches
                 || (isModCreatedLevel && isOwnershipInitialized);
         }
 
+        public static bool ShouldResetDisconnectedBuildingBeforeRefresh(
+            bool isCommandCenter,
+            bool isActiveTransferer,
+            uint cellValue)
+        {
+            if (isCommandCenter)
+                return false;
+            return cellValue == 0u || (isActiveTransferer && cellValue < 2u);
+        }
+
+        public static bool IsCellWithinEnergyStampCircle(Point cell, Point sourceCell, int transferRadius)
+        {
+            if (transferRadius < 0)
+                return false;
+            long dx = (long)cell.X - sourceCell.X;
+            long dy = (long)cell.Y - sourceCell.Y;
+            long radius = (long)transferRadius + 1L;
+            return dx * dx + dy * dy < radius * radius;
+        }
+
         public static MethodBase TargetMethod()
         {
             Type t = GameBridge.GameAssembly?.GetType(ObfuscatedSymbols.Type_ZXSystemMapLayers);
@@ -89,25 +109,28 @@ namespace TABCoopMod.Patches
             }
 
             var transferers = new List<DXComponent>(64);
+            var transfererByEntity = new Dictionary<DXEntity, DXComponent>(64);
             foreach (var comp in game.ComponentsOfType(tEt))
             {
                 if (comp != null && comp.Entity != null && !comp.Entity.Disposed)
                 {
                     GameBridge.ResetCEnergyTransfererState(comp, comp.Entity.Cell);
                     transferers.Add(comp);
+                    if (!transfererByEntity.ContainsKey(comp.Entity))
+                        transfererByEntity[comp.Entity] = comp;
                 }
             }
             if (transferers.Count > 1)
                 transferers.Sort((a, b) => GameBridge.CompareEntitiesDeterministically(a.Entity, b.Entity));
 
+            // Collect buildings without preemptively forcing ConnectedToEnergy=false / Enabled=false:
+            // mutating them before Steps 1-3 finish exposes a transient full-map blackout to rendering
+            // and leaves buildings disabled if an exception aborts the rebuild mid-flight.
             var buildings = new List<DXEntity>(128);
             foreach (var ent in game.EntitiesOfType(tBldg))
             {
                 if (ent == null || ent.Disposed) continue;
                 buildings.Add(ent);
-                bool isCc = GameBridge.IsCommandCenter(ent);
-                GameBridge.SetBuildingHasEnergyConnection(ent, isCc);
-                GameBridge.InvokeStructureUpdateEnabled(ent);
             }
             if (buildings.Count > 1)
                 buildings.Sort(GameBridge.CompareEntitiesDeterministically);
@@ -126,12 +149,15 @@ namespace TABCoopMod.Patches
                 if (c.Y + r > maxScanY) maxScanY = c.Y + r;
             }
 
+            var stampedTransferers = new HashSet<DXComponent>();
             for (int i = 0; i < ccs.Count; i++)
             {
                 var ccComp = GameBridge.FindComponent(ccs[i], tEt) as DXComponent;
                 if (ccComp != null)
                 {
                     GameBridge.InvokeCEnergyTransfererUpdateGrid(ccComp);
+                    if (GameBridge.IsCEnergyTransfererActive(ccComp))
+                        stampedTransferers.Add(ccComp);
                     ExpandBounds(ccs[i]);
                 }
             }
@@ -158,13 +184,17 @@ namespace TABCoopMod.Patches
                     if (energyGrid[cell.X, cell.Y] == 0u)
                         continue;
 
-                    GameBridge.SetBuildingHasEnergyConnection(ent, true);
-                    GameBridge.InvokeStructureUpdateEnabled(ent);
+                    if (!GameBridge.IsEntityEnabled(ent))
+                    {
+                        GameBridge.SetBuildingHasEnergyConnection(ent, true);
+                        GameBridge.InvokeStructureUpdateEnabled(ent);
+                    }
                     if (GameBridge.IsEntityEnabled(ent))
                     {
                         GameBridge.InvokeCEnergyTransfererUpdateGrid(comp);
                         if (GameBridge.IsCEnergyTransfererActive(comp))
                         {
+                            stampedTransferers.Add(comp);
                             progress = true;
                             ExpandBounds(ent);
                         }
@@ -232,11 +262,44 @@ namespace TABCoopMod.Patches
                 energyLock?.Exit();
             }
 
-            // 4. Refresh ConnectedToEnergy and Enabled across all buildings immediately on this tick.
+            // 4a. Deactivate disconnected buildings (and unstamp any active transferer pruned in Step 3)
+            // before calling RefreshEnergy, so reset _IsActive=false transferers cannot re-stamp +1.
+            HashSet<DXEntity> deactivated = null;
             for (int i = 0; i < buildings.Count; i++)
+            {
+                var ent = buildings[i];
+                bool isCc = GameBridge.IsCommandCenter(ent);
+                if (isCc)
+                    continue;
+                Point cell = ent.Cell;
+                uint cellVal = ((uint)cell.X < (uint)nCells && (uint)cell.Y < (uint)nCells)
+                    ? energyGrid[cell.X, cell.Y]
+                    : 0u;
+                bool hasComp = transfererByEntity.TryGetValue(ent, out var comp);
+                bool isActiveTransferer = hasComp && stampedTransferers.Contains(comp);
+                if (ShouldResetDisconnectedBuildingBeforeRefresh(isCc, isActiveTransferer, cellVal))
+                {
+                    GameBridge.SetBuildingHasEnergyConnection(ent, false);
+                    GameBridge.InvokeStructureUpdateEnabled(ent);
+                    if (isActiveTransferer)
+                        GameBridge.InvokeCEnergyTransfererUpdateGrid(comp);
+                    (deactivated ?? (deactivated = new HashSet<DXEntity>())).Add(ent);
+                }
+            }
+
+            // 4b. Refresh ConnectedToEnergy and Enabled across all remaining buildings on this tick.
+            for (int i = 0; i < buildings.Count; i++)
+            {
+                if (deactivated != null && deactivated.Contains(buildings[i]))
+                    continue;
                 GameBridge.InvokeBuildingRefreshEnergy(buildings[i], true);
+            }
             for (int i = 0; i < buildings.Count; i++)
+            {
+                if (deactivated != null && deactivated.Contains(buildings[i]))
+                    continue;
                 GameBridge.InvokeStructureUpdateEnabled(buildings[i]);
+            }
 
             return false;
         }
@@ -313,7 +376,7 @@ namespace TABCoopMod.Patches
                         var srcEnt = connected[j].Entity;
                         if (srcEnt == null) continue;
                         int r = GameBridge.GetEntityEnergyTransferRadius(srcEnt);
-                        if (cell.InRange(srcEnt.Cell, r + 1))
+                        if (EnergyGridMultiBasePatch.IsCellWithinEnergyStampCircle(cell, srcEnt.Cell, r))
                         {
                             linked = true;
                             break;
