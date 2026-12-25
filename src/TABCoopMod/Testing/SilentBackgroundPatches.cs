@@ -236,6 +236,7 @@ namespace TABCoopMod.Testing
                 if (game.Focused != simFocused)
                     game.Focused = simFocused;
 
+                int simTickBeforeRender = game.IAIterationInt;
                 long frameStartTs = Stopwatch.GetTimestamp();
                 try
                 {
@@ -259,13 +260,47 @@ namespace TABCoopMod.Testing
                         Thread.Sleep(remainMs);
                     }
                 }
-                else if (TestHarnessConfig.HeadlessNoRender
-                    && (game.Paused || GameBridge.CurrentLevelState == null || GameBridge.IsGameLoading()))
+                else
                 {
-                    // Avoid busy-spinning a CPU core while waiting at main menu, loading, or paused on Mayor selection.
-                    Thread.Sleep(4);
+                    int idleSleepMs = ComputeHeadlessIdleSleepMs(
+                        TestHarnessConfig.HeadlessNoRender,
+                        targetFrameMs,
+                        game.Paused,
+                        Determinism.LockstepClock.PausedBySession,
+                        GameBridge.CurrentLevelState != null,
+                        GameBridge.IsGameLoading(),
+                        Sync.CoopSessionManager.IsSessionActive,
+                        game.IAIterationInt != simTickBeforeRender);
+                    if (idleSleepMs > 0)
+                    {
+                        Thread.Sleep(idleSleepMs);
+                    }
                 }
             }
+        }
+
+        /// <summary>
+        /// Computes idle sleep duration (ms) for unlocked HeadlessNoRender loops so main menu, lobby,
+        /// loading, engine/co-op session pauses, and co-op inter-tick / TickGate waits do not busy-spin CPU cores,
+        /// while keeping active singleplayer HeadlessNoRender turbo simulation at 0ms sleep.
+        /// </summary>
+        internal static int ComputeHeadlessIdleSleepMs(
+            bool headlessNoRender,
+            double targetFrameMs,
+            bool enginePaused,
+            bool sessionPaused,
+            bool hasLevelState,
+            bool isLoading,
+            bool isCoopSessionActive,
+            bool simTickAdvanced)
+        {
+            if (!headlessNoRender || targetFrameMs > 0.0)
+                return 0;
+            if (enginePaused || sessionPaused || !hasLevelState || isLoading)
+                return 4;
+            if (isCoopSessionActive && !simTickAdvanced)
+                return 1;
+            return 0;
         }
 
         private static Action<DXScene, DXObject> _fastSceneRenderObject;

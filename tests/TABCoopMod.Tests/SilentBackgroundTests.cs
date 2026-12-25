@@ -125,5 +125,38 @@ namespace TABCoopMod.Tests
             var tmpScene = new DXScene { DrawingToImage = true };
             Assert.False(SilentBackgroundState.ShouldSkipHeadlessSceneDraw(tmpScene));
         }
+
+        [Fact]
+        public void ComputeHeadlessIdleSleepMs_ThrottlesCoopSessionPauseAndInterTickWaitWithoutSlowingSoloTurbo()
+        {
+            // Disabled or FPS-capped loops never use headless idle sleep.
+            Assert.Equal(0, SilentBackgroundState.ComputeHeadlessIdleSleepMs(
+                headlessNoRender: false, targetFrameMs: 0.0, enginePaused: true, sessionPaused: true,
+                hasLevelState: false, isLoading: true, isCoopSessionActive: true, simTickAdvanced: false));
+            Assert.Equal(0, SilentBackgroundState.ComputeHeadlessIdleSleepMs(
+                headlessNoRender: true, targetFrameMs: 16.6, enginePaused: false, sessionPaused: true,
+                hasLevelState: true, isLoading: false, isCoopSessionActive: true, simTickAdvanced: false));
+
+            // Engine pause, Co-op PausedBySession, main menu/lobby (!hasLevelState), or loading -> 4ms sleep.
+            Assert.Equal(4, SilentBackgroundState.ComputeHeadlessIdleSleepMs(
+                headlessNoRender: true, targetFrameMs: 0.0, enginePaused: false, sessionPaused: true,
+                hasLevelState: true, isLoading: false, isCoopSessionActive: true, simTickAdvanced: false));
+            Assert.Equal(4, SilentBackgroundState.ComputeHeadlessIdleSleepMs(
+                headlessNoRender: true, targetFrameMs: 0.0, enginePaused: false, sessionPaused: false,
+                hasLevelState: false, isLoading: false, isCoopSessionActive: true, simTickAdvanced: false));
+
+            // Co-op active in-level waiting on next tick or TickGate (!simTickAdvanced) -> 1ms sleep; advancing tick -> 0ms.
+            Assert.Equal(1, SilentBackgroundState.ComputeHeadlessIdleSleepMs(
+                headlessNoRender: true, targetFrameMs: 0.0, enginePaused: false, sessionPaused: false,
+                hasLevelState: true, isLoading: false, isCoopSessionActive: true, simTickAdvanced: false));
+            Assert.Equal(0, SilentBackgroundState.ComputeHeadlessIdleSleepMs(
+                headlessNoRender: true, targetFrameMs: 0.0, enginePaused: false, sessionPaused: false,
+                hasLevelState: true, isLoading: false, isCoopSessionActive: true, simTickAdvanced: true));
+
+            // Singleplayer HeadlessNoRender turbo stays at 0ms sleep in-level when unpaused.
+            Assert.Equal(0, SilentBackgroundState.ComputeHeadlessIdleSleepMs(
+                headlessNoRender: true, targetFrameMs: 0.0, enginePaused: false, sessionPaused: false,
+                hasLevelState: true, isLoading: false, isCoopSessionActive: false, simTickAdvanced: false));
+        }
     }
 }
