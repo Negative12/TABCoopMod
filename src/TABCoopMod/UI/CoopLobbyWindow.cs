@@ -187,6 +187,10 @@ namespace TABCoopMod.UI
         {
             switch ((action ?? string.Empty).ToLowerInvariant())
             {
+                case "host_steam":
+                    CoopSessionManager.StartHostSession(useLoopback: false);
+                    RefreshUI();
+                    return true;
                 case "host_loopback":
                     CoopSessionManager.StartHostSession(useLoopback: true);
                     RefreshUI();
@@ -1742,15 +1746,19 @@ namespace TABCoopMod.UI
                 bool isSteam = unwrapped is SteamP2PTransport;
                 var steamTrans = unwrapped as SteamP2PTransport;
                 bool lobbyValid = steamTrans != null && steamTrans.CurrentLobbyId.IsValid();
+                bool directInviteReady = steamTrans != null && steamTrans.IsDirectSteamInviteMode;
+                bool canInvite = steamTrans != null && steamTrans.CanInviteFriends;
                 string lobbyErr = steamTrans?.LobbyError;
                 if (string.IsNullOrEmpty(lobbyErr))
                     lobbyErr = CoopSessionManager.SteamLobbyError;
-                bool hasLobbyErr = isSteam && !lobbyValid && !string.IsNullOrEmpty(lobbyErr);
-                _btnInviteSteam.Enabled = isSteam && (lobbyValid || hasLobbyErr);
+                bool hasLobbyErr = isSteam && !canInvite && !string.IsNullOrEmpty(lobbyErr);
+                _btnInviteSteam.Enabled = isSteam && (canInvite || hasLobbyErr);
                 GameBridge.SetZXButtonSteamText(_btnInviteSteam,
                     hasLobbyErr
                         ? Loc.T("lobby.btn_lobby_failed")
-                        : ((isSteam && !lobbyValid) ? Loc.T("lobby.btn_creating_lobby") : Loc.T("lobby.btn_invite_steam")));
+                        : (directInviteReady && !lobbyValid
+                            ? Loc.T("lobby.btn_invite_steam_direct")
+                            : ((isSteam && !canInvite) ? Loc.T("lobby.btn_creating_lobby") : Loc.T("lobby.btn_invite_steam"))));
                 GameBridge.SetZXButtonSteamHue(_btnInviteSteam, hasLobbyErr ? 140 : 0);
 
                 bool canStart = CoopSessionManager.CanHostAttemptStart && !settingsLocked;
@@ -2335,6 +2343,10 @@ namespace TABCoopMod.UI
             if (raw == "Steam Direct") return Loc.T("net.path_steam_direct");
             if (raw == "Steam Connecting") return Loc.T("net.path_steam_connecting");
             if (raw == "Steam Idle") return Loc.T("net.path_steam_idle");
+            if (raw == "Steam SDR Relay") return Loc.T("net.path_steam_sdr_relay");
+            if (raw == "Steam SDR Direct") return Loc.T("net.path_steam_sdr_direct");
+            if (raw == "Steam SDR Connecting") return Loc.T("net.path_steam_sdr_connecting");
+            if (raw == "Steam SDR Idle") return Loc.T("net.path_steam_sdr_idle");
             if (raw.StartsWith("Local Loopback", StringComparison.Ordinal))
                 return raw.Replace("Local Loopback", Loc.T("net.path_loopback"));
             if (raw.StartsWith("LAN TCP", StringComparison.Ordinal))
@@ -2523,7 +2535,7 @@ namespace TABCoopMod.UI
         {
             if (CoopSessionManager.UnwrapTransport() is SteamP2PTransport steamTrans)
             {
-                if (steamTrans.CurrentLobbyId.IsValid())
+                if (steamTrans.CanInviteFriends)
                 {
                     steamTrans.OpenSteamInviteOverlay();
                 }

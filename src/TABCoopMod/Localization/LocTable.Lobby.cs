@@ -41,6 +41,10 @@ namespace TABCoopMod.Localization
             Add("net.path_steam_direct", "Steam 直连 (P2P)", "Steam Direct (P2P)");
             Add("net.path_steam_connecting", "Steam 连接中...", "Steam Connecting...");
             Add("net.path_steam_idle", "Steam 待握手", "Steam Idle");
+            Add("net.path_steam_sdr_relay", "Steam SDR 中继", "Steam SDR Relay");
+            Add("net.path_steam_sdr_direct", "Steam SDR 直连", "Steam SDR Direct");
+            Add("net.path_steam_sdr_connecting", "Steam SDR 连接中...", "Steam SDR Connecting...");
+            Add("net.path_steam_sdr_idle", "Steam SDR 待握手", "Steam SDR Idle");
             Add("net.path_loopback", "本地回环", "Local Loopback");
             Add("net.path_lan_tcp", "局域网 TCP", "LAN TCP");
 
@@ -108,6 +112,7 @@ namespace TABCoopMod.Localization
 
             Add("lobby.right_header", "房间操作", "Room Actions");
             Add("lobby.btn_invite_steam", "邀请 Steam 好友", "Invite Friends");
+            Add("lobby.btn_invite_steam_direct", "直邀 Steam 好友", "Direct Invite");
             Add("lobby.btn_creating_lobby", "正在创建大厅...", "Creating...");
             Add("lobby.btn_lobby_failed", "大厅创建失败", "Lobby Failed");
             Add("lobby.btn_load_save", "从存档加载...", "Load Save...");

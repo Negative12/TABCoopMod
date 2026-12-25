@@ -91,6 +91,8 @@ namespace TABCoopMod.Networking
                 case PacketType.LanTcpEndpointExchange:
                 case PacketType.LanTcpCutoverSync:
                 case PacketType.MultipathCmdEnvelope:
+                case PacketType.PathProbePing:
+                case PacketType.PathProbePong:
                     return false;
                 default:
                     return true;
@@ -136,16 +138,21 @@ namespace TABCoopMod.Networking
             return envelope;
         }
 
-        public List<byte[]> GetRecentEnvelopesForFailover(byte targetPeerId)
+        public List<byte[]> GetRecentEnvelopesForFailover(byte targetPeerId, int maxCount = 0)
         {
             lock (_txLock)
             {
                 if (!_txPeers.TryGetValue(targetPeerId, out var tx) || tx.RecentSent.Count == 0)
                     return null;
 
-                var copy = new List<byte[]>(tx.RecentSent.Count);
+                int skip = maxCount > 0 && tx.RecentSent.Count > maxCount
+                    ? tx.RecentSent.Count - maxCount
+                    : 0;
+                var copy = new List<byte[]>(tx.RecentSent.Count - skip);
+                int idx = 0;
                 foreach (var item in tx.RecentSent)
                 {
+                    if (idx++ < skip) continue;
                     if (item.EnvelopePayload != null)
                         copy.Add(item.EnvelopePayload);
                 }

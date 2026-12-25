@@ -1079,5 +1079,325 @@ namespace TABCoopMod.Tests
                 Sync.CoopSessionManager.StopSession();
             }
         }
+
+        [Fact]
+        public void SteamSdrFragmentCodec_RoundTripsSmallBoundaryAndMultiChunkFramesAcrossInterleavedPeersAndChannels()
+        {
+            var codec = new SteamSdrFragmentCodec();
+            const ulong peerA = 76561198000000001UL;
+            const ulong peerB = 76561198000000002UL;
+
+            // 1. Empty frame & small single-chunk frame (only 1-byte header overhead)
+            var emptyChunks = SteamSdrFragmentCodec.Encode(Array.Empty<byte>());
+            Assert.Single(emptyChunks);
+            Assert.Equal(SteamSdrFragmentCodec.TagSingle, emptyChunks[0][0]);
+            Assert.True(codec.TryDecode(peerA, 2, emptyChunks[0], emptyChunks[0].Length, out byte[] emptyOut, out string err));
+            Assert.Null(err);
+            Assert.Empty(emptyOut);
+
+            byte[] small = new byte[128];
+            for (int i = 0; i < small.Length; i++) small[i] = (byte)(i * 7 + 3);
+            var smallChunks = SteamSdrFragmentCodec.Encode(small);
+            Assert.Single(smallChunks);
+            Assert.Equal(1 + small.Length, smallChunks[0].Length);
+            Assert.True(codec.TryDecode(peerA, 2, smallChunks[0], smallChunks[0].Length, out byte[] smallOut, out err));
+            Assert.Null(err);
+            Assert.Equal(small, smallOut);
+
+            // 2. Exact 256 KB boundary remains a single chunk
+            byte[] exact = new byte[SteamSdrFragmentCodec.MaxChunkPayloadBytes];
+            exact[0] = 0x54;
+            exact[exact.Length - 1] = 0x42;
+            var exactChunks = SteamSdrFragmentCodec.Encode(exact);
+            Assert.Single(exactChunks);
+            Assert.True(codec.TryDecode(peerA, 0, exactChunks[0], exactChunks[0].Length, out byte[] exactOut, out err));
+            Assert.Null(err);
+            Assert.Equal(exact, exactOut);
+
+            // 3. Multi-chunk frame (700 KB -> 3 chunks) interleaved with another channel & another peer
+            byte[] largeA = new byte[700 * 1024 + 17];
+            for (int i = 0; i < largeA.Length; i++) largeA[i] = (byte)((i * 31 + 11) & 0xFF);
+            var chunksA = SteamSdrFragmentCodec.Encode(largeA);
+            Assert.Equal(3, chunksA.Count);
+            Assert.Equal(SteamSdrFragmentCodec.TagMore, chunksA[0][0]);
+            Assert.Equal(SteamSdrFragmentCodec.TagMore, chunksA[1][0]);
+            Assert.Equal(SteamSdrFragmentCodec.TagFinal, chunksA[2][0]);
+
+            byte[] largeB = new byte[300 * 1024 + 5];
+            for (int i = 0; i < largeB.Length; i++) largeB[i] = (byte)((i * 13 + 97) & 0xFF);
+            var chunksB = SteamSdrFragmentCodec.Encode(largeB);
+            Assert.Equal(2, chunksB.Count);
+
+            // Feed interleaved: A.ch0[0], B.ch0[0], A.ch2[single], A.ch0[1], B.ch0[1], A.ch0[2]
+            Assert.False(codec.TryDecode(peerA, 0, chunksA[0], chunksA[0].Length, out _, out err));
+            Assert.Null(err);
+            Assert.False(codec.TryDecode(peerB, 0, chunksB[0], chunksB[0].Length, out _, out err));
+            Assert.Null(err);
+
+            Assert.True(codec.TryDecode(peerA, 2, smallChunks[0], smallChunks[0].Length, out byte[] interleavedCmd, out err));
+            Assert.Equal(small, interleavedCmd);
+
+            Assert.False(codec.TryDecode(peerA, 0, chunksA[1], chunksA[1].Length, out _, out err));
+            Assert.Null(err);
+
+            Assert.True(codec.TryDecode(peerB, 0, chunksB[1], chunksB[1].Length, out byte[] outB, out err));
+            Assert.Null(err);
+            Assert.Equal(largeB, outB);
+
+            Assert.True(codec.TryDecode(peerA, 0, chunksA[2], chunksA[2].Length, out byte[] outA, out err));
+            Assert.Null(err);
+            Assert.Equal(largeA, outA);
+
+            // 4. Reject unknown tag and clear stale partial state cleanly
+            Assert.False(codec.TryDecode(peerA, 0, chunksA[0], chunksA[0].Length, out _, out err));
+            codec.ClearPeer(peerA);
+            Assert.False(codec.TryDecode(peerA, 0, new byte[] { 0xFF, 0x01 }, 2, out _, out err));
+            Assert.NotNull(err);
+        }
+
+        [Fact]
+        public void SteamNetworkingMessagesBackend_RichPresenceConnectString_AndIdentityLayout()
+        {
+            const ulong hostId = 76561198123456789UL;
+            string connect = SteamNetworkingMessagesBackend.BuildRichPresenceConnectString(hostId);
+            Assert.Equal("-tabcoop-join=steam:76561198123456789", connect);
+
+            Assert.True(SteamNetworkingMessagesBackend.TryParseRichPresenceConnectTarget(connect, out string parsed));
+            Assert.Equal("76561198123456789", parsed);
+
+            // Quoted launch command line with extra flags & case variation
+            string cli = $"\"TheyAreBillions.exe\" -fullscreen \"-TABCOOP-JOIN=STEAM:{hostId}\" -novid";
+            Assert.True(SteamNetworkingMessagesBackend.TryParseRichPresenceConnectTarget(cli, out parsed));
+            Assert.Equal("76561198123456789", parsed);
+
+            // Reject invalid/empty/zero/legacy-lobby-only strings
+            Assert.False(SteamNetworkingMessagesBackend.TryParseRichPresenceConnectTarget(null, out _));
+            Assert.False(SteamNetworkingMessagesBackend.TryParseRichPresenceConnectTarget("+connect_lobby 109775241234567890", out _));
+            Assert.False(SteamNetworkingMessagesBackend.TryParseRichPresenceConnectTarget("-tabcoop-join=steam:0", out _));
+            Assert.False(SteamNetworkingMessagesBackend.TryParseRichPresenceConnectTarget("-tabcoop-join=steam:notanumber", out _));
+            Assert.Equal(string.Empty, SteamNetworkingMessagesBackend.BuildRichPresenceConnectString(0));
+
+            // Verify SteamNetworkingIdentity x64 ABI layout (136 bytes: type=16 @0, size=8 @4, steamId64 @8, rest zeroed)
+            IntPtr buf = System.Runtime.InteropServices.Marshal.AllocHGlobal(200);
+            try
+            {
+                for (int i = 0; i < 200; i++)
+                    System.Runtime.InteropServices.Marshal.WriteByte(buf, i, 0xCC);
+
+                SteamNetworkingMessagesBackend.WriteSteamIdIdentity(buf, hostId);
+                Assert.Equal(SteamNetworkingMessagesBackend.IdentityTypeSteamId, System.Runtime.InteropServices.Marshal.ReadInt32(buf, 0));
+                Assert.Equal(8, System.Runtime.InteropServices.Marshal.ReadInt32(buf, 4));
+                Assert.Equal(hostId, unchecked((ulong)System.Runtime.InteropServices.Marshal.ReadInt64(buf, 8)));
+                for (int off = 16; off < SteamNetworkingMessagesBackend.IdentityStructSize; off += 8)
+                    Assert.Equal(0L, System.Runtime.InteropServices.Marshal.ReadInt64(buf, off));
+            }
+            finally
+            {
+                System.Runtime.InteropServices.Marshal.FreeHGlobal(buf);
+            }
+
+            // Verify connection status backlog & state helpers
+            var status = new SteamSdrConnectionStatus
+            {
+                State = 3,
+                PendingReliableBytes = 12000,
+                SentUnackedReliableBytes = 4000,
+                IsRelayed = true
+            };
+            Assert.True(status.IsConnected);
+            Assert.False(status.IsConnecting);
+            Assert.False(status.IsClosedOrBroken);
+            Assert.Equal(16000, status.TotalReliableBacklogBytes);
+        }
+
+        [Fact]
+        public void DynamicPathArbitrator_PhysicalLanLocksImmediatelyWithZeroSecondaryOverhead()
+        {
+            var arb = new DynamicPathArbitrator();
+            const byte peer = 2;
+
+            var steam = new PathCandidateMetrics { Available = true, IsModernSteamSdr = true, SmoothedRttMs = 55.0, HasFreshSample = true };
+            var direct = new PathCandidateMetrics { Available = true, SmoothedRttMs = 40.0, HasFreshSample = true };
+            var lanOff = new PathCandidateMetrics { Available = false };
+
+            // Initialize with DirectUdp winning over Steam SDR
+            var d0 = arb.Evaluate(peer, 1000.0, in steam, in direct, in lanOff);
+            Assert.Equal(ActiveRoutePath.DirectUdp, d0.Primary);
+            Assert.False(d0.SwitchedThisEval);
+
+            // Physical LAN comes online -> immediate upgrade with 2s overlap window
+            var physLan = new PathCandidateMetrics { Available = true, IsPhysicalLan = true, SmoothedRttMs = 1.0, HasFreshSample = true };
+            var d1 = arb.Evaluate(peer, 2000.0, in steam, in direct, in physLan);
+            Assert.True(d1.SwitchedThisEval);
+            Assert.False(d1.WasFailover);
+            Assert.Equal(ActiveRoutePath.LanTcp, d1.Primary);
+            Assert.True(d1.IsInOverlap);
+            Assert.True(d1.HasSecondary);
+            Assert.Equal(ActiveRoutePath.DirectUdp, d1.Secondary);
+
+            // After 2000ms overlap finishes -> zero secondary overhead on pure physical LAN
+            var d2 = arb.Evaluate(peer, 4100.0, in steam, in direct, in physLan);
+            Assert.False(d2.SwitchedThisEval);
+            Assert.Equal(ActiveRoutePath.LanTcp, d2.Primary);
+            Assert.False(d2.IsInOverlap);
+            Assert.False(d2.HasSecondary);
+        }
+
+        [Fact]
+        public void DynamicPathArbitrator_HysteresisDwellCooldownAndOverlapPreventPingPong()
+        {
+            var arb = new DynamicPathArbitrator();
+            const byte peer = 2;
+
+            var steam = new PathCandidateMetrics { Available = true, IsModernSteamSdr = true, SmoothedRttMs = 90.0, HasFreshSample = true };
+            var direct = new PathCandidateMetrics { Available = true, SmoothedRttMs = 60.0, HasFreshSample = true };
+            var vlan = new PathCandidateMetrics { Available = true, IsVirtualLan = true, SmoothedRttMs = 45.0, HasFreshSample = true };
+
+            // Initial pick: VirtualLan (45+6=51) beats DirectUdp (60) at init, so initialize with DirectUdp alone first.
+            var init = arb.Evaluate(peer, 0.0, in steam, in direct, new PathCandidateMetrics { Available = false });
+            Assert.Equal(ActiveRoutePath.DirectUdp, init.Primary);
+
+            // VirtualLan arrives with 45ms (score 51ms vs DirectUdp 60ms -> delta 9ms < 25ms hysteresis) -> must NOT switch
+            for (double t = 1000.0; t <= 12000.0; t += 1000.0)
+            {
+                var d = arb.Evaluate(peer, t, in steam, in direct, in vlan);
+                Assert.Equal(ActiveRoutePath.DirectUdp, d.Primary);
+                Assert.False(d.SwitchedThisEval);
+            }
+
+            // VirtualLan improves to 20ms (score 26ms vs DirectUdp 60ms -> delta 34ms >= 25ms and >= 20%)
+            vlan.SmoothedRttMs = 20.0;
+            Assert.False(arb.Evaluate(peer, 13000.0, in steam, in direct, in vlan).SwitchedThisEval); // challenger starts
+            Assert.False(arb.Evaluate(peer, 16000.0, in steam, in direct, in vlan).SwitchedThisEval); // 3000ms < 4500ms dwell
+
+            // Transient 1-tick spike resets challenger dwell timer
+            vlan.SmoothedRttMs = 65.0;
+            Assert.False(arb.Evaluate(peer, 16500.0, in steam, in direct, in vlan).SwitchedThisEval);
+
+            // Sustained win resumes at t=17000ms -> should NOT switch at t=21000ms (4000ms), MUST switch at t=21500ms (4500ms)
+            vlan.SmoothedRttMs = 20.0;
+            Assert.False(arb.Evaluate(peer, 17000.0, in steam, in direct, in vlan).SwitchedThisEval);
+            Assert.False(arb.Evaluate(peer, 21000.0, in steam, in direct, in vlan).SwitchedThisEval);
+            var sw = arb.Evaluate(peer, 21500.0, in steam, in direct, in vlan);
+            Assert.True(sw.SwitchedThisEval);
+            Assert.False(sw.WasFailover);
+            Assert.Equal(ActiveRoutePath.DirectUdp, sw.PreviousPrimary);
+            Assert.Equal(ActiveRoutePath.LanTcp, sw.Primary);
+            Assert.True(sw.IsInOverlap);
+            Assert.True(sw.HasSecondary);
+            Assert.Equal(ActiveRoutePath.DirectUdp, sw.Secondary);
+
+            // Overlap window stays active for 2000ms, then expires cleanly
+            Assert.True(arb.IsInOverlapWindow(peer, 23000.0, out var ovlPath));
+            Assert.Equal(ActiveRoutePath.DirectUdp, ovlPath);
+            Assert.False(arb.IsInOverlapWindow(peer, 23600.0, out _));
+
+            // Cooldown (15000ms from 21500ms -> 36500ms): even if DirectUdp drops to 10ms vs VirtualLan 70ms, do not ping-pong yet
+            direct.SmoothedRttMs = 10.0;
+            vlan.SmoothedRttMs = 70.0;
+            Assert.False(arb.Evaluate(peer, 30000.0, in steam, in direct, in vlan).SwitchedThisEval);
+            Assert.False(arb.Evaluate(peer, 36000.0, in steam, in direct, in vlan).SwitchedThisEval);
+
+            // After cooldown expires at 36500ms -> challenger begins at 37000ms and switches cleanly after 4500ms dwell at 41500ms
+            Assert.False(arb.Evaluate(peer, 37000.0, in steam, in direct, in vlan).SwitchedThisEval);
+            var swBack = arb.Evaluate(peer, 41500.0, in steam, in direct, in vlan);
+            Assert.True(swBack.SwitchedThisEval);
+            Assert.Equal(ActiveRoutePath.DirectUdp, swBack.Primary);
+            Assert.Equal(ActiveRoutePath.LanTcp, swBack.Secondary);
+            Assert.True(swBack.IsInOverlap);
+        }
+
+        [Fact]
+        public void DynamicPathArbitrator_JitterAndLossPreferStableSdrOverJitteryDirectUdp()
+        {
+            var arb = new DynamicPathArbitrator();
+            const byte peer = 2;
+
+            var direct = new PathCandidateMetrics { Available = true, SmoothedRttMs = 28.0, HasFreshSample = true };
+            var steam = new PathCandidateMetrics { Available = true, IsModernSteamSdr = true, SmoothedRttMs = 44.0, HasFreshSample = true };
+            var lanOff = new PathCandidateMetrics { Available = false };
+
+            // Start on DirectUdp (28ms < 44+4=48ms)
+            Assert.Equal(ActiveRoutePath.DirectUdp, arb.Evaluate(peer, 0.0, in steam, in direct, in lanOff).Primary);
+
+            // Feed severe jitter + 12% loss on DirectUdp while Steam SDR stays rock steady at 44ms
+            double t = 1000.0;
+            for (int i = 0; i < 12; i++)
+            {
+                arb.RecordRttSample(peer, ActiveRoutePath.DirectUdp, (i % 2 == 0) ? 25.0 : 145.0, t);
+                arb.RecordRttSample(peer, ActiveRoutePath.Steam, 44.0, t);
+                t += 500.0;
+            }
+            direct.QualityLossRatio = 0.12;
+            direct.SmoothedRttMs = 0.0; // use tracked EWMA + Jitter
+            steam.SmoothedRttMs = 0.0;
+
+            Assert.False(arb.Evaluate(peer, t, in steam, in direct, in lanOff).SwitchedThisEval); // challenger starts
+            var switched = arb.Evaluate(peer, t + DynamicPathArbitrator.SustainedWinDwellMs + 100.0, in steam, in direct, in lanOff);
+            Assert.True(switched.SwitchedThisEval);
+            Assert.False(switched.WasFailover);
+            Assert.Equal(ActiveRoutePath.Steam, switched.Primary);
+        }
+
+        [Fact]
+        public void DynamicPathArbitrator_InstantZeroMsFailoverOnDropStallOrMissedProbes()
+        {
+            var arb = new DynamicPathArbitrator();
+            const byte peer = 2;
+
+            var steam = new PathCandidateMetrics { Available = true, IsModernSteamSdr = true, SmoothedRttMs = 70.0, HasFreshSample = true };
+            var direct = new PathCandidateMetrics { Available = true, SmoothedRttMs = 55.0, HasFreshSample = true };
+            var vlan = new PathCandidateMetrics { Available = true, IsVirtualLan = true, SmoothedRttMs = 30.0, HasFreshSample = true };
+
+            // Init on VirtualLan (best score 36ms)
+            Assert.Equal(ActiveRoutePath.LanTcp, arb.Evaluate(peer, 0.0, in steam, in direct, in vlan).Primary);
+
+            // 1. Severe stall (>= 600ms) on VirtualLan triggers instant 0ms failover to DirectUdp (bypasses dwell & cooldown)
+            vlan.StallMs = 650.0;
+            var fo1 = arb.Evaluate(peer, 500.0, in steam, in direct, in vlan);
+            Assert.True(fo1.SwitchedThisEval);
+            Assert.True(fo1.WasFailover);
+            Assert.Equal(ActiveRoutePath.DirectUdp, fo1.Primary);
+
+            // 2. DirectUdp becomes unavailable 200ms later (deep inside 15s cooldown!) -> instant 0ms failover to Steam
+            direct.Available = false;
+            vlan.Available = false;
+            var fo2 = arb.Evaluate(peer, 700.0, in steam, in direct, in vlan);
+            Assert.True(fo2.SwitchedThisEval);
+            Assert.True(fo2.WasFailover);
+            Assert.Equal(ActiveRoutePath.Steam, fo2.Primary);
+
+            // 3. Steam stops answering probes (3 consecutive missed probes) while DirectUdp recovers -> instant 0ms failover
+            direct.Available = true;
+            arb.NoteProbeSent(peer, ActiveRoutePath.Steam, 1000.0, 1000L);
+            arb.NoteProbeSent(peer, ActiveRoutePath.Steam, 2500.0, 2500L); // miss 1
+            arb.NoteProbeSent(peer, ActiveRoutePath.Steam, 4000.0, 4000L); // miss 2
+            arb.NoteProbeSent(peer, ActiveRoutePath.Steam, 5500.0, 5500L); // miss 3
+            var fo3 = arb.Evaluate(peer, 5600.0, in steam, in direct, in vlan);
+            Assert.True(fo3.SwitchedThisEval);
+            Assert.True(fo3.WasFailover);
+            Assert.Equal(ActiveRoutePath.DirectUdp, fo3.Primary);
+        }
+
+        [Fact]
+        public void MultipathCmdSequencer_ExcludesPathProbes_AndSupportsBoundedTailReplay()
+        {
+            Assert.False(MultipathCmdSequencer.IsEligible(SendChannel.ReliableCommand, PacketType.PathProbePing));
+            Assert.False(MultipathCmdSequencer.IsEligible(SendChannel.ReliableCommand, PacketType.PathProbePong));
+
+            var seq = new MultipathCmdSequencer("Test");
+            for (int i = 1; i <= 12; i++)
+                seq.WrapOutbound(2, PacketType.ClientInputReport, new byte[] { (byte)i }, out _);
+
+            var all = seq.GetRecentEnvelopesForFailover(2);
+            Assert.Equal(12, all.Count);
+            Assert.Equal((byte)1, all[0][6]);
+            Assert.Equal((byte)12, all[11][6]);
+
+            var tail6 = seq.GetRecentEnvelopesForFailover(2, maxCount: 6);
+            Assert.Equal(6, tail6.Count);
+            Assert.Equal((byte)7, tail6[0][6]);
+            Assert.Equal((byte)12, tail6[5][6]);
+        }
     }
 }

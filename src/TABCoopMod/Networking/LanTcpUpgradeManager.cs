@@ -388,6 +388,37 @@ namespace TABCoopMod.Networking
             return false;
         }
 
+        public bool TryGetPeerHealthInfo(
+            byte peerId,
+            out DirectCandidateKind kind,
+            out double handshakeRttMs,
+            out double stallMs,
+            out long pendingBulkBytes)
+        {
+            kind = DirectCandidateKind.LanIPv4;
+            handshakeRttMs = -1.0;
+            stallMs = 0.0;
+            pendingBulkBytes = 0;
+            long nowTs = Stopwatch.GetTimestamp();
+            lock (_stateLock)
+            {
+                if (_peers.TryGetValue(peerId, out var p)
+                    && p.Session != null
+                    && !p.Session.Disposed
+                    && !p.Session.RecvFaulted
+                    && !p.Session.SendWorker.IsFaulted
+                    && p.Session.TxEnabled)
+                {
+                    kind = p.Session.Kind;
+                    handshakeRttMs = p.Session.HandshakeRttMs;
+                    stallMs = p.Session.SendWorker.GetCurrentStallMs(nowTs);
+                    pendingBulkBytes = p.Session.SendWorker.PendingBulkBytes;
+                    return true;
+                }
+            }
+            return false;
+        }
+
         public bool IsPeerVirtualLanDegradedOrBroken(byte peerId)
         {
             lock (_stateLock)
