@@ -21,6 +21,12 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
     {
         public static readonly IntPtr SyntheticSpaceHandle = new IntPtr(unchecked((long)0x44504859_FFFFFFFFUL));
 
+        // Verified against DXPhysicsNative.dll (Body_GetType RVA 0x28E0, Body_SetType RVA 0x2866)
+        // and LockstepClock.NativePhysicsDirectAccessor.
+        private const int NativeBodyMassOffset = 0x10;
+        private const int NativeBodyShapeListOffset = 0x88;
+        private const int NativeBodyIdleTimeOffset = 0xB0;
+
         private static readonly DeterministicPhysicsEngine _engine = new DeterministicPhysicsEngine();
 
         private static PropertyInfo _propWorldInitialized;
@@ -89,7 +95,7 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
             if (h == IntPtr.Zero) return false;
             if (IsSyntheticBodyHandle(h))
                 return _engine.HasShape(h);
-            return Marshal.ReadIntPtr(h, 0x88) != IntPtr.Zero;
+            return Marshal.ReadIntPtr(h, NativeBodyShapeListOffset) != IntPtr.Zero;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -98,7 +104,28 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
             if (handle == IntPtr.Zero) return false;
             if (IsSyntheticBodyHandle(handle))
                 return _engine.HasShape(handle);
-            return Marshal.ReadIntPtr(handle, 0x88) != IntPtr.Zero;
+            return Marshal.ReadIntPtr(handle, NativeBodyShapeListOffset) != IntPtr.Zero;
+        }
+
+        /// <summary>
+        /// Classifies a shapeless native Chipmunk2D cpBody using the exact non-sensor fallback of
+        /// DXPhysicsNative.Body_GetType (idleTime == +Inf => Static, mass == +Inf => Kinematic,
+        /// otherwise Dynamic). Avoids Body_GetType's unchecked dereference of [body + 0x88].
+        /// </summary>
+        internal static DXBodyType ClassifyShapelessNativeBody(float idleTime, float mass)
+        {
+            if (idleTime == float.PositiveInfinity) return DXBodyType.Static;
+            if (mass == float.PositiveInfinity) return DXBodyType.Kinematic;
+            return DXBodyType.Dynamic;
+        }
+
+        internal static unsafe DXBodyType ReadShapelessNativeBodyType(IntPtr nativeHandle)
+        {
+            if (nativeHandle == IntPtr.Zero) return DXBodyType.None;
+            byte* ptr = (byte*)nativeHandle;
+            float idleTime = *(float*)(ptr + NativeBodyIdleTimeOffset);
+            float mass = *(float*)(ptr + NativeBodyMassOffset);
+            return ClassifyShapelessNativeBody(idleTime, mass);
         }
 
         private static void EnsureMeta()
@@ -239,6 +266,7 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
 
                 var bodies = DXPhysicWorld.Bodies;
                 int migrated = 0;
+                int shapelessMigrated = 0;
                 if (bodies != null)
                 {
                     for (int i = 0; i < bodies.Count; i++)
@@ -248,17 +276,22 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                         IntPtr oldH = body.Handle;
                         if (oldH == IntPtr.Zero || IsSyntheticBodyHandle(oldH)) continue;
 
-                        bool hasShape = Marshal.ReadIntPtr(oldH, 0x88) != IntPtr.Zero;
+                        bool hasShape = Marshal.ReadIntPtr(oldH, NativeBodyShapeListOffset) != IntPtr.Zero;
                         PointF pos = body.PhysicPosition;
                         PointF vel = body.PhysicVelocity;
                         PointF force = body.PhysicForce;
                         float angle = body.PhysicAngle;
                         float mass = body.PhysicMass;
-                        DXBodyType bType = body.BodyType;
+                        // DXPhysicsNative.Body_GetType dereferences [cpBody + 0x88] (shapeList->sensor)
+                        // without a null check, crashing at DXPhysicsNative.dll+0x28e7 on shapeless bodies.
+                        DXBodyType bType = hasShape
+                            ? body.BodyType
+                            : ReadShapelessNativeBodyType(oldH);
                         SizeF size = hasShape ? body.PhysicSize : SizeF.Empty;
                         uint catMask = hasShape ? body.CategoryMask : 0u;
                         uint colMask = hasShape ? body.CollisionMask : 0u;
                         DXPhysicalShape shape = hasShape ? body.Shape : DXPhysicalShape.None;
+                        if (!hasShape) shapelessMigrated++;
                         if (hasShape && shape == DXPhysicalShape.None)
                             shape = size.Height < 0f ? DXPhysicalShape.Rectangle : DXPhysicalShape.Circle;
 
@@ -299,7 +332,7 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
 
                 DXPhysicWorld.Handle = SyntheticSpaceHandle;
                 Physics1uGrid.Invalidate();
-                ModLogger.Info($"[DetPhysics] Migrated {migrated} bodies from native Chipmunk2D to deterministic fixed-point physics (iters={_engine.Iterations}, workers={_engine.ConfiguredWorkers}).");
+                ModLogger.Info($"[DetPhysics] Migrated {migrated} bodies (shapeless={shapelessMigrated}) from native Chipmunk2D to deterministic fixed-point physics (iters={_engine.Iterations}, workers={_engine.ConfiguredWorkers}).");
             }
         }
 
@@ -355,13 +388,16 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                         body.PhysicVelocity = vel;
                         body.PhysicForce = force;
                         if (angle != 0f) body.PhysicAngle = angle;
-                        if (hasShape)
+                        // DXPhysicsNative.Body_SetCollisionCallbackType also dereferences [cpBody + 0x88]
+                        // without a null check; guard mask/callback writes on actual native shape presence.
+                        bool nativeHasShape = newH != IntPtr.Zero && Marshal.ReadIntPtr(newH, NativeBodyShapeListOffset) != IntPtr.Zero;
+                        if (nativeHasShape)
                         {
                             body.CategoryMask = catMask;
                             body.CollisionMask = colMask;
+                            if (body.GameEntity != null && body.GameEntity.BodyCollisionCallbackActive)
+                                _mBodySetCollisionCbTypeNative?.Invoke(null, new object[] { newH, 1u });
                         }
-                        if (body.GameEntity != null && body.GameEntity.BodyCollisionCallbackActive)
-                            _mBodySetCollisionCbTypeNative?.Invoke(null, new object[] { newH, 1u });
 
                         _engine.DisposeBody(oldH);
                         DXPhysicWorld.Bodies.Add(body);

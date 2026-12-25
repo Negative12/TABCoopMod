@@ -896,5 +896,58 @@ namespace TABCoopMod.Tests
                 Assert.True(eng.GetPosition(zFilter).X > 52.0f, $"Zombie bypassed explicit non-zero static CollisionMask filter at X={eng.GetPosition(zFilter).X:F3}");
             }
         }
+
+        [Fact]
+        public void ShapelessNativeBodyTypeClassification_MatchesBodyGetTypeWithoutShapeDereference()
+        {
+            Assert.Equal(DXBodyType.Static, DeterministicPhysicsWorld.ClassifyShapelessNativeBody(float.PositiveInfinity, 1f));
+            Assert.Equal(DXBodyType.Static, DeterministicPhysicsWorld.ClassifyShapelessNativeBody(float.PositiveInfinity, float.PositiveInfinity));
+            Assert.Equal(DXBodyType.Kinematic, DeterministicPhysicsWorld.ClassifyShapelessNativeBody(0f, float.PositiveInfinity));
+            Assert.Equal(DXBodyType.Kinematic, DeterministicPhysicsWorld.ClassifyShapelessNativeBody(float.NaN, float.PositiveInfinity));
+            Assert.Equal(DXBodyType.Dynamic, DeterministicPhysicsWorld.ClassifyShapelessNativeBody(0f, 1f));
+            Assert.Equal(DXBodyType.Dynamic, DeterministicPhysicsWorld.ClassifyShapelessNativeBody(float.NaN, float.NaN));
+            Assert.Equal(DXBodyType.None, DeterministicPhysicsWorld.ReadShapelessNativeBodyType(IntPtr.Zero));
+
+            // Simulate a native cpBody buffer whose shapeList (+0x88) is NULL.
+            IntPtr fakeBody = System.Runtime.InteropServices.Marshal.AllocHGlobal(0xC0);
+            try
+            {
+                byte[] zeros = new byte[0xC0];
+                System.Runtime.InteropServices.Marshal.Copy(zeros, 0, fakeBody, zeros.Length);
+
+                void WriteFloat(int offset, float value) =>
+                    System.Runtime.InteropServices.Marshal.WriteInt32(
+                        fakeBody, offset, BitConverter.ToInt32(BitConverter.GetBytes(value), 0));
+
+                WriteFloat(0xB0, float.PositiveInfinity);
+                WriteFloat(0x10, 1.0f);
+                Assert.Equal(DXBodyType.Static, DeterministicPhysicsWorld.ReadShapelessNativeBodyType(fakeBody));
+
+                WriteFloat(0xB0, 0.0f);
+                WriteFloat(0x10, float.PositiveInfinity);
+                Assert.Equal(DXBodyType.Kinematic, DeterministicPhysicsWorld.ReadShapelessNativeBodyType(fakeBody));
+
+                WriteFloat(0xB0, 0.0f);
+                WriteFloat(0x10, 2.5f);
+                Assert.Equal(DXBodyType.Dynamic, DeterministicPhysicsWorld.ReadShapelessNativeBodyType(fakeBody));
+            }
+            finally
+            {
+                System.Runtime.InteropServices.Marshal.FreeHGlobal(fakeBody);
+            }
+
+            // Verify shapeless bodies round-trip cleanly in DeterministicPhysicsEngine with zero masks.
+            using (var eng = new DeterministicPhysicsEngine { ConfiguredWorkers = 1 })
+            {
+                IntPtr h = eng.CreateBody(DXPhysicalShape.None, 1f, 12f, 34f, 0f, 0f, DXBodyType.Dynamic, null, null);
+                eng.SetCategoryMask(h, 0u);
+                eng.SetCollisionMask(h, 0u);
+                Assert.False(eng.HasShape(h));
+                Assert.Equal(DXBodyType.Dynamic, eng.GetBodyType(h));
+                Assert.Equal(0u, eng.GetCategoryMask(h));
+                Assert.Equal(0u, eng.GetCollisionMask(h));
+                eng.Step(1f / 12f);
+            }
+        }
     }
 }
