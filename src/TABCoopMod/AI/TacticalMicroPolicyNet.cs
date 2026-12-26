@@ -54,7 +54,7 @@ namespace TABCoopMod.AI
         private static readonly float[] Dir8Cos = new float[8];
         private static readonly float[] Dir8Sin = new float[8];
 
-        public const string EmbeddedResourceName = "TABCoopMod.Resources.tab_exp_micro_v4_7.tbm";
+        public const string EmbeddedResourceName = "TABCoopMod.Resources.tab_exp_micro_v4_9.tbm";
 
         static TacticalMicroPolicyNet()
         {

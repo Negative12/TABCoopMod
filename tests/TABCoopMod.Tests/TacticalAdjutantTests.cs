@@ -109,29 +109,166 @@ namespace TABCoopMod.Tests
         }
 
         [Fact]
-        public void SelectSafeKiteDirection_RedirectsOutwardBlackFogKite_ToSafeInwardOrTangentialRay()
+        public void Compute8RayPassability_Encodes3TierFogAnd1SlotSolidBuildingFold()
         {
-            // Base at (50, 50), unit on East perimeter at (62, 50), zombie slightly West-South at (59.5, 49.0).
-            // Raw dir=0 (+X East, outward away from base) heads into black fog (ray[0] = 0.30f).
-            var anchorHome = new PointF(50f, 50f);
-            var unitPos = new PointF(62f, 50f);
-            float[] rays = { 0.30f, 0.30f, 0.90f, 1.00f, 1.00f, 0.95f, 0.85f, 0.30f };
-            var enemies = new List<TacticalAdjutantManager.EnemyObsItem>
+            const int N = 128;
+            var uPos = new PointF(64f, 64f);
+            float[] rays = new float[8];
+
+            // dir=0 (+X): open watched street -> 1.00
+            // dir=2 (+Y): solid buildings at both 2.5c and 5.5c in watched vision -> folded to 1 slot = 2/3 (0.6667)
+            // dir=4 (-X): explored gray fog (not watched) -> 0.45
+            // dir=6 (-Y): unexplored black fog -> 0.30
+            var solidObs = new List<TacticalAdjutantManager.SolidBldgObstacle>
             {
-                new TacticalAdjutantManager.EnemyObsItem { Id = 1UL, X = 59.5f, Y = 49.0f, EType = 1, Awake = true }
+                new TacticalAdjutantManager.SolidBldgObstacle { X = 64f, Y = 66.5f, RadiusSq = 1.82f },
+                new TacticalAdjutantManager.SolidBldgObstacle { X = 64f, Y = 69.5f, RadiusSq = 1.82f }
             };
 
-            int safeDir = TacticalAdjutantManager.SelectSafeKiteDirection(
-                unitPos,
-                anchorHome,
-                desiredDir: 0,
-                stepDist: 3.5f,
-                raysBuf: rays,
-                raysOffset: 0,
-                enemies: enemies);
+            TacticalAdjutantManager.Compute8RayPassability(
+                uPos,
+                N,
+                isTerrainPassable: (x, y) => true,
+                isExplored: (x, y) => y >= 60, // -Y (y < 60) is unexplored black fog
+                isWatched: (x, y) => x >= 60 && y >= 60, // -X (x < 60) is explored gray fog
+                solidObstacles: solidObs,
+                outBuf: rays,
+                outOffset: 0);
 
-            Assert.NotEqual(0, safeDir);
-            Assert.True(rays[safeDir] >= 0.55f);
+            Assert.InRange(rays[0], 0.99f, 1.01f);           // Bright open street
+            Assert.InRange(rays[2], 0.66f, 0.675f);          // Near+mid solid buildings folded to exactly 1 slot (2/3)
+            Assert.InRange(rays[4], 0.44f, 0.46f);           // Gray fog (0.45) strictly below inner street (0.67)
+            Assert.InRange(rays[6], 0.29f, 0.31f);           // Black fog (0.30) strictly below gray fog (0.45)
+            Assert.True(rays[2] > rays[4] && rays[4] > rays[6]);
+        }
+
+        [Fact]
+        public void TrySelectSafeKiteVector_BlocksOutwardLeapfrogEvenWhenLit_AndFallsBackWhenCornered()
+        {
+            // Base at (50, 50), perimeter unit at (62, 50) (d_cc = 12c, inward = -X = dir 4).
+            var anchorHome = new PointF(50f, 50f);
+            var unitPos = new PointF(62f, 50f);
+
+            // 1. Outward ray dir=0 (+X) is brightly lit (1.0f, e.g. by adjacent Ranger WatchRange),
+            //    yet perimeter unit MUST NOT leapfrog radially outward; must redirect genuinely inward (outDx < 0)!
+            float[] litAllRays = { 1.00f, 1.00f, 1.00f, 1.00f, 1.00f, 1.00f, 1.00f, 1.00f };
+            var outerZombie = new List<TacticalAdjutantManager.EnemyObsItem>
+            {
+                new TacticalAdjutantManager.EnemyObsItem { Id = 1UL, X = 65.0f, Y = 50.0f, EType = 1, Awake = true }
+            };
+            bool ok1 = TacticalAdjutantManager.TrySelectSafeKiteVector(
+                unitPos, anchorHome, desiredDir: 0, hpRatio: 0.50f,
+                raysBuf: litAllRays, raysOffset: 0, enemies: outerZombie,
+                isStepWalkable: (rx, ry) => true, out float dx1, out float dy1);
+            Assert.True(ok1);
+            Assert.True(dx1 < -0.25f, $"Expected genuinely inward deflection toward CC (-X), got ({dx1:F2}, {dy1:F2})");
+
+            // 2. Outward gray-fog ray (0.633f < 0.75f) redirects inward to clear watched ray!
+            float[] grayFogRays = { 0.633f, 0.633f, 0.90f, 1.00f, 1.00f, 0.95f, 0.85f, 0.633f };
+            bool ok2 = TacticalAdjutantManager.TrySelectSafeKiteVector(
+                unitPos, anchorHome, desiredDir: 0, hpRatio: 0.60f,
+                raysBuf: grayFogRays, raysOffset: 0, enemies: outerZombie,
+                isStepWalkable: (rx, ry) => true, out float dx2, out float dy2);
+            Assert.True(ok2);
+            Assert.True(dx2 < -0.25f);
+
+            // 3. Cornered on perimeter with enemy directly between unit & CC and all inward steps blocked ->
+            //    returns false so caller drops to MoveAtkPos (stand & shoot) instead of running blind outward!
+            var blockingZombie = new List<TacticalAdjutantManager.EnemyObsItem>
+            {
+                new TacticalAdjutantManager.EnemyObsItem { Id = 2UL, X = 59.5f, Y = 50.0f, EType = 1, Awake = true }
+            };
+            float[] blockedInwardRays = { 1.00f, 1.00f, 0.10f, 0.10f, 0.10f, 0.10f, 0.10f, 1.00f };
+            bool ok3 = TacticalAdjutantManager.TrySelectSafeKiteVector(
+                unitPos, anchorHome, desiredDir: 0, hpRatio: 0.55f,
+                raysBuf: blockedInwardRays, raysOffset: 0, enemies: blockingZombie,
+                isStepWalkable: (rx, ry) => rx > 0f, out _, out _);
+            Assert.False(ok3);
+        }
+
+        [Fact]
+        public void SelectSectorAnchorIndex_OverridesOuterCalmBuilding_WhenInnerBuildingIsThreatenedOrBitten()
+        {
+            var calmSector = new List<TacticalAdjutantManager.SectorBuildingCandidate>
+            {
+                new TacticalAdjutantManager.SectorBuildingCandidate
+                {
+                    DistOrigin = 8f,
+                    MinMobileEd = 18f,
+                    Bldg = new TacticalAdjutantManager.BldgObsItem { Id = 1, TypeName = "Tent", X = 58f, Y = 50f, HpRatio = 1f, UnderAtk = 0f }
+                },
+                new TacticalAdjutantManager.SectorBuildingCandidate
+                {
+                    DistOrigin = 19f,
+                    MinMobileEd = 14f,
+                    Bldg = new TacticalAdjutantManager.BldgObsItem { Id = 2, TypeName = "TeslaTower", X = 69f, Y = 50f, HpRatio = 1f, UnderAtk = 0f }
+                }
+            };
+            int calmIdx = TacticalAdjutantManager.SelectSectorAnchorIndex(calmSector, out _, out float calmUa, out float calmEd);
+            Assert.Equal(1, calmIdx); // Calm sector picks outermost TeslaTower
+            Assert.Equal(0f, calmUa);
+            Assert.Equal(14f, calmEd);
+
+            // Inner Tent gets bitten while outer TeslaTower stays calm -> MUST override anchor onto inner Tent (index 0)!
+            var bittenSector = new List<TacticalAdjutantManager.SectorBuildingCandidate>
+            {
+                new TacticalAdjutantManager.SectorBuildingCandidate
+                {
+                    DistOrigin = 8f,
+                    MinMobileEd = 2.0f,
+                    Bldg = new TacticalAdjutantManager.BldgObsItem { Id = 1, TypeName = "Tent", X = 58f, Y = 50f, HpRatio = 0.7f, UnderAtk = 1.0f }
+                },
+                new TacticalAdjutantManager.SectorBuildingCandidate
+                {
+                    DistOrigin = 19f,
+                    MinMobileEd = 15f,
+                    Bldg = new TacticalAdjutantManager.BldgObsItem { Id = 2, TypeName = "TeslaTower", X = 69f, Y = 50f, HpRatio = 1f, UnderAtk = 0f }
+                }
+            };
+            int bittenIdx = TacticalAdjutantManager.SelectSectorAnchorIndex(bittenSector, out _, out float bitUa, out float bitEd);
+            Assert.Equal(0, bittenIdx);
+            Assert.Equal(1.0f, bitUa);
+            Assert.Equal(2.0f, bitEd);
+        }
+
+        [Fact]
+        public void HasClearShot_BittenBuildingAntiHolster_AndNudgeOffSolidBuilding_WorkAsExpected()
+        {
+            // 1. Line-of-fire tree/rock obstruction check
+            Assert.True(TacticalAdjutantManager.HasClearShot(50f, 50f, 56f, 50f, (x, y) => true));
+            Assert.False(TacticalAdjutantManager.HasClearShot(50f, 50f, 56f, 50f, (x, y) => !(x == 53 && y == 50)));
+
+            // 2. Bitten-building anti-holster blocks holstering when hp >= 0.35 and zombie <= 4.2c from building,
+            //    but allows critically wounded (< 0.35 HP) units to keep holstered escape!
+            var enemies = new List<TacticalAdjutantManager.EnemyObsItem>
+            {
+                new TacticalAdjutantManager.EnemyObsItem { Id = 10UL, X = 55f, Y = 50f, EType = 0, MinBldgDist = 2.5f }
+            };
+            var bldgs = new List<TacticalAdjutantManager.BldgObsItem>
+            {
+                new TacticalAdjutantManager.BldgObsItem { Id = 20UL, TypeName = "Tent", X = 57.5f, Y = 50f, HpRatio = 0.8f, UnderAtk = 1.0f }
+            };
+            bool blockMidHp = TacticalAdjutantManager.ShouldBlockHolsterForBittenBuilding(
+                new PointF(51f, 50f), hpRatio: 0.55f, unitRange: 6.0f, silenceRetreating: false, awayHaz: false,
+                ccPos: new PointF(45f, 50f), ccInScope: true, ccUnderAtk: 0f, scopeBldgs: bldgs, enemies: enemies,
+                out PointF biterPos, out float biterDist);
+            Assert.True(blockMidHp);
+            Assert.Equal(55f, biterPos.X);
+            Assert.InRange(biterDist, 3.9f, 4.1f);
+
+            bool blockCritHp = TacticalAdjutantManager.ShouldBlockHolsterForBittenBuilding(
+                new PointF(51f, 50f), hpRatio: 0.25f, unitRange: 6.0f, silenceRetreating: false, awayHaz: false,
+                ccPos: new PointF(45f, 50f), ccInScope: true, ccUnderAtk: 0f, scopeBldgs: bldgs, enemies: enemies,
+                out _, out _);
+            Assert.False(blockCritHp);
+
+            // 3. Solid building center waypoint nudge (< 1.30c -> 1.55c)
+            var obs = new List<TacticalAdjutantManager.SolidBldgObstacle>
+            {
+                new TacticalAdjutantManager.SolidBldgObstacle { X = 60f, Y = 60f, RadiusSq = 1.82f }
+            };
+            PointF nudged = TacticalAdjutantManager.NudgeOffSolidBuilding(new PointF(60.5f, 60f), new PointF(55f, 60f), 128, obs);
+            Assert.True(Math.Abs(nudged.X - 60f) >= 1.50f);
         }
 
         [Fact]
