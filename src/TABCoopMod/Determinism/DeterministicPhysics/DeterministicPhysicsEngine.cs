@@ -159,13 +159,15 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
         private int _aliveCount;
 
         // Canonical sorted slot lists (rebuilt lazily when topology changes)
+        private readonly object _gridRebuildLock = new object();
+        private readonly object _movedOutsideLock = new object();
         private int[] _dynSlots = new int[16384];
         private int _dynCount;
         private int[] _cosmeticSlots = new int[1024];
         private int _cosmeticCount;
         private int[] _dynRectSlots = new int[64];
         private int _dynRectCount;
-        private bool _dynTopologyDirty = true;
+        private volatile bool _dynTopologyDirty = true;
 
         // Static spatial CSR grid (rebuilt lazily when any static body mutates)
         private StaticGeom[] _statics = new StaticGeom[2048];
@@ -174,7 +176,7 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
         private int[] _statIndices = new int[4096];
         private readonly int[] _statCellCounts = new int[GridCells];
         private readonly int[] _statCellCursor = new int[GridCells];
-        private bool _staticGridDirty = true;
+        private volatile bool _staticGridDirty = true;
 
         // Dynamic 1x1 uniform grid & cell-sorted SoA working buffers (zero per-step allocation)
         private readonly int[] _cellCounts = new int[GridCells];
@@ -186,7 +188,7 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
         private readonly int[] _colorCounts = new int[9];
 
         // Dynamic query grid cache (retains last step's cell-sorted regular dynamic bodies for RayCast/Query)
-        private bool _dynQueryGridValid;
+        private volatile bool _dynQueryGridValid;
         private int[] _onMapUngriddedDynSlots = new int[256];
         private int _onMapUngriddedDynCount;
         private readonly int[] _movedOutsideStepSlots = new int[256];
@@ -329,10 +331,20 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
         private void MarkDynamicMovedOutsideStep(int slotIdx)
         {
             if (!_dynQueryGridValid) return;
-            if (_movedOutsideStepCount < _movedOutsideStepSlots.Length)
-                _movedOutsideStepSlots[_movedOutsideStepCount++] = slotIdx;
-            else
-                _dynQueryGridValid = false;
+            lock (_movedOutsideLock)
+            {
+                if (!_dynQueryGridValid) return;
+                int cnt = _movedOutsideStepCount;
+                if (cnt < _movedOutsideStepSlots.Length)
+                {
+                    _movedOutsideStepSlots[cnt] = slotIdx;
+                    Volatile.Write(ref _movedOutsideStepCount, cnt + 1);
+                }
+                else
+                {
+                    _dynQueryGridValid = false;
+                }
+            }
         }
 
         public IntPtr CreateBody(
@@ -788,10 +800,40 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
         private SlotCanonicalComparer GetSlotComparer() => _slotComparerCached ?? (_slotComparerCached = new SlotCanonicalComparer(this));
         private SlotCanonicalComparer _slotComparerCached;
 
+        /// <summary>
+        /// Pre-rebuilds dirty static CSR grid and canonical dynamic topology on the main thread
+        /// before parallel perception or ExperimentalParallelLogic workers issue concurrent spatial queries.
+        /// </summary>
+        public void PrepareForParallelQueries()
+        {
+            RebuildStaticGridIfNeeded();
+            EnsureDynamicTopologyReady();
+        }
+
+        private void EnsureDynamicTopologyReady()
+        {
+            if (!_dynTopologyDirty) return;
+            lock (_gridRebuildLock)
+            {
+                if (!_dynTopologyDirty) return;
+                RebuildDynamicTopologyInternal(GetSlotComparer());
+                _dynTopologyDirty = false;
+            }
+        }
+
         private void RebuildStaticGridIfNeeded()
         {
             if (!_staticGridDirty) return;
-            _staticGridDirty = false;
+            lock (_gridRebuildLock)
+            {
+                if (!_staticGridDirty) return;
+                RebuildStaticGridLocked();
+                _staticGridDirty = false;
+            }
+        }
+
+        private void RebuildStaticGridLocked()
+        {
             _staticCount = 0;
 
             for (int i = 1; i < _nextSlot; i++)
@@ -937,12 +979,7 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                 : Math.Max(1L, (long)Math.Round(dtSeconds * FixedMath.OneQ24));
 
             RebuildStaticGridIfNeeded();
-            if (_dynTopologyDirty)
-            {
-                // Ensure comparer exists before sorting
-                var cmp = GetSlotComparer();
-                RebuildDynamicTopologyInternal(cmp);
-            }
+            EnsureDynamicTopologyReady();
 
             int dynN = _dynCount;
             LastActiveDynamicCount = dynN;
@@ -1602,7 +1639,6 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
 
         private void RebuildDynamicTopologyInternal(SlotCanonicalComparer cmp)
         {
-            _dynTopologyDirty = false;
             _dynCount = 0;
             _cosmeticCount = 0;
             _dynRectCount = 0;
@@ -2409,6 +2445,8 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
             if (steps <= 0) steps = 1;
             int prevCid = -1;
 
+            bool useDynGrid = (mask & ~1u) != 0u && _dynQueryGridValid && !_dynTopologyDirty;
+
             for (int st = 0; st <= steps; st++)
             {
                 int cx = x0 + (int)(((long)(x1 - x0) * st) / steps);
@@ -2430,8 +2468,8 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                         ConsiderHit(g.Slot, tQ20);
                 }
 
-                // 2. Dynamic bodies in 3x3 neighborhood when mask can match non-static bodies
-                if ((mask & ~1u) != 0u && _dynQueryGridValid && _regularCount > 0)
+                // 2. Dynamic bodies in 3x3 neighborhood when dynamic query grid is valid
+                if (useDynGrid && _regularCount > 0)
                 {
                     int nx0 = cx > 0 ? cx - 1 : 0, nx1 = cx < GridW - 1 ? cx + 1 : GridW - 1;
                     int ny0 = cy > 0 ? cy - 1 : 0, ny1 = cy < GridH - 1 ? cy + 1 : GridH - 1;
@@ -2458,16 +2496,53 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                 }
             }
 
-            // Check large dynamic bodies & dynamic rects (tiny counts < 50)
+            // Check remaining dynamic bodies (large, ungridded/moved outside Step, full-scan fallback before first Step, & dynamic rects)
             if ((mask & ~1u) != 0u)
             {
-                for (int li = 0; li < _largeCount; li++)
+                if (useDynGrid)
                 {
-                    int slotIdx = _largeSlots[li];
-                    ref BodySlot ds = ref _slots[slotIdx];
-                    if (!ds.Alive || (ds.CategoryMask & mask) == 0u) continue;
-                    if (SegmentIntersectsCircle(ax, ay, bx, by, ds.Px, ds.Py, ds.RadiusQ16, out long tQ20))
-                        ConsiderHit(slotIdx, tQ20);
+                    for (int li = 0; li < _largeCount; li++)
+                    {
+                        int slotIdx = _largeSlots[li];
+                        ref BodySlot ds = ref _slots[slotIdx];
+                        if (!ds.Alive || (ds.CategoryMask & mask) == 0u) continue;
+                        if (SegmentIntersectsCircle(ax, ay, bx, by, ds.Px, ds.Py, ds.RadiusQ16, out long tQ20))
+                            ConsiderHit(slotIdx, tQ20);
+                    }
+                    for (int ui = 0; ui < _onMapUngriddedDynCount; ui++)
+                    {
+                        int slotIdx = _onMapUngriddedDynSlots[ui];
+                        ref BodySlot ds = ref _slots[slotIdx];
+                        if (!ds.Alive || ds.Shape == DXPhysicalShape.None || (ds.CategoryMask & mask) == 0u) continue;
+                        if (ds.Px + ds.RadiusQ16 < minX || ds.Px - ds.RadiusQ16 > maxX || ds.Py + ds.RadiusQ16 < minY || ds.Py - ds.RadiusQ16 > maxY) continue;
+                        if (SegmentIntersectsCircle(ax, ay, bx, by, ds.Px, ds.Py, ds.RadiusQ16, out long tQ20))
+                            ConsiderHit(slotIdx, tQ20);
+                    }
+                    int movedCnt = Volatile.Read(ref _movedOutsideStepCount);
+                    for (int mi = 0; mi < movedCnt; mi++)
+                    {
+                        int slotIdx = _movedOutsideStepSlots[mi];
+                        ref BodySlot ds = ref _slots[slotIdx];
+                        if (!ds.Alive || ds.Shape == DXPhysicalShape.None || (ds.CategoryMask & mask) == 0u) continue;
+                        if (ds.BodyType != DXBodyType.Dynamic && ds.BodyType != DXBodyType.Kinematic) continue;
+                        if (ds.IsLocalCosmetic || ds.Shape == DXPhysicalShape.Rectangle) continue;
+                        if (ds.Px + ds.RadiusQ16 < minX || ds.Px - ds.RadiusQ16 > maxX || ds.Py + ds.RadiusQ16 < minY || ds.Py - ds.RadiusQ16 > maxY) continue;
+                        if (SegmentIntersectsCircle(ax, ay, bx, by, ds.Px, ds.Py, ds.RadiusQ16, out long tQ20))
+                            ConsiderHit(slotIdx, tQ20);
+                    }
+                }
+                else
+                {
+                    EnsureDynamicTopologyReady();
+                    for (int i = 0; i < _dynCount; i++)
+                    {
+                        int slotIdx = _dynSlots[i];
+                        ref BodySlot ds = ref _slots[slotIdx];
+                        if (!ds.Alive || ds.Shape == DXPhysicalShape.None || (ds.CategoryMask & mask) == 0u) continue;
+                        if (ds.Px + ds.RadiusQ16 < minX || ds.Px - ds.RadiusQ16 > maxX || ds.Py + ds.RadiusQ16 < minY || ds.Py - ds.RadiusQ16 > maxY) continue;
+                        if (SegmentIntersectsCircle(ax, ay, bx, by, ds.Px, ds.Py, ds.RadiusQ16, out long tQ20))
+                            ConsiderHit(slotIdx, tQ20);
+                    }
                 }
                 for (int ri = 0; ri < _dynRectCount; ri++)
                 {
@@ -2638,7 +2713,8 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                             hitSlots.Add(slotIdx);
                         }
                     }
-                    for (int mi = 0; mi < _movedOutsideStepCount; mi++)
+                    int movedCnt = Volatile.Read(ref _movedOutsideStepCount);
+                    for (int mi = 0; mi < movedCnt; mi++)
                     {
                         int slotIdx = _movedOutsideStepSlots[mi];
                         if (seenStamp[slotIdx] == stamp) continue;
@@ -2659,7 +2735,7 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                 }
                 else
                 {
-                    if (_dynTopologyDirty) RebuildDynamicTopologyInternal(GetSlotComparer());
+                    EnsureDynamicTopologyReady();
                     for (int i = 0; i < _dynCount; i++)
                     {
                         int slotIdx = _dynSlots[i];
@@ -2803,7 +2879,8 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                         seenStamp[slotIdx] = stamp;
                         hitSlots.Add(slotIdx);
                     }
-                    for (int mi = 0; mi < _movedOutsideStepCount; mi++)
+                    int movedCnt = Volatile.Read(ref _movedOutsideStepCount);
+                    for (int mi = 0; mi < movedCnt; mi++)
                     {
                         int slotIdx = _movedOutsideStepSlots[mi];
                         if (seenStamp[slotIdx] == stamp) continue;
@@ -2818,7 +2895,7 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                 }
                 else
                 {
-                    if (_dynTopologyDirty) RebuildDynamicTopologyInternal(GetSlotComparer());
+                    EnsureDynamicTopologyReady();
                     for (int i = 0; i < _dynCount; i++)
                     {
                         int slotIdx = _dynSlots[i];
@@ -2872,7 +2949,7 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
         /// </summary>
         public ulong ComputeExactFixedHash()
         {
-            if (_dynTopologyDirty) RebuildDynamicTopologyInternal(GetSlotComparer());
+            EnsureDynamicTopologyReady();
             ulong h = 14695981039346656037UL;
             for (int i = 0; i < _dynCount; i++)
             {

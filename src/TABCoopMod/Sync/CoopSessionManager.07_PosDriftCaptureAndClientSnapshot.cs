@@ -1853,11 +1853,38 @@ namespace TABCoopMod.Sync
 
         internal static int ComputeAdaptiveSnapshotRequestBatchCap(double smoothedRxBps)
         {
-            if (smoothedRxBps > 0.0 && smoothedRxBps < 65536.0)
+            // Only throttle to 16 chunks on a genuinely slow live trickle (1..64 KB/s).
+            // A collapsed stall rate (< 1 KB/s, e.g. 0.1 KB/s after a mid-snapshot TCP drop)
+            // should request a full 64-chunk batch rather than trapping recovery in 16-chunk steps.
+            if (smoothedRxBps >= 1024.0 && smoothedRxBps < 65536.0)
                 return 16;
             if (smoothedRxBps >= 65536.0 && smoothedRxBps < 262144.0)
                 return 32;
             return 64;
+        }
+
+        internal static double ComputeSnapshotRecoveryWaitMs(
+            double smoothedRxBps,
+            int stallStreak,
+            bool recoveryActive,
+            bool madeProgressSinceLastReq)
+        {
+            if (recoveryActive && madeProgressSinceLastReq)
+            {
+                double fastMs = smoothedRxBps >= 65536.0 ? 900.0 : 1500.0;
+                return fastMs * Testing.TestHarnessConfig.TimeoutScale;
+            }
+            return ComputeAdaptiveSnapshotStallThresholdMs(smoothedRxBps, stallStreak);
+        }
+
+        internal static int ComputeSnapshotRecoveryBatchCap(
+            double smoothedRxBps,
+            bool recoveryActive,
+            bool madeProgressSinceLastReq)
+        {
+            if (recoveryActive && madeProgressSinceLastReq && (smoothedRxBps < 1024.0 || smoothedRxBps >= 131072.0))
+                return 128;
+            return ComputeAdaptiveSnapshotRequestBatchCap(smoothedRxBps);
         }
 
         internal static bool ShouldSkipOrderedSnapshotRetransmit(double prevSentTicks, double nowTicks, long pendingBulkBytes, double timeoutScale)
@@ -2017,16 +2044,27 @@ namespace TABCoopMod.Sync
             if (_incomingChunks.Count >= _expectedChunks) return;
             if (_incomingChunks.Count != _clientLastStallChunkCount)
             {
+                if (_clientSnapshotRecoveryActive && _clientLastStallChunkCount >= 0 && _incomingChunks.Count > _clientLastStallChunkCount)
+                    _clientSnapshotMadeRecoveryProgress = true;
                 _clientLastStallChunkCount = _incomingChunks.Count;
                 _clientSnapshotStallStreak = 0;
             }
-            double stallWaitMs = ComputeAdaptiveSnapshotStallThresholdMs(_clientSmoothedRxBps, _clientSnapshotStallStreak);
+            double stallWaitMs = ComputeSnapshotRecoveryWaitMs(
+                _clientSmoothedRxBps,
+                _clientSnapshotStallStreak,
+                _clientSnapshotRecoveryActive,
+                _clientSnapshotMadeRecoveryProgress);
             if (_lastSnapshotRxTicks <= 0.0 || now - _lastSnapshotRxTicks < stallWaitMs) return;
             if (_lastSnapshotChunkRequestTicks > 0.0 && now - _lastSnapshotChunkRequestTicks < stallWaitMs) return;
 
+            int batchCap = ComputeSnapshotRecoveryBatchCap(
+                _clientSmoothedRxBps,
+                _clientSnapshotRecoveryActive,
+                _clientSnapshotMadeRecoveryProgress);
             _lastSnapshotChunkRequestTicks = now;
             _clientSnapshotStallStreak++;
-            int batchCap = ComputeAdaptiveSnapshotRequestBatchCap(_clientSmoothedRxBps);
+            _clientSnapshotRecoveryActive = true;
+            _clientSnapshotMadeRecoveryProgress = false;
             var missing = new List<int>(batchCap);
             for (int i = 0; i < _expectedChunks && missing.Count < batchCap; i++)
             {
@@ -2035,7 +2073,7 @@ namespace TABCoopMod.Sync
             }
             if (missing.Count == 0) return;
 
-            ModLogger.Warn($"[CoopSessionManager] Snapshot stalled ({_incomingChunks.Count}/{_expectedChunks}, wait={stallWaitMs:F0}ms, rx={_clientSmoothedRxBps / 1024.0:F1}KB/s); requesting {missing.Count} missing chunk(s) from Host...");
+            ModLogger.Warn($"[CoopSessionManager] Snapshot stalled ({_incomingChunks.Count}/{_expectedChunks}, wait={stallWaitMs:F0}ms, rx={_clientSmoothedRxBps / 1024.0:F1}KB/s, batchCap={batchCap}); requesting {missing.Count} missing chunk(s) from Host...");
             SendClientSnapshotStatus(_incomingSnapshotToken, SnapshotClientStatus.Receiving, _incomingChunks.Count, _expectedChunks, string.Empty);
             Transport.SendToPeer(1, SendChannel.ReliableCommand, PacketType.SnapshotChunkRequest, w =>
             {
@@ -2074,6 +2112,8 @@ namespace TABCoopMod.Sync
                 _clientHostLoadingPhaseSinceTicks = -1.0;
                 _clientSnapshotStallStreak = 0;
                 _clientLastStallChunkCount = -1;
+                _clientSnapshotRecoveryActive = false;
+                _clientSnapshotMadeRecoveryProgress = false;
                 SendClientSnapshotStatus(badToken, SnapshotClientStatus.Failed, errorDetail: mismatchMsg);
                 GameBridge.ShowTopBanner(Loc.T("sync.bad_snap_check"), Color.OrangeRed, 4000);
                 return;
@@ -2112,6 +2152,8 @@ namespace TABCoopMod.Sync
             _clientHostLoadingPhaseSinceTicks = -1.0;
             _clientSnapshotStallStreak = 0;
             _clientLastStallChunkCount = -1;
+            _clientSnapshotRecoveryActive = false;
+            _clientSnapshotMadeRecoveryProgress = false;
 
             ApplyReceivedSnapshotOnClient(savBytes, checkContent, randomSeed, idCounter, snapshotStem, assembledToken);
         }

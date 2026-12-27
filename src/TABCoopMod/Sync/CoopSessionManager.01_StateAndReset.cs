@@ -262,7 +262,47 @@ namespace TABCoopMod.Sync
         public const float IdleSelfOwnedOverrideThreshold = ReverseAlignMinThreshold; // Gently converge idle self-owned units
         public const int MaxReverseAlignUnitsPerReport = 64;
         private const int MaxFavorKillsPerEpoch = 1024;
-        private const int MaxFavorKeepFarPerEpoch = 512;
+        private const int MaxFavorKeepFarPerEpoch = 768;
+        public const float ZombiePathClearSnapCells = 1.20f;
+        public const float EngagedFavorMinOutwardCells = 1.25f;
+        public const float ContactWallFavorMinOutwardCells = 0.50f;
+        public const float ContactWallRadiusSq = 3.5f * 3.5f;
+        private const int CrossWallBlockedFavorKillStreak = 2;
+        public const float CrossWallBlockedFavorKillMinCells = 2.5f;
+
+        /// <summary>
+        /// Decides whether Client should defer an in-defense-zone zombie nudge to Host favorKeepFar
+        /// rather than nudging Client's copy toward Host. Paired symmetrically with
+        /// <see cref="ComputeHostFavorMinOutwardDist"/> so there is zero deadlock band where Client
+        /// refuses to move inward while Host refuses to pull outward.
+        /// </summary>
+        internal static bool ShouldClientDeferDefenseNudgeToFavorFar(
+            bool hasCurDist,
+            float dist,
+            float distSqC,
+            float distSqH)
+        {
+            if (!hasCurDist)
+                return true;
+            if (distSqC <= distSqH)
+                return false;
+            float radAdv = (float)(Math.Sqrt(distSqC) - Math.Sqrt(distSqH));
+            if (distSqH < ContactWallRadiusSq)
+                return radAdv >= PlayerDefenseCoarseGrid.MinFarAdvantageCells;
+            return dist >= EngagedFavorMinOutwardCells && radAdv >= 0.75f;
+        }
+
+        internal static float ComputeHostFavorMinOutwardDist(
+            bool isBoss,
+            bool isEngagedOrDamaged,
+            float hostCurDistSq)
+        {
+            if (isBoss || !isEngagedOrDamaged)
+                return MinAsyncPosSnapCells;
+            if (hostCurDistSq < ContactWallRadiusSq)
+                return ContactWallFavorMinOutwardCells;
+            return EngagedFavorMinOutwardCells;
+        }
         private const int MaxIsolatedTypeCollisions = 8;
 
         // Multi-Faction & Archon controller-authoritative unit sync & unverified direct client zombie kills
@@ -366,14 +406,60 @@ namespace TABCoopMod.Sync
         private const int MildIdCollisionReloadStreak = 8;   // ~16s unresolved 1..8 isolated type collisions blocking struct align (L2 soft)
         private const int IdDriftReloadStreak = 8;           // ~16s unbroken >8192 SyncedIdCounter runaway (L3 hard)
         private const int WidePosReloadStreak = 6;           // ~12s un-diluted near-player drift after corrections (L2 soft)
-        private const int SevereNearPosL3Streak = 4;         // >=100 near-player entities >2.0 cells x4 -> L3 hard reload
+        private const int SevereNearPosL3Streak = 4;         // >=100 near-player entities >2.0 cells x4 -> L3 hard reload (normal play)
+        private const int HeavySwarmSevereNearPosL3Streak = 6; // ~12s sustained during heavy active swarm
         private const int HeavySwarmAwakeDynamicThreshold = 12000;
         private const int HeavySwarmAggroThreshold = 2500;
         private const double HardResyncSafetyFloorMs = 20000.0;
+        private const double HeavySwarmSevereNearPosL3CooldownMs = 120000.0;
         private const double StructuralResyncCooldownMs = 120000.0;
         private const double LongPeriodRealignMs = 300000.0; // 5 min continuous non-zombie substantive divergence
         private const double ManualResyncAdvisoryIntervalMs = 45000.0;
         private static double _lastManualResyncAdvisoryTicks = -100000.0;
+
+        internal static bool EvaluateWideNearPosDrift(
+            int nearPlayerCompared,
+            int nearPlayerDrifted5,
+            int nearPlayerDrifted2,
+            float nearPlayerRms,
+            int lifeDiffCount,
+            int missingNonZombieOnClient)
+        {
+            int minNearD2 = Math.Max(60, nearPlayerCompared / 40);
+            if (nearPlayerDrifted2 >= minNearD2)
+                return true;
+            if (missingNonZombieOnClient >= 3 && nearPlayerDrifted2 >= 25)
+                return true;
+
+            // Absorb pure 0.5..2.0 cell micro-drift (zero combat/HP impact) asynchronously instead of
+            // triggering an L2 full-level reload.
+            int minWideNearDrifted5 = Math.Max(128, nearPlayerCompared / 5);
+            if (nearPlayerDrifted5 >= minWideNearDrifted5 && (nearPlayerRms >= 1.15f || lifeDiffCount >= 16))
+                return true;
+
+            return nearPlayerRms >= 2.2f && nearPlayerDrifted5 >= 32;
+        }
+
+        internal static int ComputeSevereNearPosL3Threshold(int nearPlayerCompared, int missingNonZombieOnClient, bool isHeavySwarm)
+        {
+            if (!isHeavySwarm)
+                return 100;
+            if (missingNonZombieOnClient >= 6)
+                return 150;
+            return Math.Max(300, nearPlayerCompared / 15);
+        }
+
+        internal static int ComputeSevereNearPosL3RequiredStreak(bool isHeavySwarm)
+        {
+            return isHeavySwarm ? HeavySwarmSevereNearPosL3Streak : SevereNearPosL3Streak;
+        }
+
+        internal static double ComputeL3ResyncCooldownMs(bool isPurePosOnlyL3, bool isHeavySwarm)
+        {
+            return (isPurePosOnlyL3 && isHeavySwarm)
+                ? HeavySwarmSevereNearPosL3CooldownMs
+                : HardResyncSafetyFloorMs;
+        }
 
         private static bool IsHeavyActiveSwarmForReloadDeferral(int aggroZombieCount)
         {
@@ -526,6 +612,7 @@ namespace TABCoopMod.Sync
         private static readonly Dictionary<byte, double> _peerLastPosSyncSentTicks = new Dictionary<byte, double>();
         private static readonly Dictionary<byte, double> _peerLastFullPosAlignSentTicks = new Dictionary<byte, double>();
         private static readonly Dictionary<ulong, int> _lastEntityPosCorrectedTick = new Dictionary<ulong, int>();
+        private static readonly Dictionary<ulong, int> _crossWallBlockedStreak = new Dictionary<ulong, int>();
         private static bool _desyncDumped;
 
         internal static bool IsElapsedWithinCooldown(int prevTick, int curTick, int cooldownTicks)
@@ -747,6 +834,8 @@ namespace TABCoopMod.Sync
         private static double _clientHostLoadingPhaseSinceTicks = -1.0;
         private static int _clientSnapshotStallStreak;
         private static int _clientLastStallChunkCount = -1;
+        private static bool _clientSnapshotRecoveryActive;
+        private static bool _clientSnapshotMadeRecoveryProgress;
         private static long _lastReturnedToLobbySwTs;
         private const double LobbyBandwidthProbeSettleMs = 4000.0;
 
@@ -1698,6 +1787,7 @@ namespace TABCoopMod.Sync
             _peerLastPosSyncSentTicks.Clear();
             _peerLastFullPosAlignSentTicks.Clear();
             _lastEntityPosCorrectedTick.Clear();
+            _crossWallBlockedStreak.Clear();
             _driftOnsetLogged = false;
             _hostLastPauseKeepaliveSentTicks = -100000.0;
             _clientHostPauseKeepaliveUntilTicks = -1.0;

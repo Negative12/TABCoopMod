@@ -279,6 +279,8 @@ namespace TABCoopMod.Sync
                     _clientHostLoadingPhaseSinceTicks = -1.0;
                     _clientSnapshotStallStreak = 0;
                     _clientLastStallChunkCount = -1;
+                    _clientSnapshotRecoveryActive = false;
+                    _clientSnapshotMadeRecoveryProgress = false;
                     _lastSnapshotRxTicks = DXHelper_Environment.Ticks;
                     _lastSnapshotChunkRequestTicks = _lastSnapshotRxTicks;
                     if (_clientRxLastSampleTicks < 0.0)
@@ -385,11 +387,12 @@ namespace TABCoopMod.Sync
                     if (!Transport.IsHost || _activeSnapshotSavBytes == null || _activeSnapshotTotalChunks <= 0) break;
                     bool needBegin = r.ReadBoolean();
                     ushort reqCount = r.ReadUInt16();
-                    var requested = new List<int>(Math.Min((int)reqCount, 64));
+                    const int MaxRequestedChunksPerPacket = 128;
+                    var requested = new List<int>(Math.Min((int)reqCount, MaxRequestedChunksPerPacket));
                     for (int i = 0; i < reqCount && r.BaseStream.Position + 4 <= r.BaseStream.Length; i++)
                     {
                         int idx = r.ReadInt32();
-                        if (idx >= 0 && idx < _activeSnapshotTotalChunks && requested.Count < 64)
+                        if (idx >= 0 && idx < _activeSnapshotTotalChunks && requested.Count < MaxRequestedChunksPerPacket)
                             requested.Add(idx);
                     }
                     double nowReqTicks = DXHelper_Environment.Ticks;
@@ -1084,10 +1087,13 @@ namespace TABCoopMod.Sync
                     bool widePosDrift;
                     if (!IsStrictMode && hasNearPlayerMetrics)
                     {
-                        int minWideNearDrifted5 = Math.Max(64, nearPlayerCompared / 8);
-                        widePosDrift = nearPlayerDrifted2 >= 40
-                            || nearPlayerDrifted5 >= minWideNearDrifted5
-                            || (nearPlayerRms >= 2.2f && nearPlayerDrifted5 >= 24);
+                        widePosDrift = EvaluateWideNearPosDrift(
+                            nearPlayerCompared,
+                            nearPlayerDrifted5,
+                            nearPlayerDrifted2,
+                            nearPlayerRms,
+                            lifeDiffCount,
+                            missingNonZombieOnClient);
                     }
                     else
                     {
@@ -1101,7 +1107,14 @@ namespace TABCoopMod.Sync
                     else
                         peerState.ConsecutivePosExceeded = 0;
 
-                    if (hasNearPlayerMetrics && nearPlayerDrifted2 >= 100)
+                    int liveAggroForThreshold = _hostTickDigests.TryGetValue(pTick, out var hRecThreshold)
+                        ? hRecThreshold.Digest.AggroZombieCount
+                        : 0;
+                    bool isHeavySwarmNow = !IsStrictMode && IsHeavyActiveSwarmForReloadDeferral(liveAggroForThreshold);
+                    int severeNearPosThreshold = ComputeSevereNearPosL3Threshold(nearPlayerCompared, missingNonZombieOnClient, isHeavySwarmNow);
+                    int severeNearPosRequiredStreak = ComputeSevereNearPosL3RequiredStreak(isHeavySwarmNow);
+
+                    if (hasNearPlayerMetrics && nearPlayerDrifted2 >= severeNearPosThreshold)
                         peerState.ConsecutiveSevereNearPosDrift++;
                     else
                         peerState.ConsecutiveSevereNearPosDrift = 0;
@@ -1176,12 +1189,13 @@ namespace TABCoopMod.Sync
                     }
 
                     // L3: Severe table corruption, severe building infection cascade, or large-scale parallel battlefield penetrates cooldown.
-                    bool triggerL3StatsResync = !IsStrictMode && (
+                    bool triggerStructuralL3 = !IsStrictMode && (
                         peerState.ConsecutiveIdCollisions >= IdCollisionReloadStreak
                         || peerState.ConsecutiveSevereInfectionCascade >= InfectionCascadeReloadStreak
                         || (structInfAligned >= SevereInfectionCascadePerEpoch && peerState.ConsecutiveInfectionCascade >= 2)
-                        || peerState.ConsecutiveSevereMissingBattlefield >= SevereParallelBattlefieldStreak
-                        || peerState.ConsecutiveSevereNearPosDrift >= SevereNearPosL3Streak);
+                        || peerState.ConsecutiveSevereMissingBattlefield >= SevereParallelBattlefieldStreak);
+                    bool triggerSevereNearPosL3 = !IsStrictMode && peerState.ConsecutiveSevereNearPosDrift >= severeNearPosRequiredStreak;
+                    bool triggerL3StatsResync = triggerStructuralL3 || triggerSevereNearPosL3;
 
                     // L2: Bidirectional missing entities, moderate infection cascade, near-player drift, unaligned Boss, or sustained mild ID collision.
                     bool triggerMissingResync = !IsStrictMode && peerState.ConsecutiveMissingOnClient >= MissingEntityReloadStreak;
@@ -1195,9 +1209,7 @@ namespace TABCoopMod.Sync
                     if (!IsAnySnapshotSyncActive)
                     {
                         double now = DXHelper_Environment.Ticks;
-                        int liveAggro = _hostTickDigests.TryGetValue(pTick, out var hRecSwarm)
-                            ? hRecSwarm.Digest.AggroZombieCount
-                            : 0;
+                        int liveAggro = liveAggroForThreshold;
                         if (triggerL3StatsResync)
                         {
                             string l3Reason = peerState.ConsecutiveIdCollisions >= IdCollisionReloadStreak
@@ -1207,15 +1219,17 @@ namespace TABCoopMod.Sync
                                     ? $"SevereInfectionCascade(inf={structInfAligned},streak={peerState.ConsecutiveInfectionCascade})"
                                     : peerState.ConsecutiveSevereMissingBattlefield >= SevereParallelBattlefieldStreak
                                         ? $"ParallelBattlefield(missC={missingOnClient},missH={missingOnHost})"
-                                        : $"SevereNearPosDrift(nearD2={nearPlayerDrifted2})";
-                            if (EnableAutoResync && (now - _lastAutoResyncTicks >= HardResyncSafetyFloorMs))
+                                        : $"SevereNearPosDrift(nearD2={nearPlayerDrifted2},thr={severeNearPosThreshold})";
+                            bool purePosOnlyL3 = !triggerStructuralL3 && triggerSevereNearPosL3;
+                            double requiredL3CooldownMs = ComputeL3ResyncCooldownMs(purePosOnlyL3, isHeavySwarmNow);
+                            if (EnableAutoResync && (now - _lastAutoResyncTicks >= requiredL3CooldownMs))
                             {
                                 _lastAutoResyncTicks = now;
                                 ResetTieredResyncState();
                                 ModLogger.WarnImmediate($"[CoopSessionManager] L3 Hard Auto-resync triggered for Client({senderId}) at Tick {pTick}: {l3Reason}.");
                                 RequestSnapshotBroadcast();
                             }
-                            else if (!EnableAutoResync)
+                            else if (!EnableAutoResync || purePosOnlyL3)
                             {
                                 EmitManualResyncAdvisoryBanner($"l3:{l3Reason}");
                             }

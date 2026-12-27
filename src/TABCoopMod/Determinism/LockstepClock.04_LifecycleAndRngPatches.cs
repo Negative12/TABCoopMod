@@ -98,6 +98,7 @@ namespace TABCoopMod.Determinism
                     ActiveUpdateEntityManager.PrepareForTick(game);
                     SwarmAlgorithmicOptManager.PumpDeferredMobilizations(game);
                     ZombieSimulationLodManager.RebuildForTick(game);
+                    DeterministicPhysics.DeterministicPhysicsWorld.PrepareForParallelQueries();
                     PrecomputedPerceptionManager.PrecomputeForTick(game);
                     SwarmAlgorithmicOptManager.PrecomputePlayerWatchersForTick(game);
                 }

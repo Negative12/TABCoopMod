@@ -886,6 +886,101 @@ namespace TABCoopMod.Tests
             Assert.False(Sync.CoopSessionManager.ShouldSkipOrderedSnapshotRetransmit(10000.0, 60000.0, 128000, 1.0));
         }
 
+        [Fact]
+        public void LanTcpBulkStallLimit_VirtualLanRouteSelection_FastRecovery_AndHeavySwarmL3Thresholds()
+        {
+            double scale = TABCoopMod.Testing.TestHarnessConfig.TimeoutScale;
+
+            // 1. VirtualLan bulk snapshot streaming must tolerate normal TCP congestion pauses (>963ms)
+            Assert.Equal(1500.0, LanTcpUpgradeManager.ComputeStallDemoteLimitMs(DirectCandidateKind.VirtualLan, 0L, 1.0));
+            Assert.Equal(4500.0, LanTcpUpgradeManager.ComputeStallDemoteLimitMs(DirectCandidateKind.VirtualLan, 512 * 1024L, 1.0));
+            Assert.Equal(2800.0, LanTcpUpgradeManager.ComputeStallDemoteLimitMs(DirectCandidateKind.LanIPv4, 0L, 1.0));
+            Assert.Equal(6000.0, LanTcpUpgradeManager.ComputeStallDemoteLimitMs(DirectCandidateKind.LanIPv4, 512 * 1024L, 1.0));
+
+            // 2. Unmeasured VirtualLan (0 KB/s after reconnect) yields to proven >=2 MB/s Direct StunIPv4;
+            //    physical LanIPv4 stays on LAN TCP.
+            Assert.True(SteamP2PTransport.ShouldPreferAlternateSnapshotRouteOverVirtualLan(DirectCandidateKind.VirtualLan, 0u, 3086u));
+            Assert.False(SteamP2PTransport.ShouldPreferAlternateSnapshotRouteOverVirtualLan(DirectCandidateKind.VirtualLan, 0u, 1500u));
+            Assert.False(SteamP2PTransport.ShouldPreferAlternateSnapshotRouteOverVirtualLan(DirectCandidateKind.LanIPv4, 0u, 3086u));
+            Assert.True(SteamP2PTransport.ShouldPreferAlternateSnapshotRouteOverVirtualLan(DirectCandidateKind.VirtualLan, 1000u, 1600u));
+
+            // 3. Collapsed stall rate (0.1 KB/s = 102 B/s) requests 64 chunks, and active recovery with
+            //    progress uses short burst wait (900..1500ms) and 128-chunk batches instead of 5s x 16 chunks.
+            Assert.Equal(64, Sync.CoopSessionManager.ComputeAdaptiveSnapshotRequestBatchCap(102.4));
+            Assert.Equal(16, Sync.CoopSessionManager.ComputeAdaptiveSnapshotRequestBatchCap(15.0 * 1024.0));
+            Assert.True(Sync.CoopSessionManager.ComputeSnapshotRecoveryWaitMs(102.4, 0, recoveryActive: false, madeProgressSinceLastReq: false) >= 5000.0 * scale);
+            Assert.Equal(1500.0 * scale, Sync.CoopSessionManager.ComputeSnapshotRecoveryWaitMs(102.4, 0, recoveryActive: true, madeProgressSinceLastReq: true));
+            Assert.Equal(900.0 * scale, Sync.CoopSessionManager.ComputeSnapshotRecoveryWaitMs(512.0 * 1024.0, 0, recoveryActive: true, madeProgressSinceLastReq: true));
+            Assert.Equal(128, Sync.CoopSessionManager.ComputeSnapshotRecoveryBatchCap(102.4, recoveryActive: true, madeProgressSinceLastReq: true));
+            Assert.Equal(128, Sync.CoopSessionManager.ComputeSnapshotRecoveryBatchCap(512.0 * 1024.0, recoveryActive: true, madeProgressSinceLastReq: true));
+            Assert.Equal(16, Sync.CoopSessionManager.ComputeSnapshotRecoveryBatchCap(15.0 * 1024.0, recoveryActive: true, madeProgressSinceLastReq: true));
+
+            // 4. Heavy-swarm L3 SevereNearPosDrift raises threshold/streak/cooldown while preserving
+            //    normal-play sensitivity and structural L3 20s floor.
+            Assert.Equal(100, Sync.CoopSessionManager.ComputeSevereNearPosL3Threshold(nearPlayerCompared: 5000, missingNonZombieOnClient: 0, isHeavySwarm: false));
+            Assert.Equal(4, Sync.CoopSessionManager.ComputeSevereNearPosL3RequiredStreak(isHeavySwarm: false));
+            Assert.Equal(20000.0, Sync.CoopSessionManager.ComputeL3ResyncCooldownMs(isPurePosOnlyL3: true, isHeavySwarm: false));
+
+            Assert.Equal(300, Sync.CoopSessionManager.ComputeSevereNearPosL3Threshold(nearPlayerCompared: 3000, missingNonZombieOnClient: 0, isHeavySwarm: true));
+            Assert.Equal(600, Sync.CoopSessionManager.ComputeSevereNearPosL3Threshold(nearPlayerCompared: 9000, missingNonZombieOnClient: 0, isHeavySwarm: true));
+            Assert.Equal(150, Sync.CoopSessionManager.ComputeSevereNearPosL3Threshold(nearPlayerCompared: 9000, missingNonZombieOnClient: 6, isHeavySwarm: true));
+            Assert.Equal(6, Sync.CoopSessionManager.ComputeSevereNearPosL3RequiredStreak(isHeavySwarm: true));
+            Assert.Equal(120000.0, Sync.CoopSessionManager.ComputeL3ResyncCooldownMs(isPurePosOnlyL3: true, isHeavySwarm: true));
+            Assert.Equal(20000.0, Sync.CoopSessionManager.ComputeL3ResyncCooldownMs(isPurePosOnlyL3: false, isHeavySwarm: true));
+        }
+
+        [Fact]
+        public void AsyncPosAlign_DefenseFavorDeadlockClosed_AndWidePosDriftAbsorbsZeroCombatMicroDrift()
+        {
+            // 1. Client/Host defense-zone favorKeepFar pairing must have ZERO deadlock band:
+            //    whenever Client defers an engaged zombie at dist >= 1.25 cells, Host accepts pulling it outward.
+            float distSqH_Mid = 10.0f * 10.0f;
+            float distSqC_MidPlus15 = 11.5f * 11.5f;
+            Assert.True(Sync.CoopSessionManager.ShouldClientDeferDefenseNudgeToFavorFar(
+                hasCurDist: true, dist: 1.5f, distSqC: distSqC_MidPlus15, distSqH: distSqH_Mid));
+            float hostMinMid = Sync.CoopSessionManager.ComputeHostFavorMinOutwardDist(
+                isBoss: false, isEngagedOrDamaged: true, hostCurDistSq: distSqH_Mid);
+            Assert.True(1.5f >= hostMinMid, $"Expected Host min outward ({hostMinMid}) <= 1.5f to prevent deadlock");
+
+            // Small <1.25 cell same-side nudge away from wall contact converges directly on Client (not deferred)
+            float distSqC_MidPlus08 = 10.8f * 10.8f;
+            Assert.False(Sync.CoopSessionManager.ShouldClientDeferDefenseNudgeToFavorFar(
+                hasCurDist: true, dist: 0.8f, distSqC: distSqC_MidPlus08, distSqH: distSqH_Mid));
+
+            // Lateral drift along the wall (same radial distance) converges directly on Client
+            Assert.False(Sync.CoopSessionManager.ShouldClientDeferDefenseNudgeToFavorFar(
+                hasCurDist: true, dist: 2.0f, distSqC: distSqH_Mid, distSqH: distSqH_Mid));
+
+            // Wall-contact zone (<3.5 cells from player structure): Client still protects at >=0.35 radAdv,
+            // and Host lowers engaged minOutwardDist to 0.50 cells so wall-biting zombies pull back cleanly.
+            float distSqH_Wall = 2.0f * 2.0f;
+            float distSqC_WallPlus06 = 2.6f * 2.6f;
+            Assert.True(Sync.CoopSessionManager.ShouldClientDeferDefenseNudgeToFavorFar(
+                hasCurDist: true, dist: 0.6f, distSqC: distSqC_WallPlus06, distSqH: distSqH_Wall));
+            float hostMinWall = Sync.CoopSessionManager.ComputeHostFavorMinOutwardDist(
+                isBoss: false, isEngagedOrDamaged: true, hostCurDistSq: distSqH_Wall);
+            Assert.True(0.6f >= hostMinWall, $"Expected wall-contact Host min outward ({hostMinWall}) <= 0.6f");
+
+            // Outside defense zone (!hasCurDist) never pulls inward onto base
+            Assert.True(Sync.CoopSessionManager.ShouldClientDeferDefenseNudgeToFavorFar(
+                hasCurDist: false, dist: 0.8f, distSqC: float.MaxValue, distSqH: distSqH_Mid));
+
+            // 2. L2 widePosDrift absorbs zero-combat-impact 0.5-cell micro-drift (like log Reload #1:
+            //    NearD2=20, NearD5=1550, NearRms=0.50, LifeDiff=0, nonZMiss=0), while still catching real splits.
+            Assert.False(Sync.CoopSessionManager.EvaluateWideNearPosDrift(
+                nearPlayerCompared: 12000, nearPlayerDrifted5: 1550, nearPlayerDrifted2: 20,
+                nearPlayerRms: 0.50f, lifeDiffCount: 0, missingNonZombieOnClient: 0));
+            Assert.True(Sync.CoopSessionManager.EvaluateWideNearPosDrift(
+                nearPlayerCompared: 1000, nearPlayerDrifted5: 120, nearPlayerDrifted2: 65,
+                nearPlayerRms: 1.40f, lifeDiffCount: 20, missingNonZombieOnClient: 0));
+            Assert.True(Sync.CoopSessionManager.EvaluateWideNearPosDrift(
+                nearPlayerCompared: 1000, nearPlayerDrifted5: 250, nearPlayerDrifted2: 15,
+                nearPlayerRms: 0.90f, lifeDiffCount: 20, missingNonZombieOnClient: 0));
+            Assert.True(Sync.CoopSessionManager.EvaluateWideNearPosDrift(
+                nearPlayerCompared: 2000, nearPlayerDrifted5: 40, nearPlayerDrifted2: 25,
+                nearPlayerRms: 1.00f, lifeDiffCount: 0, missingNonZombieOnClient: 3));
+        }
+
         private sealed class FakeHostSnapshotTransport : INetworkTransport, ITransportDiagnostics
         {
             public bool IsActive => true;

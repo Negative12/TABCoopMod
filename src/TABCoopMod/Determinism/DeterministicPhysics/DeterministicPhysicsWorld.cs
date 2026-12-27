@@ -187,6 +187,12 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
             _engine.MarkTopologyDirty();
         }
 
+        public static void PrepareForParallelQueries()
+        {
+            if (IsActive)
+                _engine.PrepareForParallelQueries();
+        }
+
         public static bool TryGetPosVelFast(IntPtr handle, out PointF pos, out PointF vel)
         {
             return _engine.TryGetPosVel(handle, out pos, out vel);

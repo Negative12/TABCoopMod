@@ -322,13 +322,71 @@ namespace TABCoopMod.Patches
                 : null;
         }
 
+        public static bool ShouldUseSafeDisconnectedCheck(
+            bool usesRewrittenEnergySystem,
+            bool isMultiFactionActive,
+            bool isSessionActive,
+            bool isDeterministicActive,
+            bool isModCreatedLevel,
+            bool isOwnershipInitialized)
+        {
+            return EnergyGridMultiBasePatch.ShouldUseRefCountedRebuild(
+                usesRewrittenEnergySystem,
+                isMultiFactionActive,
+                isSessionActive,
+                isDeterministicActive,
+                isModCreatedLevel,
+                isOwnershipInitialized);
+        }
+
+        /// <summary>
+        /// Three-pass deactivation for disconnected CEnergyTransferer islands:
+        /// 1) Disable every disconnected tower (HasEnergyConnection=false + UpdateEnabled) before any grid unstamp;
+        /// 2) Unstamp every disconnected tower from energyGrid (UpdateGrid sees Enabled=false != _IsActive=true);
+        /// 3) Re-assert HasEnergyConnection=false + UpdateEnabled + UpdateGrid on all disconnected towers in case
+        ///    an earlier tower's NotifyNeighbors refreshed an already-unstamped sibling while a third sibling was
+        ///    still stamped on energyGrid, eliminating the 30Hz power-flicker &amp; PathFinderFast TPS collapse.
+        /// </summary>
+        internal static void DeactivateDisconnectedTransferers<TComp>(
+            IList<TComp> remaining,
+            Action<TComp> setDisconnected,
+            Action<TComp> updateEnabled,
+            Action<TComp> updateGrid)
+        {
+            if (remaining == null || remaining.Count == 0)
+                return;
+
+            for (int i = 0; i < remaining.Count; i++)
+            {
+                var comp = remaining[i];
+                setDisconnected(comp);
+                updateEnabled(comp);
+            }
+
+            for (int i = 0; i < remaining.Count; i++)
+            {
+                updateGrid(remaining[i]);
+            }
+
+            for (int i = 0; i < remaining.Count; i++)
+            {
+                var comp = remaining[i];
+                setDisconnected(comp);
+                updateEnabled(comp);
+                updateGrid(comp);
+            }
+        }
+
         [HarmonyPrefix]
         public static bool Prefix()
         {
-            if (ModLoaderCompat.UsesRewrittenEnergySystem)
-                return true;
-            if (!CoopSessionManager.IsMultiFactionActive
-                && !(FactionOwnershipTracker.IsModCreatedLevel && FactionOwnershipTracker.IsInitialized))
+            if (!ShouldUseSafeDisconnectedCheck(
+                ModLoaderCompat.UsesRewrittenEnergySystem,
+                CoopSessionManager.IsMultiFactionActive,
+                CoopSessionManager.IsSessionActive,
+                LockstepClock.IsDeterministicModeActive,
+                FactionOwnershipTracker.IsModCreatedLevel,
+                FactionOwnershipTracker.IsInitialized))
                 return true;
             var ccs = GameBridge.GetEnergyAnchorCommandCenters();
             if (ccs.Count == 0)
@@ -392,14 +450,21 @@ namespace TABCoopMod.Patches
                 }
             }
 
-            for (int i = 0; i < remaining.Count; i++)
+            if (remaining.Count > 0 && GameBridge.TypeBuilding != null)
             {
-                var ent = remaining[i].Entity;
-                if (ent != null && GameBridge.TypeBuilding != null && GameBridge.TypeBuilding.IsInstanceOfType(ent))
+                var disconnectedBuildings = new List<DXComponent>(remaining.Count);
+                for (int i = 0; i < remaining.Count; i++)
                 {
-                    GameBridge.SetBuildingHasEnergyConnection(ent, false);
-                    GameBridge.InvokeCEnergyTransfererUpdateGrid(remaining[i]);
+                    var ent = remaining[i].Entity;
+                    if (ent != null && GameBridge.TypeBuilding.IsInstanceOfType(ent))
+                        disconnectedBuildings.Add(remaining[i]);
                 }
+
+                DeactivateDisconnectedTransferers(
+                    disconnectedBuildings,
+                    comp => GameBridge.SetBuildingHasEnergyConnection(comp.Entity, false),
+                    comp => GameBridge.InvokeStructureUpdateEnabled(comp.Entity),
+                    comp => GameBridge.InvokeCEnergyTransfererUpdateGrid(comp));
             }
 
             return false;

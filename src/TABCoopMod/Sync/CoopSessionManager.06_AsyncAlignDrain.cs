@@ -455,7 +455,9 @@ namespace TABCoopMod.Sync
 
                         float minThreshold = GameBridge.GetEntityPositionSnapThreshold(e, out float damping);
                         if (dist < minThreshold) continue;
-                        if (dist < 0.55f && damping < 0.90f)
+                        if (isZombie && dist >= ZombiePathClearSnapCells)
+                            damping = 1.0f;
+                        else if (dist < 0.55f && damping < 0.90f)
                             damping = 0.90f;
 
                         float applyDx = dist < 2.2f ? d.Dx * damping : d.Dx;
@@ -583,9 +585,7 @@ namespace TABCoopMod.Sync
                                 }
                                 else
                                 {
-                                    bool curIsSafer = !hasCurDist
-                                        || (distSqC > distSqH
-                                            && (Math.Sqrt(distSqC) - Math.Sqrt(distSqH)) >= PlayerDefenseCoarseGrid.MinFarAdvantageCells);
+                                    bool curIsSafer = ShouldClientDeferDefenseNudgeToFavorFar(hasCurDist, dist, distSqC, distSqH);
                                     if (curIsSafer)
                                     {
                                         if (PlayerDefenseCoarseGrid.IsZombieFallbackCellWalkable(curPos.X, curPos.Y, nCells))
@@ -630,7 +630,43 @@ namespace TABCoopMod.Sync
                                     || !PlayerDefenseCoarseGrid.IsZombieSnapSegmentClear(
                                         curPos.X, curPos.Y, nx, ny, nCells, PlayerDefenseCoarseGrid.ZombieSolidTerrainAndWallMask)))
                                 {
-                                    if (dist > 1.5f && targetNearPlayer && idNotShifted && item.ApplyCorrection
+                                    if (!hasCurDist && dist >= CrossWallBlockedFavorKillMinCells)
+                                        hasCurDist = defenseGrid.TryGetMinDistSqToPlayer(curPos.X, curPos.Y, out distSqC);
+                                    bool curNearPlayer = hasCurDist && distSqC <= PlayerDefenseCoarseGrid.MaxSafeRadiusSq;
+                                    bool nearAnyDefense = targetNearPlayer || curNearPlayer;
+
+                                    // If a non-Boss zombie stays trapped across a wall/obstacle inside the defense zone
+                                    // for >= 2 consecutive epochs at >= 2.5 cells, resolve it via player-favorable kill
+                                    // instead of letting cross-wall stragglers pin NearD2/MaxDelta into a full reload.
+                                    bool killedBlocked = false;
+                                    if (nearAnyDefense && dist >= CrossWallBlockedFavorKillMinCells
+                                        && idNotShifted && item.ApplyCorrection
+                                        && !GameBridge.IsBossZombieType(e.GetType()))
+                                    {
+                                        if (_crossWallBlockedStreak.Count > 1024)
+                                            _crossWallBlockedStreak.Clear();
+                                        int blockedStreak = (_crossWallBlockedStreak.TryGetValue(e.ID, out int prevBlocked) ? prevBlocked : 0) + 1;
+                                        if (blockedStreak >= CrossWallBlockedFavorKillStreak)
+                                        {
+                                            _crossWallBlockedStreak.Remove(e.ID);
+                                            _lastEntityPosCorrectedTick[e.ID] = liveSimTick;
+                                            MarkZombieKilledRemotely(e.ID);
+                                            if (GameBridge.TryCorrectLife(e, 0, forceKill: true))
+                                                defenseZoneKillsApplied++;
+                                            (localDefenseKilledIds ?? (localDefenseKilledIds = new HashSet<ulong>())).Add(e.ID);
+                                            var fkList = item.FavorKillZombiesForHost ?? (item.FavorKillZombiesForHost = new List<ulong>(16));
+                                            if (fkList.Count < MaxFavorKillsPerEpoch && !fkList.Contains(e.ID))
+                                                fkList.Add(e.ID);
+                                            killedBlocked = true;
+                                        }
+                                        else
+                                        {
+                                            _crossWallBlockedStreak[e.ID] = blockedStreak;
+                                        }
+                                    }
+
+                                    if (!killedBlocked
+                                        && dist > 1.5f && targetNearPlayer && idNotShifted && item.ApplyCorrection
                                         && (!hasCurDist || distSqC > distSqH)
                                         && PlayerDefenseCoarseGrid.IsZombieFallbackCellWalkable(curPos.X, curPos.Y, nCells))
                                     {
@@ -652,6 +688,9 @@ namespace TABCoopMod.Sync
                             continue;
                         }
 
+                        if (_crossWallBlockedStreak.Count > 0)
+                            _crossWallBlockedStreak.Remove(e.ID);
+
                         float actualDx = nx - e.Position.X;
                         float actualDy = ny - e.Position.Y;
                         Point prevCell = e.Cell;
@@ -659,14 +698,15 @@ namespace TABCoopMod.Sync
                         bool isParkedKin = isZombie && SwarmAlgorithmicOptManager.IsKinematicBodyParked(e);
                         bool isDormantOffMap = isZombie && ZombieSimulationLodManager.IsDormantBodyParkedOffMap(e);
                         bool skipBodyPhysWrite = isParkedKin || isDormantOffMap;
-                        bool clearZombiePath = dist >= 2.0f;
-                        if (isParkedKin && clearZombiePath)
+                        bool clearZombiePath = dist >= ZombiePathClearSnapCells;
+                        bool unparkForLargeSnap = dist >= 2.0f;
+                        if (isParkedKin && unparkForLargeSnap)
                         {
                             // Large jump/teleport on an M6-parked zombie: stage unpark so the physics thread
                             // switches Static -> Dynamic and restores body.PhysicPosition from e.Position cleanly.
                             SwarmAlgorithmicOptManager.UnparkKinematicBody(e);
                         }
-                        if (isDormantOffMap && clearZombiePath)
+                        if (isDormantOffMap && unparkForLargeSnap)
                         {
                             ZombieSimulationLodManager.WakeDormantEntity(e);
                         }
@@ -959,9 +999,11 @@ namespace TABCoopMod.Sync
                         if (GameBridge.IsZombieMidJump(e) && dist < 4.0f)
                             continue;
 
-                        float minOutwardDist = (!isBoss && GameBridge.IsZombieEngagedOrDamaged(e, curGameTimeMs))
-                            ? 3.5f
-                            : MinAsyncPosSnapCells;
+                        bool isEngaged = !isBoss && GameBridge.IsZombieEngagedOrDamaged(e, curGameTimeMs);
+                        float minOutwardDist = ComputeHostFavorMinOutwardDist(
+                            isBoss,
+                            isEngaged,
+                            hasHostCurDist ? curDistSq : float.MaxValue);
                         float maxKeepFarDist = isBoss ? MaxWildernessZombieSnapCells : MaxAsyncZombieSnapCells;
                         bool canMoveOutward = targetWalkable
                             && dist >= minOutwardDist

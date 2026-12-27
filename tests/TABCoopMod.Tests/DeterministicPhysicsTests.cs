@@ -949,5 +949,72 @@ namespace TABCoopMod.Tests
                 eng.Step(1f / 12f);
             }
         }
+
+        [Fact]
+        public void RayCastBody_HitsDynamicBeforeFirstStep_MovedOutsideStep_AndConcurrentDirtyQueriesAreSafe()
+        {
+            using (var eng = new DeterministicPhysicsEngine { ConfiguredWorkers = 4 })
+            {
+                var wallEnt = MakeStubEntity(5001UL);
+                var wallBody = MakeStubBody(wallEnt, DXPhysicalShape.Rectangle);
+                IntPtr hWall = eng.CreateBody(DXPhysicalShape.Rectangle, 0f, 80f, 50f, 2f, 6f, DXBodyType.Static, wallBody, wallEnt);
+                eng.SetCategoryMask(hWall, 1u);
+                eng.SetCollisionMask(hWall, 0u);
+
+                var z1Ent = MakeStubEntity(5002UL);
+                var z1Body = MakeStubBody(z1Ent, DXPhysicalShape.Circle);
+                IntPtr hZ1 = eng.CreateBody(DXPhysicalShape.Circle, 1f, 50f, 50f, 0.4f, 0f, DXBodyType.Dynamic, z1Body, z1Ent);
+                eng.SetCategoryMask(hZ1, 4u);
+                eng.SetCollisionMask(hZ1, 7u);
+
+                var z2Ent = MakeStubEntity(5003UL);
+                var z2Body = MakeStubBody(z2Ent, DXPhysicalShape.Circle);
+                IntPtr hZ2 = eng.CreateBody(DXPhysicalShape.Circle, 1f, 60f, 60f, 0.4f, 0f, DXBodyType.Dynamic, z2Body, z2Ent);
+                eng.SetCategoryMask(hZ2, 4u);
+                eng.SetCollisionMask(hZ2, 0u); // on-map ungridded dynamic body (e.g. mid-jump Harpy)
+
+                // 1. Before the very first Step() (_dynQueryGridValid == false, _staticGridDirty == true,
+                //    _dynTopologyDirty == true), concurrent queries from parallel perception / logic workers
+                //    must safely rebuild grids and RayCastBody must still detect regular dynamic bodies.
+                var exceptions = new System.Collections.Concurrent.ConcurrentBag<Exception>();
+                var hitIds = new ulong[8];
+                System.Threading.Tasks.Parallel.For(0, 8, w =>
+                {
+                    try
+                    {
+                        var hit = eng.RayCastBody(new PointF(40f, 50f), new PointF(70f, 50f), 4u, out float frac);
+                        hitIds[w] = (hit?.UserData as DXEntity)?.ID ?? 0UL;
+                        var list = new List<DXEntity>();
+                        eng.QueryRadius(new PointF(50f, 50f), 3f, 4u, list);
+                        if (list.Count != 1 || list[0].ID != 5002UL)
+                            throw new Exception($"Unexpected QueryRadius count={list.Count}");
+                        list.Clear();
+                        eng.QueryArea(new RectangleF(48f, 48f, 4f, 4f), 4u, list);
+                        if (list.Count != 1 || list[0].ID != 5002UL)
+                            throw new Exception($"Unexpected QueryArea count={list.Count}");
+                    }
+                    catch (Exception ex)
+                    {
+                        exceptions.Add(ex);
+                    }
+                });
+                Assert.Empty(exceptions);
+                for (int w = 0; w < 8; w++)
+                    Assert.Equal(5002UL, hitIds[w]);
+
+                // 2. Step once so _dynQueryGridValid becomes true; verify both on-map CollisionMask==0u bodies
+                //    and bodies moved across cells outside Step() via SetPosition are hit by RayCastBody.
+                eng.Step(1f / 12f);
+
+                var hitUngridded = eng.RayCastBody(new PointF(55f, 60f), new PointF(65f, 60f), 4u, out _);
+                Assert.NotNull(hitUngridded);
+                Assert.Equal(5003UL, (hitUngridded.UserData as DXEntity)?.ID);
+
+                eng.SetPosition(hZ1, 25f, 25f);
+                var hitMoved = eng.RayCastBody(new PointF(20f, 25f), new PointF(30f, 25f), 4u, out _);
+                Assert.NotNull(hitMoved);
+                Assert.Equal(5002UL, (hitMoved.UserData as DXEntity)?.ID);
+            }
+        }
     }
 }

@@ -1210,6 +1210,7 @@ namespace TABCoopMod.Sync
             _peerLastPosSyncSentTicks.Clear();
             _peerLastFullPosAlignSentTicks.Clear();
             _lastEntityPosCorrectedTick.Clear();
+            _crossWallBlockedStreak.Clear();
             ClearMultiFactionLiveSyncQueues();
             _pendingHostSnapshotExport = false;
             _pendingClientSnapshotLoadPath = null;
@@ -1250,6 +1251,8 @@ namespace TABCoopMod.Sync
             _clientHostLoadingPhaseSinceTicks = -1.0;
             _clientSnapshotStallStreak = 0;
             _clientLastStallChunkCount = -1;
+            _clientSnapshotRecoveryActive = false;
+            _clientSnapshotMadeRecoveryProgress = false;
             System.Threading.Interlocked.Exchange(ref _lastReturnedToLobbySwTs, 0);
             ClearActiveSnapshotCache();
             _peerSmoothedMsptMs.Clear();
@@ -1400,6 +1403,8 @@ namespace TABCoopMod.Sync
             _clientHostLoadingPhaseSinceTicks = -1.0;
             _clientSnapshotStallStreak = 0;
             _clientLastStallChunkCount = -1;
+            _clientSnapshotRecoveryActive = false;
+            _clientSnapshotMadeRecoveryProgress = false;
             ClearActiveSnapshotCache();
             _peerSmoothedMsptMs.Clear();
             _peerSmoothedFrameMs.Clear();
@@ -1507,6 +1512,8 @@ namespace TABCoopMod.Sync
             _lastClientSnapshotStatusSentTicks = -100000.0;
             _clientSnapshotStallStreak = 0;
             _clientLastStallChunkCount = -1;
+            _clientSnapshotRecoveryActive = false;
+            _clientSnapshotMadeRecoveryProgress = false;
             _levelEndedSynced = false;
             PauseSyncController.CancelCountdown(broadcastToPeers: false);
             LockstepClock.SetSessionPause(false);
@@ -1772,7 +1779,31 @@ namespace TABCoopMod.Sync
                     LobbyStateChanged?.Invoke();
                 };
                 steamTransport.OnLobbyError += OnSteamLobbyError;
+                steamTransport.OnPeerBulkStreamDropped += OnTransportPeerBulkStreamDropped;
             }
+        }
+
+        private static void OnTransportPeerBulkStreamDropped(byte peerId, long droppedBulkBytes)
+        {
+            if (Transport == null || !Transport.IsHost || !IsSessionActive || peerId <= 1)
+                return;
+            if (!_awaitingClientSnapshotAck || _activeSnapshotSavBytes == null)
+                return;
+
+            _hostSnapshotBeginOrderedSentTicks.Remove(peerId);
+            if (_hostSnapshotChunkOrderedSentTicks.Count > 0)
+            {
+                var toRemove = new List<ulong>(64);
+                foreach (var kv in _hostSnapshotChunkOrderedSentTicks)
+                {
+                    if ((byte)(kv.Key >> 32) == peerId)
+                        toRemove.Add(kv.Key);
+                }
+                for (int i = 0; i < toRemove.Count; i++)
+                    _hostSnapshotChunkOrderedSentTicks.Remove(toRemove[i]);
+            }
+            _hostPeerLastPendingBytes[peerId] = 0;
+            ModLogger.Warn($"[CoopSessionManager] Bulk stream reset for Client({peerId}) (dropped={droppedBulkBytes:N0}B); cleared Host snapshot retransmit cooldown for immediate failover recovery.");
         }
 
         private static void OnSteamLobbyError(string shortError, string detailError)

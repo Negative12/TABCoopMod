@@ -2050,6 +2050,7 @@ namespace TABCoopMod.Determinism
             bool queryNear = nearPath;
             bool fastUnreachable = false;
 
+            bool allowFlowMutation = !LockstepClock.IsParallelLogicSubWorker;
             if (p2InBounds)
             {
                 bool p2Blocked = (grid[p2.X, p2.Y] & mask) != 0u;
@@ -2057,7 +2058,10 @@ namespace TABCoopMod.Determinism
 
                 if (!maxNodes.HasValue)
                 {
-                    if (flow == null && (p2Blocked || origin.DistanceMaxAxis(p2) >= 24))
+                    // Never increment _targetQueryCounts or lazily build/evict FlowFields from parallel
+                    // worker threads: thread arrival order would assign A* to the first 2 workers and
+                    // FlowField to the 3rd+, producing different routes across Host and Client.
+                    if (allowFlowMutation && flow == null && (p2Blocked || origin.DistanceMaxAxis(p2) >= 24))
                     {
                         int qc;
                         lock (_flowCacheLock)
@@ -2113,7 +2117,8 @@ namespace TABCoopMod.Determinism
                 }
             }
 
-            _exactPathCache[key] = solved != null ? new List<Point>(solved) : null;
+            if (allowFlowMutation || _exactPathCache.Count < MaxExactPathCacheEntries)
+                _exactPathCache[key] = solved != null ? new List<Point>(solved) : null;
             return solved;
         }
 
@@ -2239,7 +2244,7 @@ namespace TABCoopMod.Determinism
 
             req.Status = DXWorldGrid.PathFindingRequest.TStatus.Computing;
             int curVer = System.Threading.Volatile.Read(ref _gridMutationVersion);
-            if (_cachedGridVersion != curVer || _exactPathCache.Count >= MaxExactPathCacheEntries)
+            if (_cachedGridVersion != curVer || (!LockstepClock.IsParallelLogicSubWorker && _exactPathCache.Count >= MaxExactPathCacheEntries))
             {
                 _exactPathCache.Clear();
                 _cachedGridVersion = curVer;

@@ -2353,6 +2353,8 @@ namespace TABCoopMod.Sync
             _pendingResyncSelectionGroups = null;
             _clientSnapshotStallStreak = 0;
             _clientLastStallChunkCount = -1;
+            _clientSnapshotRecoveryActive = false;
+            _clientSnapshotMadeRecoveryProgress = false;
             CancelPendingClientSnapshotWrite();
             _lastClientSnapshotStatusSentTicks = -100000.0;
             ClearActiveSnapshotCache();

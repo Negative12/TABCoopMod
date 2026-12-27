@@ -37,8 +37,19 @@ namespace TABCoopMod.Networking
         private const double DropReconnectCooldownMs = 4000.0;
         private const double VirtualLanCircuitBreakProbeWindowMs = 90000.0;
         private const double StableSessionStrikeDecayMs = 45000.0;
-        private static double VirtualLanStallDemoteMs => 950.0 * Testing.TestHarnessConfig.TimeoutScale;
+        private static double VirtualLanStallDemoteMs => 1500.0 * Testing.TestHarnessConfig.TimeoutScale;
         private static double PhysicalLanStallDemoteMs => 2800.0 * Testing.TestHarnessConfig.TimeoutScale;
+        private static double VirtualLanBulkStallDemoteMs => 4500.0 * Testing.TestHarnessConfig.TimeoutScale;
+        private static double PhysicalLanBulkStallDemoteMs => 6000.0 * Testing.TestHarnessConfig.TimeoutScale;
+
+        internal static double ComputeStallDemoteLimitMs(DirectCandidateKind kind, long pendingBulkBytes, double timeoutScale)
+        {
+            double scale = timeoutScale > 0.1 ? timeoutScale : 1.0;
+            bool bulkActive = pendingBulkBytes > 0;
+            if (kind == DirectCandidateKind.VirtualLan)
+                return (bulkActive ? 4500.0 : 1500.0) * scale;
+            return (bulkActive ? 6000.0 : 2800.0) * scale;
+        }
 
         public struct IncomingTcpPacket
         {
@@ -46,11 +57,19 @@ namespace TABCoopMod.Networking
             public byte SenderId;
             public PacketType Type;
             public byte[] Payload;
+            public long RecvTs;
+        }
+
+        private struct DroppedPeerEntry
+        {
+            public byte PeerId;
+            public long DroppedBulkBytes;
         }
 
         private sealed class ActiveLanTcpSession : IDisposable
         {
             public readonly byte PeerId;
+            public readonly byte LocalPlayerId;
             public readonly DirectCandidateKind Kind;
             public readonly string RemoteAddressLabel;
             public readonly double HandshakeRttMs;
@@ -69,6 +88,7 @@ namespace TABCoopMod.Networking
 
             public ActiveLanTcpSession(
                 byte peerId,
+                byte localPlayerId,
                 DirectCandidateKind kind,
                 string remoteAddressLabel,
                 double handshakeRttMs,
@@ -78,6 +98,7 @@ namespace TABCoopMod.Networking
                 ConcurrentQueue<IncomingTcpPacket> incomingQueue)
             {
                 PeerId = peerId;
+                LocalPlayerId = localPlayerId;
                 Kind = kind;
                 RemoteAddressLabel = remoteAddressLabel ?? string.Empty;
                 HandshakeRttMs = handshakeRttMs;
@@ -158,12 +179,23 @@ namespace TABCoopMod.Networking
                             break;
                         }
 
+                        long recvTs = Stopwatch.GetTimestamp();
+                        if (pktType == PacketType.PathProbePing && payload.Length >= 9 && LocalPlayerId > 0)
+                        {
+                            // Echo PathProbePong immediately from the background RX thread so main-thread
+                            // game-logic MSPT spikes never inflate LanTcp RTT relative to DirectFastPath UDP.
+                            byte[] pongFrame = LocalTcpLoopbackTransport.BuildFrameFromPayload(LocalPlayerId, PacketType.PathProbePong, payload);
+                            SendWorker.Enqueue(SendChannel.ReliableCommand, pongFrame);
+                            continue;
+                        }
+
                         _incomingQueue.Enqueue(new IncomingTcpPacket
                         {
                             PeerId = PeerId,
                             SenderId = senderId,
                             Type = pktType,
-                            Payload = payload
+                            Payload = payload,
+                            RecvTs = recvTs
                         });
                     }
                 }
@@ -204,7 +236,7 @@ namespace TABCoopMod.Networking
         private readonly Dictionary<byte, PeerProbeState> _peers = new Dictionary<byte, PeerProbeState>();
         private readonly List<DirectEndpointCandidate> _localCandidates = new List<DirectEndpointCandidate>();
         private readonly ConcurrentQueue<IncomingTcpPacket> _incomingQueue = new ConcurrentQueue<IncomingTcpPacket>();
-        private readonly ConcurrentQueue<byte> _droppedPeersQueue = new ConcurrentQueue<byte>();
+        private readonly ConcurrentQueue<DroppedPeerEntry> _droppedPeersQueue = new ConcurrentQueue<DroppedPeerEntry>();
 
         private TcpListener _listener;
         private bool _isDualMode;
@@ -455,9 +487,10 @@ namespace TABCoopMod.Networking
                 if (!_peers.TryGetValue(peerId, out var p) || p.Session == null)
                     return false;
                 toDispose = p.Session;
+                long pendingBulk = toDispose.SendWorker.PendingBulkBytes;
                 p.Session = null;
                 ApplyDegradationPenaltyLocked(p, toDispose.Kind, nowTs, reason ?? "health-degraded");
-                _droppedPeersQueue.Enqueue(peerId);
+                _droppedPeersQueue.Enqueue(new DroppedPeerEntry { PeerId = peerId, DroppedBulkBytes = pendingBulk });
             }
             try { toDispose?.Dispose(); } catch { }
             return true;
@@ -663,7 +696,20 @@ namespace TABCoopMod.Networking
 
         public bool TryDequeueDroppedPeer(out byte peerId)
         {
-            return _droppedPeersQueue.TryDequeue(out peerId);
+            return TryDequeueDroppedPeer(out peerId, out _);
+        }
+
+        public bool TryDequeueDroppedPeer(out byte peerId, out long droppedBulkBytes)
+        {
+            if (_droppedPeersQueue.TryDequeue(out var entry))
+            {
+                peerId = entry.PeerId;
+                droppedBulkBytes = entry.DroppedBulkBytes;
+                return true;
+            }
+            peerId = 0;
+            droppedBulkBytes = 0;
+            return false;
         }
 
         public void PollHealthAndRetries()
@@ -681,18 +727,19 @@ namespace TABCoopMod.Networking
                     var s = p.Session;
                     if (s != null)
                     {
+                        long pendingBulk = s.SendWorker.PendingBulkBytes;
                         double stallMs = s.TxEnabled ? s.SendWorker.GetCurrentStallMs(nowTs) : 0.0;
-                        double stallLimit = s.Kind == DirectCandidateKind.VirtualLan ? VirtualLanStallDemoteMs : PhysicalLanStallDemoteMs;
+                        double stallLimit = ComputeStallDemoteLimitMs(s.Kind, pendingBulk, Testing.TestHarnessConfig.TimeoutScale);
                         bool stalled = stallMs >= stallLimit;
                         if (s.Disposed || s.RecvFaulted || s.SendWorker.IsFaulted || stalled)
                         {
                             string dropReason = stalled
-                                ? $"tx-hol-stall({stallMs:F0}ms)"
+                                ? $"tx-hol-stall({stallMs:F0}ms,bulkKB={pendingBulk / 1024})"
                                 : (s.RecvFaulted ? "recv-closed" : "send-faulted");
                             p.Session = null;
                             ApplyDegradationPenaltyLocked(p, s.Kind, nowTs, dropReason);
                             try { s.Dispose(); } catch { }
-                            _droppedPeersQueue.Enqueue(kv.Key);
+                            _droppedPeersQueue.Enqueue(new DroppedPeerEntry { PeerId = kv.Key, DroppedBulkBytes = pendingBulk });
                         }
                         else if (p.ConsecutiveDegradations > 0 && s.TxEnabled
                             && (nowTs - s.ConnectedTs) * swToMs >= StableSessionStrikeDecayMs)
@@ -1361,6 +1408,7 @@ namespace TABCoopMod.Networking
 
                 peer.Session = new ActiveLanTcpSession(
                     peerId,
+                    _localPlayerId,
                     kind,
                     remoteLabel,
                     handshakeRttMs,

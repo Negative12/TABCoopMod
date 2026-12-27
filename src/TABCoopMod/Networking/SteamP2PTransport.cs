@@ -646,6 +646,25 @@ namespace TABCoopMod.Networking
             return IsActive ? (IsUsingModernSteamSdr ? "Steam SDR Idle" : "Steam Idle") : "Offline";
         }
 
+        /// <summary>
+        /// Fired on the main poll thread when a peer's LAN/Virtual-LAN TCP stream drops while
+        /// bulk snapshot bytes were queued inside TcpPeerSendWorker._bulkQueue, allowing the
+        /// session layer to clear retransmit throttles for immediate failover recovery.
+        /// </summary>
+        public event Action<byte, long> OnPeerBulkStreamDropped;
+
+        internal static bool ShouldPreferAlternateSnapshotRouteOverVirtualLan(
+            DirectCandidateKind lanKind,
+            uint lanKbps,
+            uint bestAltKbps)
+        {
+            if (lanKbps > 0 && lanKbps < 2048)
+                return bestAltKbps >= (uint)(lanKbps * 1.5);
+            if (lanKind == DirectCandidateKind.VirtualLan && lanKbps == 0)
+                return bestAltKbps >= 2048;
+            return false;
+        }
+
         private void ResolvePeerSnapshotRoute(byte peerPlayerId, out byte routeMode, out string bulkSummary, out uint bulkKbps)
         {
             string steamLabel = GetSteamPeerPathLabel(peerPlayerId, out _);
@@ -657,10 +676,10 @@ namespace TABCoopMod.Networking
                 && !(lanSnapKind == DirectCandidateKind.VirtualLan && _lanTcp.IsPeerVirtualLanDegradedOrBroken(peerPlayerId)))
             {
                 uint lanKbps = _peerLanTcpBw.TryGetValue(peerPlayerId, out var lbw) ? lbw.MeasuredBulkKbps : 0;
-                // Default to LAN / Virtual-LAN TCP (identical to LAN Room). Only borrow a higher-bandwidth
-                // path for snapshot bulk if Virtual-LAN TCP was explicitly measured throttled (< 2 MB/s)
-                // and an alternate path measured >= 1.5x faster.
-                if (lanKbps > 0 && lanKbps < 2048)
+                // Default to physical LAN TCP. For Virtual-LAN TCP, borrow a proven faster alternate path
+                // if Virtual-LAN measured throttled (< 2 MB/s) OR is unmeasured (0 KB/s, e.g. right after
+                // reconnect) while Direct UDP / Steam already measured >= 2 MB/s.
+                if ((lanKbps > 0 && lanKbps < 2048) || (lanSnapKind == DirectCandidateKind.VirtualLan && lanKbps == 0))
                 {
                     string directBulkSummary = null;
                     uint directBulkKbps = 0;
@@ -674,7 +693,7 @@ namespace TABCoopMod.Networking
                         bestAltMode = SnapshotRouteDirectUdp;
                         bestAltSummary = directBulkSummary;
                     }
-                    if (bestAltKbps >= (uint)(lanKbps * 1.5))
+                    if (ShouldPreferAlternateSnapshotRouteOverVirtualLan(lanSnapKind, lanKbps, bestAltKbps))
                     {
                         routeMode = bestAltMode;
                         bulkSummary = bestAltSummary;
@@ -2159,7 +2178,7 @@ namespace TABCoopMod.Networking
                             }
                             if (tcpPkt.Type == PacketType.PathProbePong)
                             {
-                                HandlePathProbePong(effectiveSender, reader);
+                                HandlePathProbePong(effectiveSender, reader, tcpPkt.RecvTs);
                                 continue;
                             }
                             OnPacketReceived?.Invoke(effectiveSender, tcpPkt.Type, reader);
@@ -2300,7 +2319,7 @@ namespace TABCoopMod.Networking
             }
         }
 
-        private void HandlePathProbePong(byte senderId, BinaryReader reader)
+        private void HandlePathProbePong(byte senderId, BinaryReader reader, long rxTimestampTicks = 0)
         {
             if (senderId == 0 || reader.BaseStream.Length - reader.BaseStream.Position < 9)
                 return;
@@ -2308,7 +2327,7 @@ namespace TABCoopMod.Networking
             long sendTsTicks = reader.ReadInt64();
             if (pathTag > (byte)ActiveRoutePath.LanTcp) return;
 
-            long nowTs = Stopwatch.GetTimestamp();
+            long nowTs = rxTimestampTicks > 0 ? rxTimestampTicks : Stopwatch.GetTimestamp();
             double swToMs = 1000.0 / Stopwatch.Frequency;
             double rttMs = (nowTs - sendTsTicks) * swToMs;
             if (rttMs >= 0.0 && rttMs <= 3000.0)
@@ -3207,7 +3226,7 @@ namespace TABCoopMod.Networking
             if (_lanTcp == null || !IsActive) return;
 
             _lanTcp.PollHealthAndRetries();
-            while (_lanTcp.TryDequeueDroppedPeer(out byte droppedPid))
+            while (_lanTcp.TryDequeueDroppedPeer(out byte droppedPid, out long droppedBulkBytes))
             {
                 _peerRecentFallbackUntilTs[droppedPid] = Stopwatch.GetTimestamp() + (long)(30.0 * Stopwatch.Frequency);
                 _peerVlanRttBloatStreaks.Remove(droppedPid);
@@ -3239,7 +3258,11 @@ namespace TABCoopMod.Networking
                 _pinnedSnapshotRouteMode.Remove(droppedPid);
                 SetPeerLocalLanFlag(droppedPid, false);
                 EvaluatePeerRouteNow(droppedPid, hasSteamId ? steamId : CSteamID.Nil);
-                ModLogger.Warn($"[SteamP2PTransport] LAN/Virtual-LAN TCP link dropped/demoted for P{droppedPid}; failed over seamlessly (replayedCmdTail={tailEnvs?.Count ?? 0}) to DirectFastPath / Steam P2P.");
+                ModLogger.Warn($"[SteamP2PTransport] LAN/Virtual-LAN TCP link dropped/demoted for P{droppedPid}; failed over seamlessly (replayedCmdTail={tailEnvs?.Count ?? 0}, droppedBulkKB={droppedBulkBytes / 1024}) to DirectFastPath / Steam P2P.");
+                if (droppedBulkBytes > 0)
+                {
+                    try { OnPeerBulkStreamDropped?.Invoke(droppedPid, droppedBulkBytes); } catch { }
+                }
             }
 
             if (_playerToSteamId.Count <= 1) return;

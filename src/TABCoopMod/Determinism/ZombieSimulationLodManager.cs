@@ -1839,6 +1839,8 @@ namespace TABCoopMod.Determinism
 
                 if (expParLogic)
                 {
+                    if (detPhys)
+                        DeterministicPhysics.DeterministicPhysicsWorld.PrepareForParallelQueries();
                     EnsureParallelLogicBuffers(wCount, initialCount, tileLen);
                     bool coarseReady = ZombieWatcherCoarseGrid.IsReadyForCurrentTick();
                     bool hasFallenBases = Sync.CoopSessionManager.IsMultiFactionActive
@@ -2404,16 +2406,16 @@ namespace TABCoopMod.Determinism
                     && !canFlat
                     && !hasFallenBases
                     && kind == ZombieKind_StandardMelee
-                    && (phase % 30u) != 0u)
+                    && (phase % 30u) != 0u
+                    && (stateMask & StateBit_SafeParallelMov) != 0
+                    && (flags & TileFlag_InNoiseField) == 0
+                    && (phase % 119u) != 0u
+                    && (phase % 180u) != 0u)
                 {
                     bool canRunSkipInPar = skipLodStep;
                     bool canRunFullInPar = !skipLodStep
                         && (stateMask & StateBit_AttackCC) != 0
-                        && (stateMask & StateBit_MovableMarchFar) != 0
-                        && (stateMask & StateBit_SafeParallelMov) != 0
-                        && (flags & TileFlag_InNoiseField) == 0
-                        && (phase % 119u) != 0u
-                        && (phase % 180u) != 0u;
+                        && (stateMask & StateBit_MovableMarchFar) != 0;
 
                     if (canRunSkipInPar || canRunFullInPar)
                     {

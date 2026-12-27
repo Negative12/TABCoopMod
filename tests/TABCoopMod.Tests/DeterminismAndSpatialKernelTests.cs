@@ -357,6 +357,163 @@ namespace TABCoopMod.Tests
                 isCommandCenter: false, isActiveTransferer: true, cellValue: 2u));
         }
 
+        private sealed class FakeTeslaTower
+        {
+            public int Id;
+            public bool HasEnergyConnection = true;
+            public bool Enabled = true;
+            public bool IsActive = true;
+            public int GridStampCount;
+        }
+
+        [Fact]
+        public void EnergyGrid_CheckDisconnectedThreePass_EliminatesOverlappingIslandFlicker()
+        {
+            Assert.True(TABCoopMod.Patches.Patch_CEnergyTransferer_CheckDisconnectedMultiBase.ShouldUseSafeDisconnectedCheck(
+                usesRewrittenEnergySystem: false,
+                isMultiFactionActive: false,
+                isSessionActive: true,
+                isDeterministicActive: true,
+                isModCreatedLevel: false,
+                isOwnershipInitialized: false));
+            Assert.False(TABCoopMod.Patches.Patch_CEnergyTransferer_CheckDisconnectedMultiBase.ShouldUseSafeDisconnectedCheck(
+                usesRewrittenEnergySystem: true,
+                isMultiFactionActive: true,
+                isSessionActive: true,
+                isDeterministicActive: true,
+                isModCreatedLevel: true,
+                isOwnershipInitialized: true));
+
+            // Simulate 3 mutually overlapping disconnected TeslaTowers (T3, T4, T5) whose outer edge
+            // still overlaps a connected base tower, reproducing the vanilla 30Hz NotifyNeighbors resurrection bug:
+            // when a tower has HasEnergyConnection=false, vanilla RefreshEnergy only requires grid >= 1,
+            // so any still-stamped sibling in the same disconnected cluster resurrects it during NotifyNeighbors.
+            var towers = new List<FakeTeslaTower>
+            {
+                new FakeTeslaTower { Id = 3, GridStampCount = 3 },
+                new FakeTeslaTower { Id = 4, GridStampCount = 3 },
+                new FakeTeslaTower { Id = 5, GridStampCount = 3 }
+            };
+
+            void UpdateGrid(FakeTeslaTower t)
+            {
+                if (t.Enabled == t.IsActive)
+                    return;
+                t.IsActive = t.Enabled;
+                int delta = t.IsActive ? 1 : -1;
+                for (int i = 0; i < towers.Count; i++)
+                    towers[i].GridStampCount += delta;
+
+                // Vanilla NotifyNeighbors invokes RefreshEnergy(forcePathCheck: true) on all overlapping siblings.
+                for (int i = 0; i < towers.Count; i++)
+                {
+                    var sib = towers[i];
+                    if (ReferenceEquals(sib, t)) continue;
+                    int required = sib.HasEnergyConnection ? 2 : 1;
+                    // As long as ANY sibling is still stamped, grid >= 1 and a path exists across the
+                    // still-stamped outer circle into the connected base -> vanilla resurrects sib!
+                    if (sib.GridStampCount >= required)
+                        sib.HasEnergyConnection = true;
+                }
+            }
+
+            TABCoopMod.Patches.Patch_CEnergyTransferer_CheckDisconnectedMultiBase.DeactivateDisconnectedTransferers(
+                towers,
+                t => t.HasEnergyConnection = false,
+                t => t.Enabled = t.HasEnergyConnection,
+                UpdateGrid);
+
+            for (int i = 0; i < towers.Count; i++)
+            {
+                Assert.False(towers[i].HasEnergyConnection, $"Tower {towers[i].Id} resurrected HasEnergyConnection");
+                Assert.False(towers[i].Enabled, $"Tower {towers[i].Id} stayed Enabled");
+                Assert.False(towers[i].IsActive, $"Tower {towers[i].Id} stayed stamped active");
+                Assert.Equal(0, towers[i].GridStampCount);
+            }
+        }
+
+        [Fact]
+        public void DeterministicPathfinding_ParallelSubWorker_IsArrivalOrderInvariant()
+        {
+            // Build a 64x64 grid with a U-shaped obstacle wall so A* vs FlowField can pick distinct routes
+            // when target query count crosses qc >= 3.
+            uint[,] grid = new uint[64, 64];
+            for (int y = 16; y <= 48; y++)
+                grid[32, y] = 1u;
+            for (int x = 24; x <= 32; x++)
+            {
+                grid[x, 16] = 1u;
+                grid[x, 48] = 1u;
+            }
+
+            var target = new System.Drawing.Point(48, 32);
+            var origins = new[]
+            {
+                new System.Drawing.Point(8, 20),
+                new System.Drawing.Point(10, 26),
+                new System.Drawing.Point(12, 32),
+                new System.Drawing.Point(10, 38),
+                new System.Drawing.Point(8, 44),
+                new System.Drawing.Point(14, 30)
+            };
+
+            string SerializePath(List<System.Drawing.Point> p)
+            {
+                if (p == null) return "null";
+                var sb = new System.Text.StringBuilder(p.Count * 8);
+                for (int i = 0; i < p.Count; i++)
+                    sb.Append(p[i].X).Append(',').Append(p[i].Y).Append(';');
+                return sb.ToString();
+            }
+
+            var forwardResults = new string[origins.Length];
+            var reverseResults = new string[origins.Length];
+
+            DeterministicPathfindingPatch.InvalidateAllCachedData();
+            LockstepClock.IsParallelLogicSubWorker = true;
+            try
+            {
+                for (int i = 0; i < origins.Length; i++)
+                {
+                    var path = DeterministicPathfindingPatch.TestResolveGridPathWithClusterFallback(
+                        grid, cellSize: 1, origins[i], target, mask: 1u, nearPath: true, maxNodes: null, gridVer: 901);
+                    Assert.NotNull(path);
+                    Assert.NotEmpty(path);
+                    forwardResults[i] = SerializePath(path);
+                }
+            }
+            finally
+            {
+                LockstepClock.IsParallelLogicSubWorker = false;
+            }
+
+            // Re-run on a fresh cache in reverse worker arrival order: every origin must produce the
+            // exact same path (no qc=1,2 A* vs qc>=3 FlowField divergence).
+            DeterministicPathfindingPatch.InvalidateAllCachedData();
+            LockstepClock.IsParallelLogicSubWorker = true;
+            try
+            {
+                for (int i = origins.Length - 1; i >= 0; i--)
+                {
+                    var path = DeterministicPathfindingPatch.TestResolveGridPathWithClusterFallback(
+                        grid, cellSize: 1, origins[i], target, mask: 1u, nearPath: true, maxNodes: null, gridVer: 902);
+                    Assert.NotNull(path);
+                    Assert.NotEmpty(path);
+                    reverseResults[i] = SerializePath(path);
+                }
+            }
+            finally
+            {
+                LockstepClock.IsParallelLogicSubWorker = false;
+                DeterministicPathfindingPatch.InvalidateAllCachedData();
+            }
+
+            for (int i = 0; i < origins.Length; i++)
+            {
+                Assert.Equal(forwardResults[i], reverseResults[i]);
+            }
+        }
+
         [Fact]
         public void EntityRefListReadinessGuard_ProtectsPendingRefEntitiesWithoutMutatingBackingList()
         {
