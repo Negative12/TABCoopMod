@@ -2414,8 +2414,15 @@ namespace TABCoopMod.Sync
             GameBridge.KickLoadingFade(700.0);
 
             ++_loadFadeKickFrames;
-            if (ModLogger.IsVerbose ? (_loadFadeKickFrames % 60) == 0 : (_loadFadeKickFrames >= 300 && (_loadFadeKickFrames % 300) == 0))
-                ModLogger.Info($"[LoadFade] frames={_loadFadeKickFrames} awaited={_awaitingSnapshotLoad} loading={LockstepClock.LoadingLevel} zxLoading={GameBridge.IsGameLoading()} tick={DXGame.Current?.IAIterationInt ?? -1}");
+            bool loadingNow = LockstepClock.LoadingLevel;
+            bool zxLoadingNow = GameBridge.IsGameLoading();
+            if (loadingNow && !zxLoadingNow && (_loadFadeKickFrames == 15 || (_loadFadeKickFrames % 300) == 0))
+            {
+                string sysName = GameBridge.CurrentGameSystem?.GetType().FullName ?? "(null)";
+                ModLogger.WarnImmediate($"[LoadFade] STUCK frames={_loadFadeKickFrames} awaited={_awaitingSnapshotLoad} hostReload={_hostWaitingOwnReload} loading=True zxLoading=False sys={sysName} fadeInScene={GameBridge.IsLoadingFadeInScene()} startupFade={GameBridge.IsStartupFadeActive()} tick={DXGame.Current?.IAIterationInt ?? -1}");
+            }
+            else if (ModLogger.IsVerbose ? (_loadFadeKickFrames % 60) == 0 : (_loadFadeKickFrames >= 300 && (_loadFadeKickFrames % 300) == 0))
+                ModLogger.Info($"[LoadFade] frames={_loadFadeKickFrames} awaited={_awaitingSnapshotLoad} loading={loadingNow} zxLoading={zxLoadingNow} tick={DXGame.Current?.IAIterationInt ?? -1}");
         }
 
         internal static void WriteDynamicSpawnFlagsAndExp(BinaryWriter bw, bool attackCommandCenter, bool isVeteran, int experience)

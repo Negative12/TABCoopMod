@@ -28,9 +28,43 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
         private static FieldInfo _fDicSensors;
         private static PropertyInfo _pShape;
         private static ConstructorInfo _ctorEmpty;
+        private static ConstructorInfo _ctorRegisterBool;
         private static ConstructorInfo _ctorEntity;
         private static MethodInfo _mEntityBodyCreated;
         private static FieldInfo _fEntitiesAtRegion;
+
+        internal static void ResolveConstructors(
+            Type bodyType,
+            out ConstructorInfo ctorEntity,
+            out ConstructorInfo ctorEmpty,
+            out ConstructorInfo ctorRegisterBool)
+        {
+            // Must use DeclaredConstructor: AccessTools.Constructor walks up BaseType and
+            // binds System.Object..ctor() when DXPhysicBody() is replaced by
+            // DXPhysicBody(bool register = true) in TABModLoader v1.1.9's DXVision.dll.
+            ctorEmpty = AccessTools.DeclaredConstructor(bodyType, Type.EmptyTypes);
+            ctorRegisterBool = ctorEmpty == null
+                ? AccessTools.DeclaredConstructor(bodyType, new[] { typeof(bool) })
+                : null;
+            ctorEntity = AccessTools.DeclaredConstructor(bodyType, new[] { typeof(DXEntity) });
+        }
+
+        internal static object InvokeConstructBody(
+            object userData,
+            Type bodyType,
+            ConstructorInfo ctorEntity,
+            ConstructorInfo ctorEmpty,
+            ConstructorInfo ctorRegisterBool)
+        {
+            if (userData is DXEntity ent && ctorEntity != null && ctorEntity.DeclaringType == bodyType)
+                return ctorEntity.Invoke(new object[] { ent });
+            if (ctorEmpty != null && ctorEmpty.DeclaringType == bodyType)
+                return ctorEmpty.Invoke(null);
+            if (ctorRegisterBool != null && ctorRegisterBool.DeclaringType == bodyType)
+                return ctorRegisterBool.Invoke(new object[] { true });
+            throw new MissingMethodException(bodyType?.FullName ?? nameof(DXPhysicBody),
+                "No declared () or (bool) constructor found.");
+        }
 
         public static void EnsureInit()
         {
@@ -41,8 +75,7 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
             _fDisposing = AccessTools.Field(typeof(DXPhysicBody), "_Disposing");
             _fDicSensors = AccessTools.Field(typeof(DXPhysicBody), "_DicSensors");
             _pShape = AccessTools.Property(typeof(DXPhysicBody), nameof(DXPhysicBody.Shape));
-            _ctorEmpty = AccessTools.Constructor(typeof(DXPhysicBody), Type.EmptyTypes);
-            _ctorEntity = AccessTools.Constructor(typeof(DXPhysicBody), new[] { typeof(DXEntity) });
+            ResolveConstructors(typeof(DXPhysicBody), out _ctorEntity, out _ctorEmpty, out _ctorRegisterBool);
             _mEntityBodyCreated = AccessTools.Method(typeof(DXEntity), "BodyCreated", Type.EmptyTypes);
             _fEntitiesAtRegion = AccessTools.Field(typeof(DXPhysicWorld), "_EntitiesAtRegion");
         }
@@ -56,9 +89,8 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
         public static DXPhysicBody ConstructBody(object userData)
         {
             EnsureInit();
-            if (userData is DXEntity ent && _ctorEntity != null)
-                return (DXPhysicBody)_ctorEntity.Invoke(new object[] { ent });
-            return (DXPhysicBody)_ctorEmpty.Invoke(null);
+            return (DXPhysicBody)InvokeConstructBody(
+                userData, typeof(DXPhysicBody), _ctorEntity, _ctorEmpty, _ctorRegisterBool);
         }
 
         public static void SetShape(DXPhysicBody body, DXPhysicalShape shape)

@@ -50,6 +50,14 @@ namespace TABCoopMod.Determinism
             Testing.DeterministicReplayVerifier.OnLevelLoadComplete();
             Sync.CoopSessionManager.OnLevelLoadComplete();
         }
+
+        [HarmonyFinalizer]
+        public static Exception Finalizer(Exception __exception)
+        {
+            if (__exception != null)
+                ModLogger.Error("[LevelLoadCompletePatch] ShowScene failed before completion", __exception);
+            return __exception;
+        }
     }
 
     /// <summary>
@@ -122,7 +130,7 @@ namespace TABCoopMod.Determinism
         public static void Prefix(string __0, string __1)
         {
             if (LockstepClock.IsDeterministicModeActive)
-                ModLogger.Warn($"[MsgBox] {__0}: {__1}");
+                ModLogger.WarnImmediate($"[MsgBox] {__0}: {__1}");
         }
     }
 

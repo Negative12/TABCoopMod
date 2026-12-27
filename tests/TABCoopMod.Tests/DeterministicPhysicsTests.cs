@@ -1016,5 +1016,64 @@ namespace TABCoopMod.Tests
                 Assert.Equal(5002UL, (hitMoved.UserData as DXEntity)?.ID);
             }
         }
+
+        private sealed class FakeModLoaderPhysicBody
+        {
+            public bool Registered { get; }
+            public DXEntity GameEntity { get; }
+
+            private FakeModLoaderPhysicBody(bool register = true)
+            {
+                Registered = register;
+            }
+
+            private FakeModLoaderPhysicBody(DXEntity entity) : this(true)
+            {
+                GameEntity = entity;
+            }
+        }
+
+        [Fact]
+        public void ConstructBody_HandlesVanillaAndModLoaderBoolRegisterCtor_WithoutObjectFallback()
+        {
+            // Vanilla DXPhysicBody must resolve declared () and (DXEntity), never System.Object..ctor().
+            DeterministicPhysicsBodyReflection.ResolveConstructors(
+                typeof(DXPhysicBody),
+                out var vEntity,
+                out var vEmpty,
+                out var vBool);
+            Assert.NotNull(vEntity);
+            Assert.Equal(typeof(DXPhysicBody), vEntity.DeclaringType);
+            Assert.NotNull(vEmpty);
+            Assert.Equal(typeof(DXPhysicBody), vEmpty.DeclaringType);
+            Assert.Null(vBool);
+
+            // TABModLoader v1.1.9 replaces DXPhysicBody() with DXPhysicBody(bool register = true).
+            DeterministicPhysicsBodyReflection.ResolveConstructors(
+                typeof(FakeModLoaderPhysicBody),
+                out var mEntity,
+                out var mEmpty,
+                out var mBool);
+            Assert.Null(mEmpty);
+            Assert.NotNull(mBool);
+            Assert.Equal(typeof(FakeModLoaderPhysicBody), mBool.DeclaringType);
+            Assert.NotNull(mEntity);
+            Assert.Equal(typeof(FakeModLoaderPhysicBody), mEntity.DeclaringType);
+
+            var nullUserBody = (FakeModLoaderPhysicBody)DeterministicPhysicsBodyReflection.InvokeConstructBody(
+                null, typeof(FakeModLoaderPhysicBody), mEntity, mEmpty, mBool);
+            Assert.True(nullUserBody.Registered);
+            Assert.Null(nullUserBody.GameEntity);
+
+            var ent = MakeStubEntity(777UL);
+            var entBody = (FakeModLoaderPhysicBody)DeterministicPhysicsBodyReflection.InvokeConstructBody(
+                ent, typeof(FakeModLoaderPhysicBody), mEntity, mEmpty, mBool);
+            Assert.True(entBody.Registered);
+            Assert.Same(ent, entBody.GameEntity);
+
+            Assert.Throws<MissingMethodException>(() =>
+                DeterministicPhysicsBodyReflection.InvokeConstructBody(
+                    null, typeof(FakeModLoaderPhysicBody), mEntity, null, null));
+        }
     }
 }
