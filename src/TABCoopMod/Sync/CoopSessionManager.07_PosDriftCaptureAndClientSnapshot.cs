@@ -161,7 +161,7 @@ namespace TABCoopMod.Sync
 
                         if (wantSpawn)
                         {
-                            if (GameBridge.TryCaptureDynamicSpawnMeta(ent, out ulong dTplId, out byte teamRaw, out ulong dTgtId, out bool dAtkCc))
+                            if (GameBridge.TryCaptureDynamicSpawnMeta(ent, out ulong dTplId, out byte teamRaw, out ulong dTgtId, out bool dAtkCc, out bool dIsVet, out int dExp))
                             {
                                 if (spawnMetaMap == null) spawnMetaMap = new Dictionary<ulong, DynamicSpawnMeta>(64);
                                 spawnMetaMap[s.Id] = new DynamicSpawnMeta
@@ -171,7 +171,9 @@ namespace TABCoopMod.Sync
                                     TeamRaw = teamRaw,
                                     TargetEntityId = dTgtId,
                                     OwnerPlayerId = IsMultiFactionActive && teamRaw == 0 ? FactionOwnershipTracker.ResolveOrAssignOwner(ent) : (byte)0,
-                                    AttackCommandCenter = dAtkCc
+                                    AttackCommandCenter = dAtkCc,
+                                    IsVeteran = dIsVet,
+                                    Experience = dExp
                                 };
                             }
                         }
@@ -245,8 +247,8 @@ namespace TABCoopMod.Sync
                         using (var rawMs = new MemoryStream(estCap))
                         using (var bw = new BinaryWriter(rawMs))
                         {
-                            bw.Write((ushort)0x0000); // v7 compact sentinel (sentMask is always non-zero)
-                            bw.Write((byte)7);
+                            bw.Write((ushort)0x0000); // v8 compact sentinel (sentMask is always non-zero)
+                            bw.Write((byte)8);
                             bw.Write(sentMask);
                             bw.Write(flags);
                             bw.Write(seq);
@@ -326,7 +328,7 @@ namespace TABCoopMod.Sync
                                     bw.Write(dsm.TeamRaw);
                                     bw.Write(dsm.TargetEntityId);
                                     bw.Write(dsm.OwnerPlayerId);
-                                    bw.Write((byte)(dsm.AttackCommandCenter ? 1 : 0));
+                                    WriteDynamicSpawnFlagsAndExp(bw, dsm.AttackCommandCenter, dsm.IsVeteran, dsm.Experience);
                                 }
                             }
 
@@ -519,6 +521,7 @@ namespace TABCoopMod.Sync
                                     bw.Write(dsm.TeamRaw);
                                     bw.Write(dsm.TargetEntityId);
                                     bw.Write(dsm.OwnerPlayerId);
+                                    WriteDynamicSpawnFlagsAndExp(bw, dsm.AttackCommandCenter, dsm.IsVeteran, dsm.Experience);
                                 }
                             }
                             bw.Flush();
@@ -661,7 +664,7 @@ namespace TABCoopMod.Sync
                         if (firstU16 == 0)
                         {
                             byte ver = br.ReadByte();
-                            if (ver < 2 || ver > 7) throw new InvalidDataException($"Unsupported PosDriftSync v{ver}");
+                            if (ver < 2 || ver > 8) throw new InvalidDataException($"Unsupported PosDriftSync v{ver}");
                             hasSampleKind = ver >= 3;
                             hasInfectedSet = ver >= 5;
                             hasTechPayload = ver >= 6;
@@ -782,14 +785,21 @@ namespace TABCoopMod.Sync
                                     if ((eFlags & 0x20) != 0)
                                     {
                                         if (hostSpawnMetas == null) hostSpawnMetas = new List<DynamicSpawnMeta>();
+                                        ulong dTplId = br.ReadUInt64();
+                                        byte dTeamRaw = br.ReadByte();
+                                        ulong dTgtId = br.ReadUInt64();
+                                        byte dOwnerPid = br.ReadByte();
+                                        ReadDynamicSpawnFlagsAndExp(br, ver, out bool dAtkCc, out bool dIsVet, out int dExp);
                                         hostSpawnMetas.Add(new DynamicSpawnMeta
                                         {
                                             Id = id,
-                                            TemplateId = br.ReadUInt64(),
-                                            TeamRaw = br.ReadByte(),
-                                            TargetEntityId = br.ReadUInt64(),
-                                            OwnerPlayerId = br.ReadByte(),
-                                            AttackCommandCenter = ver >= 7 && br.ReadByte() != 0
+                                            TemplateId = dTplId,
+                                            TeamRaw = dTeamRaw,
+                                            TargetEntityId = dTgtId,
+                                            OwnerPlayerId = dOwnerPid,
+                                            AttackCommandCenter = dAtkCc,
+                                            IsVeteran = dIsVet,
+                                            Experience = dExp
                                         });
                                     }
                                 }
@@ -1025,13 +1035,22 @@ namespace TABCoopMod.Sync
                                 hostSpawnMetas = new List<DynamicSpawnMeta>(dCount);
                                 for (int i = 0; i < dCount; i++)
                                 {
+                                    ulong dId = br.ReadUInt64();
+                                    ulong dTplId = br.ReadUInt64();
+                                    byte dTeamRaw = br.ReadByte();
+                                    ulong dTgtId = br.ReadUInt64();
+                                    byte dOwnerPid = br.ReadByte();
+                                    ReadDynamicSpawnFlagsAndExp(br, 8, out bool dAtkCc, out bool dIsVet, out int dExp);
                                     hostSpawnMetas.Add(new DynamicSpawnMeta
                                     {
-                                        Id = br.ReadUInt64(),
-                                        TemplateId = br.ReadUInt64(),
-                                        TeamRaw = br.ReadByte(),
-                                        TargetEntityId = br.ReadUInt64(),
-                                        OwnerPlayerId = br.ReadByte()
+                                        Id = dId,
+                                        TemplateId = dTplId,
+                                        TeamRaw = dTeamRaw,
+                                        TargetEntityId = dTgtId,
+                                        OwnerPlayerId = dOwnerPid,
+                                        AttackCommandCenter = dAtkCc,
+                                        IsVeteran = dIsVet,
+                                        Experience = dExp
                                     });
                                 }
                             }
@@ -1690,7 +1709,9 @@ namespace TABCoopMod.Sync
                                 TeamRaw = dsm.TeamRaw,
                                 TargetEntityId = dsm.TargetEntityId,
                                 OwnerPlayerId = dsm.OwnerPlayerId,
-                                AttackCommandCenter = dsm.AttackCommandCenter
+                                AttackCommandCenter = dsm.AttackCommandCenter,
+                                IsVeteran = dsm.IsVeteran,
+                                Experience = dsm.Experience
                             });
                         }
                         if (pendingSpawns.Count > 0)
@@ -2395,6 +2416,42 @@ namespace TABCoopMod.Sync
             ++_loadFadeKickFrames;
             if (ModLogger.IsVerbose ? (_loadFadeKickFrames % 60) == 0 : (_loadFadeKickFrames >= 300 && (_loadFadeKickFrames % 300) == 0))
                 ModLogger.Info($"[LoadFade] frames={_loadFadeKickFrames} awaited={_awaitingSnapshotLoad} loading={LockstepClock.LoadingLevel} zxLoading={GameBridge.IsGameLoading()} tick={DXGame.Current?.IAIterationInt ?? -1}");
+        }
+
+        internal static void WriteDynamicSpawnFlagsAndExp(BinaryWriter bw, bool attackCommandCenter, bool isVeteran, int experience)
+        {
+            int clampedExp = experience > 0 ? experience : 0;
+            byte flags = (byte)(
+                (attackCommandCenter ? 1 : 0)
+                | (isVeteran ? 2 : 0)
+                | (clampedExp > 0 ? 4 : 0));
+            bw.Write(flags);
+            if (clampedExp > 0)
+                NetCommand.WriteVarUInt32(bw, (uint)clampedExp);
+        }
+
+        internal static void ReadDynamicSpawnFlagsAndExp(BinaryReader br, byte ver, out bool attackCommandCenter, out bool isVeteran, out int experience)
+        {
+            attackCommandCenter = false;
+            isVeteran = false;
+            experience = 0;
+            if (ver < 7)
+                return;
+
+            byte flags = br.ReadByte();
+            if (ver == 7)
+            {
+                attackCommandCenter = flags != 0;
+                return;
+            }
+
+            attackCommandCenter = (flags & 1) != 0;
+            isVeteran = (flags & 2) != 0;
+            if ((flags & 4) != 0)
+            {
+                uint rawExp = NetCommand.ReadVarUInt32(br);
+                experience = rawExp > int.MaxValue ? int.MaxValue : (int)rawExp;
+            }
         }
     }
 

@@ -427,6 +427,34 @@ namespace TABCoopMod.Patches
         private static readonly Dictionary<ulong, int> _recentPickupDispatches = new Dictionary<ulong, int>();
         private static int _lastDispatchTick;
 
+        internal static void ResetPickupDispatchDedup()
+        {
+            lock (_pickupDedupLock)
+            {
+                _recentPickupDispatches.Clear();
+                _lastDispatchTick = 0;
+            }
+        }
+
+        internal static bool TryClaimPickupDispatchWindow(ulong pickableId, int curTick, bool isGameplayInputLocked)
+        {
+            if (pickableId == 0UL || isGameplayInputLocked)
+                return false;
+
+            lock (_pickupDedupLock)
+            {
+                if (curTick < _lastDispatchTick || _recentPickupDispatches.Count > 256)
+                    _recentPickupDispatches.Clear();
+                _lastDispatchTick = curTick;
+
+                if (_recentPickupDispatches.TryGetValue(pickableId, out int prevTick) && curTick - prevTick < 45)
+                    return false;
+
+                _recentPickupDispatches[pickableId] = curTick;
+                return true;
+            }
+        }
+
         public static MethodBase TargetMethod()
         {
             Type t = GameBridge.GameAssembly?.GetType(ObfuscatedSymbols.Type_PickableItem);
@@ -455,17 +483,8 @@ namespace TABCoopMod.Patches
                 }
 
                 int curTick = DXGame.Current?.IAIterationInt ?? 0;
-                lock (_pickupDedupLock)
-                {
-                    if (curTick < _lastDispatchTick || _recentPickupDispatches.Count > 256)
-                        _recentPickupDispatches.Clear();
-                    _lastDispatchTick = curTick;
-
-                    if (_recentPickupDispatches.TryGetValue(pickable.ID, out int prevTick) && curTick - prevTick < 45)
-                        return false;
-
-                    _recentPickupDispatches[pickable.ID] = curTick;
-                }
+                if (!TryClaimPickupDispatchWindow(pickable.ID, curTick, CoopSessionManager.IsGameplayInputLocked))
+                    return false;
 
                 byte dispatchOwner = CoopSessionManager.IsMultiFactionActive && FactionOwnershipTracker.IsInitialized
                     ? FactionOwnershipTracker.ResolveOrAssignOwner(picker)

@@ -58,6 +58,12 @@ namespace TABCoopMod.Patches
         [ThreadStatic]
         private static float _pendingHostNestFactor;
 
+        [ThreadStatic]
+        private static ulong _suppressBeingBuiltDisposeEntityId;
+
+        [ThreadStatic]
+        private static int _suppressBeingBuiltDisposeTick;
+
         private static bool _metaInit;
         private static readonly object _metaLock = new object();
 
@@ -204,6 +210,7 @@ namespace TABCoopMod.Patches
             {
                 _pendingHostNestComp = null;
                 _pendingHostNestFactor = 0f;
+                ClearImmediateBeingBuiltDisposeSuppression();
                 _scheduledBuildingBursts.Clear();
                 _clientNotifyCooldownByEntity.Clear();
                 _hostBossStates.Clear();
@@ -585,6 +592,40 @@ namespace TABCoopMod.Patches
             CoopSessionManager.DispatchHostSystemLockstepCommand(cmd);
         }
 
+        internal static void ArmImmediateBeingBuiltDisposeSuppression(ulong entityId, int simTick)
+        {
+            if (entityId == 0UL) return;
+            _suppressBeingBuiltDisposeEntityId = entityId;
+            _suppressBeingBuiltDisposeTick = simTick;
+        }
+
+        internal static void ClearImmediateBeingBuiltDisposeSuppression()
+        {
+            _suppressBeingBuiltDisposeEntityId = 0UL;
+            _suppressBeingBuiltDisposeTick = -1;
+        }
+
+        internal static bool TryConsumeImmediateBeingBuiltDisposeSuppression(DXEntity entity, int currentSimTick)
+        {
+            ulong armedId = _suppressBeingBuiltDisposeEntityId;
+            if (armedId == 0UL || entity == null || entity.Disposed || IsExecutingScheduledSpawn)
+                return false;
+
+            if (entity.ID == armedId && _suppressBeingBuiltDisposeTick == currentSimTick)
+            {
+                _suppressBeingBuiltDisposeEntityId = 0UL;
+                _suppressBeingBuiltDisposeTick = -1;
+                return true;
+            }
+
+            if (_suppressBeingBuiltDisposeTick != currentSimTick)
+            {
+                _suppressBeingBuiltDisposeEntityId = 0UL;
+                _suppressBeingBuiltDisposeTick = -1;
+            }
+            return false;
+        }
+
         internal static void ScheduleHostBuildingInfectedBurst(DXEntity building)
         {
             if (building == null || building.Disposed || building.ID == 0UL || (building.ID & 0x8000000000000000UL) != 0UL)
@@ -855,18 +896,13 @@ namespace TABCoopMod.Patches
                         if (GameBridge.IsCommandCenter(spawner))
                             break;
 
-                        if (netCmd.InstantBuild || GameBridge.IsBuildingBeingBuilt(spawner))
-                        {
-                            spawner.Dispose();
-                            GameBridge.FlushStartFramePostMethods();
-                            if (CoopSessionManager.IsMultiFactionActive && FactionContextManager.IsInitialized)
-                                FactionContextManager.RecalculateAllFactions();
-                            break;
-                        }
+                        bool shouldDisposeBeingBuilt = netCmd.InstantBuild || GameBridge.IsBuildingBeingBuilt(spawner);
 
-                        if (!GameBridge.IsBuildingInfected(spawner))
+                        if (!shouldDisposeBeingBuilt && !GameBridge.IsBuildingInfected(spawner))
                             GameBridge.TrySetSyncedBuildingInfectionState(spawner, targetInfected: true);
 
+                        // Match vanilla CInfected.OnUpdate ordering for BOTH completed and under-construction
+                        // buildings: raise infected zombies FIRST (before Dispose), then dispose if IsBeingBuilt.
                         if (_mZxSpawnInfectedUnits != null)
                         {
                             byte ownerPid = CoopSessionManager.IsMultiFactionActive
@@ -888,10 +924,17 @@ namespace TABCoopMod.Patches
                                     FactionContextManager.PopContext();
                             }
                             GameBridge.FlushStartFramePostMethods();
-                            if (CoopSessionManager.IsMultiFactionActive && FactionContextManager.IsInitialized)
-                                FactionContextManager.RecalculateAllFactions();
-                            TotalExecutedWorldSpawns++;
                         }
+
+                        if (shouldDisposeBeingBuilt && !spawner.Disposed)
+                        {
+                            spawner.Dispose();
+                            GameBridge.FlushStartFramePostMethods();
+                        }
+
+                        if (CoopSessionManager.IsMultiFactionActive && FactionContextManager.IsInitialized)
+                            FactionContextManager.RecalculateAllFactions();
+                        TotalExecutedWorldSpawns++;
                         break;
                     }
                 }
@@ -1373,11 +1416,33 @@ namespace TABCoopMod.Patches
             if (__instance == null || __instance.Disposed || GameBridge.IsCommandCenter(__instance))
                 return true;
 
+            // Vanilla CInfected.OnUpdate calls building.SpawnInfectedUnits() and then immediately
+            // calls Entity.Dispose() when building.IsBeingBuilt is true. Defer that immediate Dispose
+            // until the lockstep ScheduledWorldSpawn tick executes so both Host and Client still have
+            // the live building available to raise identical infected zombies before disposal.
+            if (GameBridge.IsBuildingBeingBuilt(__instance))
+                WorldSpawnScheduler.ArmImmediateBeingBuiltDisposeSuppression(__instance.ID, DXGame.Current?.IAIterationInt ?? 0);
+
             if (CoopSessionManager.Transport.IsHost)
                 WorldSpawnScheduler.ScheduleHostBuildingInfectedBurst(__instance);
             else
                 WorldSpawnScheduler.NotifyClientBuildingInfectedCandidate(__instance);
             return false;
+        }
+    }
+
+    [HarmonyPatch(typeof(DXEntity), "Dispose", new Type[0])]
+    public static class Patch_DXEntity_DeferInfectedBeingBuiltDispose
+    {
+        [HarmonyPrefix]
+        [HarmonyPriority(Priority.First)]
+        public static bool Prefix(DXEntity __instance)
+        {
+            if (__instance == null || __instance.Disposed || LockstepClock.LoadingLevel)
+                return true;
+            if (WorldSpawnScheduler.TryConsumeImmediateBeingBuiltDisposeSuppression(__instance, DXGame.Current?.IAIterationInt ?? 0))
+                return false;
+            return true;
         }
     }
 

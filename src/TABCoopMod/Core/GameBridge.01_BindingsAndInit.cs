@@ -517,6 +517,7 @@ namespace TABCoopMod.Core
         private static PropertyInfo _pDefInfectable;
         private static PropertyInfo _pDefExtraUnitsWhenInfected;
         private static PropertyInfo _pHumanExperience;
+        private static PropertyInfo _pHumanIsVeteran;
         private static PropertyInfo _propDefEmpirePointsCost;
         private static Func<object, float> _fastMovableDefaultSpeedRatio;
         private static Func<DXEntity, int, bool> _fastZombieAddWaitMs;
@@ -1506,6 +1507,7 @@ namespace TABCoopMod.Core
                 TypeHumanArmyUnit = GameAssembly.GetType(ObfuscatedSymbols.Type_HumanArmyUnit);
                 TypeHero = GameAssembly.GetType("ZX.Entities.Hero");
                 _pHumanExperience = TypeHuman?.GetProperty("Experience", BindingFlags.Public | BindingFlags.Instance);
+                _pHumanIsVeteran = TypeHuman?.GetProperty("IsVeteran", BindingFlags.Public | BindingFlags.Instance);
                 if (TypePickableItem != null)
                 {
                     _fPickableAlreadyPicked = TypePickableItem.GetField(ObfuscatedSymbols.Field_PickableItem_AlreadyPicked, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
@@ -1808,6 +1810,7 @@ namespace TABCoopMod.Core
                 Check(TypeHumanArmyUnit, "Type ZX.Entities.HumanArmyUnit");
                 Check(TypeHero, "Type ZX.Entities.Hero");
                 Check(_pHumanExperience, "Human.Experience");
+                Check(_pHumanIsVeteran, "Human.IsVeteran");
                 Check(_fPickableAlreadyPicked, "PickableItem.AlreadyPicked");
                 Check(_mPickablePick, "PickableItem.Pick(Human)");
                 Check(_pResGenCounter, "CResourceGenerator.Counter");

@@ -696,7 +696,7 @@ namespace TABCoopMod.Core
 
         public static int GetHumanExperience(object human)
         {
-            if (human == null || _pHumanExperience == null)
+            if (human == null || _pHumanExperience == null || TypeHuman == null || !TypeHuman.IsInstanceOfType(human))
                 return 0;
             try { return Math.Max(0, Convert.ToInt32(_pHumanExperience.GetValue(human, null))); }
             catch { return 0; }
@@ -704,11 +704,31 @@ namespace TABCoopMod.Core
 
         public static bool SetHumanExperienceDirect(object human, int experience)
         {
-            if (human == null || _pHumanExperience == null)
+            if (human == null || _pHumanExperience == null || TypeHuman == null || !TypeHuman.IsInstanceOfType(human))
                 return false;
             try
             {
                 _pHumanExperience.SetValue(human, Math.Max(0, experience), null);
+                return true;
+            }
+            catch { return false; }
+        }
+
+        public static bool GetHumanIsVeteran(object human)
+        {
+            if (human == null || _pHumanIsVeteran == null || TypeHuman == null || !TypeHuman.IsInstanceOfType(human))
+                return false;
+            try { return _pHumanIsVeteran.GetValue(human, null) is bool b && b; }
+            catch { return false; }
+        }
+
+        public static bool SetHumanIsVeteranDirect(object human, bool isVeteran)
+        {
+            if (human == null || _pHumanIsVeteran == null || TypeHuman == null || !TypeHuman.IsInstanceOfType(human))
+                return false;
+            try
+            {
+                _pHumanIsVeteran.SetValue(human, isVeteran, null);
                 return true;
             }
             catch { return false; }

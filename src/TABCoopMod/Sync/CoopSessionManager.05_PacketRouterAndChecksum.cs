@@ -653,7 +653,7 @@ namespace TABCoopMod.Sync
                     for (int i = 0; i < count; i++)
                     {
                         var cmd = NetCommand.ReadFrom(r);
-                        cmd.PlayerId = factionSlot;
+                        cmd.PlayerId = ResolveAuthoritativeIncomingCommandPlayerId(cmd, factionSlot);
                         incomingCmds.Add(cmd);
                     }
                     if (r.BaseStream.Position + 4 <= r.BaseStream.Length)
@@ -692,12 +692,13 @@ namespace TABCoopMod.Sync
                 {
                     if (!Transport.IsHost) break;
                     ushort count = r.ReadUInt16();
+                    byte factionSlot = GetFactionSlotForTransportId(senderId);
                     lock (_hostTurnBuffer)
                     {
                         for (int i = 0; i < count; i++)
                         {
                             var cmd = NetCommand.ReadFrom(r);
-                            cmd.PlayerId = GetFactionSlotForTransportId(senderId);
+                            cmd.PlayerId = ResolveAuthoritativeIncomingCommandPlayerId(cmd, factionSlot);
                             _hostTurnBuffer.Add(cmd);
                         }
                     }
@@ -2784,6 +2785,30 @@ namespace TABCoopMod.Sync
             if (IsFastLocalPath)
                 return 1;
             return Math.Min(4, Math.Max(1, InputDelayTicks + 1));
+        }
+
+        internal static byte ResolveAuthoritativeIncomingCommandPlayerId(NetCommand cmd, byte senderFactionSlot, bool? isMultiFactionOverride = null)
+        {
+            bool multiActive = isMultiFactionOverride ?? IsMultiFactionActive;
+            if (cmd != null
+                && cmd.Type == NetCommandType.PickupItem
+                && multiActive
+                && FactionOwnershipTracker.IsInitialized
+                && cmd.ExecutorEntityIds != null
+                && cmd.ExecutorEntityIds.Length > 0
+                && cmd.ExecutorEntityIds[0] != 0UL)
+            {
+                byte owner = FactionOwnershipTracker.GetOwner(cmd.ExecutorEntityIds[0]);
+                if (owner == 0)
+                {
+                    DXEntity picker = DXGame.Current?.GetEntityByID(cmd.ExecutorEntityIds[0]);
+                    if (picker != null && !picker.Disposed)
+                        owner = FactionOwnershipTracker.ResolveOrAssignOwner(picker);
+                }
+                if (owner >= 1 && owner <= 3)
+                    return owner;
+            }
+            return senderFactionSlot;
         }
 
         internal static bool IsLocallyControlledPlayerUnitForPreSync(DXEntity ent)

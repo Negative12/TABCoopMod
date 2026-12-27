@@ -1774,15 +1774,29 @@ namespace TABCoopMod.Core
 
         public static bool TryCaptureDynamicSpawnMeta(DXEntity entity, out ulong templateId, out byte teamRaw, out ulong targetId)
         {
-            return TryCaptureDynamicSpawnMeta(entity, out templateId, out teamRaw, out targetId, out _);
+            return TryCaptureDynamicSpawnMeta(entity, out templateId, out teamRaw, out targetId, out _, out _, out _);
         }
 
         public static bool TryCaptureDynamicSpawnMeta(DXEntity entity, out ulong templateId, out byte teamRaw, out ulong targetId, out bool attackCommandCenter)
+        {
+            return TryCaptureDynamicSpawnMeta(entity, out templateId, out teamRaw, out targetId, out attackCommandCenter, out _, out _);
+        }
+
+        public static bool TryCaptureDynamicSpawnMeta(
+            DXEntity entity,
+            out ulong templateId,
+            out byte teamRaw,
+            out ulong targetId,
+            out bool attackCommandCenter,
+            out bool isVeteran,
+            out int experience)
         {
             templateId = 0UL;
             teamRaw = 0;
             targetId = 0UL;
             attackCommandCenter = false;
+            isVeteran = false;
+            experience = 0;
             if (entity == null || entity.Disposed || entity.Template == null)
                 return false;
 
@@ -1793,6 +1807,11 @@ namespace TABCoopMod.Core
             }
             GetEntityCombatAndMoveTargets(entity, out targetId, out _, out _);
             attackCommandCenter = GetUnitAttackCommandCenter(entity);
+            if (teamRaw == 0 && TypeHuman != null && TypeHuman.IsInstanceOfType(entity))
+            {
+                isVeteran = GetHumanIsVeteran(entity);
+                experience = GetHumanExperience(entity);
+            }
             return templateId != 0UL;
         }
 
@@ -1805,7 +1824,9 @@ namespace TABCoopMod.Core
             byte teamRaw,
             ulong targetId,
             byte ownerPlayerId = 0,
-            bool attackCommandCenter = false)
+            bool attackCommandCenter = false,
+            bool isVeteran = false,
+            int experience = 0)
         {
             var game = DXGame.Current;
             var proj = DXProject.Current;
@@ -1829,6 +1850,16 @@ namespace TABCoopMod.Core
                     Sync.FactionOwnershipTracker.SetOwner(hostEntityId, ownerPlayerId);
                 if (_propEntityTeam != null)
                     _propEntityTeam.SetValue(ent, Enum.ToObject(_propEntityTeam.PropertyType, teamRaw));
+
+                // Restore Human veteran component and accumulated experience BEFORE InvokeAddToScene so
+                // CVeteranUnit.OnSceneAdded() applies veteran visual styling and AttackCommandVeteran naturally.
+                if (teamRaw == 0 && TypeHuman != null && TypeHuman.IsInstanceOfType(ent))
+                {
+                    if (experience > 0)
+                        SetHumanExperienceDirect(ent, experience);
+                    if (isVeteran)
+                        SetHumanIsVeteranDirect(ent, true);
+                }
 
                 var pos = new PointF(
                     Determinism.LockstepClock.QuantizeCoord(x),

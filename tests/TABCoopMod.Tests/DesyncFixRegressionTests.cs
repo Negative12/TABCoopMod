@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Imaging;
+using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.Serialization;
@@ -872,6 +873,188 @@ namespace TABCoopMod.Tests
 
             Assert.False(MultiBaseMapGenerator.DoesAnyBaseOverlapBlockedArea(
                 new[] { new Point(97, 101), new Point(106, 100) }, obstacles, ccHalfPad: 2, out _, out _));
+        }
+
+        [Fact]
+        public void AsyncSpawnAlign_DynamicSpawnFlagsAndExp_RoundTripsVeteranAndLegacyV7()
+        {
+            // 1. Zombie (no veteran, no experience) stays 1 byte in v8.
+            byte[] zombieBytes;
+            using (var ms = new MemoryStream())
+            using (var bw = new BinaryWriter(ms))
+            {
+                CoopSessionManager.WriteDynamicSpawnFlagsAndExp(bw, attackCommandCenter: true, isVeteran: false, experience: 0);
+                zombieBytes = ms.ToArray();
+            }
+            Assert.Single(zombieBytes);
+            using (var ms = new MemoryStream(zombieBytes))
+            using (var br = new BinaryReader(ms))
+            {
+                CoopSessionManager.ReadDynamicSpawnFlagsAndExp(br, ver: 8, out bool atkCc, out bool isVet, out int exp);
+                Assert.True(atkCc);
+                Assert.False(isVet);
+                Assert.Equal(0, exp);
+            }
+
+            // 2. Veteran Human with experience round-trips exact IsVeteran + Experience in v8.
+            byte[] vetBytes;
+            using (var ms = new MemoryStream())
+            using (var bw = new BinaryWriter(ms))
+            {
+                CoopSessionManager.WriteDynamicSpawnFlagsAndExp(bw, attackCommandCenter: false, isVeteran: true, experience: 185);
+                vetBytes = ms.ToArray();
+            }
+            using (var ms = new MemoryStream(vetBytes))
+            using (var br = new BinaryReader(ms))
+            {
+                CoopSessionManager.ReadDynamicSpawnFlagsAndExp(br, ver: 8, out bool atkCc, out bool isVet, out int exp);
+                Assert.False(atkCc);
+                Assert.True(isVet);
+                Assert.Equal(185, exp);
+            }
+
+            // 3. Experienced rookie (not yet veteran) preserves Experience without falsely promoting.
+            byte[] expRookieBytes;
+            using (var ms = new MemoryStream())
+            using (var bw = new BinaryWriter(ms))
+            {
+                CoopSessionManager.WriteDynamicSpawnFlagsAndExp(bw, attackCommandCenter: false, isVeteran: false, experience: 42);
+                expRookieBytes = ms.ToArray();
+            }
+            using (var ms = new MemoryStream(expRookieBytes))
+            using (var br = new BinaryReader(ms))
+            {
+                CoopSessionManager.ReadDynamicSpawnFlagsAndExp(br, ver: 8, out bool atkCc, out bool isVet, out int exp);
+                Assert.False(atkCc);
+                Assert.False(isVet);
+                Assert.Equal(42, exp);
+            }
+
+            // 4. Legacy v7 compatibility reads single AttackCommandCenter byte cleanly.
+            using (var ms = new MemoryStream(new byte[] { 1 }))
+            using (var br = new BinaryReader(ms))
+            {
+                CoopSessionManager.ReadDynamicSpawnFlagsAndExp(br, ver: 7, out bool atkCc, out bool isVet, out int exp);
+                Assert.True(atkCc);
+                Assert.False(isVet);
+                Assert.Equal(0, exp);
+            }
+        }
+
+        [Fact]
+        public void WorldSpawnScheduler_BeingBuiltInfectedDisposeSuppression_DefersOnceOnSameTickOnly()
+        {
+            WorldSpawnScheduler.ClearImmediateBeingBuiltDisposeSuppression();
+            var building = new DXVision.DXEntity { ID = 4200UL };
+            var other = new DXVision.DXEntity { ID = 4201UL };
+
+            try
+            {
+                // Armed at tick 500 -> ignores unrelated entity, suppresses target once, then disarms.
+                WorldSpawnScheduler.ArmImmediateBeingBuiltDisposeSuppression(building.ID, 500);
+                Assert.False(WorldSpawnScheduler.TryConsumeImmediateBeingBuiltDisposeSuppression(other, 500));
+                Assert.True(WorldSpawnScheduler.TryConsumeImmediateBeingBuiltDisposeSuppression(building, 500));
+                Assert.False(WorldSpawnScheduler.TryConsumeImmediateBeingBuiltDisposeSuppression(building, 500));
+
+                // Stale tick automatically clears without suppressing.
+                WorldSpawnScheduler.ArmImmediateBeingBuiltDisposeSuppression(building.ID, 500);
+                Assert.False(WorldSpawnScheduler.TryConsumeImmediateBeingBuiltDisposeSuppression(building, 501));
+                Assert.False(WorldSpawnScheduler.TryConsumeImmediateBeingBuiltDisposeSuppression(building, 500));
+
+                // ScheduledWorldSpawn execution itself must never be suppressed.
+                WorldSpawnScheduler.ArmImmediateBeingBuiltDisposeSuppression(building.ID, 502);
+                WorldSpawnScheduler.IsExecutingScheduledSpawn = true;
+                try
+                {
+                    Assert.False(WorldSpawnScheduler.TryConsumeImmediateBeingBuiltDisposeSuppression(building, 502));
+                }
+                finally
+                {
+                    WorldSpawnScheduler.IsExecutingScheduledSpawn = false;
+                }
+            }
+            finally
+            {
+                WorldSpawnScheduler.ClearImmediateBeingBuiltDisposeSuppression();
+            }
+        }
+
+        [Fact]
+        public void PickupItem_ClientSimThreadFlushAndDedupGuard_NeverRaceOrPoisonCooldown()
+        {
+            Assert.True(CoopSessionManager.ShouldFlushClientCommandsImmediately(isTransportActive: true, isSimulationThreadActive: false));
+            Assert.False(CoopSessionManager.ShouldFlushClientCommandsImmediately(isTransportActive: true, isSimulationThreadActive: true));
+            Assert.False(CoopSessionManager.ShouldFlushClientCommandsImmediately(isTransportActive: false, isSimulationThreadActive: false));
+
+            Patch_PickableItem_Consume_Context.ResetPickupDispatchDedup();
+            try
+            {
+                // Dropped during sync barrier must NOT poison the 45-tick dedup window.
+                Assert.False(Patch_PickableItem_Consume_Context.TryClaimPickupDispatchWindow(8801UL, curTick: 200, isGameplayInputLocked: true));
+                Assert.True(Patch_PickableItem_Consume_Context.TryClaimPickupDispatchWindow(8801UL, curTick: 200, isGameplayInputLocked: false));
+
+                // Within 45 ticks, duplicate pickup dispatches are suppressed; at +45 ticks, retry is permitted.
+                Assert.False(Patch_PickableItem_Consume_Context.TryClaimPickupDispatchWindow(8801UL, curTick: 244, isGameplayInputLocked: false));
+                Assert.True(Patch_PickableItem_Consume_Context.TryClaimPickupDispatchWindow(8801UL, curTick: 245, isGameplayInputLocked: false));
+
+                // Reset clears dedup cache cleanly.
+                Patch_PickableItem_Consume_Context.ResetPickupDispatchDedup();
+                Assert.True(Patch_PickableItem_Consume_Context.TryClaimPickupDispatchWindow(8801UL, curTick: 245, isGameplayInputLocked: false));
+            }
+            finally
+            {
+                Patch_PickableItem_Consume_Context.ResetPickupDispatchDedup();
+            }
+        }
+
+        [Fact]
+        public void PickupItem_HostIncomingOwnerResolution_PreservesPickerOwnerInMultiFaction()
+        {
+            TestRuntimeBootstrap.EnsureVanillaGameBridgeInitialized();
+            CoopSessionManager.StopSession();
+            try
+            {
+                typeof(FactionOwnershipTracker)
+                    .GetProperty(nameof(FactionOwnershipTracker.IsInitialized), BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static)
+                    .GetSetMethod(nonPublic: true)
+                    .Invoke(null, new object[] { true });
+                FactionOwnershipTracker.SetOwner(9001UL, 1);
+                FactionOwnershipTracker.SetOwner(9002UL, 2);
+
+                // Client (P2) reporting a pickup triggered by Host's unit (P1) must resolve to P1 in Multi-Faction.
+                var hostUnitPickup = new NetCommand
+                {
+                    Type = NetCommandType.PickupItem,
+                    PlayerId = 1,
+                    ExecutorEntityIds = new[] { 9001UL },
+                    TargetEntityId = 7777UL
+                };
+                Assert.Equal((byte)1, CoopSessionManager.ResolveAuthoritativeIncomingCommandPlayerId(hostUnitPickup, senderFactionSlot: 2, isMultiFactionOverride: true));
+                Assert.Equal((byte)2, CoopSessionManager.ResolveAuthoritativeIncomingCommandPlayerId(hostUnitPickup, senderFactionSlot: 2, isMultiFactionOverride: false));
+
+                // Client (P2) unit pickup resolves to P2.
+                var clientUnitPickup = new NetCommand
+                {
+                    Type = NetCommandType.PickupItem,
+                    PlayerId = 2,
+                    ExecutorEntityIds = new[] { 9002UL },
+                    TargetEntityId = 7778UL
+                };
+                Assert.Equal((byte)2, CoopSessionManager.ResolveAuthoritativeIncomingCommandPlayerId(clientUnitPickup, senderFactionSlot: 2, isMultiFactionOverride: true));
+
+                // Non-PickupItem commands always enforce senderFactionSlot even if ExecutorEntityIds belongs to another player.
+                var spoofedCmd = new NetCommand
+                {
+                    Type = NetCommandType.ExecuteCommand,
+                    PlayerId = 1,
+                    ExecutorEntityIds = new[] { 9001UL }
+                };
+                Assert.Equal((byte)2, CoopSessionManager.ResolveAuthoritativeIncomingCommandPlayerId(spoofedCmd, senderFactionSlot: 2, isMultiFactionOverride: true));
+            }
+            finally
+            {
+                CoopSessionManager.StopSession();
+            }
         }
     }
 }

@@ -1119,6 +1119,8 @@ namespace TABCoopMod.Sync
             public ulong TargetEntityId;
             public byte OwnerPlayerId;
             public bool AttackCommandCenter;
+            public bool IsVeteran;
+            public int Experience;
         }
 
         private struct ZombieFavorKeepFarFix
@@ -1414,6 +1416,8 @@ namespace TABCoopMod.Sync
             public ulong TargetEntityId;
             public byte OwnerPlayerId;
             public bool AttackCommandCenter;
+            public bool IsVeteran;
+            public int Experience;
         }
 
         private struct ProdQueueFixItem
@@ -1896,6 +1900,7 @@ namespace TABCoopMod.Sync
                 _localZombieKillTombstoneOrder.Clear();
             }
             Patches.WorldSpawnScheduler.ResetSessionState();
+            Patches.Patch_PickableItem_Consume_Context.ResetPickupDispatchDedup();
         }
 
         public static int RollNewGameSeed()

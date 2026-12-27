@@ -1284,9 +1284,16 @@ namespace TABCoopMod.Sync
                     if (!TryMergeIntoTailCommand(_localOutgoingQueue, cmd))
                         _localOutgoingQueue.Add(cmd);
                 }
-                if (Transport != null && Transport.IsActive)
+                // Never invoke Transport.SendToPeer directly from DedicatedSimWorker (e.g. PickableItem.OnUpdate):
+                // SteamP2PTransport routing tables are owned by the main thread; let OnFrameTick / PumpNetworkBeforeLogic flush safely.
+                if (ShouldFlushClientCommandsImmediately(Transport != null && Transport.IsActive, LockstepClock.IsSimulationThreadActive))
                     FlushOutgoingClientCommands();
             }
+        }
+
+        internal static bool ShouldFlushClientCommandsImmediately(bool isTransportActive, bool isSimulationThreadActive)
+        {
+            return isTransportActive && !isSimulationThreadActive;
         }
 
         internal static void DispatchHostSystemLockstepCommand(NetCommand cmd)
