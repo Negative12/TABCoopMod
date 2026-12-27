@@ -1056,5 +1056,168 @@ namespace TABCoopMod.Tests
                 CoopSessionManager.StopSession();
             }
         }
+
+        [Fact]
+        public void CommandCenterInfectionSync_PendingStateDedupesExpiresAndResets()
+        {
+            const ulong ccId = 55001UL;
+            FactionOwnershipTracker.Reset();
+            try
+            {
+                Assert.False(FactionOwnershipTracker.IsPendingCcInfectionSync(ccId, 100));
+                Assert.True(FactionOwnershipTracker.TryMarkPendingCcInfectionSync(ccId, 100));
+                Assert.True(FactionOwnershipTracker.IsPendingCcInfectionSync(ccId, 100));
+                Assert.True(FactionOwnershipTracker.IsPendingCcInfectionSync(ccId, 150));
+                Assert.False(FactionOwnershipTracker.TryMarkPendingCcInfectionSync(ccId, 150));
+
+                // Expires cleanly after timeout window so a dropped/interrupted sync can never wedge forever.
+                Assert.False(FactionOwnershipTracker.IsPendingCcInfectionSync(ccId, 450));
+                Assert.True(FactionOwnershipTracker.TryMarkPendingCcInfectionSync(ccId, 450));
+
+                FactionOwnershipTracker.ClearPendingCcInfectionSync(ccId);
+                Assert.False(FactionOwnershipTracker.IsPendingCcInfectionSync(ccId, 455));
+
+                Assert.True(FactionOwnershipTracker.TryMarkPendingCcInfectionSync(ccId, 500));
+                FactionOwnershipTracker.Reset();
+                Assert.False(FactionOwnershipTracker.IsPendingCcInfectionSync(ccId, 505));
+            }
+            finally
+            {
+                FactionOwnershipTracker.Reset();
+            }
+        }
+
+        [Fact]
+        public void RedirectedZombieSwarmTarget_ReassignsOnlyExistingEntries_AndStaysPinnedAfterBaseRepair()
+        {
+            FactionOwnershipTracker.Reset();
+            try
+            {
+                const ulong taggedZombieId = 71001UL; // odd ID -> would pick slot 1 if untagged, use even ID to prove pinning!
+                const ulong evenTaggedZombieId = 71002UL;
+                const ulong untaggedZombieId = 71004UL;
+
+                FactionOwnershipTracker.SetZombieSwarmTarget(evenTaggedZombieId, 2);
+                Assert.Equal((byte)2, FactionOwnershipTracker.GetZombieSwarmTarget(evenTaggedZombieId));
+
+                // Redirecting P2 wave zombie to P1 updates existing swarm tag without creating entries for untagged roamers.
+                FactionOwnershipTracker.ReassignZombieSwarmTargetIfPresent(evenTaggedZombieId, 1);
+                FactionOwnershipTracker.ReassignZombieSwarmTargetIfPresent(untaggedZombieId, 1);
+                Assert.Equal((byte)1, FactionOwnershipTracker.GetZombieSwarmTarget(evenTaggedZombieId));
+                Assert.Equal((byte)0, FactionOwnershipTracker.GetZombieSwarmTarget(untaggedZombieId));
+
+                var cc1 = (DXEntity)FormatterServices.GetUninitializedObject(typeof(DummyEntity));
+                var cc2 = (DXEntity)FormatterServices.GetUninitializedObject(typeof(DummyEntity));
+                var z = (DXEntity)FormatterServices.GetUninitializedObject(typeof(DummyEntity));
+                SetEntityIdAndCell(cc1, 1001UL, 80, 80);
+                SetEntityIdAndCell(cc2, 1002UL, 240, 240);
+                SetEntityIdAndCell(z, evenTaggedZombieId, 220, 220); // Close to newly repaired CC2 (>35 cells from CC1, 20 cells from CC2)
+
+                var owners = new Dictionary<ulong, byte> { [1001UL] = 1, [1002UL] = 2 };
+                DXEntity chosen = FactionOwnershipTracker.SelectTargetCommandCenterFromHealthyList(
+                    z,
+                    new[] { cc1, cc2 },
+                    FactionOwnershipTracker.GetZombieSwarmTarget(z.ID),
+                    splitDistantById: true,
+                    id => owners.TryGetValue(id, out byte p) ? p : (byte)0);
+
+                // After CC2 is repaired, the already-redirected zombie stays committed to CC1 instead of flipping back.
+                Assert.Same(cc1, chosen);
+
+                // Sanity: untagged zombie tag remains 0.
+                Assert.Equal((byte)0, FactionOwnershipTracker.GetZombieSwarmTarget(taggedZombieId));
+            }
+            finally
+            {
+                FactionOwnershipTracker.Reset();
+            }
+        }
+
+        [Fact]
+        public void MacroZombieDestinationAlign_TriggersOnlyForLargeBaseSplitAndValidCoords()
+        {
+            Assert.True(GameBridge.ShouldAlignMacroDestinationCoords(true, 80f, 80f, 240f, 240f, 16f));
+            Assert.True(GameBridge.ShouldAlignMacroDestinationCoords(true, 100f, 100f, 116f, 100f, 16f));
+            Assert.False(GameBridge.ShouldAlignMacroDestinationCoords(true, 100f, 100f, 115.9f, 100f, 16f));
+            Assert.False(GameBridge.ShouldAlignMacroDestinationCoords(true, 100f, 100f, 103f, 102f, 16f));
+            Assert.False(GameBridge.ShouldAlignMacroDestinationCoords(false, 80f, 80f, 240f, 240f, 16f));
+            Assert.False(GameBridge.ShouldAlignMacroDestinationCoords(true, float.NaN, 80f, 240f, 240f, 16f));
+            Assert.False(GameBridge.ShouldAlignMacroDestinationCoords(true, 80f, 80f, float.PositiveInfinity, 240f, 16f));
+        }
+
+        [Fact]
+        public void SyncCommandCenterState_RoundTripsSyncedLifeInCompactAndLegacyWireFormats()
+        {
+            var original = new NetCommand
+            {
+                Type = NetCommandType.SyncCommandCenterState,
+                PlayerId = 1,
+                TargetSimTick = 12345,
+                TargetEntityId = 987654321UL,
+                MayorOptionIndex = 1,
+                CommandId = 600
+            };
+
+            bool prevCompact = NetCommand.UseCompactWireFormat;
+            try
+            {
+                NetCommand.UseCompactWireFormat = true;
+                byte[] compactBytes;
+                using (var ms = new MemoryStream())
+                using (var w = new BinaryWriter(ms))
+                {
+                    original.WriteTo(w);
+                    compactBytes = ms.ToArray();
+                }
+                using (var ms = new MemoryStream(compactBytes))
+                using (var r = new BinaryReader(ms))
+                {
+                    var decoded = NetCommand.ReadFrom(r);
+                    Assert.Equal(NetCommandType.SyncCommandCenterState, decoded.Type);
+                    Assert.Equal(12345, decoded.TargetSimTick);
+                    Assert.Equal(987654321UL, decoded.TargetEntityId);
+                    Assert.Equal((byte)1, decoded.MayorOptionIndex);
+                    Assert.Equal(600, decoded.CommandId);
+                }
+
+                NetCommand.UseCompactWireFormat = false;
+                byte[] legacyBytes;
+                using (var ms = new MemoryStream())
+                using (var w = new BinaryWriter(ms))
+                {
+                    original.WriteTo(w);
+                    legacyBytes = ms.ToArray();
+                }
+                using (var ms = new MemoryStream(legacyBytes))
+                using (var r = new BinaryReader(ms))
+                {
+                    var decoded = NetCommand.ReadFrom(r);
+                    Assert.Equal(NetCommandType.SyncCommandCenterState, decoded.Type);
+                    Assert.Equal(12345, decoded.TargetSimTick);
+                    Assert.Equal(987654321UL, decoded.TargetEntityId);
+                    Assert.Equal((byte)1, decoded.MayorOptionIndex);
+                    Assert.Equal(600, decoded.CommandId);
+                }
+            }
+            finally
+            {
+                NetCommand.UseCompactWireFormat = prevCompact;
+            }
+        }
+
+        private sealed class DummyEntity : DXEntity
+        {
+        }
+
+        private static void SetEntityIdAndCell(DXEntity entity, ulong id, int cellX, int cellY)
+        {
+            var fId = AccessTools.Field(typeof(DXEntity), "_ID") ?? AccessTools.Field(typeof(DXEntity), "ID");
+            if (fId != null)
+                fId.SetValue(entity, id);
+            else
+                AccessTools.Property(typeof(DXEntity), "ID")?.GetSetMethod(true)?.Invoke(entity, new object[] { id });
+
+            entity.Position = new PointF(cellX + 0.5f, cellY + 0.5f);
+        }
     }
 }

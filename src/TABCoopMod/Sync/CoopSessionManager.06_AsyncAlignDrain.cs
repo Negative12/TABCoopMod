@@ -759,17 +759,22 @@ namespace TABCoopMod.Sync
                     }
                 }
 
-                // Phase 3A: Align combat targets ONLY for non-snapped dynamic entities where Host holds
-                // an active TargetEntityId != 0UL. Never overwrite CMovable.TargetPosition here (alignMoveTarget: false),
-                // because Phase 2D left e.Position unsnapped (dist < minThreshold) and rewinding waypoints 15-40 ticks
-                // into the past clears active paths and amplifies sub-threshold position drift.
+                // Phase 3A: Align combat targets for non-snapped dynamic entities where Host holds
+                // an active TargetEntityId != 0UL, plus macro-destination (>= 16 cells, e.g. different
+                // CommandCenters after base infection/repair) alignment for idle AttackCommandCenter zombies
+                // in Multi-Faction mode. Never overwrite sub-threshold waypoints here (alignMoveTarget: false
+                // on normal targets), avoiding path-clearing churn on drifting units.
                 if (item.TargetFixes != null && item.TargetFixes.Count > 0 && game != null)
                 {
                     foreach (var kv in item.TargetFixes)
                     {
                         if (targetAlignedIds != null && targetAlignedIds.Contains(kv.Key)) continue;
-                        if (kv.Value.TargetEntityId == 0UL) continue;
-                        if (item.CollidedIds != null && (item.CollidedIds.Contains(kv.Key) || item.CollidedIds.Contains(kv.Value.TargetEntityId)))
+                        bool macroZombieOnly = kv.Value.TargetEntityId == 0UL;
+                        if (macroZombieOnly && (!isMultiActive
+                            || float.IsNaN(kv.Value.MoveX) || float.IsNaN(kv.Value.MoveY)
+                            || float.IsInfinity(kv.Value.MoveX) || float.IsInfinity(kv.Value.MoveY)))
+                            continue;
+                        if (item.CollidedIds != null && (item.CollidedIds.Contains(kv.Key) || (!macroZombieOnly && item.CollidedIds.Contains(kv.Value.TargetEntityId))))
                             continue;
                         if (_lastEntityPosCorrectedTick.TryGetValue(kv.Key, out int prevCorrTick))
                         {
@@ -781,7 +786,25 @@ namespace TABCoopMod.Sync
                         bool posDrifted = item.DriftedPosIds15 != null && item.DriftedPosIds15.Contains(kv.Key);
                         DXEntity e = game.GetEntityByID(kv.Key);
                         if (e == null || e.Disposed || e.PhysicalType != DXBodyType.Dynamic) continue;
-                        if (!GameBridge.IsZombieType(e.GetType()))
+                        bool isZombieEnt = GameBridge.IsZombieType(e.GetType());
+                        if (macroZombieOnly)
+                        {
+                            if (!isZombieEnt || !GameBridge.GetUnitAttackCommandCenter(e))
+                                continue;
+                            if (GameBridge.ShouldAlignMacroZombieDestination(e, kv.Value.MoveX, kv.Value.MoveY, minDistCells: 16.0f)
+                                && GameBridge.TryAlignEntityCombatAndMoveTarget(
+                                    e,
+                                    0UL,
+                                    kv.Value.MoveX,
+                                    kv.Value.MoveY,
+                                    alignMoveTarget: true,
+                                    onlyIfLocalIdle: true))
+                            {
+                                targetAligned++;
+                            }
+                            continue;
+                        }
+                        if (!isZombieEnt)
                         {
                             if (GameBridge.HasInsideBuildingComponent(e))
                                 continue;

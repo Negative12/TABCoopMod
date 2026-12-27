@@ -1011,6 +1011,7 @@ namespace TABCoopMod.Patches
         {
             var seenIds = new HashSet<ulong>();
             int count = 0;
+            int curTick = DXGame.Current?.IAIterationInt ?? -1;
 
             var allAlive = GameBridge.GetAllCommandCenters(aliveOnly: false);
             for (int i = 0; i < allAlive.Count; i++)
@@ -1018,6 +1019,7 @@ namespace TABCoopMod.Patches
                 var other = allAlive[i];
                 if (other == null || other.Disposed || other.ID == currentCc.ID) continue;
                 if (!GameBridge.IsEntityAlive(other) || GameBridge.IsBuildingInfected(other)) continue;
+                if (FactionOwnershipTracker.IsPendingCcInfectionSync(other.ID, curTick)) continue;
                 if (GameBridge.TypeCInfected != null && GameBridge.HasComponent(other, GameBridge.TypeCInfected)) continue;
                 if (seenIds.Add(other.ID))
                     count++;
@@ -1036,6 +1038,7 @@ namespace TABCoopMod.Patches
                         if (!(levelEnts[i] is DXEntity other) || other.Disposed || other.ID == currentCc.ID) continue;
                         if (!GameBridge.IsCommandCenter(other) || !GameBridge.IsPlayerEntity(other)) continue;
                         if (!GameBridge.IsEntityAlive(other) || GameBridge.IsBuildingInfected(other)) continue;
+                        if (FactionOwnershipTracker.IsPendingCcInfectionSync(other.ID, curTick)) continue;
                         if (GameBridge.TypeCInfected != null && GameBridge.HasComponent(other, GameBridge.TypeCInfected)) continue;
                         if (seenIds.Add(other.ID))
                             count++;
@@ -1084,10 +1087,40 @@ namespace TABCoopMod.Patches
             int otherSurvivingCcs = CountOtherUninfectedCommandCenters(cc);
             if (CoopSessionManager.DefeatRule == MultiFactionDefeatRule.AllBasesLost && otherSurvivingCcs > 0)
             {
+                // In live multiplayer sessions, defer Host's repairable CC infection to the exact same
+                // lockstep TargetSimTick as Clients (carrying Host's exact post-infection life) so both
+                // peers drop DXWorldGrid, redirect zombies, and start any later Repair from identical state.
+                if (CoopSessionManager.IsSessionActive
+                    && CoopSessionManager.IsInSyncedLevel
+                    && CoopSessionManager.Transport != null
+                    && CoopSessionManager.Transport.IsHost
+                    && !CoopSessionManager.IsGameplayInputLocked
+                    && !FactionOwnershipTracker.IsApplyingSyncedCcState
+                    && !LockstepClock.LoadingLevel
+                    && !GameBridge.IsLoadingSaveLevel())
+                {
+                    int curTick = DXGame.Current?.IAIterationInt ?? 0;
+                    if (FactionOwnershipTracker.TryMarkPendingCcInfectionSync(cc.ID, curTick))
+                    {
+                        int syncedLife = GameBridge.ComputeRepairableCommandCenterInfectedLife(cc);
+                        if (GameBridge.GetLifeValue(cc) <= 0 && syncedLife > 0)
+                            GameBridge.TrySetEntityLifeExact(cc, syncedLife);
+                        ModLogger.InfoImmediate($"[FactionOwnership] CommandCenter ID={cc.ID} infected under AllBasesLost ({otherSurvivingCcs} uninfected CC(s) remain) -> scheduling lockstep infection sync (life={syncedLife}).");
+                        CoopSessionManager.DispatchHostCommandCenterStateSync(cc.ID, 1, syncedLife);
+                    }
+                    DXEntity targetCc = cc;
+                    DXGame.Current?.PostMethods_OnStartFrame?.Invoke(() =>
+                    {
+                        if (targetCc != null && !targetCc.Disposed && !GameBridge.IsBuildingInfected(targetCc))
+                            GameBridge.TrySetSyncedBuildingInfectionState(targetCc, false);
+                    });
+                    return false;
+                }
+
                 ModLogger.InfoImmediate($"[FactionOwnership] CommandCenter ID={cc.ID} infected under AllBasesLost ({otherSurvivingCcs} uninfected CC(s) remain) -> preserving ownership & enabling Repair.");
-                GameBridge.ApplyRepairableCommandCenterInfection(cc);
+                GameBridge.ApplyRepairableCommandCenterInfection(cc, GameBridge.PendingSyncedCcInfectedLife);
                 if (!FactionOwnershipTracker.IsApplyingSyncedCcState)
-                    CoopSessionManager.DispatchHostCommandCenterStateSync(cc.ID, 1);
+                    CoopSessionManager.DispatchHostCommandCenterStateSync(cc.ID, 1, GameBridge.GetLifeValue(cc));
                 return false;
             }
 
@@ -1259,6 +1292,8 @@ namespace TABCoopMod.Patches
             DXEntity nextCc = FactionOwnershipTracker.PickTargetCommandCenterForZombie(owner, splitDistantById: true);
             if (nextCc != null)
             {
+                if (owner != null)
+                    FactionOwnershipTracker.ReassignZombieSwarmTargetIfPresent(owner.ID, FactionOwnershipTracker.GetOwner(nextCc.ID));
                 object movable = GameBridge.GetMovableObject(owner);
                 GameBridge.RedirectZombieToDestination(owner, __0, movable, (PointF)nextCc.Cell);
             }

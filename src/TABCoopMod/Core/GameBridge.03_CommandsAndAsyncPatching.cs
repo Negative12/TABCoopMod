@@ -1416,6 +1416,63 @@ namespace TABCoopMod.Core
             catch { }
         }
 
+        internal static bool ShouldAlignMacroDestinationCoords(
+            bool hasLocalDest,
+            float localX,
+            float localY,
+            float hostX,
+            float hostY,
+            float minDistCells)
+        {
+            if (!hasLocalDest)
+                return false;
+            if (float.IsNaN(hostX) || float.IsNaN(hostY) || float.IsInfinity(hostX) || float.IsInfinity(hostY))
+                return false;
+            if (float.IsNaN(localX) || float.IsNaN(localY) || float.IsInfinity(localX) || float.IsInfinity(localY))
+                return false;
+            float dx = hostX - localX;
+            float dy = hostY - localY;
+            return (dx * dx + dy * dy) >= (minDistCells * minDistCells);
+        }
+
+        public static bool ShouldAlignMacroZombieDestination(
+            DXEntity entity,
+            float hostMoveX,
+            float hostMoveY,
+            float minDistCells = 16.0f)
+        {
+            if (entity == null || entity.Disposed)
+                return false;
+            try
+            {
+                GetEntityCombatAndMoveTargets(entity, out ulong localTargetId, out float localMoveX, out float localMoveY);
+                if (localTargetId != 0UL)
+                    return false;
+
+                bool hasLocal = false;
+                float lx = float.NaN, ly = float.NaN;
+                object bdata = GetBDataFromEntity(entity);
+                if (bdata != null && TryGetBDataTargetPosition(bdata, out PointF bPos))
+                {
+                    hasLocal = true;
+                    lx = bPos.X;
+                    ly = bPos.Y;
+                }
+                else if (!float.IsNaN(localMoveX) && !float.IsNaN(localMoveY))
+                {
+                    hasLocal = true;
+                    lx = localMoveX;
+                    ly = localMoveY;
+                }
+
+                return ShouldAlignMacroDestinationCoords(hasLocal, lx, ly, hostMoveX, hostMoveY, minDistCells);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         public static bool TryAlignEntityCombatAndMoveTarget(
             DXEntity entity,
             ulong hostTargetId,
@@ -1446,7 +1503,8 @@ namespace TABCoopMod.Core
                 // deterministically via NetCommand + CRallyPoint. Never overwrite CMovable.TargetPosition
                 // (especially with null from a stale or paused PosDriftSync epoch) on a player unit that
                 // holds an active order, otherwise BHSoldier immediately aborts the order back to Stop.
-                if (IsPlayerEntity(entity) && (HasActiveUnitMoveOrActionOrder(entity) || float.IsNaN(hostMoveX) || float.IsNaN(hostMoveY)))
+                bool isPlayer = IsPlayerEntity(entity);
+                if (isPlayer && (HasActiveUnitMoveOrActionOrder(entity) || float.IsNaN(hostMoveX) || float.IsNaN(hostMoveY)))
                     return changed;
 
                 bool hostHasMove = !float.IsNaN(hostMoveX) && !float.IsNaN(hostMoveY) && !float.IsInfinity(hostMoveX) && !float.IsInfinity(hostMoveY);
@@ -1460,12 +1518,44 @@ namespace TABCoopMod.Core
                         moveDiff = true;
                 }
 
+                PointF? nextTarget = hostHasMove ? (PointF?)new PointF(hostMoveX, hostMoveY) : null;
+
+                // Keep BData.TargetPosition aligned with CMovable.TargetPosition for zombies:
+                // otherwise ZXBehaviour.#=zLR5BKl7WyAcf immediately overwrites CMovable.TargetPosition
+                // back to the stale BData.TargetPosition (e.g. previous CC) on the very next tick.
+                if (!isPlayer)
+                {
+                    object bdataForMove = GetBDataFromEntity(entity);
+                    if (bdataForMove != null)
+                    {
+                        bool bHasMove = TryGetBDataTargetPosition(bdataForMove, out PointF localBPos);
+                        bool bDataMoveDiff = hostHasMove != bHasMove;
+                        bool macroRedirect = false;
+                        if (hostHasMove && bHasMove)
+                        {
+                            float bdx = hostMoveX - localBPos.X;
+                            float bdy = hostMoveY - localBPos.Y;
+                            float bDistSq = bdx * bdx + bdy * bdy;
+                            if (bDistSq >= 0.25f)
+                                bDataMoveDiff = true;
+                            if (bDistSq >= 16.0f * 16.0f)
+                                macroRedirect = true;
+                        }
+                        if (bDataMoveDiff)
+                        {
+                            SetBDataTargetPosition(bdataForMove, nextTarget);
+                            if (!hostHasMove || (macroRedirect && hostTargetId == 0UL && GetUnitAttackCommandCenter(entity)))
+                                SetBDataLastEnemyPosition(bdataForMove, null);
+                            changed = true;
+                        }
+                    }
+                }
+
                 if (moveDiff && _mGetEntityMovable != null && _mGetEntityMovable.DeclaringType.IsInstanceOfType(entity))
                 {
                     object movable = _mGetEntityMovable.Invoke(entity, null);
                     if (movable != null && _propMovableTargetPosProp != null)
                     {
-                        PointF? nextTarget = hostHasMove ? (PointF?)new PointF(hostMoveX, hostMoveY) : null;
                         _propMovableTargetPosProp.SetValue(movable, nextTarget);
                         (_propMovablePath?.GetValue(movable) as IList)?.Clear();
                         _fieldMovablePendingPath?.SetValue(movable, null);

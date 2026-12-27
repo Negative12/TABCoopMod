@@ -1337,7 +1337,7 @@ namespace TABCoopMod.Sync
             });
         }
 
-        internal static void DispatchHostCommandCenterStateSync(ulong ccId, byte actionKind)
+        internal static void DispatchHostCommandCenterStateSync(ulong ccId, byte actionKind, int syncedLife = 0)
         {
             if (ccId == 0UL || actionKind == 0)
                 return;
@@ -1350,7 +1350,8 @@ namespace TABCoopMod.Sync
                 Type = NetCommandType.SyncCommandCenterState,
                 PlayerId = 1,
                 TargetEntityId = ccId,
-                MayorOptionIndex = actionKind
+                MayorOptionIndex = actionKind,
+                CommandId = syncedLife
             });
         }
 

@@ -512,13 +512,15 @@ namespace TABCoopMod.Testing
                 return false;
             }
 
-            // On multiplayer Clients, clamp non-authoritative combat hits on CommandCenters so
-            // Life + PendingDelta stays >= 1 until Host's lockstep SyncCommandCenterState or LevelEnd arrives.
+            // On multiplayer Clients (and on Host while a lockstep SyncCommandCenterState infection
+            // command is in flight), clamp non-authoritative combat hits on CommandCenters so
+            // Life + PendingDelta stays >= 1 until Host's lockstep SyncCommandCenterState or LevelEnd executes.
             if (__0 > 0
                 && Sync.CoopSessionManager.IsSessionActive
                 && Sync.CoopSessionManager.IsInSyncedLevel
                 && Sync.CoopSessionManager.Transport != null
-                && !Sync.CoopSessionManager.Transport.IsHost
+                && (!Sync.CoopSessionManager.Transport.IsHost
+                    || Sync.FactionOwnershipTracker.IsPendingCcInfectionSync(ent.ID, DXGame.Current?.IAIterationInt ?? -1))
                 && !Sync.FactionOwnershipTracker.IsApplyingSyncedCcState
                 && !Commands.CommandExecutor.IsReplayingCommand
                 && _fCurLife != null

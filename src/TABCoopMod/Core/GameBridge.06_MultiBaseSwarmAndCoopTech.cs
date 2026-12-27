@@ -1018,13 +1018,54 @@ namespace TABCoopMod.Core
             catch { }
         }
 
+        [ThreadStatic]
+        internal static int PendingSyncedCcInfectedLife;
+
+        public static int ComputeRepairableCommandCenterInfectedLife(DXEntity cc)
+        {
+            if (cc == null || cc.Disposed) return 0;
+            try
+            {
+                object dp = GetEntityDefaultParamsBoxed(cc);
+                if (dp == null || _pDefLife == null) return 0;
+                int maxLife = Convert.ToInt32(_pDefLife.GetValue(dp));
+                if (maxLife <= 1) return Math.Max(1, maxLife);
+                int capLife = Math.Max(1, (int)(maxLife * 0.6f));
+                int curLife = GetLifeValue(cc);
+                return (curLife > 0 && curLife < capLife) ? curLife : capLife;
+            }
+            catch { return 0; }
+        }
+
+        public static bool TrySetEntityLifeExact(DXEntity entity, int targetLife)
+        {
+            if (entity == null || entity.Disposed || targetLife <= 0) return false;
+            try
+            {
+                object dp = GetEntityDefaultParamsBoxed(entity);
+                object lifeObj = GetLifeObject(entity);
+                if (lifeObj == null) return false;
+                var lifeProp = lifeObj.GetType().GetProperty("Life", BindingFlags.Public | BindingFlags.Instance);
+                if (lifeProp == null || !lifeProp.CanWrite) return false;
+                int clamped = targetLife;
+                if (dp != null && _pDefLife != null)
+                {
+                    int maxLife = Convert.ToInt32(_pDefLife.GetValue(dp));
+                    if (maxLife > 0 && clamped > maxLife) clamped = maxLife;
+                }
+                lifeProp.SetValue(lifeObj, clamped);
+                return true;
+            }
+            catch { return false; }
+        }
+
         /// <summary>
         /// Deterministically applies non-defeat CommandCenter infection under MultiFaction AllBasesLost
-        /// when at least one other uninfected CommandCenter survives: preserves all units & buildings of
+        /// when at least one other uninfected CommandCenter survives: preserves all units &amp; buildings of
         /// the owning player, halts 8-hour base economic settlement on this CommandCenter, detaches its
         /// world-grid/physics target so zombies stop swarming it, and exposes ZX.Commands.Repair to restore it.
         /// </summary>
-        public static void ApplyRepairableCommandCenterInfection(DXEntity cc)
+        public static void ApplyRepairableCommandCenterInfection(DXEntity cc, int syncedLife = 0)
         {
             if (cc == null || cc.Disposed) return;
 
@@ -1033,7 +1074,8 @@ namespace TABCoopMod.Core
                 EnsureCommandCenterRepairableParams(cc);
                 SetBuildingInfected(cc, true);
 
-                // Ensure CLife is visibly damaged (<= 60% MaxLife, >= 1) so Repair progress ticks smoothly
+                // Ensure CLife is synchronized to Host's exact post-infection life (or capped at <= 60% MaxLife, >= 1)
+                // so Repair progress starts at identical BuildingFactor and finishes on the exact same tick across peers.
                 object dp = GetEntityDefaultParamsBoxed(cc);
                 object lifeObj = GetLifeObject(cc);
                 if (dp != null && lifeObj != null && _pDefLife != null)
@@ -1044,8 +1086,16 @@ namespace TABCoopMod.Core
                     {
                         int curLife = Convert.ToInt32(lifeProp.GetValue(lifeObj));
                         int capLife = Math.Max(1, (int)(maxLife * 0.6f));
-                        if (curLife > capLife || curLife <= 0)
+                        if (syncedLife > 0)
+                        {
+                            int targetLife = Math.Max(1, Math.Min(maxLife, syncedLife));
+                            if (curLife != targetLife)
+                                lifeProp.SetValue(lifeObj, targetLife);
+                        }
+                        else if (curLife > capLife || curLife <= 0)
+                        {
                             lifeProp.SetValue(lifeObj, capLife);
+                        }
                     }
                 }
 
@@ -1176,7 +1226,7 @@ namespace TABCoopMod.Core
         /// Aligns a surviving Building's CInfected / Infected state on Client to match Host without
         /// shifting _syncedEntityIdCounter or spawning duplicate infected colonists.
         /// </summary>
-        public static bool TrySetSyncedBuildingInfectionState(DXEntity building, bool targetInfected)
+        public static bool TrySetSyncedBuildingInfectionState(DXEntity building, bool targetInfected, int syncedInfectedLife = 0)
         {
             if (building == null || building.Disposed || TypeBuilding == null || !TypeBuilding.IsInstanceOfType(building))
                 return false;
@@ -1186,6 +1236,8 @@ namespace TABCoopMod.Core
                 return false;
 
             Determinism.LockstepClock.EnterVisualVfxContext();
+            int prevSyncedLife = PendingSyncedCcInfectedLife;
+            PendingSyncedCcInfectedLife = syncedInfectedLife;
             try
             {
                 if (!targetInfected)
@@ -1253,7 +1305,7 @@ namespace TABCoopMod.Core
                     {
                         SetBuildingInfected(building, true);
                         if (IsCommandCenter(building))
-                            ApplyRepairableCommandCenterInfection(building);
+                            ApplyRepairableCommandCenterInfection(building, syncedInfectedLife);
                         else
                             InvokeEntityRefreshBodyMask(building);
                     }
@@ -1272,8 +1324,14 @@ namespace TABCoopMod.Core
             }
             finally
             {
+                PendingSyncedCcInfectedLife = prevSyncedLife;
                 Determinism.LockstepClock.ExitVisualVfxContext();
             }
+        }
+
+        public static bool CompleteOrClearActiveCommandCenterRepair(DXEntity cc)
+        {
+            return AbortActiveRepairOnBuildingInfection(cc);
         }
 
         public static bool IsRepairCommand(object cmd)

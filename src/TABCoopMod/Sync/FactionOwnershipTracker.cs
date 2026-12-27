@@ -77,6 +77,8 @@ namespace TABCoopMod.Sync
         [ThreadStatic] internal static bool IsApplyingSyncedCcState;
         private static readonly Dictionary<ulong, byte> _subSwarmEventTargets = new Dictionary<ulong, byte>();
         private static readonly Dictionary<ulong, byte> _zombieSwarmTargets = new Dictionary<ulong, byte>();
+        private static readonly Dictionary<ulong, int> _pendingCcInfectionSyncTicks = new Dictionary<ulong, int>();
+        private const int PendingCcInfectionSyncTimeoutTicks = 300;
         private static readonly Dictionary<ulong, byte> _infectedOriginOwners = new Dictionary<ulong, byte>();
         private static volatile bool _hasInfectedOriginOwners;
         private static readonly Dictionary<ulong, byte> _fallenOriginBuildings = new Dictionary<ulong, byte>();
@@ -950,6 +952,7 @@ namespace TABCoopMod.Sync
                 RebuildFallenCcAreaSnapshotLocked();
                 _subSwarmEventTargets.Clear();
                 _zombieSwarmTargets.Clear();
+                _pendingCcInfectionSyncTicks.Clear();
                 _infectedOriginOwners.Clear();
                 _hasInfectedOriginOwners = false;
                 _fallenOriginBuildings.Clear();
@@ -1052,6 +1055,67 @@ namespace TABCoopMod.Sync
             lock (_sync)
             {
                 _zombieSwarmTargets[zombieEntityId] = targetPlayerId;
+            }
+        }
+
+        internal static byte GetZombieSwarmTarget(ulong zombieEntityId)
+        {
+            if (zombieEntityId == 0UL) return 0;
+            lock (_sync)
+            {
+                return _zombieSwarmTargets.TryGetValue(zombieEntityId, out byte pid) ? pid : (byte)0;
+            }
+        }
+
+        internal static void ReassignZombieSwarmTargetIfPresent(ulong zombieEntityId, byte nextOwner)
+        {
+            if (zombieEntityId == 0UL || nextOwner < 1 || nextOwner > 3) return;
+            lock (_sync)
+            {
+                if (_zombieSwarmTargets.ContainsKey(zombieEntityId))
+                    _zombieSwarmTargets[zombieEntityId] = nextOwner;
+            }
+        }
+
+        internal static bool TryMarkPendingCcInfectionSync(ulong ccId, int simTick)
+        {
+            if (ccId == 0UL) return false;
+            lock (_sync)
+            {
+                if (_pendingCcInfectionSyncTicks.TryGetValue(ccId, out int prevTick))
+                {
+                    int age = simTick - prevTick;
+                    if (age >= 0 && age < PendingCcInfectionSyncTimeoutTicks)
+                        return false;
+                }
+                _pendingCcInfectionSyncTicks[ccId] = simTick;
+                return true;
+            }
+        }
+
+        internal static bool IsPendingCcInfectionSync(ulong ccId, int simTick)
+        {
+            if (ccId == 0UL) return false;
+            lock (_sync)
+            {
+                if (!_pendingCcInfectionSyncTicks.TryGetValue(ccId, out int queuedTick))
+                    return false;
+                int age = simTick - queuedTick;
+                if (simTick >= 0 && queuedTick >= 0 && (age < 0 || age >= PendingCcInfectionSyncTimeoutTicks))
+                {
+                    _pendingCcInfectionSyncTicks.Remove(ccId);
+                    return false;
+                }
+                return true;
+            }
+        }
+
+        internal static void ClearPendingCcInfectionSync(ulong ccId)
+        {
+            if (ccId == 0UL) return;
+            lock (_sync)
+            {
+                _pendingCcInfectionSyncTicks.Remove(ccId);
             }
         }
 
@@ -2003,10 +2067,12 @@ namespace TABCoopMod.Sync
         /// Applies a Host-authoritative CommandCenter lifecycle transition in lockstep:
         /// actionKind 1 = repairable infection, 2 = destruction + exile handover, 3 = repair completed.
         /// </summary>
-        public static void ApplySyncedCommandCenterState(ulong ccId, byte actionKind)
+        public static void ApplySyncedCommandCenterState(ulong ccId, byte actionKind, int syncedLife = 0)
         {
             if (ccId == 0UL || actionKind == 0)
                 return;
+
+            ClearPendingCcInfectionSync(ccId);
 
             bool prevApplying = IsApplyingSyncedCcState;
             IsApplyingSyncedCcState = true;
@@ -2022,12 +2088,14 @@ namespace TABCoopMod.Sync
                         if (!GameBridge.IsBuildingInfected(cc)
                             || (GameBridge.TypeCInfected != null && GameBridge.FindComponent(cc, GameBridge.TypeCInfected) == null))
                         {
-                            if (GameBridge.TrySetSyncedBuildingInfectionState(cc, true))
+                            if (GameBridge.TrySetSyncedBuildingInfectionState(cc, true, syncedLife))
                             {
                                 GameBridge.RebuildEnergyGridNow();
                                 GameBridge.RefreshCommandPanel();
                             }
                         }
+                        if (syncedLife > 0 && GameBridge.IsBuildingInfected(cc))
+                            GameBridge.TrySetEntityLifeExact(cc, syncedLife);
                         break;
 
                     case 2:
@@ -2042,14 +2110,19 @@ namespace TABCoopMod.Sync
                         {
                             GameBridge.TrySetSyncedBuildingInfectionState(cc, false);
                             GameBridge.TryCorrectLife(cc, 9999999, forceKill: false);
+                            GameBridge.CompleteOrClearActiveCommandCenterRepair(cc);
                             GameBridge.HandleCommandCenterRepaired(cc);
+                        }
+                        else
+                        {
+                            GameBridge.CompleteOrClearActiveCommandCenterRepair(cc);
                         }
                         break;
                 }
             }
             catch (Exception ex)
             {
-                ModLogger.Warn($"[FactionOwnership] ApplySyncedCommandCenterState(ID={ccId}, kind={actionKind}) failed: {ex.Message}");
+                ModLogger.Warn($"[FactionOwnership] ApplySyncedCommandCenterState(ID={ccId}, kind={actionKind}, life={syncedLife}) failed: {ex.Message}");
             }
             finally
             {
@@ -2368,6 +2441,8 @@ namespace TABCoopMod.Sync
                 DXEntity nextCc = PickTargetCommandCenterForZombie(z, splitDistantById: true);
                 if (nextCc == null || (fallenCc != null && nextCc.ID == fallenCc.ID))
                     continue;
+
+                ReassignZombieSwarmTargetIfPresent(z.ID, GetOwner(nextCc.ID));
 
                 PointF newDest = (PointF)nextCc.Cell;
                 bool fightingLiving = watchTarget != null && !watchIsFallen;

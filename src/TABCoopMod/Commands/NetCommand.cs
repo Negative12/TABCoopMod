@@ -722,7 +722,7 @@ namespace TABCoopMod.Commands
                         break;
 
                     case NetCommandType.SyncCommandCenterState:
-                        TABCoopMod.Sync.FactionOwnershipTracker.ApplySyncedCommandCenterState(netCmd.TargetEntityId, netCmd.MayorOptionIndex);
+                        TABCoopMod.Sync.FactionOwnershipTracker.ApplySyncedCommandCenterState(netCmd.TargetEntityId, netCmd.MayorOptionIndex, netCmd.CommandId);
                         break;
 
                     case NetCommandType.ScheduledWorldSpawn:
