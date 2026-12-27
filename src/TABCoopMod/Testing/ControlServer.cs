@@ -4948,7 +4948,8 @@ namespace TABCoopMod.Testing
                             Math.Round(e.Position.Y, 2),
                             isWatched ? 1 : 0,
                             ReadEntityHpPct(e, nHp),
-                            e.ID.ToString(CultureInfo.InvariantCulture)
+                            e.ID.ToString(CultureInfo.InvariantCulture),
+                            "0"
                         });
                     }
                 }
@@ -4971,6 +4972,11 @@ namespace TABCoopMod.Testing
                         if (zHp <= 0) continue;
                         bool isWatched = fullRevealObs || (visibleArr != null && eCellIdx >= 0 && eCellIdx < visibleArr.Length && visibleArr[eCellIdx] != ShadowUnwatchedArgb);
                         int zt = GetCachedAiObsZombieKind(e.GetType());
+                        ulong zTargetId = 0UL;
+                        if (isWatched)
+                        {
+                            GameBridge.GetEntityCombatAndMoveTargets(e, out zTargetId, out _, out _);
+                        }
                         visibleEnemies.Add(new object[]
                         {
                             zt,
@@ -4978,7 +4984,8 @@ namespace TABCoopMod.Testing
                             Math.Round(e.Position.Y, 2),
                             isWatched ? 1 : 0,
                             ReadEntityHpPct(e, zHp),
-                            e.ID.ToString(CultureInfo.InvariantCulture)
+                            e.ID.ToString(CultureInfo.InvariantCulture),
+                            zTargetId.ToString(CultureInfo.InvariantCulture)
                         });
                     }
                     else if (GameBridge.IsPlayerEntity(e))

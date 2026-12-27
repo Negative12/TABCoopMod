@@ -18,22 +18,23 @@ namespace TABCoopMod.Tests
             string dir = AppDomain.CurrentDomain.BaseDirectory;
             for (int depth = 0; depth < 7 && !string.IsNullOrEmpty(dir); depth++)
             {
-                string cand = Path.Combine(dir, "tests", "TABCoopMod.Tests", "Fixtures", "micro_v4_golden.bin");
+                string cand = Path.Combine(dir, "tests", "TABCoopMod.Tests", "Fixtures", "micro_v6_golden.bin");
                 if (File.Exists(cand)) return cand;
-                string candLocal = Path.Combine(dir, "Fixtures", "micro_v4_golden.bin");
+                string candLocal = Path.Combine(dir, "Fixtures", "micro_v6_golden.bin");
                 if (File.Exists(candLocal)) return candLocal;
                 dir = Path.GetDirectoryName(dir);
             }
-            throw new FileNotFoundException("Could not locate Fixtures/micro_v4_golden.bin");
+            throw new FileNotFoundException("Could not locate Fixtures/micro_v6_golden.bin");
         }
 
         [Fact]
-        public void TacticalMicroPolicyNet_V4EquivariantWeights_MatchOnnxRuntimeGoldenLogits()
+        public void TacticalMicroPolicyNet_V6EquivariantWeights_MatchOnnxRuntimeGoldenLogits()
         {
             TacticalMicroPolicyNet net = TacticalMicroPolicyNet.Default;
             Assert.NotNull(net);
-            Assert.Equal(2u, net.BinaryFormatVersion);
-            Assert.Equal(329820, net.ParameterCount);
+            Assert.Equal(3u, net.BinaryFormatVersion);
+            Assert.Equal(14, net.EnemyFeatureDim);
+            Assert.Equal(330012, net.ParameterCount);
 
             byte[] raw = File.ReadAllBytes(FindGoldenFixturePath());
             using (var ms = new MemoryStream(raw))
@@ -68,8 +69,73 @@ namespace TABCoopMod.Tests
                     if (diff > maxDiff) maxDiff = diff;
                 }
 
-                Assert.True(maxDiff < 1e-4f, $"Expected max float32 diff < 1e-4 vs ONNX Runtime across 16 cases (incl. empty masks), got {maxDiff:E6}");
+                Assert.True(maxDiff < 1e-4f, $"Expected max float32 diff < 1e-4 vs ONNX Runtime across 16 v6_2 cases (incl. empty masks & ch12/ch13), got {maxDiff:E6}");
             }
+        }
+
+        [Fact]
+        public void TacticalMicroPolicyNet_V6_RespondsToWatchedAggroTargetChannels()
+        {
+            TacticalMicroPolicyNet net = TacticalMicroPolicyNet.Default;
+            var ws = new TacticalMicroPolicyNet.Workspace();
+
+            float[] sf = new float[TacticalMicroPolicyNet.SelfFeatDim];
+            sf[0] = 1f;       // Ranger
+            sf[4] = 0.60f;    // 60% HP
+            sf[8] = 1f;
+            sf[9] = 10f / 28f;
+            sf[10] = -10f / 28f; // CC 10c West (-X)
+            for (int r = 0; r < 8; r++) sf[13 + r] = 1f;
+            sf[21 + TacticalMicroPolicyNet.GoalPatrolDefend] = 1f;
+            sf[25] = -10f / 28f;
+            sf[27] = 10f / 28f;
+            sf[28] = 0.5f;
+            sf[33] = 1f;
+            sf[34] = 1f / 30f;
+            sf[36] = 0.5f;
+            sf[37] = 6f / 20f;
+
+            float[] et = new float[TacticalMicroPolicyNet.KEnemy * TacticalMicroPolicyNet.EnemyFeatDim];
+            bool[] em = new bool[TacticalMicroPolicyNet.KEnemy];
+            em[0] = true;
+            et[0] = 2.5f / 24f; // Runner 2.5c East (+X)
+            et[2] = 2.5f / 24f;
+            et[3] = 1f / 7f;    // Runner
+            et[4] = 1f;
+            et[5] = 1f;         // Awake
+            et[6] = 1f;         // Watched
+            et[7] = 2f / 10f;
+            et[8] = -1.75f / 5f;
+            et[10] = 6f / 20f;
+
+            float[] at = new float[TacticalMicroPolicyNet.KAlly * TacticalMicroPolicyNet.AllyFeatDim];
+            bool[] am = new bool[TacticalMicroPolicyNet.KAlly];
+            float[] bt = new float[TacticalMicroPolicyNet.KBldg * TacticalMicroPolicyNet.BldgFeatDim];
+            bool[] bm = new bool[TacticalMicroPolicyNet.KBldg];
+            bm[0] = true;
+            bt[0] = -10f / 24f;
+            bt[2] = 10f / 24f;
+            bt[3] = 1f;
+            bt[5] = 1f;
+            bt[6] = 12f / 20f;
+
+            // Case 1: ch12 = 1 (Runner is chasing ME)
+            et[12] = 1f;
+            et[13] = 0f;
+            float[] logitsChaseMe = new float[TacticalMicroPolicyNet.NumMicroActions];
+            net.EvaluateUnit(sf, 0, et, 0, em, 0, at, 0, am, 0, bt, 0, bm, 0, logitsChaseMe, 0, ws);
+
+            // Case 2: ch13 = 1 (Runner is biting a building, NOT chasing me)
+            et[12] = 0f;
+            et[13] = 1f;
+            float[] logitsBiteBldg = new float[TacticalMicroPolicyNet.NumMicroActions];
+            net.EvaluateUnit(sf, 0, et, 0, em, 0, at, 0, am, 0, bt, 0, bm, 0, logitsBiteBldg, 0, ws);
+
+            // Retreat West (dir=4) relative to AttackMove (act=1) must be strictly higher when chasing ME vs biting building!
+            float retreatMarginChaseMe = logitsChaseMe[TacticalMicroPolicyNet.ActMove0 + 4] - logitsChaseMe[TacticalMicroPolicyNet.ActAttackNearest];
+            float retreatMarginBiteBldg = logitsBiteBldg[TacticalMicroPolicyNet.ActMove0 + 4] - logitsBiteBldg[TacticalMicroPolicyNet.ActAttackNearest];
+            Assert.True(retreatMarginChaseMe > retreatMarginBiteBldg,
+                $"Expected higher retreat-vs-fire margin when zombie targets me ({retreatMarginChaseMe:F3}) than when biting building ({retreatMarginBiteBldg:F3})");
         }
 
         [Fact]
@@ -143,47 +209,85 @@ namespace TABCoopMod.Tests
         }
 
         [Fact]
-        public void TrySelectSafeKiteVector_BlocksOutwardLeapfrogEvenWhenLit_AndFallsBackWhenCornered()
+        public void WriteEnemyToken_AndApplyV6AtomicSlotMasks_EnforceFogHonestyAndPlayerLeash()
         {
-            // Base at (50, 50), perimeter unit at (62, 50) (d_cc = 12c, inward = -X = dir 4).
-            var anchorHome = new PointF(50f, 50f);
-            var unitPos = new PointF(62f, 50f);
+            const ulong UnitId = 1001UL;
+            const ulong BldgId = 5001UL;
+            var bldgIds = new HashSet<ulong> { BldgId };
+            float[] et = new float[TacticalMicroPolicyNet.KEnemy * TacticalMicroPolicyNet.EnemyFeatDim];
+            bool[] em = new bool[TacticalMicroPolicyNet.KEnemy];
+            var xy = new PointF[TacticalMicroPolicyNet.KEnemy];
+            var ids = new ulong[TacticalMicroPolicyNet.KEnemy];
 
-            // 1. Outward ray dir=0 (+X) is brightly lit (1.0f, e.g. by adjacent Ranger WatchRange),
-            //    yet perimeter unit MUST NOT leapfrog radially outward; must redirect genuinely inward (outDx < 0)!
-            float[] litAllRays = { 1.00f, 1.00f, 1.00f, 1.00f, 1.00f, 1.00f, 1.00f, 1.00f };
-            var outerZombie = new List<TacticalAdjutantManager.EnemyObsItem>
+            // Slot 0: Watched enemy targeting THIS unit -> ch12 = 1, ch13 = 0, unmasked!
+            var eMe = new TacticalAdjutantManager.EnemyObsItem
             {
-                new TacticalAdjutantManager.EnemyObsItem { Id = 1UL, X = 65.0f, Y = 50.0f, EType = 1, Awake = true }
+                Id = 9001UL, TargetEntityId = UnitId, X = 54f, Y = 50f, EType = 1, HpRatio = 1f, Watched = 1f, Awake = true
             };
-            bool ok1 = TacticalAdjutantManager.TrySelectSafeKiteVector(
-                unitPos, anchorHome, desiredDir: 0, hpRatio: 0.50f,
-                raysBuf: litAllRays, raysOffset: 0, enemies: outerZombie,
-                isStepWalkable: (rx, ry) => true, out float dx1, out float dy1);
-            Assert.True(ok1);
-            Assert.True(dx1 < -0.25f, $"Expected genuinely inward deflection toward CC (-X), got ({dx1:F2}, {dy1:F2})");
+            TacticalAdjutantManager.WriteEnemyToken(0, 0, in eMe, new PointF(50f, 50f), UnitId, 0, bldgIds, et, em, xy, ids);
+            Assert.Equal(1f, et[0 * TacticalMicroPolicyNet.EnemyFeatDim + 12]);
+            Assert.Equal(0f, et[0 * TacticalMicroPolicyNet.EnemyFeatDim + 13]);
+            Assert.Equal(9001UL, ids[0]);
 
-            // 2. Outward gray-fog ray (0.633f < 0.75f) redirects inward to clear watched ray!
-            float[] grayFogRays = { 0.633f, 0.633f, 0.90f, 1.00f, 1.00f, 0.95f, 0.85f, 0.633f };
-            bool ok2 = TacticalAdjutantManager.TrySelectSafeKiteVector(
-                unitPos, anchorHome, desiredDir: 0, hpRatio: 0.60f,
-                raysBuf: grayFogRays, raysOffset: 0, enemies: outerZombie,
-                isStepWalkable: (rx, ry) => true, out float dx2, out float dy2);
-            Assert.True(ok2);
-            Assert.True(dx2 < -0.25f);
-
-            // 3. Cornered on perimeter with enemy directly between unit & CC and all inward steps blocked ->
-            //    returns false so caller drops to MoveAtkPos (stand & shoot) instead of running blind outward!
-            var blockingZombie = new List<TacticalAdjutantManager.EnemyObsItem>
+            // Slot 1: Watched enemy targeting a player building -> ch12 = 0, ch13 = 1!
+            var eBldg = new TacticalAdjutantManager.EnemyObsItem
             {
-                new TacticalAdjutantManager.EnemyObsItem { Id = 2UL, X = 59.5f, Y = 50.0f, EType = 1, Awake = true }
+                Id = 9002UL, TargetEntityId = BldgId, X = 55f, Y = 50f, EType = 0, HpRatio = 1f, Watched = 1f, Awake = true
             };
-            float[] blockedInwardRays = { 1.00f, 1.00f, 0.10f, 0.10f, 0.10f, 0.10f, 0.10f, 1.00f };
-            bool ok3 = TacticalAdjutantManager.TrySelectSafeKiteVector(
-                unitPos, anchorHome, desiredDir: 0, hpRatio: 0.55f,
-                raysBuf: blockedInwardRays, raysOffset: 0, enemies: blockingZombie,
-                isStepWalkable: (rx, ry) => rx > 0f, out _, out _);
-            Assert.False(ok3);
+            TacticalAdjutantManager.WriteEnemyToken(0, 1, in eBldg, new PointF(50f, 50f), UnitId, 0, bldgIds, et, em, xy, ids);
+            Assert.Equal(0f, et[1 * TacticalMicroPolicyNet.EnemyFeatDim + 12]);
+            Assert.Equal(1f, et[1 * TacticalMicroPolicyNet.EnemyFeatDim + 13]);
+
+            // Slot 2: Gray-fog remembered hazard (Watched = 0) MUST zero ch12/ch13 AND be masked from FocusEnemy!
+            var eGray = new TacticalAdjutantManager.EnemyObsItem
+            {
+                Id = 9003UL, TargetEntityId = UnitId, X = 56f, Y = 50f, EType = 5, HpRatio = 1f, Watched = 0f, Awake = true
+            };
+            TacticalAdjutantManager.WriteEnemyToken(0, 2, in eGray, new PointF(50f, 50f), UnitId, 0, bldgIds, et, em, xy, ids);
+            Assert.Equal(0f, et[2 * TacticalMicroPolicyNet.EnemyFeatDim + 12]);
+            Assert.Equal(0f, et[2 * TacticalMicroPolicyNet.EnemyFeatDim + 13]);
+
+            // Slot 3: Watched sleeping DoomVillage (EType = 7, Awake = false) -> masked when WeaponsFree is false!
+            var eNest = new TacticalAdjutantManager.EnemyObsItem
+            {
+                Id = 9004UL, TargetEntityId = 0UL, X = 58f, Y = 50f, EType = 7, HpRatio = 1f, Watched = 1f, Awake = false
+            };
+            TacticalAdjutantManager.WriteEnemyToken(0, 3, in eNest, new PointF(50f, 50f), UnitId, 0, bldgIds, et, em, xy, ids);
+
+            // Slot 4: Watched enemy outside custom sector radius (14 + 6 - 0.5 = 19.5c; at dx=24c) -> masked!
+            var eFar = new TacticalAdjutantManager.EnemyObsItem
+            {
+                Id = 9005UL, TargetEntityId = 0UL, X = 74f, Y = 50f, EType = 1, HpRatio = 1f, Watched = 1f, Awake = true
+            };
+            TacticalAdjutantManager.WriteEnemyToken(0, 4, in eFar, new PointF(50f, 50f), UnitId, 0, bldgIds, et, em, xy, ids);
+
+            var sq = new AdjutantSquad
+            {
+                Id = 1,
+                Mode = AdjutantSquadMode.SemiAuto,
+                HasCustomSector = true,
+                SectorCenter = new PointF(50f, 50f),
+                SectorRadius = 14f,
+                WeaponsFree = false
+            };
+            bool[] bMask = { true, true, false, false, false, false, false, false };
+            float[] logits = new float[TacticalMicroPolicyNet.NumMicroActions];
+            for (int a = 0; a < logits.Length; a++) logits[a] = 1.0f;
+
+            TacticalAdjutantManager.ApplyV6AtomicSlotMasks(
+                sq, 0, unitRange: 6.0f, unitPrio: 0f, noKiteTank: false, minEnemyDist: 4.0f,
+                prioOnCooldown: false, nearWallHold: false, et, em, xy, bMask, logits, 0);
+
+            Assert.Equal(1.0f, logits[TacticalMicroPolicyNet.ActHoldFire]);          // StopHold preserved unmasked in v6_2
+            Assert.Equal(1.0f, logits[TacticalMicroPolicyNet.ActSetStrongest]);      // Allowed (cur prio = Nearest, enemy within range+2.5)
+            Assert.True(logits[TacticalMicroPolicyNet.ActSetNearest] < -1e8f);       // Provably no-op masked
+            Assert.Equal(1.0f, logits[TacticalMicroPolicyNet.ActEngageEnemy0 + 0]);  // Watched in-sector enemy allowed
+            Assert.Equal(1.0f, logits[TacticalMicroPolicyNet.ActEngageEnemy0 + 1]);  // Watched building-biter allowed
+            Assert.True(logits[TacticalMicroPolicyNet.ActEngageEnemy0 + 2] < -1e8f); // Gray-fog enemy masked!
+            Assert.True(logits[TacticalMicroPolicyNet.ActEngageEnemy0 + 3] < -1e8f); // Sleeping DoomVillage masked in quiet mode!
+            Assert.True(logits[TacticalMicroPolicyNet.ActEngageEnemy0 + 4] < -1e8f); // Out-of-sector enemy masked!
+            Assert.Equal(1.0f, logits[TacticalMicroPolicyNet.ActGuardBldg0 + 1]);    // Valid building slot allowed
+            Assert.True(logits[TacticalMicroPolicyNet.ActGuardBldg0 + 2] < -1e8f);   // Empty building slot masked
         }
 
         [Fact]
@@ -232,37 +336,13 @@ namespace TABCoopMod.Tests
         }
 
         [Fact]
-        public void HasClearShot_BittenBuildingAntiHolster_AndNudgeOffSolidBuilding_WorkAsExpected()
+        public void HasClearShot_AndNudgeOffSolidBuilding_WorkAsExpected()
         {
             // 1. Line-of-fire tree/rock obstruction check
             Assert.True(TacticalAdjutantManager.HasClearShot(50f, 50f, 56f, 50f, (x, y) => true));
             Assert.False(TacticalAdjutantManager.HasClearShot(50f, 50f, 56f, 50f, (x, y) => !(x == 53 && y == 50)));
 
-            // 2. Bitten-building anti-holster blocks holstering when hp >= 0.35 and zombie <= 4.2c from building,
-            //    but allows critically wounded (< 0.35 HP) units to keep holstered escape!
-            var enemies = new List<TacticalAdjutantManager.EnemyObsItem>
-            {
-                new TacticalAdjutantManager.EnemyObsItem { Id = 10UL, X = 55f, Y = 50f, EType = 0, MinBldgDist = 2.5f }
-            };
-            var bldgs = new List<TacticalAdjutantManager.BldgObsItem>
-            {
-                new TacticalAdjutantManager.BldgObsItem { Id = 20UL, TypeName = "Tent", X = 57.5f, Y = 50f, HpRatio = 0.8f, UnderAtk = 1.0f }
-            };
-            bool blockMidHp = TacticalAdjutantManager.ShouldBlockHolsterForBittenBuilding(
-                new PointF(51f, 50f), hpRatio: 0.55f, unitRange: 6.0f, silenceRetreating: false, awayHaz: false,
-                ccPos: new PointF(45f, 50f), ccInScope: true, ccUnderAtk: 0f, scopeBldgs: bldgs, enemies: enemies,
-                out PointF biterPos, out float biterDist);
-            Assert.True(blockMidHp);
-            Assert.Equal(55f, biterPos.X);
-            Assert.InRange(biterDist, 3.9f, 4.1f);
-
-            bool blockCritHp = TacticalAdjutantManager.ShouldBlockHolsterForBittenBuilding(
-                new PointF(51f, 50f), hpRatio: 0.25f, unitRange: 6.0f, silenceRetreating: false, awayHaz: false,
-                ccPos: new PointF(45f, 50f), ccInScope: true, ccUnderAtk: 0f, scopeBldgs: bldgs, enemies: enemies,
-                out _, out _);
-            Assert.False(blockCritHp);
-
-            // 3. Solid building center waypoint nudge (< 1.30c -> 1.55c)
+            // 2. Solid building center waypoint nudge (< 1.30c -> 1.55c)
             var obs = new List<TacticalAdjutantManager.SolidBldgObstacle>
             {
                 new TacticalAdjutantManager.SolidBldgObstacle { X = 60f, Y = 60f, RadiusSq = 1.82f }

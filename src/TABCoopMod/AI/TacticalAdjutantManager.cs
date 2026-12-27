@@ -176,6 +176,7 @@ namespace TABCoopMod.AI
         private static readonly Dictionary<ulong, PointF> _unitPrevPos = new Dictionary<ulong, PointF>();
         private static readonly Dictionary<ulong, (float WindupSec, float CooldownSec)> _unitFireCycle = new Dictionary<ulong, (float WindupSec, float CooldownSec)>();
         private static readonly Dictionary<ulong, LastIssuedOrder> _unitLastOrder = new Dictionary<ulong, LastIssuedOrder>();
+        private static readonly Dictionary<ulong, ulong> _unitFocusTargetId = new Dictionary<ulong, ulong>();
         private static readonly Dictionary<ulong, StuckMonitorState> _unitStuckMonitor = new Dictionary<ulong, StuckMonitorState>();
         private static readonly Dictionary<ulong, int> _prevBuildingHp = new Dictionary<ulong, int>();
         private static readonly Dictionary<ulong, float> _buildingUnderAttack = new Dictionary<ulong, float>();
@@ -202,7 +203,7 @@ namespace TABCoopMod.AI
 
         private struct LastIssuedOrder
         {
-            public byte Kind; // 1 = Move, 2 = Attack, 3 = Hold/Stop
+            public byte Kind; // 1 = Move, 2 = AttackMove, 3 = Hold/Stop, 4 = FocusEnemy(TargetEntityId)
             public float X;
             public float Y;
             public long GameMs;
@@ -237,6 +238,7 @@ namespace TABCoopMod.AI
         internal struct EnemyObsItem
         {
             public ulong Id;
+            public ulong TargetEntityId; // Live BData.TargetEntityRef strictly when Watched > 0.5 (0 in gray fog)
             public float X;
             public float Y;
             public int EType; // 0..7 (5=Mutant, 6=Giant, 7=DoomVillage)
@@ -321,6 +323,7 @@ namespace TABCoopMod.AI
         private static float[] _btBuf = new float[16 * TacticalMicroPolicyNet.KBldg * TacticalMicroPolicyNet.BldgFeatDim];
         private static bool[] _bmBuf = new bool[16 * TacticalMicroPolicyNet.KBldg];
         private static PointF[] _topEnemyXyBuf = new PointF[16 * TacticalMicroPolicyNet.KEnemy];
+        private static ulong[] _topEnemyIdBuf = new ulong[16 * TacticalMicroPolicyNet.KEnemy];
         private static float[] _logitsBuf = new float[16 * TacticalMicroPolicyNet.NumMicroActions];
 
         public static IReadOnlyList<AdjutantSquad> Squads => _squads;
@@ -340,6 +343,7 @@ namespace TABCoopMod.AI
             _unitPrevPos.Clear();
             _unitFireCycle.Clear();
             _unitLastOrder.Clear();
+            _unitFocusTargetId.Clear();
             _unitStuckMonitor.Clear();
             _prevBuildingHp.Clear();
             _buildingUnderAttack.Clear();
@@ -752,6 +756,7 @@ namespace TABCoopMod.AI
             _unitPrevPos.Remove(unitId);
             _unitFireCycle.Remove(unitId);
             _unitLastOrder.Remove(unitId);
+            _unitFocusTargetId.Remove(unitId);
             _unitStuckMonitor.Remove(unitId);
         }
 
@@ -997,6 +1002,9 @@ namespace TABCoopMod.AI
                 if (sq == null)
                     continue;
 
+                _unitFocusTargetId.Remove(uid);
+                _unitLastOrder.Remove(uid);
+
                 if (isTravel)
                 {
                     if (permRelease)
@@ -1062,6 +1070,8 @@ namespace TABCoopMod.AI
                 {
                     _manualSuspendUntilGameMs[uid] = suspendUntil;
                     _manualPushGraceUntilGameMs.Remove(uid);
+                    _unitFocusTargetId.Remove(uid);
+                    _unitLastOrder.Remove(uid);
                 }
             }
         }
@@ -1511,6 +1521,7 @@ namespace TABCoopMod.AI
             List<BldgObsItem> ownTraps;
             List<PointF> ownWalls;
             List<SolidBldgObstacle> solidObstacles;
+            HashSet<ulong> playerBuildingIds;
             List<EnemyObsItem> allVisibleEnemies;
             List<PointF> doomBuildings;
             DXEntity primaryCc = null;
@@ -1550,6 +1561,7 @@ namespace TABCoopMod.AI
                 ownTraps = new List<BldgObsItem>(32);
                 ownWalls = new List<PointF>(64);
                 solidObstacles = new List<SolidBldgObstacle>(128);
+                playerBuildingIds = new HashSet<ulong>();
                 allVisibleEnemies = new List<EnemyObsItem>(128);
                 doomBuildings = new List<PointF>(8);
                 var observedHazardIds = new HashSet<ulong>();
@@ -1567,6 +1579,7 @@ namespace TABCoopMod.AI
                             int bhp = GameBridge.GetLifeValue(e);
                             if (bhp <= 0) continue;
 
+                            playerBuildingIds.Add(e.ID);
                             string tn = GetCachedTypeName(e.GetType());
 
                             // Micro v4_9 solid building collision circles (include all alive friendly structures,
@@ -1809,9 +1822,13 @@ namespace TABCoopMod.AI
                             };
                         }
 
+                        ulong zTargetId = 0UL;
+                        GameBridge.GetEntityCombatAndMoveTargets(e, out zTargetId, out _, out _);
+
                         allVisibleEnemies.Add(new EnemyObsItem
                         {
                             Id = e.ID,
+                            TargetEntityId = zTargetId,
                             X = ep.X,
                             Y = ep.Y,
                             EType = eType,
@@ -1910,7 +1927,7 @@ namespace TABCoopMod.AI
                 EvaluateAndDispatchSquad(
                     sq, policy, game, nCells, nowGameMs, dtSec, noiseMul,
                     defaultHome, ccHpRatio, ccUnderAtk,
-                    ownBuildings, ownTraps, ownWalls, solidObstacles, allVisibleEnemies, doomBuildings,
+                    ownBuildings, ownTraps, ownWalls, solidObstacles, playerBuildingIds, allVisibleEnemies, doomBuildings,
                     fullReveal, exploredArr, visibleArr, activityGrid, layerTerrain, layerObjects);
             }
         }
@@ -1930,6 +1947,7 @@ namespace TABCoopMod.AI
             List<BldgObsItem> ownTraps,
             List<PointF> ownWalls,
             List<SolidBldgObstacle> solidObstacles,
+            HashSet<ulong> playerBuildingIds,
             List<EnemyObsItem> allVisibleEnemies,
             List<PointF> doomBuildings,
             bool fullReveal,
@@ -2397,17 +2415,13 @@ namespace TABCoopMod.AI
             for (int b = 0; b < TacticalMicroPolicyNet.KBldg; b++) bMinED[b] = 999f;
 
             int mobileAwakeCount = 0;
-            int awakeNearScopeBase12 = 0;
-            int awakeVeryClose4_5 = 0;
-            int scopeUaBldgCount = scopedCcUAtk > 0.2f ? 1 : 0;
             bool urgentUaInScope = scopedCcUAtk > 0.2f;
             for (int bi = 0; bi < scopeBldgs.Count; bi++)
             {
-                if (scopeBldgs[bi].UnderAtk > 0.2f)
+                if (scopeBldgs[bi].UnderAtk > 0.2f && UrgentHitBuildingTypes.Contains(scopeBldgs[bi].TypeName))
                 {
-                    scopeUaBldgCount++;
-                    if (UrgentHitBuildingTypes.Contains(scopeBldgs[bi].TypeName))
-                        urgentUaInScope = true;
+                    urgentUaInScope = true;
+                    break;
                 }
             }
 
@@ -2476,8 +2490,6 @@ namespace TABCoopMod.AI
                     if (eo.Awake)
                     {
                         mobileAwakeCount++;
-                        if (minBD <= 12.0f) awakeNearScopeBase12++;
-                        if (minBD <= 4.5f) awakeVeryClose4_5++;
                     }
                 }
                 enemies[ei] = eo;
@@ -2488,75 +2500,6 @@ namespace TABCoopMod.AI
                 for (int b = 1; b < TacticalMicroPolicyNet.KBldg; b++)
                     if (bMask[b] && sectorMinEd[b] < bMinED[b])
                         bMinED[b] = sectorMinEd[b];
-            }
-
-            // Local-first per-unit threat gating (anti-decoy: prevents 1 stray zombie on East flank from pulling West guards!)
-            bool isBreachEmergency = urgentUaInScope
-                                  || scopeUaBldgCount >= 2
-                                  || awakeNearScopeBase12 >= 6
-                                  || awakeVeryClose4_5 >= 3
-                                  || sq.WeaponsFree;
-
-            bool[] unitHasThreat = new bool[n];
-            if (isBreachEmergency)
-            {
-                for (int ui = 0; ui < n; ui++) unitHasThreat[ui] = true;
-            }
-            else if (mE > 0)
-            {
-                for (int ui = 0; ui < n; ui++)
-                {
-                    float pullR = n <= 10 ? (units[ui].Range + 2.5f) : 18.0f;
-                    for (int ei = 0; ei < mE; ei++)
-                    {
-                        if (enemies[ei].EType == 7 || (!enemies[ei].Awake && enemies[ei].MinBldgDist > 3.2f))
-                            continue;
-                        if (Hypot(enemies[ei].X - units[ui].X, enemies[ei].Y - units[ui].Y) <= pullR)
-                        {
-                            unitHasThreat[ui] = true;
-                            break;
-                        }
-                    }
-                }
-
-                // Guarantee every active scope-threatening stray (<= 14c from scope building) gets at least 1 closest responder
-                for (int ei = 0; ei < mE; ei++)
-                {
-                    if (enemies[ei].EType == 7 || (!enemies[ei].Awake && enemies[ei].MinBldgDist > 3.2f))
-                        continue;
-                    if (enemies[ei].MinBldgDist > 14.0f)
-                        continue;
-
-                    bool alreadyCovered = false;
-                    for (int ui = 0; ui < n; ui++)
-                    {
-                        if (unitHasThreat[ui] && Hypot(enemies[ei].X - units[ui].X, enemies[ei].Y - units[ui].Y) <= 18.0f)
-                        {
-                            alreadyCovered = true;
-                            break;
-                        }
-                    }
-                    if (!alreadyCovered)
-                    {
-                        int bestU = -1;
-                        float bestD = float.MaxValue;
-                        for (int ui = 0; ui < n; ui++)
-                        {
-                            if (n <= 8 && !sq.WeaponsFree && units[ui].UnitTypeIdx == 1) continue; // Prefer silent Ranger early
-                            float d = Hypot(enemies[ei].X - units[ui].X, enemies[ei].Y - units[ui].Y);
-                            if (d < bestD) { bestD = d; bestU = ui; }
-                        }
-                        if (bestU < 0)
-                        {
-                            for (int ui = 0; ui < n; ui++)
-                            {
-                                float d = Hypot(enemies[ei].X - units[ui].X, enemies[ei].Y - units[ui].Y);
-                                if (d < bestD) { bestD = d; bestU = ui; }
-                            }
-                        }
-                        if (bestU >= 0) unitHasThreat[bestU] = true;
-                    }
-                }
             }
 
             float globalMinEB = 999f;
@@ -2629,6 +2572,7 @@ namespace TABCoopMod.AI
             Array.Clear(_sfBuf, 0, n * TacticalMicroPolicyNet.SelfFeatDim);
             Array.Clear(_etBuf, 0, n * TacticalMicroPolicyNet.KEnemy * TacticalMicroPolicyNet.EnemyFeatDim);
             Array.Clear(_emBuf, 0, n * TacticalMicroPolicyNet.KEnemy);
+            Array.Clear(_topEnemyIdBuf, 0, n * TacticalMicroPolicyNet.KEnemy);
             Array.Clear(_atBuf, 0, n * TacticalMicroPolicyNet.KAlly * TacticalMicroPolicyNet.AllyFeatDim);
             Array.Clear(_amBuf, 0, n * TacticalMicroPolicyNet.KAlly);
             Array.Clear(_btBuf, 0, n * TacticalMicroPolicyNet.KBldg * TacticalMicroPolicyNet.BldgFeatDim);
@@ -2746,7 +2690,7 @@ namespace TABCoopMod.AI
 
                     int nearCount = Math.Min(8, mE);
                     for (int sl = 0; sl < nearCount; sl++)
-                        FillEnemyToken(i, sl, nearIdxScratch[sl], u, enemies, units);
+                        FillEnemyToken(i, sl, nearIdxScratch[sl], u, enemies, units, playerBuildingIds);
 
                     if (sq.Mode == AdjutantSquadMode.SemiAuto)
                     {
@@ -2777,13 +2721,13 @@ namespace TABCoopMod.AI
 
                         int thrFirst = Math.Min(6, selThrScratch.Count);
                         for (int k = 0; k < thrFirst; k++)
-                            FillEnemyToken(i, 8 + k, selThrScratch[k], u, enemies, units);
+                            FillEnemyToken(i, 8 + k, selThrScratch[k], u, enemies, units, playerBuildingIds);
 
                         int tailSlot = 14;
                         for (int hz = 0; hz < selHazScratch.Count && tailSlot < 16; hz++)
-                            FillEnemyToken(i, tailSlot++, selHazScratch[hz], u, enemies, units);
+                            FillEnemyToken(i, tailSlot++, selHazScratch[hz], u, enemies, units, playerBuildingIds);
                         for (int k = thrFirst; k < selThrScratch.Count && tailSlot < 16; k++)
-                            FillEnemyToken(i, tailSlot++, selThrScratch[k], u, enemies, units);
+                            FillEnemyToken(i, tailSlot++, selThrScratch[k], u, enemies, units, playerBuildingIds);
                     }
                     else
                     {
@@ -2793,7 +2737,7 @@ namespace TABCoopMod.AI
                         {
                             int candEi = nearIdxScratch[ni];
                             if (enemies[candEi].EType >= 5)
-                                FillEnemyToken(i, tailSlot++, candEi, u, enemies, units);
+                                FillEnemyToken(i, tailSlot++, candEi, u, enemies, units, playerBuildingIds);
                         }
                     }
                 }
@@ -2907,7 +2851,7 @@ namespace TABCoopMod.AI
                         _bmBuf, idx * TacticalMicroPolicyNet.KBldg,
                         _logitsBuf, lgOff, _nnWorkspace);
 
-                    ApplyActionProjectionMasks(sq, units[idx], ownWalls, enemies, unitHasThreat[idx], nowGameMs, _logitsBuf, lgOff);
+                    ApplyActionProjectionMasks(sq, idx, units[idx], ownWalls, enemies, bMask, nowGameMs, _logitsBuf, lgOff);
                     int act = ArgMax(_logitsBuf, lgOff, TacticalMicroPolicyNet.NumMicroActions);
                     chosenActs[idx] = act;
 
@@ -2939,21 +2883,33 @@ namespace TABCoopMod.AI
                             }
                         }
                     }
-                    else if (act == TacticalMicroPolicyNet.ActAttackNearest && mE > 0 && unitHasThreat[idx])
+                    else if (act == TacticalMicroPolicyNet.ActAttackNearest && mE > 0)
                     {
                         int bestActEi = -1;
                         float bestActD2 = float.MaxValue;
+                        int bestWatEi = -1;
+                        float bestWatD2 = float.MaxValue;
                         for (int ei = 0; ei < mE; ei++)
                         {
-                            if (enemies[ei].EType == 7 || (!enemies[ei].Awake && enemies[ei].MinBldgDist > 3.2f)) continue;
+                            if (enemies[ei].EType == 7) continue;
                             float ddx = enemies[ei].X - units[idx].X;
                             float ddy = enemies[ei].Y - units[idx].Y;
                             float d2 = ddx * ddx + ddy * ddy;
-                            if (d2 < bestActD2) { bestActD2 = d2; bestActEi = ei; }
+                            if ((enemies[ei].Awake || enemies[ei].MinBldgDist <= 3.2f) && d2 < bestActD2)
+                            {
+                                bestActD2 = d2;
+                                bestActEi = ei;
+                            }
+                            if (enemies[ei].Watched > 0.5f && d2 < bestWatD2)
+                            {
+                                bestWatD2 = d2;
+                                bestWatEi = ei;
+                            }
                         }
-                        if (bestActEi >= 0)
+                        int pickEi = bestActEi >= 0 ? bestActEi : bestWatEi;
+                        if (pickEi >= 0)
                         {
-                            PointF ep = new PointF(enemies[bestActEi].X, enemies[bestActEi].Y);
+                            PointF ep = new PointF(enemies[pickEi].X, enemies[pickEi].Y);
                             claimedEPts.Add(ep);
                             for (int ob = 1; ob < TacticalMicroPolicyNet.KBldg; ob++)
                             {
@@ -2970,13 +2926,12 @@ namespace TABCoopMod.AI
                 for (int i = 0; i < n; i++)
                 {
                     int lgOff = i * TacticalMicroPolicyNet.NumMicroActions;
-                    ApplyActionProjectionMasks(sq, units[i], ownWalls, enemies, unitHasThreat[i], nowGameMs, _logitsBuf, lgOff);
+                    ApplyActionProjectionMasks(sq, i, units[i], ownWalls, enemies, bMask, nowGameMs, _logitsBuf, lgOff);
                     chosenActs[i] = ArgMax(_logitsBuf, lgOff, TacticalMicroPolicyNet.NumMicroActions);
                 }
             }
 
-            // Track rolling sector watch freshness so idle Rangers sweep open chokepoints/flanks without freezing
-            float[] quietBAssign = new float[TacticalMicroPolicyNet.KBldg];
+            // Track sector watch timestamps for HUD/telemetry freshness
             if (sq.Mode == AdjutantSquadMode.SemiAuto)
             {
                 for (int ui = 0; ui < n; ui++)
@@ -2986,39 +2941,25 @@ namespace TABCoopMod.AI
                         if (!bMask[bi]) continue;
                         float ddx = bPos[bi].X - units[ui].X;
                         float ddy = bPos[bi].Y - units[ui].Y;
-                        if (ddx * ddx + ddy * ddy <= 72.25f) // <= 8.5c
-                        {
-                            quietBAssign[bi] += 1.0f;
+                        if (ddx * ddx + ddy * ddy <= 72.25f)
                             sq.SectorLastWatchedGameMs[bi] = nowGameMs;
-                        }
                     }
                 }
             }
 
-            // Early Days 0-3 (<= 260,000 GameTimeMs, ~3.1 colony days) Soldier inner-reserve noise guard:
-            // Keep the starting loud SoldierRegular in inner reserve unless an awake Runner/Special (EType >= 1)
-            // is aggroed near the base/unit or any zombie closes within <= 6.5c of a building!
-            bool earlySoldierHoldReserve = false;
-            if (sq.Mode == AdjutantSquadMode.SemiAuto && !sq.WeaponsFree && n <= 8 && nowGameMs <= 260000L && !isBreachEmergency)
-            {
-                bool runnerOrCloseIntruder = scopeUaBldgCount > 0;
-                for (int ei = 0; ei < mE && !runnerOrCloseIntruder; ei++)
-                {
-                    if (enemies[ei].EType == 7) continue;
-                    if (enemies[ei].MinBldgDist <= 6.5f)
-                        runnerOrCloseIntruder = true;
-                    else if (enemies[ei].EType >= 1 && enemies[ei].Awake && enemies[ei].MinBldgDist <= 11.5f)
-                        runnerOrCloseIntruder = true;
-                }
-                earlySoldierHoldReserve = !runnerOrCloseIntruder;
-            }
-
-            // Decode & batch windup-safe commands
+            // --- Micro v6_2 Exact 5-Atom Native Command Forwarder (ZERO strategy if/else overrides!) ---
+            // Maps every neural output directly 1:1 to TAB's 5 native atomic command families:
+            //   1) FocusEnemy (13..28) -> ZX.Commands.Attack with exact TargetEntityId (ExecuteCommand)
+            //   2) AttackMove (1)      -> ground ZX.Commands.Attack(x, y) (in-range stand-and-fire or standoff advance)
+            //   3) MoveToDir (2..9) / MoveToGoal (12) / MoveToBldg (29..36) -> pure ZX.Commands.Travel (native A*)
+            //   4) SetStrongest (10) / SetNearest (11) -> native target priority toggle (4s cooldown)
+            //   5) StopHold (0)        -> ZX.Commands.Stop (emitted once to halt active move/atk/focus -> 30Hz auto-fire)
             var prioStrongIds = new List<ulong>();
             var prioNearIds = new List<ulong>();
             var stopIds = new List<ulong>();
             var movBatches = new Dictionary<int, (PointF Target, List<ulong> Ids)>();
             var atkBatches = new Dictionary<int, (PointF Target, List<ulong> Ids)>();
+            var focusBatches = new Dictionary<ulong, (PointF Target, List<ulong> Ids)>();
 
             for (int i = 0; i < n; i++)
             {
@@ -3043,29 +2984,10 @@ namespace TABCoopMod.AI
                 // with no enemy inside firing range, apply a one-time lateral detour toward the clearer passability ray!
                 if (TryComputeLateralUnstickStep(u, enemies, _sfBuf, sfOff, nowGameMs, out PointF unstickRaw, out byte unstickKind))
                 {
+                    _unitFocusTargetId.Remove(u.Id);
                     PointF safeDetour = ClampTargetWithGuardrails(sq, u, unstickRaw, anchorHome, nCells, exploredArr, doomBuildings, solidObstacles);
                     AddToSpatialBatch(unstickKind == 1 ? movBatches : atkBatches, safeDetour, u.Id);
                     continue;
-                }
-
-                // Compute nearest mobile enemy distance & index once per unit for LOS / kite / unholster guards
-                float minMobDist = 999f;
-                int nearMobEi = -1;
-                float minHazDist = 999f;
-                int nearHazEi = -1;
-                for (int ei = 0; ei < mE; ei++)
-                {
-                    float d = Hypot(enemies[ei].X - u.X, enemies[ei].Y - u.Y);
-                    if (enemies[ei].EType != 7 && d < minMobDist)
-                    {
-                        minMobDist = d;
-                        nearMobEi = ei;
-                    }
-                    if (enemies[ei].EType >= 5 && d < minHazDist)
-                    {
-                        minHazDist = d;
-                        nearHazEi = ei;
-                    }
                 }
 
                 if (act == TacticalMicroPolicyNet.ActSetStrongest)
@@ -3078,6 +3000,7 @@ namespace TABCoopMod.AI
                     }
                     continue;
                 }
+
                 if (act == TacticalMicroPolicyNet.ActSetNearest)
                 {
                     if (_cmdIdTargetNearest != 0 && _unitTargetPriority.TryGetValue(u.Id, out byte curP) && curP != 0)
@@ -3088,357 +3011,91 @@ namespace TABCoopMod.AI
                     }
                     continue;
                 }
-                if (act == TacticalMicroPolicyNet.ActHoldFire)
+
+                if (act == TacticalMicroPolicyNet.ActAttackNearest)
                 {
-                    // Micro v4_8 line-of-fire check: if an enemy is within range but trees/rocks obstruct the shot,
-                    // issue Attack so TAB pathing steps around the forest edge instead of freezing behind trees!
-                    if (nearMobEi >= 0 && minMobDist <= u.Range && enemies[nearMobEi].Watched > 0.5f)
+                    // Exact 1:1 parity with Micro v6_2 AttackMove:
+                    // Use (u.Range - 0.35) strictly inside real TAB weapon range so a 6.15c sleeper never freezes out of range!
+                    // When an enemy is strictly in range with clear LOS, issue Attack(ux, uy) ONCE on state transition so
+                    // the unit stands ground & auto-fires at 30Hz without walking onto corpses or spamming windup cancels.
+                    float strictInRng = Math.Max(1.8f, u.Range - 0.35f);
+                    int inRngEi = -1;
+                    float inRngD = 999f;
+                    int nearActEi = -1;
+                    float nearActD = 999f;
+                    for (int ei = 0; ei < mE; ei++)
                     {
-                        EnemyObsItem ne = enemies[nearMobEi];
+                        if (enemies[ei].EType == 7) continue;
+                        float d = Hypot(enemies[ei].X - u.X, enemies[ei].Y - u.Y);
+                        if (enemies[ei].Watched > 0.5f && d <= strictInRng && d < inRngD)
+                        {
+                            inRngD = d;
+                            inRngEi = ei;
+                        }
+                        if ((enemies[ei].Awake || enemies[ei].MinBldgDist <= 3.2f) && d < nearActD)
+                        {
+                            nearActD = d;
+                            nearActEi = ei;
+                        }
+                    }
+
+                    if (inRngEi >= 0)
+                    {
+                        _unitFocusTargetId.Remove(u.Id);
+                        EnemyObsItem ne = enemies[inRngEi];
                         if (!HasClearShot(u.X, u.Y, ne.X, ne.Y, isTerrainPassable))
                         {
+                            // Obstructed by trees/rocks: step around obstacle via Attack(ne.X, ne.Y)
                             PointF losPt = ClampTargetWithGuardrails(sq, u, new PointF(ne.X, ne.Y), anchorHome, nCells, exploredArr, doomBuildings, solidObstacles);
                             if (CanIssueUnitCmd(u.Id, 2, losPt.X, losPt.Y, nowGameMs, 1000L, 2.0f))
                                 AddToSpatialBatch(atkBatches, losPt, u.Id);
                             continue;
                         }
-                    }
-                    if (_unitLastOrder.TryGetValue(u.Id, out var prev) && (nowGameMs - prev.GameMs) >= 750L)
-                    {
-                        bool stopMove = prev.Kind == 1;
-                        bool stopDistantAtk = prev.Kind == 2 && minMobDist <= u.Range && Hypot(prev.X - u.X, prev.Y - u.Y) > 4.5f;
-                        if (stopMove || stopDistantAtk)
+                        if (_unitLastOrder.TryGetValue(u.Id, out var prevA)
+                            && (prevA.Kind == 2 || prevA.Kind == 3)
+                            && (nowGameMs - prevA.GameMs) < 3000L)
                         {
+                            continue;
+                        }
+                        AddToSpatialBatch(atkBatches, new PointF(u.X, u.Y), u.Id);
+                    }
+                    else if (nearActEi >= 0)
+                    {
+                        EnemyObsItem ae = enemies[nearActEi];
+                        float stepE = Math.Min(Math.Max(1.5f, nearActD - (u.Range - 0.8f)), 6.0f);
+                        PointF rawPt = (nearActD > 1e-3f && stepE < nearActD)
+                            ? new PointF(u.X + (ae.X - u.X) / nearActD * stepE, u.Y + (ae.Y - u.Y) / nearActD * stepE)
+                            : new PointF(ae.X, ae.Y);
+                        _unitFocusTargetId.Remove(u.Id);
+                        PointF safePt = ClampTargetWithGuardrails(sq, u, rawPt, anchorHome, nCells, exploredArr, doomBuildings, solidObstacles);
+                        if (CanIssueUnitCmd(u.Id, 2, safePt.X, safePt.Y, nowGameMs, 650L, 2.0f))
+                            AddToSpatialBatch(atkBatches, safePt, u.Id);
+                    }
+                    else if (sq.Mode == AdjutantSquadMode.LocalAssist && goalType == TacticalMicroPolicyNet.GoalClearPush)
+                    {
+                        float distGq = Hypot(goalPos.X - u.X, goalPos.Y - u.Y);
+                        if (distGq > 2.5f)
+                        {
+                            float stepGq = Math.Min(6.0f, distGq);
+                            PointF rawPt = new PointF(u.X + (goalPos.X - u.X) / distGq * stepGq, u.Y + (goalPos.Y - u.Y) / distGq * stepGq);
+                            _unitFocusTargetId.Remove(u.Id);
+                            PointF safePt = ClampTargetWithGuardrails(sq, u, rawPt, anchorHome, nCells, exploredArr, doomBuildings, solidObstacles);
+                            if (CanIssueUnitCmd(u.Id, 2, safePt.X, safePt.Y, nowGameMs, 650L, 2.0f))
+                                AddToSpatialBatch(atkBatches, safePt, u.Id);
+                        }
+                        else if (_unitLastOrder.TryGetValue(u.Id, out var prevG) && (prevG.Kind == 1 || prevG.Kind == 2 || prevG.Kind == 4))
+                        {
+                            _unitFocusTargetId.Remove(u.Id);
                             stopIds.Add(u.Id);
                             RecordIssuedOrder(u.Id, 3, u.X, u.Y, nowGameMs);
                         }
                     }
-                    continue;
-                }
-
-                // Micro v4_8/v4_9 SO(2) 8-direction movement:
-                // split true silent kite (Move) vs healthy/bitten-building repositioning (Attack-Move)
-                if (act >= TacticalMicroPolicyNet.ActMove0 && act < TacticalMicroPolicyNet.ActMove0 + 8)
-                {
-                    int dir = act - TacticalMicroPolicyNet.ActMove0;
-                    float dxM = Dir8Cos[dir];
-                    float dyM = Dir8Sin[dir];
-
-                    float dangerKiteR = u.UnitTypeIdx == 1 ? 3.6f : 4.6f;
-                    bool awayCloseMob = false;
-                    if (nearMobEi >= 0 && minMobDist <= dangerKiteR)
+                    else if (_unitLastOrder.TryGetValue(u.Id, out var prevIdle) && (prevIdle.Kind == 1 || prevIdle.Kind == 2 || prevIdle.Kind == 4))
                     {
-                        float axM = u.X - enemies[nearMobEi].X;
-                        float ayM = u.Y - enemies[nearMobEi].Y;
-                        float anM = Math.Max(1e-4f, Hypot(axM, ayM));
-                        if ((dxM * axM + dyM * ayM) / anM > -0.15f)
-                            awayCloseMob = true;
+                        _unitFocusTargetId.Remove(u.Id);
+                        stopIds.Add(u.Id);
+                        RecordIssuedOrder(u.Id, 3, u.X, u.Y, nowGameMs);
                     }
-
-                    bool awayHaz = false;
-                    if (nearHazEi >= 0 && minMobDist > u.Range + 0.5f)
-                    {
-                        bool hazCloseOrWoken = minHazDist <= 10.5f || (enemies[nearHazEi].HpRatio < 0.99f && minHazDist <= 14.0f);
-                        if (hazCloseOrWoken)
-                        {
-                            float axH = u.X - enemies[nearHazEi].X;
-                            float ayH = u.Y - enemies[nearHazEi].Y;
-                            float anH = Math.Max(1e-4f, Hypot(axH, ayH));
-                            if ((dxM * axH + dyM * ayH) / anH > 0.0f)
-                                awayHaz = true;
-                        }
-                    }
-
-                    float critKiteR = u.Range + 0.8f;
-                    bool isTrueKite = (u.HpRatio < 0.35f && minMobDist <= critKiteR)
-                                   || (u.HpRatio >= 0.35f && u.HpRatio < 0.82f && minMobDist <= dangerKiteR)
-                                   || awayCloseMob
-                                   || awayHaz
-                                   || sq.SilenceRetreating;
-
-                    // Micro v4_8/v4_9 bitten-building anti-holster: unless critically wounded (<0.35 HP),
-                    // never holster weapons next to a building under attack (<=7.5c) or a building-biter (<=4.2c)!
-                    bool protectingBittenBldg = ShouldBlockHolsterForBittenBuilding(
-                        new PointF(u.X, u.Y),
-                        u.HpRatio,
-                        u.Range,
-                        sq.SilenceRetreating,
-                        awayHaz,
-                        ccHome,
-                        ccInScope,
-                        scopedCcUAtk,
-                        scopeBldgs,
-                        enemies,
-                        out PointF biterPos,
-                        out float biterDist);
-
-                    float dAnchorPreK = Hypot(u.X - anchorHome.X, u.Y - anchorHome.Y);
-                    bool stuckInMelee = dAnchorPreK < 6.0f
-                                     && _unitLastOrder.TryGetValue(u.Id, out var prevGoalK)
-                                     && prevGoalK.Kind == 1
-                                     && !u.IsMoving
-                                     && (nowGameMs - prevGoalK.GameMs) >= 650L
-                                     && minMobDist <= 2.0f
-                                     && !awayHaz;
-
-                    bool useHolsteredKite = isTrueKite && !protectingBittenBldg && !stuckInMelee;
-                    if (useHolsteredKite)
-                    {
-                        float safeDx, safeDy;
-                        bool canHolsterSafe = TrySelectSafeKiteVector(
-                            new PointF(u.X, u.Y),
-                            anchorHome,
-                            dir,
-                            u.HpRatio,
-                            _sfBuf,
-                            sfOff + 13,
-                            enemies,
-                            (rvx, rvy) => IsImmediateStepWalkable(u.X, u.Y, rvx, rvy, nCells, isTerrainPassable),
-                            out safeDx,
-                            out safeDy);
-                        if (canHolsterSafe)
-                        {
-                            dxM = safeDx;
-                            dyM = safeDy;
-                        }
-                        else
-                        {
-                            // Cornered against cliff/fog/enemy: stand & shoot (MoveAtkPos) rather than running blind!
-                            useHolsteredKite = false;
-                        }
-                    }
-
-                    if (useHolsteredKite)
-                    {
-                        float stepD = Clamp(u.Speed * (u.HpRatio < 0.55f ? 0.95f : 0.72f), 2.4f, 4.2f);
-                        float tx = u.X + dxM * stepD;
-                        float ty = u.Y + dyM * stepD;
-                        PointF safePt = ClampTargetWithGuardrails(sq, u, new PointF(tx, ty), anchorHome, nCells, exploredArr, doomBuildings, solidObstacles);
-                        long cdMs = u.HpRatio < 0.55f ? 550L : 900L;
-                        if (CanIssueUnitCmd(u.Id, 1, safePt.X, safePt.Y, nowGameMs, cdMs, 1.8f))
-                            AddToSpatialBatch(movBatches, safePt, u.Id);
-                    }
-                    else
-                    {
-                        float stepD = Clamp(u.Speed * 0.75f, 2.5f, 4.0f);
-                        float tx = u.X + dxM * stepD;
-                        float ty = u.Y + dyM * stepD;
-                        bool hasPrevOrd = _unitLastOrder.TryGetValue(u.Id, out var prevMa);
-
-                        // When protecting a bitten building from safe standoff (>=2.8c), hold & shoot if already in clear range,
-                        // or step directly into firing range of the biter!
-                        if (protectingBittenBldg && biterDist < 900f && minMobDist >= 2.8f)
-                        {
-                            float effRBb = Math.Max(2.4f, u.Range - 0.65f);
-                            bool staleBb = scopeUaBldgCount > 0 && (!hasPrevOrd || (nowGameMs - prevMa.GameMs) >= 2400L);
-                            if (biterDist <= effRBb && HasClearShot(u.X, u.Y, biterPos.X, biterPos.Y, isTerrainPassable) && !staleBb)
-                            {
-                                if (hasPrevOrd && ShouldUnholsterPriorMove(u, minMobDist, prevMa, nowGameMs))
-                                {
-                                    stopIds.Add(u.Id);
-                                    RecordIssuedOrder(u.Id, 3, u.X, u.Y, nowGameMs);
-                                }
-                                continue;
-                            }
-                            tx = biterPos.X;
-                            ty = biterPos.Y;
-                        }
-                        else if (u.HpRatio >= 0.35f && mE > 0)
-                        {
-                            // Windup-safe auto-fire hold on MoveAtkPos: unholster any prior Move and let unit finish shooting
-                            // an active watched intruder inside (u.Range - 0.65) with clear LOS!
-                            float safeStandoff = u.UnitTypeIdx == 1 ? 3.0f : 3.8f;
-                            if (minMobDist >= safeStandoff)
-                            {
-                                int bestFireMa = -1;
-                                float bestFireMaD = 999f;
-                                for (int ei = 0; ei < mE; ei++)
-                                {
-                                    if (enemies[ei].EType == 7 || enemies[ei].Watched <= 0.5f) continue;
-                                    if (!enemies[ei].Awake && enemies[ei].MinBldgDist > 3.2f) continue;
-                                    float d = Hypot(enemies[ei].X - u.X, enemies[ei].Y - u.Y);
-                                    if (d < bestFireMaD) { bestFireMaD = d; bestFireMa = ei; }
-                                }
-                                float effRMa = Math.Max(2.4f, u.Range - 0.65f);
-                                bool staleMa = scopeUaBldgCount > 0 && (!hasPrevOrd || (nowGameMs - prevMa.GameMs) >= 2400L);
-                                if (bestFireMa >= 0 && bestFireMaD <= effRMa
-                                    && HasClearShot(u.X, u.Y, enemies[bestFireMa].X, enemies[bestFireMa].Y, isTerrainPassable)
-                                    && !staleMa)
-                                {
-                                    if (hasPrevOrd && ShouldUnholsterPriorMove(u, minMobDist, prevMa, nowGameMs))
-                                    {
-                                        stopIds.Add(u.Id);
-                                        RecordIssuedOrder(u.Id, 3, u.X, u.Y, nowGameMs);
-                                    }
-                                    continue;
-                                }
-                            }
-                        }
-
-                        PointF safePt = ClampTargetWithGuardrails(sq, u, new PointF(tx, ty), anchorHome, nCells, exploredArr, doomBuildings, solidObstacles);
-                        if (CanIssueUnitCmd(u.Id, 2, safePt.X, safePt.Y, nowGameMs, 1450L, 2.5f))
-                            AddToSpatialBatch(atkBatches, safePt, u.Id);
-                    }
-                    continue;
-                }
-
-                if (act == TacticalMicroPolicyNet.ActAttackNearest)
-                {
-                    if (earlySoldierHoldReserve && u.UnitTypeIdx == 1)
-                    {
-                        TryHoldEarlySoldierInnerReserve(sq, u, bPos, bMask, bKindCode, anchorHome, nCells, exploredArr, doomBuildings, solidObstacles, nowGameMs, movBatches);
-                        continue;
-                    }
-
-                    if (mE > 0)
-                    {
-                        int bestFireIdx = -1;
-                        float bestFireD = 999f;
-                        int bestActIdx = -1;
-                        float bestActD = 999f;
-                        bool anyActCand = false;
-                        for (int ei = 0; ei < mE; ei++)
-                        {
-                            if (enemies[ei].EType == 7) continue;
-                            float d = Hypot(enemies[ei].X - u.X, enemies[ei].Y - u.Y);
-                            bool isAct = enemies[ei].Awake || enemies[ei].MinBldgDist <= 3.2f;
-                            if (isAct) anyActCand = true;
-                            if (enemies[ei].Watched > 0.5f)
-                            {
-                                bool matchFire = (!unitHasThreat[i] || isAct);
-                                if (matchFire && d < bestFireD)
-                                {
-                                    bestFireD = d;
-                                    bestFireIdx = ei;
-                                }
-                            }
-                            if (isAct && (!isBreachEmergency || enemies[ei].MinBldgDist <= 14.0f || d <= u.Range + 2.5f) && d < bestActD)
-                            {
-                                bestActD = d;
-                                bestActIdx = ei;
-                            }
-                        }
-
-                        // Fallback to any watched mobile zombie if unitHasThreat had no awake watched enemy in range
-                        if (bestFireIdx < 0 && !anyActCand)
-                        {
-                            for (int ei = 0; ei < mE; ei++)
-                            {
-                                if (enemies[ei].EType == 7 || enemies[ei].Watched <= 0.5f) continue;
-                                float d = Hypot(enemies[ei].X - u.X, enemies[ei].Y - u.Y);
-                                if (d < bestFireD) { bestFireD = d; bestFireIdx = ei; }
-                            }
-                        }
-
-                        // Micro v4_8 LOS + windup-safe check: only skip Attack inside (u.Range - 0.75) when line-of-fire
-                        // is NOT obstructed by trees/rocks; always unholster prior Move unless critically wounded in melee!
-                        float effFireRAn = Math.Max(2.2f, u.Range - 0.75f);
-                        bool hasPrevAn = _unitLastOrder.TryGetValue(u.Id, out var prevAn);
-                        long staleCdAn = (hasPrevAn && prevAn.Kind == 3) ? 1100L : 3200L;
-                        bool staleBreachAn = scopeUaBldgCount > 0 && (!hasPrevAn || (nowGameMs - prevAn.GameMs) >= staleCdAn);
-                        if (bestFireIdx >= 0 && bestFireD <= effFireRAn
-                            && HasClearShot(u.X, u.Y, enemies[bestFireIdx].X, enemies[bestFireIdx].Y, isTerrainPassable)
-                            && !staleBreachAn)
-                        {
-                            if (hasPrevAn && ShouldUnholsterPriorMove(u, minMobDist, prevAn, nowGameMs))
-                            {
-                                stopIds.Add(u.Id);
-                                RecordIssuedOrder(u.Id, 3, u.X, u.Y, nowGameMs);
-                            }
-                            continue;
-                        }
-
-                        if (bestActIdx >= 0 && unitHasThreat[i])
-                        {
-                            // Prioritize zombies actively biting a nearby building (<=4.5c from building, <=11.5c from unit)
-                            if (sq.Mode == AdjutantSquadMode.SemiAuto)
-                            {
-                                int bestBiterIdx = -1;
-                                float bestBiterD = 999f;
-                                for (int ei = 0; ei < mE; ei++)
-                                {
-                                    if (enemies[ei].EType == 7) continue;
-                                    if (!enemies[ei].Awake && enemies[ei].MinBldgDist > 3.2f) continue;
-                                    if (enemies[ei].MinBldgDist > 4.5f) continue;
-                                    float d = Hypot(enemies[ei].X - u.X, enemies[ei].Y - u.Y);
-                                    if (d <= 11.5f && d < bestBiterD) { bestBiterD = d; bestBiterIdx = ei; }
-                                }
-                                if (bestBiterIdx >= 0) bestActIdx = bestBiterIdx;
-                            }
-
-                            PointF safePt = ClampTargetWithGuardrails(sq, u, new PointF(enemies[bestActIdx].X, enemies[bestActIdx].Y), anchorHome, nCells, exploredArr, doomBuildings, solidObstacles);
-                            if (CanIssueUnitCmd(u.Id, 2, safePt.X, safePt.Y, nowGameMs, 1000L, 2.5f))
-                                AddToSpatialBatch(atkBatches, safePt, u.Id);
-                            continue;
-                        }
-                    }
-
-                    // LocalAssist A-Move push when no local threat: advance incrementally toward goalPos
-                    if (sq.Mode == AdjutantSquadMode.LocalAssist && goalType == TacticalMicroPolicyNet.GoalClearPush)
-                    {
-                        float distGq = Hypot(goalPos.X - u.X, goalPos.Y - u.Y);
-                        if (distGq > 3.2f)
-                        {
-                            float stepGq = Math.Min(4.5f, distGq);
-                            PointF stepPt = new PointF(u.X + (goalPos.X - u.X) / distGq * stepGq, u.Y + (goalPos.Y - u.Y) / distGq * stepGq);
-                            PointF safePt = ClampTargetWithGuardrails(sq, u, stepPt, anchorHome, nCells, exploredArr, doomBuildings, solidObstacles);
-                            if (CanIssueUnitCmd(u.Id, 2, safePt.X, safePt.Y, nowGameMs, 1000L, 2.2f))
-                                AddToSpatialBatch(atkBatches, safePt, u.Id);
-                        }
-                        continue;
-                    }
-
-                    // Quiet-period rolling perimeter watch rotation (Rangers sweep least-watched open chokepoints/flanks)
-                    if (sq.Mode == AdjutantSquadMode.SemiAuto && u.UnitTypeIdx == 0)
-                    {
-                        int bestBi = -1;
-                        float bestAssign = float.MaxValue;
-                        float bestTie = float.MaxValue;
-                        for (int bi = 1; bi < TacticalMicroPolicyNet.KBldg; bi++)
-                        {
-                            if (!bMask[bi] || bKindCode[bi] < -0.25f) continue;
-                            float asg = quietBAssign[bi];
-                            float staleSec = Math.Min(16.0f, Math.Max(0.0f, (nowGameMs - sq.SectorLastWatchedGameMs[bi]) * 0.001f));
-                            float tie = -0.12f * staleSec + Hypot(bPos[bi].X - u.X, bPos[bi].Y - u.Y) * 0.08f;
-                            if (asg < bestAssign || (Math.Abs(asg - bestAssign) < 1e-4f && tie < bestTie))
-                            {
-                                bestAssign = asg;
-                                bestTie = tie;
-                                bestBi = bi;
-                            }
-                        }
-                        if (bestBi >= 1)
-                        {
-                            quietBAssign[bestBi] += 1.0f;
-                            float dbx = bPos[bestBi].X - bPos[0].X;
-                            float dby = bPos[bestBi].Y - bPos[0].Y;
-                            float db = Math.Max(1f, Hypot(dbx, dby));
-                            // Stand RIGHT ON natural chokepoint mouths or threatened buildings (offB = 0.0), behind turrets (-1.8), or +4.2 outside calm open buildings!
-                            bool slotThreat = bUAtk[bestBi] >= 0.25f || bMinED[bestBi] <= 5.0f;
-                            float offB = (slotThreat || bSlotIsChoke[bestBi]) ? 0.0f : (bKindCode[bestBi] > 0.25f ? -1.8f : 4.2f);
-                            PointF fanPt = ClampTargetWithGuardrails(sq, u, new PointF(bPos[bestBi].X + dbx / db * offB, bPos[bestBi].Y + dby / db * offB), anchorHome, nCells, exploredArr, doomBuildings, solidObstacles);
-                            if (Hypot(fanPt.X - u.X, fanPt.Y - u.Y) > 3.0f && CanIssueUnitCmd(u.Id, 2, fanPt.X, fanPt.Y, nowGameMs, 2400L, 3.0f))
-                                AddToSpatialBatch(atkBatches, fanPt, u.Id);
-                        }
-                    }
-                    else if (sq.Mode == AdjutantSquadMode.SemiAuto && !sq.WeaponsFree && u.UnitTypeIdx == 1 && n <= 8)
-                    {
-                        TryHoldEarlySoldierInnerReserve(sq, u, bPos, bMask, bKindCode, anchorHome, nCells, exploredArr, doomBuildings, solidObstacles, nowGameMs, movBatches);
-                    }
-                    continue;
-                }
-
-                // Incremental MoveGoal stepping (<= 4.5 cells/tick, 1:1 with micro_sandbox)
-                if (act == TacticalMicroPolicyNet.ActMoveGoal)
-                {
-                    float distG = Hypot(goalPos.X - u.X, goalPos.Y - u.Y);
-                    if (distG <= 3.2f)
-                        continue;
-                    float stepG = Math.Min(4.5f, distG);
-                    PointF stepPt = new PointF(u.X + (goalPos.X - u.X) / distG * stepG, u.Y + (goalPos.Y - u.Y) / distG * stepG);
-                    PointF safePt = ClampTargetWithGuardrails(sq, u, stepPt, anchorHome, nCells, exploredArr, doomBuildings, solidObstacles);
-                    if (CanIssueUnitCmd(u.Id, 2, safePt.X, safePt.Y, nowGameMs, 950L, 2.2f))
-                        AddToSpatialBatch(atkBatches, safePt, u.Id);
                     continue;
                 }
 
@@ -3448,80 +3105,68 @@ namespace TABCoopMod.AI
                     int eMaskIdx = i * TacticalMicroPolicyNet.KEnemy + slot;
                     if (!_emBuf[eMaskIdx])
                         continue;
+
                     PointF ep = _topEnemyXyBuf[eMaskIdx];
-                    int eOff = eMaskIdx * TacticalMicroPolicyNet.EnemyFeatDim;
-                    bool isTgtAwake = _etBuf[eOff + 5] > 0.5f;
-                    bool isTgtWatched = _etBuf[eOff + 6] > 0.5f;
-                    float tgtBDist = _etBuf[eOff + 10] * 20f;
-                    bool isTgtNest = Math.Abs(_etBuf[eOff + 3] - 1.0f) < 0.02f; // EType 7 / 7.0 == 1.0
-
-                    // Never march into an unprovoked DoomVillage in quiet discipline!
-                    if (!sq.WeaponsFree && isTgtNest && !isTgtAwake)
-                        continue;
-
-                    // Early Days 0-3 loud Soldier reserve guard: don't march out to shoot outer slow Walkers unless a Runner aggros near u!
-                    if (earlySoldierHoldReserve && u.UnitTypeIdx == 1)
+                    ulong tgtEid = _topEnemyIdBuf[eMaskIdx];
+                    if (tgtEid != 0UL)
                     {
-                        bool localRunnerNearSoldier = false;
-                        for (int ei = 0; ei < mE; ei++)
+                        // Already entity-locked onto this exact zombie within 4s -> skip to preserve 100% of windup!
+                        if (_unitFocusTargetId.TryGetValue(u.Id, out ulong prevFocusEid)
+                            && prevFocusEid == tgtEid
+                            && _unitLastOrder.TryGetValue(u.Id, out var prevF)
+                            && prevF.Kind == 4
+                            && (nowGameMs - prevF.GameMs) < 4000L)
                         {
-                            if (enemies[ei].EType >= 1 && enemies[ei].EType != 7 && enemies[ei].Awake
-                                && Hypot(enemies[ei].X - u.X, enemies[ei].Y - u.Y) <= u.Range + 3.5f)
-                            {
-                                localRunnerNearSoldier = true;
-                                break;
-                            }
-                        }
-                        if (!localRunnerNearSoldier)
-                        {
-                            TryHoldEarlySoldierInnerReserve(sq, u, bPos, bMask, bKindCode, anchorHome, nCells, exploredArr, doomBuildings, solidObstacles, nowGameMs, movBatches);
                             continue;
                         }
-                    }
-
-                    if (sq.Mode == AdjutantSquadMode.SemiAuto && !sq.WeaponsFree && n <= 8 && unitHasThreat[i] && !isTgtAwake && tgtBDist > 11.5f)
-                    {
-                        int bestActEi = -1;
-                        float bestActD = float.MaxValue;
-                        for (int ei = 0; ei < mE; ei++)
+                        _unitFocusTargetId[u.Id] = tgtEid;
+                        if (!focusBatches.TryGetValue(tgtEid, out var fEntry))
                         {
-                            if (enemies[ei].EType == 7 || (!enemies[ei].Awake && enemies[ei].MinBldgDist > 3.2f)) continue;
-                            float d = Hypot(enemies[ei].X - u.X, enemies[ei].Y - u.Y);
-                            if (d < bestActD) { bestActD = d; bestActEi = ei; }
+                            fEntry = (new PointF((float)Math.Round(ep.X, 1), (float)Math.Round(ep.Y, 1)), new List<ulong>(4));
+                            focusBatches[tgtEid] = fEntry;
                         }
-                        if (bestActEi >= 0)
-                        {
-                            ep = new PointF(enemies[bestActEi].X, enemies[bestActEi].Y);
-                            isTgtWatched = enemies[bestActEi].Watched > 0.5f;
-                        }
+                        fEntry.Ids.Add(u.Id);
                     }
-
-                    float distEp = Hypot(ep.X - u.X, ep.Y - u.Y);
-                    float effFireRPe = Math.Max(2.2f, u.Range - 0.75f);
-                    bool hasPrevPe = _unitLastOrder.TryGetValue(u.Id, out var prevPe);
-                    long staleCdPe = (hasPrevPe && prevPe.Kind == 3) ? 1100L : 3200L;
-                    bool staleBreachPe = scopeUaBldgCount > 0 && (!hasPrevPe || (nowGameMs - prevPe.GameMs) >= staleCdPe);
-                    if (isTgtWatched && distEp <= effFireRPe && HasClearShot(u.X, u.Y, ep.X, ep.Y, isTerrainPassable) && !staleBreachPe)
+                    else
                     {
-                        if (hasPrevPe && ShouldUnholsterPriorMove(u, minMobDist, prevPe, nowGameMs))
-                        {
-                            stopIds.Add(u.Id);
-                            RecordIssuedOrder(u.Id, 3, u.X, u.Y, nowGameMs);
-                        }
-                        continue;
+                        _unitFocusTargetId.Remove(u.Id);
+                        PointF safePt = ClampTargetWithGuardrails(sq, u, ep, anchorHome, nCells, exploredArr, doomBuildings, solidObstacles);
+                        if (CanIssueUnitCmd(u.Id, 2, safePt.X, safePt.Y, nowGameMs, 650L, 2.0f))
+                            AddToSpatialBatch(atkBatches, safePt, u.Id);
                     }
+                    continue;
+                }
 
-                    // Step incrementally (<= 5.5c when outside firing range) so PtrEnemy never commits to a blind cross-base trek!
-                    PointF stepEp = ep;
-                    if (distEp > u.Range + 1.5f)
+                if (act >= TacticalMicroPolicyNet.ActMove0 && act < TacticalMicroPolicyNet.ActMove0 + 8)
+                {
+                    int dir = act - TacticalMicroPolicyNet.ActMove0;
+                    float stepD = Clamp(u.Speed * 0.75f, 2.2f, 3.8f);
+                    PointF rawPt = new PointF(u.X + Dir8Cos[dir] * stepD, u.Y + Dir8Sin[dir] * stepD);
+                    _unitFocusTargetId.Remove(u.Id);
+                    PointF safePt = ClampTargetWithGuardrails(sq, u, rawPt, anchorHome, nCells, exploredArr, doomBuildings, solidObstacles);
+                    if (CanIssueUnitCmd(u.Id, 1, safePt.X, safePt.Y, nowGameMs, 350L, 1.2f))
+                        AddToSpatialBatch(movBatches, safePt, u.Id);
+                    continue;
+                }
+
+                if (act == TacticalMicroPolicyNet.ActMoveGoal)
+                {
+                    float distG = Hypot(goalPos.X - u.X, goalPos.Y - u.Y);
+                    if (distG > 2.5f)
                     {
-                        float stepPe = Math.Min(5.5f, distEp);
-                        stepEp = new PointF(u.X + (ep.X - u.X) / Math.Max(1e-4f, distEp) * stepPe,
-                                            u.Y + (ep.Y - u.Y) / Math.Max(1e-4f, distEp) * stepPe);
+                        float stepG = Math.Min(5.5f, distG);
+                        PointF rawPt = new PointF(u.X + (goalPos.X - u.X) / distG * stepG, u.Y + (goalPos.Y - u.Y) / distG * stepG);
+                        _unitFocusTargetId.Remove(u.Id);
+                        PointF safePt = ClampTargetWithGuardrails(sq, u, rawPt, anchorHome, nCells, exploredArr, doomBuildings, solidObstacles);
+                        if (CanIssueUnitCmd(u.Id, 1, safePt.X, safePt.Y, nowGameMs, 600L, 1.8f))
+                            AddToSpatialBatch(movBatches, safePt, u.Id);
                     }
-                    PointF safePt = ClampTargetWithGuardrails(sq, u, stepEp, anchorHome, nCells, exploredArr, doomBuildings, solidObstacles);
-                    if (CanIssueUnitCmd(u.Id, 2, safePt.X, safePt.Y, nowGameMs, 1000L, 2.5f))
-                        AddToSpatialBatch(atkBatches, safePt, u.Id);
+                    else if (_unitLastOrder.TryGetValue(u.Id, out var prevG) && (prevG.Kind == 1 || prevG.Kind == 2 || prevG.Kind == 4))
+                    {
+                        _unitFocusTargetId.Remove(u.Id);
+                        stopIds.Add(u.Id);
+                        RecordIssuedOrder(u.Id, 3, u.X, u.Y, nowGameMs);
+                    }
                     continue;
                 }
 
@@ -3530,95 +3175,62 @@ namespace TABCoopMod.AI
                     int slot = act - TacticalMicroPolicyNet.ActGuardBldg0;
                     if (!bMask[slot]) continue;
                     PointF bp = bPos[slot];
-                    float tx, ty;
+                    PointF destB;
                     if (slot == 0)
                     {
-                        float dux = u.X - bp.X, duy = u.Y - bp.Y;
-                        float du = Math.Max(1f, Hypot(dux, duy));
-                        tx = bp.X + dux / du * 4.2f;
-                        ty = bp.Y + duy / du * 4.2f;
+                        float vx = u.X - bPos[0].X;
+                        float vy = u.Y - bPos[0].Y;
+                        float vn = Hypot(vx, vy);
+                        if (vn < 1e-3f) { vx = 1f; vy = 0f; vn = 1f; }
+                        destB = new PointF(bPos[0].X + vx / vn * 4.2f, bPos[0].Y + vy / vn * 4.2f);
                     }
                     else
                     {
-                        // Micro v4_9 threatened/bitten building zero-offset interception:
-                        // When this sector slot is under attack or has an enemy within <= 5.0c, target the closest
-                        // mobile intruder near bp (<= 6.0c) or stand directly on bp (offB = 0.0) instead of pushing +4.2c outward!
-                        bool slotThreatened = bUAtk[slot] >= 0.25f || bMinED[slot] <= 5.0f;
-                        if (slotThreatened)
-                        {
-                            int nearBEnemy = -1;
-                            float nearBEnemyD = 999f;
-                            for (int ei = 0; ei < mE; ei++)
-                            {
-                                if (enemies[ei].EType == 7) continue;
-                                float d = Hypot(enemies[ei].X - bp.X, enemies[ei].Y - bp.Y);
-                                if (d < nearBEnemyD) { nearBEnemyD = d; nearBEnemy = ei; }
-                            }
-                            if (nearBEnemy >= 0 && nearBEnemyD <= 6.0f)
-                            {
-                                tx = enemies[nearBEnemy].X;
-                                ty = enemies[nearBEnemy].Y;
-                            }
-                            else
-                            {
-                                tx = bp.X;
-                                ty = bp.Y;
-                            }
-                        }
+                        float vx = bp.X - bPos[0].X;
+                        float vy = bp.Y - bPos[0].Y;
+                        float vn = Math.Max(1e-4f, Hypot(vx, vy));
+                        float kc = bKindCode[slot];
+                        bool isKz = kc < -0.75f || (kc > 0.25f && kc < 0.75f);
+                        float offB;
+                        if (isKz)
+                            offB = -1.8f;
+                        else if (bSlotIsChoke[slot])
+                            offB = 0.0f;
+                        else if (bUAtk[slot] >= 0.25f)
+                            offB = 0.5f;
+                        else if (bMinED[slot] <= 10.5f)
+                            offB = Clamp(bMinED[slot] - 6.0f, 0.8f, 4.5f);
                         else
-                        {
-                            float dbx = bp.X - bPos[0].X, dby = bp.Y - bPos[0].Y;
-                            float db = Math.Max(1f, Hypot(dbx, dby));
-                            float kc = bKindCode[slot];
-                            // Choke mouth -> 0.0 (right on bottleneck!); Traps (-1.0) & Turrets (+0.5) -> -1.8 inward; Civil -> +4.2 outward
-                            float offB = bSlotIsChoke[slot]
-                                ? 0.0f
-                                : ((kc < -0.75f || (kc > 0.25f && kc < 0.75f)) ? -1.8f : 4.2f);
-                            tx = bp.X + dbx / db * offB;
-                            ty = bp.Y + dby / db * offB;
-                        }
+                            offB = 4.5f;
+                        destB = new PointF(bp.X + vx / vn * offB, bp.Y + vy / vn * offB);
                     }
-                    PointF safePt = ClampTargetWithGuardrails(sq, u, new PointF(tx, ty), anchorHome, nCells, exploredArr, doomBuildings, solidObstacles);
-                    bool silentSoldierRetreat = slot == 0 && u.UnitTypeIdx == 1 && !sq.WeaponsFree && n <= 8 && !unitHasThreat[i];
-                    bool hasPrevPb = _unitLastOrder.TryGetValue(u.Id, out var prevPb);
-                    if (Hypot(safePt.X - u.X, safePt.Y - u.Y) <= 2.6f)
+
+                    PointF clampedDest = ClampTargetWithGuardrails(sq, u, destB, anchorHome, nCells, exploredArr, doomBuildings, solidObstacles);
+                    float dbV = Hypot(clampedDest.X - u.X, clampedDest.Y - u.Y);
+                    if (dbV > 2.0f)
                     {
-                        if (!silentSoldierRetreat && hasPrevPb && ShouldUnholsterPriorMove(u, minMobDist, prevPb, nowGameMs))
-                        {
-                            stopIds.Add(u.Id);
-                            RecordIssuedOrder(u.Id, 3, u.X, u.Y, nowGameMs);
-                        }
-                        continue;
+                        float stepB = Math.Min(5.5f, dbV);
+                        PointF rawStep = new PointF(u.X + (clampedDest.X - u.X) / dbV * stepB, u.Y + (clampedDest.Y - u.Y) / dbV * stepB);
+                        _unitFocusTargetId.Remove(u.Id);
+                        PointF safePt = ClampTargetWithGuardrails(sq, u, rawStep, anchorHome, nCells, exploredArr, doomBuildings, solidObstacles);
+                        if (CanIssueUnitCmd(u.Id, 1, safePt.X, safePt.Y, nowGameMs, 600L, 1.5f))
+                            AddToSpatialBatch(movBatches, safePt, u.Id);
                     }
-                    // Windup-safe auto-fire hold on GuardBldg when an active watched intruder is already inside clear range
-                    if (!silentSoldierRetreat && u.HpRatio >= 0.35f && mE > 0 && minMobDist >= 2.6f)
+                    else if (_unitLastOrder.TryGetValue(u.Id, out var prevB) && (prevB.Kind == 1 || prevB.Kind == 2 || prevB.Kind == 4))
                     {
-                        int bestFirePb = -1;
-                        float bestFirePbD = 999f;
-                        for (int ei = 0; ei < mE; ei++)
-                        {
-                            if (enemies[ei].EType == 7 || enemies[ei].Watched <= 0.5f) continue;
-                            if (!enemies[ei].Awake && enemies[ei].MinBldgDist > 3.2f) continue;
-                            float d = Hypot(enemies[ei].X - u.X, enemies[ei].Y - u.Y);
-                            if (d < bestFirePbD) { bestFirePbD = d; bestFirePb = ei; }
-                        }
-                        float effRPb = Math.Max(2.2f, u.Range - 0.75f);
-                        bool stalePb = scopeUaBldgCount > 0 && (!hasPrevPb || (nowGameMs - prevPb.GameMs) >= 2400L);
-                        if (bestFirePb >= 0 && bestFirePbD <= effRPb
-                            && HasClearShot(u.X, u.Y, enemies[bestFirePb].X, enemies[bestFirePb].Y, isTerrainPassable)
-                            && !stalePb)
-                        {
-                            if (hasPrevPb && ShouldUnholsterPriorMove(u, minMobDist, prevPb, nowGameMs))
-                            {
-                                stopIds.Add(u.Id);
-                                RecordIssuedOrder(u.Id, 3, u.X, u.Y, nowGameMs);
-                            }
-                            continue;
-                        }
+                        _unitFocusTargetId.Remove(u.Id);
+                        stopIds.Add(u.Id);
+                        RecordIssuedOrder(u.Id, 3, u.X, u.Y, nowGameMs);
                     }
-                    byte ordKind = silentSoldierRetreat ? (byte)1 : (byte)2;
-                    if (CanIssueUnitCmd(u.Id, ordKind, safePt.X, safePt.Y, nowGameMs, 1400L, 2.8f))
-                        AddToSpatialBatch(silentSoldierRetreat ? movBatches : atkBatches, safePt, u.Id);
+                    continue;
+                }
+
+                // ActHoldFire (0): exact native TAB Stop (emitted once to halt active move/atk/focus -> zero windup cancel!)
+                if (_unitLastOrder.TryGetValue(u.Id, out var prevH) && (prevH.Kind == 1 || prevH.Kind == 2 || prevH.Kind == 4))
+                {
+                    _unitFocusTargetId.Remove(u.Id);
+                    stopIds.Add(u.Id);
+                    RecordIssuedOrder(u.Id, 3, u.X, u.Y, nowGameMs);
                 }
             }
 
@@ -3650,6 +3262,18 @@ namespace TABCoopMod.AI
                     RecordIssuedOrderWithStuckMonitor(ids[i], 1, kv.Value.Target.X, kv.Value.Target.Y, nowGameMs);
             }
 
+            foreach (var kv in focusBatches)
+            {
+                var ids = kv.Value.Ids;
+                ids.Sort();
+                DispatchFocusAttack(ids.ToArray(), kv.Key, kv.Value.Target);
+                for (int i = 0; i < ids.Count; i++)
+                {
+                    RecordIssuedOrder(ids[i], 4, kv.Value.Target.X, kv.Value.Target.Y, nowGameMs);
+                    _unitStuckMonitor.Remove(ids[i]);
+                }
+            }
+
             foreach (var kv in atkBatches)
             {
                 var ids = kv.Value.Ids;
@@ -3660,60 +3284,8 @@ namespace TABCoopMod.AI
             }
         }
 
-        private static void TryHoldEarlySoldierInnerReserve(
-            AdjutantSquad sq,
-            in UnitObsItem u,
-            PointF[] bPos,
-            bool[] bMask,
-            float[] bKindCode,
-            PointF anchorHome,
-            int nCells,
-            int[] exploredArr,
-            List<PointF> doomBuildings,
-            List<SolidBldgObstacle> solidObstacles,
-            long nowGameMs,
-            Dictionary<int, (PointF Target, List<ulong> Ids)> movBatches)
-        {
-            int bestTurBi = -1;
-            float bestTurD2 = float.MaxValue;
-            for (int bi = 1; bi < TacticalMicroPolicyNet.KBldg; bi++)
-            {
-                if (!bMask[bi] || bKindCode[bi] <= 0.25f) continue;
-                float d2 = (bPos[bi].X - u.X) * (bPos[bi].X - u.X) + (bPos[bi].Y - u.Y) * (bPos[bi].Y - u.Y);
-                if (d2 < bestTurD2) { bestTurD2 = d2; bestTurBi = bi; }
-            }
-            float tx, ty;
-            if (bestTurBi >= 1)
-            {
-                float dbx = bPos[bestTurBi].X - bPos[0].X;
-                float dby = bPos[bestTurBi].Y - bPos[0].Y;
-                float db = Math.Max(1f, Hypot(dbx, dby));
-                tx = bPos[bestTurBi].X - dbx / db * 1.8f;
-                ty = bPos[bestTurBi].Y - dby / db * 1.8f;
-            }
-            else
-            {
-                float dxc = u.X - bPos[0].X;
-                float dyc = u.Y - bPos[0].Y;
-                float dc = Math.Max(1f, Hypot(dxc, dyc));
-                tx = bPos[0].X + dxc / dc * 4.0f;
-                ty = bPos[0].Y + dyc / dc * 4.0f;
-            }
-            PointF gkPt = ClampTargetWithGuardrails(sq, u, new PointF(tx, ty), anchorHome, nCells, exploredArr, doomBuildings, solidObstacles);
-            if (Hypot(gkPt.X - u.X, gkPt.Y - u.Y) > 2.6f && CanIssueUnitCmd(u.Id, 1, gkPt.X, gkPt.Y, nowGameMs, 2400L, 2.6f))
-                AddToSpatialBatch(movBatches, gkPt, u.Id);
-        }
-
-        private static bool ShouldUnholsterPriorMove(in UnitObsItem u, float minMobDist, in LastIssuedOrder prev, long nowGameMs)
-        {
-            if (prev.Kind != 1) return false;
-            if (u.HpRatio < 0.35f && minMobDist <= 3.2f && (nowGameMs - prev.GameMs) < 650L)
-                return false;
-            return true;
-        }
-
         /// <summary>
-        /// Micro v4_9 sector-envelope anchor picker:
+        /// Micro v4_9 / v6_2 sector-envelope anchor picker:
         /// In calm sectors, anchors on the outermost structure (<c>DistOrigin</c>).
         /// Whenever ANY building in the sector is under attack (<c>UnderAtk &gt;= 0.25</c>) or has an enemy within
         /// <c>&lt;= 5.0</c> cells, overrides the anchor onto THAT threatened/bitten building instead of a calm outer Tesla/Quarry.
@@ -3853,224 +3425,6 @@ namespace TABCoopMod.AI
             if (!isTerrainPassable((int)Math.Round(ux + dx * 0.64f), (int)Math.Round(uy + dy * 0.64f))) return false;
             if (!isTerrainPassable((int)Math.Round(ux + dx * 0.78f), (int)Math.Round(uy + dy * 0.78f))) return false;
             return true;
-        }
-
-        private static bool IsImmediateStepWalkable(
-            float ux,
-            float uy,
-            float rvx,
-            float rvy,
-            int nCells,
-            Func<int, int, bool> isTerrainPassable)
-        {
-            for (int k = 0; k < 2; k++)
-            {
-                float sd = k == 0 ? 1.6f : 2.8f;
-                float cx = ux + rvx * sd;
-                float cy = uy + rvy * sd;
-                if (cx < 3f || cy < 3f || cx >= nCells - 3f || cy >= nCells - 3f)
-                    return false;
-                if (isTerrainPassable != null && !isTerrainPassable((int)Math.Round(cx), (int)Math.Round(cy)))
-                    return false;
-            }
-            return true;
-        }
-
-        /// <summary>
-        /// Micro v4_8/v4_9 bitten-building anti-holster check:
-        /// Unless critically wounded (<c>hpRatio &lt; 0.35</c>), fleeing a hazard, or under explicit silence retreat,
-        /// blocks holstered Move whenever a visible mobile enemy within <c>unitRange + 2.5</c> is <c>&lt;= 4.2</c> cells
-        /// from a vulnerable building OR any building under attack is within <c>&lt;= 7.5</c> cells.
-        /// </summary>
-        internal static bool ShouldBlockHolsterForBittenBuilding(
-            PointF unitPos,
-            float hpRatio,
-            float unitRange,
-            bool silenceRetreating,
-            bool awayHaz,
-            PointF ccPos,
-            bool ccInScope,
-            float ccUnderAtk,
-            IReadOnlyList<BldgObsItem> scopeBldgs,
-            IReadOnlyList<EnemyObsItem> enemies,
-            out PointF biterPos,
-            out float biterDist)
-        {
-            biterPos = PointF.Empty;
-            biterDist = 999f;
-            if (hpRatio < 0.35f || silenceRetreating || awayHaz)
-                return false;
-
-            bool blocked = false;
-            float maxCheckR = unitRange + 2.5f;
-            if (enemies != null)
-            {
-                for (int ei = 0; ei < enemies.Count; ei++)
-                {
-                    EnemyObsItem eo = enemies[ei];
-                    if (eo.EType == 7 || eo.MinBldgDist > 4.2f) continue;
-                    float du = Hypot(eo.X - unitPos.X, eo.Y - unitPos.Y);
-                    if (du <= maxCheckR && du < biterDist)
-                    {
-                        biterDist = du;
-                        biterPos = new PointF(eo.X, eo.Y);
-                        blocked = true;
-                    }
-                }
-            }
-            if (blocked)
-                return true;
-
-            if (ccInScope && ccUnderAtk > 0.25f && Hypot(ccPos.X - unitPos.X, ccPos.Y - unitPos.Y) <= 7.5f)
-                return true;
-
-            if (scopeBldgs != null)
-            {
-                for (int bi = 0; bi < scopeBldgs.Count; bi++)
-                {
-                    if (scopeBldgs[bi].UnderAtk > 0.25f
-                        && Hypot(scopeBldgs[bi].X - unitPos.X, scopeBldgs[bi].Y - unitPos.Y) <= 7.5f)
-                        return true;
-                }
-            }
-            return false;
-        }
-
-        /// <summary>
-        /// Micro v4_8 + v4_9 anti-gray-fog, anti-outward-leapfrog &amp; anti-melee-cone holstered kite guard.
-        /// On the perimeter (<c>dAnchor &gt;= 9.5</c>), unconditionally rejects radially outward holstered retreats
-        /// (<c>inDot &lt; 0.0</c>, and <c>inDot &lt; 0.30</c> at <c>dAnchor &gt;= 11.5</c>) even when an adjacent friendly
-        /// unit illuminates the outward ray (<c>r_val == 1.0</c>). Returns <c>false</c> when cornered so the caller
-        /// drops to <c>MoveAtkPos</c> (stand &amp; shoot) instead of running blind with weapons holstered.
-        /// </summary>
-        internal static bool TrySelectSafeKiteVector(
-            PointF unitPos,
-            PointF anchorHome,
-            int desiredDir,
-            float hpRatio,
-            float[] raysBuf,
-            int raysOffset,
-            IReadOnlyList<EnemyObsItem> enemies,
-            Func<float, float, bool> isStepWalkable,
-            out float outDx,
-            out float outDy)
-        {
-            desiredDir &= 7;
-            float dxM = Dir8Cos[desiredDir];
-            float dyM = Dir8Sin[desiredDir];
-            outDx = dxM;
-            outDy = dyM;
-
-            float dAnchor = Hypot(unitPos.X - anchorHome.X, unitPos.Y - anchorHome.Y);
-            float invAnchor = 1f / Math.Max(1.0f, dAnchor);
-            float inVx = (anchorHome.X - unitPos.X) * invAnchor;
-            float inVy = (anchorHome.Y - unitPos.Y) * invAnchor;
-            float curInDot = dxM * inVx + dyM * inVy;
-
-            float minMobD = 999f;
-            int nearMobIdx = -1;
-            if (enemies != null)
-            {
-                for (int i = 0; i < enemies.Count; i++)
-                {
-                    if (enemies[i].EType == 7) continue;
-                    float d = Hypot(enemies[i].X - unitPos.X, enemies[i].Y - unitPos.Y);
-                    if (d < minMobD) { minMobD = d; nearMobIdx = i; }
-                }
-            }
-
-            bool hasCloseMob = nearMobIdx >= 0 && minMobD <= 5.8f;
-            float awVx = dxM, awVy = dyM;
-            if (nearMobIdx >= 0)
-            {
-                float avx = unitPos.X - enemies[nearMobIdx].X;
-                float avy = unitPos.Y - enemies[nearMobIdx].Y;
-                float avn = Math.Max(1e-4f, Hypot(avx, avy));
-                awVx = avx / avn;
-                awVy = avy / avn;
-            }
-            float curAwayDot = dxM * awVx + dyM * awVy;
-            bool enemyInsideUnit = hasCloseMob && (awVx * inVx + awVy * inVy) < -0.20f;
-
-            float curRay = raysBuf[raysOffset + desiredDir];
-            bool needDeflect = (curRay < 0.75f && dAnchor >= 8.5f)
-                            || (dAnchor >= 11.5f && curInDot < 0.30f)
-                            || (dAnchor >= 9.5f && curInDot < -0.05f)
-                            || (hasCloseMob && curAwayDot < 0.15f);
-            if (!needDeflect)
-                return true;
-
-            float minAwayReq = hasCloseMob ? (enemyInsideUnit ? -0.45f : 0.0f) : -0.25f;
-            int bestK = -1;
-            float bestScore = float.NegativeInfinity;
-
-            for (int rk = 0; rk < 8; rk++)
-            {
-                float rVal = raysBuf[raysOffset + rk];
-                float rvx = Dir8Cos[rk];
-                float rvy = Dir8Sin[rk];
-                float inDot = rvx * inVx + rvy * inVy;
-
-                // Unconditionally prevent outer-rim tangential slides & outward leapfrogging even if ray == 1.0!
-                if (dAnchor >= 11.5f && inDot < 0.30f) continue;
-                if (dAnchor >= 9.5f && inDot < 0.0f) continue;
-
-                float minRReq = inDot >= 0.30f
-                    ? (enemyInsideUnit ? 0.50f : 0.20f)
-                    : (enemyInsideUnit ? 0.65f : 0.50f);
-                if (rVal < minRReq) continue;
-                if (isStepWalkable != null && !isStepWalkable(rvx, rvy)) continue;
-
-                float awayDot = rvx * awVx + rvy * awVy;
-                if (awayDot < minAwayReq) continue;
-
-                if (enemyInsideUnit && enemies != null)
-                {
-                    float candX = unitPos.X + rvx * 2.8f;
-                    float candY = unitPos.Y + rvy * 2.8f;
-                    bool tooClose = false;
-                    for (int ei = 0; ei < enemies.Count; ei++)
-                    {
-                        if (enemies[ei].EType == 7) continue;
-                        if (Hypot(enemies[ei].X - candX, enemies[ei].Y - candY) < 2.2f)
-                        {
-                            tooClose = true;
-                            break;
-                        }
-                    }
-                    if (tooClose) continue;
-                }
-
-                float inwardCorridorBon = (dAnchor >= 11.5f && inDot >= 0.30f) ? 0.45f : 0.0f;
-                float effR = inDot >= 0.30f ? Math.Max(rVal, 0.65f) : rVal;
-                float score = effR * 1.25f + awayDot * 0.85f + inDot * 0.80f + inwardCorridorBon;
-                if (score > bestScore)
-                {
-                    bestScore = score;
-                    bestK = rk;
-                }
-            }
-
-            if (bestK >= 0)
-            {
-                outDx = Dir8Cos[bestK];
-                outDy = Dir8Sin[bestK];
-                return true;
-            }
-
-            if (curInDot >= 0.30f && curAwayDot >= 0.10f && (isStepWalkable == null || isStepWalkable(dxM, dyM)))
-                return true;
-
-            // Forest-edge melee escape: if straight-line 2.8c rays hit trees while anchor lies away/lateral from enemy,
-            // move directly toward anchorHome so TAB's native A* routes around the trees instead of rooting via Attack!
-            if ((hpRatio < 0.65f || minMobD <= 3.2f) && dAnchor >= 6.0f && (awVx * inVx + awVy * inVy) >= -0.25f)
-            {
-                outDx = inVx;
-                outDy = inVy;
-                return true;
-            }
-
-            return false;
         }
 
         internal static PointF NudgeOffSolidBuilding(
@@ -4216,67 +3570,148 @@ namespace TABCoopMod.AI
 
         private static void ApplyActionProjectionMasks(
             AdjutantSquad sq,
+            int unitIdx,
             in UnitObsItem u,
             List<PointF> ownWalls,
             List<EnemyObsItem> enemies,
-            bool unitHasActiveThreat,
+            bool[] bMask,
             long nowGameMs,
             float[] logits,
             int lgOff)
         {
             float minEd = 999f;
-            float minActiveEd = 999f;
             for (int ei = 0; ei < enemies.Count; ei++)
             {
                 float d = Hypot(enemies[ei].X - u.X, enemies[ei].Y - u.Y);
                 if (d < minEd) minEd = d;
-                if (enemies[ei].EType != 7 && (enemies[ei].Awake || enemies[ei].MinBldgDist <= 3.2f) && d < minActiveEd)
-                    minActiveEd = d;
             }
 
-            // 0. Mask provably no-op priority toggles & enforce 4.0s anti-ping-pong cooldown
             bool prioOnCooldown = _unitPrioLastSwitchGameMs.TryGetValue(u.Id, out long lastSwMs)
                                && (nowGameMs - lastSwMs) >= 0L
                                && (nowGameMs - lastSwMs) < TargetPriorityCooldownGameMs;
-            if (prioOnCooldown || u.Prio > 0.5f || minEd > u.Range + 1.5f)
-                logits[lgOff + TacticalMicroPolicyNet.ActSetStrongest] = -1e9f;
-            if (prioOnCooldown || u.Prio < 0.5f || minEd > u.Range + 1.5f)
-                logits[lgOff + TacticalMicroPolicyNet.ActSetNearest] = -1e9f;
 
             bool nearWallHold = false;
-            // 1. LocalAssist action-space projection: mask cross-base enemy threat pointers (21..26, keep 27..28 hazard awareness masked from engagement if needed -> mask 21..36)
+            if (sq.Mode == AdjutantSquadMode.LocalAssist && sq.LocalAnchorIsHold && ownWalls != null && ownWalls.Count > 0 && enemies.Count > 0)
+            {
+                for (int w = 0; w < ownWalls.Count; w++)
+                {
+                    float dx = ownWalls[w].X - u.X;
+                    float dy = ownWalls[w].Y - u.Y;
+                    if (dx * dx + dy * dy <= 9.0f) { nearWallHold = true; break; }
+                }
+            }
+
+            ApplyV6AtomicSlotMasks(
+                sq,
+                unitIdx,
+                u.Range,
+                u.Prio,
+                u.NoKiteTank,
+                minEd,
+                prioOnCooldown,
+                nearWallHold,
+                _etBuf,
+                _emBuf,
+                _topEnemyXyBuf,
+                bMask,
+                logits,
+                lgOff);
+        }
+
+        /// <summary>
+        /// Micro v6_2 pure atomic action mask + fog-honest TAB physics &amp; player-contract guardrails:
+        /// - Masks only provably no-op priority toggles (&lt;4s cooldown, already active, or no enemy within range+2.5),
+        /// - Masks invalid &amp; unwatched gray-fog enemy pointer slots (invisible enemies cannot be entity-locked in TAB!),
+        /// - Masks unprovoked sleeping DoomVillages when WeaponsFree is off,
+        /// - Masks enemy pointers outside the player's LocalAssist Hold leash or SemiAuto custom defense circle + range,
+        /// - Preserves ActHoldFire (0) unmasked so Micro v6_2 natively controls silence/stopping without strategy overrides.
+        /// </summary>
+        internal static void ApplyV6AtomicSlotMasks(
+            AdjutantSquad sq,
+            int unitIdx,
+            float unitRange,
+            float unitPrio,
+            bool noKiteTank,
+            float minEnemyDist,
+            bool prioOnCooldown,
+            bool nearWallHold,
+            float[] etBuf,
+            bool[] emBuf,
+            PointF[] topEnemyXyBuf,
+            bool[] bMask,
+            float[] logits,
+            int lgOff)
+        {
+            // 0. Provably no-op priority toggles & 4.0s anti-ping-pong cooldown
+            bool noNearE = minEnemyDist > unitRange + 2.5f;
+            if (prioOnCooldown || unitPrio > 0.5f || noNearE)
+                logits[lgOff + TacticalMicroPolicyNet.ActSetStrongest] = -1e9f;
+            if (prioOnCooldown || unitPrio < 0.5f || noNearE)
+                logits[lgOff + TacticalMicroPolicyNet.ActSetNearest] = -1e9f;
+
+            // 1. Enemy pointer slots (13..28): fog-honest watched check + DoomVillage quiet guard + player leash/sector guard
+            bool hasHoldLeash = sq.Mode == AdjutantSquadMode.LocalAssist && sq.HasLocalAnchor && sq.LocalAnchorIsHold;
+            bool hasCustomSector = sq.Mode == AdjutantSquadMode.SemiAuto && sq.HasCustomSector;
+            float maxLeashFocusR = hasHoldLeash
+                ? (6.0f + unitRange - 0.5f)
+                : (hasCustomSector ? (sq.SectorRadius + unitRange - 0.5f) : float.MaxValue);
+            PointF leashCenter = hasHoldLeash ? sq.LocalAnchor : sq.SectorCenter;
+
+            int eBase = unitIdx * TacticalMicroPolicyNet.KEnemy;
+            for (int sl = 0; sl < TacticalMicroPolicyNet.KEnemy; sl++)
+            {
+                int maskIdx = eBase + sl;
+                int eOff = maskIdx * TacticalMicroPolicyNet.EnemyFeatDim;
+                if (!emBuf[maskIdx] || etBuf[eOff + 6] <= 0.5f)
+                {
+                    // Fog-honest TAB physics: unwatched gray-fog enemies cannot be entity-locked!
+                    logits[lgOff + TacticalMicroPolicyNet.ActEngageEnemy0 + sl] = -1e9f;
+                    continue;
+                }
+
+                // Never entity-lock an unprovoked sleeping DoomVillage in quiet discipline!
+                bool isSleepingNest = Math.Abs(etBuf[eOff + 3] - 1.0f) < 0.02f && etBuf[eOff + 5] <= 0.5f;
+                if (!sq.WeaponsFree && isSleepingNest)
+                {
+                    logits[lgOff + TacticalMicroPolicyNet.ActEngageEnemy0 + sl] = -1e9f;
+                    continue;
+                }
+
+                if (hasHoldLeash || hasCustomSector)
+                {
+                    PointF ep = topEnemyXyBuf[maskIdx];
+                    if (Hypot(ep.X - leashCenter.X, ep.Y - leashCenter.Y) > maxLeashFocusR)
+                        logits[lgOff + TacticalMicroPolicyNet.ActEngageEnemy0 + sl] = -1e9f;
+                }
+            }
+
+            // 2. Building pointer slots (29..36)
+            for (int bsl = 0; bsl < TacticalMicroPolicyNet.KBldg; bsl++)
+            {
+                if (bMask == null || !bMask[bsl])
+                    logits[lgOff + TacticalMicroPolicyNet.ActGuardBldg0 + bsl] = -1e9f;
+            }
+
+            // 3. LocalAssist action-space projection: mask cross-base enemy slots (21..28) & building guards (29..36)
             if (sq.Mode == AdjutantSquadMode.LocalAssist)
             {
                 for (int a = TacticalMicroPolicyNet.ActEngageEnemy0 + 8; a < TacticalMicroPolicyNet.NumMicroActions; a++)
                     logits[lgOff + a] = -1e9f;
 
-                if (sq.LocalAnchorIsHold && ownWalls.Count > 0 && enemies.Count > 0)
+                if (nearWallHold)
                 {
-                    for (int w = 0; w < ownWalls.Count; w++)
-                    {
-                        float dx = ownWalls[w].X - u.X;
-                        float dy = ownWalls[w].Y - u.Y;
-                        if (dx * dx + dy * dy <= 9.0f) { nearWallHold = true; break; }
-                    }
-                    if (nearWallHold)
-                    {
-                        for (int dir = 0; dir < 8; dir++)
-                            logits[lgOff + TacticalMicroPolicyNet.ActMove0 + dir] = -1e9f;
-                        for (int esl = 0; esl < 8; esl++)
-                            logits[lgOff + TacticalMicroPolicyNet.ActEngageEnemy0 + esl] = -1e9f;
-                        logits[lgOff + TacticalMicroPolicyNet.ActMoveGoal] = -1e9f;
-                        if (minEd > u.Range)
-                            logits[lgOff + TacticalMicroPolicyNet.ActAttackNearest] = -1e9f;
-                    }
+                    for (int dir = 0; dir < 8; dir++)
+                        logits[lgOff + TacticalMicroPolicyNet.ActMove0 + dir] = -1e9f;
+                    for (int esl = 0; esl < 8; esl++)
+                        logits[lgOff + TacticalMicroPolicyNet.ActEngageEnemy0 + esl] = -1e9f;
+                    logits[lgOff + TacticalMicroPolicyNet.ActMoveGoal] = -1e9f;
+                    if (minEnemyDist > unitRange)
+                        logits[lgOff + TacticalMicroPolicyNet.ActAttackNearest] = -1e9f;
                 }
             }
 
-            // Check minActiveEd over active mobile threats ONLY so a nearby sleeping DoomVillage never freezes units in HoldFire!
-            if (unitHasActiveThreat && minActiveEd > u.Range && !nearWallHold)
-                logits[lgOff + TacticalMicroPolicyNet.ActHoldFire] = -1e9f;
-
-            // 2. Lucifer & Human Mutant anti-kite exemption: never kite backward and expose backline snipers!
-            if (u.NoKiteTank)
+            // 4. Lucifer & Human Mutant anti-kite exemption: hold frontline instead of kiting back past Snipers!
+            if (noKiteTank)
             {
                 for (int dir = 0; dir < 8; dir++)
                     logits[lgOff + TacticalMicroPolicyNet.ActMove0 + dir] = -1e9f;
@@ -4362,13 +3797,10 @@ namespace TABCoopMod.AI
             int enemyIdx,
             in UnitObsItem u,
             List<EnemyObsItem> enemies,
-            List<UnitObsItem> units)
+            List<UnitObsItem> units,
+            HashSet<ulong> playerBuildingIds)
         {
             EnemyObsItem eo = enemies[enemyIdx];
-            int maskIdx = unitIdx * TacticalMicroPolicyNet.KEnemy + slot;
-            _emBuf[maskIdx] = true;
-            _topEnemyXyBuf[maskIdx] = new PointF(eo.X, eo.Y);
-
             float rx = eo.X - u.X;
             float ry = eo.Y - u.Y;
             float ed = Hypot(rx, ry);
@@ -4387,19 +3819,66 @@ namespace TABCoopMod.AI
                 }
             }
 
+            WriteEnemyToken(
+                unitIdx,
+                slot,
+                in eo,
+                new PointF(u.X, u.Y),
+                u.Id,
+                alliesCloser,
+                playerBuildingIds,
+                _etBuf,
+                _emBuf,
+                _topEnemyXyBuf,
+                _topEnemyIdBuf);
+        }
+
+        /// <summary>
+        /// Writes a single 14-dimensional Micro v6 enemy token into flat inference buffers:
+        /// ch0..11 spatial/type/HP/awake/watched/rank/vel/bldgDist/alliesCloser,
+        /// ch12 = is_targeting_me (1.0 iff watched &amp; TargetEntityId == unitId),
+        /// ch13 = is_targeting_bldg (1.0 iff watched &amp; TargetEntityId in playerBuildingIds).
+        /// </summary>
+        internal static void WriteEnemyToken(
+            int unitIdx,
+            int slot,
+            in EnemyObsItem eo,
+            PointF unitPos,
+            ulong unitId,
+            int alliesCloser,
+            HashSet<ulong> playerBuildingIds,
+            float[] etBuf,
+            bool[] emBuf,
+            PointF[] topEnemyXyBuf,
+            ulong[] topEnemyIdBuf)
+        {
+            int maskIdx = unitIdx * TacticalMicroPolicyNet.KEnemy + slot;
+            emBuf[maskIdx] = true;
+            topEnemyXyBuf[maskIdx] = new PointF(eo.X, eo.Y);
+            topEnemyIdBuf[maskIdx] = eo.Id;
+
+            float rx = eo.X - unitPos.X;
+            float ry = eo.Y - unitPos.Y;
+            float ed = Hypot(rx, ry);
+
             int off = maskIdx * TacticalMicroPolicyNet.EnemyFeatDim;
-            _etBuf[off + 0] = Clamp(rx / 24f, -1.5f, 1.5f);
-            _etBuf[off + 1] = Clamp(ry / 24f, -1.5f, 1.5f);
-            _etBuf[off + 2] = Clamp(ed / 24f, 0f, 1.5f);
-            _etBuf[off + 3] = eo.EType / 7f; // Micro v4 8-class divisor (/7.0)
-            _etBuf[off + 4] = eo.HpRatio;
-            _etBuf[off + 5] = eo.Awake ? 1.0f : 0.0f;
-            _etBuf[off + 6] = eo.Watched;
-            _etBuf[off + 7] = EnemyPriorityRank[eo.EType] / 10f; // Micro v4 priority rank divisor (/10.0)
-            _etBuf[off + 8] = Clamp(eo.Vx / 5f, -1.5f, 1.5f);
-            _etBuf[off + 9] = Clamp(eo.Vy / 5f, -1.5f, 1.5f);
-            _etBuf[off + 10] = Clamp(eo.MinBldgDist / 20f, 0f, 1.5f);
-            _etBuf[off + 11] = Clamp(alliesCloser / 4f, 0f, 1.5f);
+            etBuf[off + 0] = Clamp(rx / 24f, -1.5f, 1.5f);
+            etBuf[off + 1] = Clamp(ry / 24f, -1.5f, 1.5f);
+            etBuf[off + 2] = Clamp(ed / 24f, 0f, 1.5f);
+            etBuf[off + 3] = eo.EType / 7f;
+            etBuf[off + 4] = eo.HpRatio;
+            etBuf[off + 5] = eo.Awake ? 1.0f : 0.0f;
+            etBuf[off + 6] = eo.Watched;
+            etBuf[off + 7] = EnemyPriorityRank[eo.EType] / 10f;
+            etBuf[off + 8] = Clamp(eo.Vx / 5f, -1.5f, 1.5f);
+            etBuf[off + 9] = Clamp(eo.Vy / 5f, -1.5f, 1.5f);
+            etBuf[off + 10] = Clamp(eo.MinBldgDist / 20f, 0f, 1.5f);
+            etBuf[off + 11] = Clamp(alliesCloser / 4f, 0f, 1.5f);
+
+            // Micro v6 fog-honest aggro-target channels (strictly 0 in gray fog!)
+            bool watchedWithTarget = eo.Watched > 0.5f && eo.TargetEntityId != 0UL;
+            etBuf[off + 12] = (watchedWithTarget && eo.TargetEntityId == unitId) ? 1.0f : 0.0f;
+            etBuf[off + 13] = (watchedWithTarget && playerBuildingIds != null && playerBuildingIds.Contains(eo.TargetEntityId)) ? 1.0f : 0.0f;
         }
 
         private static bool IsCellPassableLive(
@@ -4679,6 +4158,31 @@ namespace TABCoopMod.AI
             }
         }
 
+        private static void DispatchFocusAttack(ulong[] sortedUnitIds, ulong targetEntityId, PointF pos)
+        {
+            if (sortedUnitIds == null || sortedUnitIds.Length == 0 || _cmdIdAttack == 0 || targetEntityId == 0UL) return;
+            var cmd = new NetCommand
+            {
+                Type = NetCommandType.ExecuteCommand,
+                PlayerId = CommandInterceptor.LocalPlayerId,
+                TargetSimTick = DXGame.Current?.IAIterationInt ?? 0,
+                CommandId = _cmdIdAttack,
+                ExecutorEntityIds = sortedUnitIds,
+                TargetEntityId = targetEntityId,
+                TargetPosition = new PointF((float)Math.Round(pos.X, 1), (float)Math.Round(pos.Y, 1)),
+                IsShiftQueued = false
+            };
+            IsAdjutantDispatching = true;
+            try
+            {
+                CommandInterceptor.Dispatch(cmd);
+            }
+            finally
+            {
+                IsAdjutantDispatching = false;
+            }
+        }
+
         private static void DispatchSimpleOrder(int commandId, ulong[] sortedUnitIds, PointF pos)
         {
             if (sortedUnitIds == null || sortedUnitIds.Length == 0 || commandId == 0) return;
@@ -4716,6 +4220,7 @@ namespace TABCoopMod.AI
             _btBuf = new float[nextCap * TacticalMicroPolicyNet.KBldg * TacticalMicroPolicyNet.BldgFeatDim];
             _bmBuf = new bool[nextCap * TacticalMicroPolicyNet.KBldg];
             _topEnemyXyBuf = new PointF[nextCap * TacticalMicroPolicyNet.KEnemy];
+            _topEnemyIdBuf = new ulong[nextCap * TacticalMicroPolicyNet.KEnemy];
             _logitsBuf = new float[nextCap * TacticalMicroPolicyNet.NumMicroActions];
         }
 

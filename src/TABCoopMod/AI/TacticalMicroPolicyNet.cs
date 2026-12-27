@@ -10,8 +10,9 @@ using TABCoopMod.Core;
 namespace TABCoopMod.AI
 {
     /// <summary>
-    /// Zero-dependency pure C# float32 inference engine for TacticalMicroPolicyNet v4 (SO(2) Equivariant Attention-Vector Head).
-    /// Evaluates dynamic-N decentralized unit observations (self_feat [38], enemy_tokens [16, 12],
+    /// Zero-dependency pure C# float32 inference engine for TacticalMicroPolicyNet v6 (14-dim enemy tokens +
+    /// bounded smooth unit-norm SO(2) Equivariant Attention-Vector Head).
+    /// Evaluates dynamic-N decentralized unit observations (self_feat [38], enemy_tokens [16, 14],
     /// ally_tokens [8, 8], bldg_tokens [8, 8]) into masked 37-way action_logits with zero steady-state
     /// GC allocations and &lt; 1e-5 numerical parity against ONNX Runtime.
     /// </summary>
@@ -19,7 +20,7 @@ namespace TABCoopMod.AI
     {
         public const int SelfFeatDim = 38;
         public const int KEnemy = 16;
-        public const int EnemyFeatDim = 12;
+        public const int EnemyFeatDim = 14; // v6: +ch12 (is_targeting_me), +ch13 (is_targeting_bldg) for watched enemies
         public const int KAlly = 8;
         public const int AllyFeatDim = 8;
         public const int KBldg = 8;
@@ -54,7 +55,7 @@ namespace TABCoopMod.AI
         private static readonly float[] Dir8Cos = new float[8];
         private static readonly float[] Dir8Sin = new float[8];
 
-        public const string EmbeddedResourceName = "TABCoopMod.Resources.tab_exp_micro_v4_9.tbm";
+        public const string EmbeddedResourceName = "TABCoopMod.Resources.tab_exp_micro_v6_2.tbm";
 
         static TacticalMicroPolicyNet()
         {
@@ -191,9 +192,10 @@ namespace TABCoopMod.AI
 
         // Legacy v1 flat linear actor head (retained for backward binary stream compatibility)
         private readonly bool _useEquivariantHead;
+        private readonly bool _useBoundedEquivariantHead;
         private readonly LinearWeights _legacyActorHead;
 
-        // Micro v4 SO(2) Equivariant Attention-Vector Head
+        // Micro v4/v6 SO(2) Equivariant Attention-Vector Head
         private readonly LinearWeights _scalarHead;
         private readonly LinearWeights _moveGateHead;
         private readonly LinearWeights _movePassHead;
@@ -212,19 +214,26 @@ namespace TABCoopMod.AI
 
         public int ParameterCount { get; }
         public uint BinaryFormatVersion { get; }
+        public int EnemyFeatureDim { get; }
 
         private TacticalMicroPolicyNet(Dictionary<string, (int[] Shape, float[] Data)> tensors, int paramCount, uint formatVersion)
         {
             ParameterCount = paramCount;
             BinaryFormatVersion = formatVersion;
             _useEquivariantHead = formatVersion >= 2;
+            _useBoundedEquivariantHead = formatVersion >= 3;
+
+            int enemyInDim = tensors.TryGetValue("enemy_enc.0.weight", out var ew) && ew.Shape.Length == 2
+                ? ew.Shape[1]
+                : (formatVersion >= 3 ? EnemyFeatDim : 12);
+            EnemyFeatureDim = enemyInDim;
 
             _selfEnc0 = GetLinear(tensors, "self_enc.0", DModel, SelfFeatDim);
             _selfEnc1 = GetLayerNorm(tensors, "self_enc.1", DModel);
             _selfEnc3 = GetLinear(tensors, "self_enc.3", DModel, DModel);
             _selfEnc4 = GetLayerNorm(tensors, "self_enc.4", DModel);
 
-            _enemyEnc0 = GetLinear(tensors, "enemy_enc.0", DModel, EnemyFeatDim);
+            _enemyEnc0 = GetLinear(tensors, "enemy_enc.0", DModel, enemyInDim);
             _enemyEnc2 = GetLinear(tensors, "enemy_enc.2", DModel, DModel);
             _allyEnc0 = GetLinear(tensors, "ally_enc.0", DModel, AllyFeatDim);
             _allyEnc2 = GetLinear(tensors, "ally_enc.2", DModel, DModel);
@@ -312,7 +321,7 @@ namespace TABCoopMod.AI
                 uint version = br.ReadUInt32();
                 uint dModel = br.ReadUInt32();
                 uint count = br.ReadUInt32();
-                if ((version != 1 && version != 2) || dModel != DModel)
+                if ((version != 1 && version != 2 && version != 3) || dModel != DModel)
                     throw new InvalidDataException($"Unsupported micro model binary version={version}, dModel={dModel}.");
 
                 var dict = new Dictionary<string, (int[] Shape, float[] Data)>((int)count, StringComparer.Ordinal);
@@ -402,7 +411,7 @@ namespace TABCoopMod.AI
             GeluInPlace(ws.HSelf, 0, DModel);
 
             // 2. Token encoders (only active unmasked slots need encoding since all-masked CrossAttn & VecPool zero out!)
-            bool anyEnemy = EncodeTokensSparse(_enemyEnc0, _enemyEnc2, enemyTokens, enemyTokOffset, EnemyFeatDim, enemyMask, enemyMaskOffset, KEnemy, ws.EKv, ws.Tmp96A);
+            bool anyEnemy = EncodeTokensSparse(_enemyEnc0, _enemyEnc2, enemyTokens, enemyTokOffset, EnemyFeatureDim, enemyMask, enemyMaskOffset, KEnemy, ws.EKv, ws.Tmp96A);
             bool anyAlly = EncodeTokensSparse(_allyEnc0, _allyEnc2, allyTokens, allyTokOffset, AllyFeatDim, allyMask, allyMaskOffset, KAlly, ws.AKv, ws.Tmp96A);
             bool anyBldg = EncodeTokensSparse(_bldgEnc0, _bldgEnc2, bldgTokens, bldgTokOffset, BldgFeatDim, bldgMask, bldgMaskOffset, KBldg, ws.BKv, ws.Tmp96A);
 
@@ -435,7 +444,7 @@ namespace TABCoopMod.AI
                 logitsOut[logitsOffset + ActSetNearest] = ws.Scalar5[3];
                 logitsOut[logitsOffset + ActMoveGoal] = ws.Scalar5[4];
 
-                EquivariantVecPool(_moveEQ, _moveEK, ws.Emb96, ws.EKv, enemyTokens, enemyTokOffset, EnemyFeatDim, enemyMask, enemyMaskOffset, KEnemy, anyEnemy, ws, out float vEx, out float vEy);
+                EquivariantVecPool(_moveEQ, _moveEK, ws.Emb96, ws.EKv, enemyTokens, enemyTokOffset, EnemyFeatureDim, enemyMask, enemyMaskOffset, KEnemy, anyEnemy, ws, out float vEx, out float vEy);
                 EquivariantVecPool(_moveAQ, _moveAK, ws.Emb96, ws.AKv, allyTokens, allyTokOffset, AllyFeatDim, allyMask, allyMaskOffset, KAlly, anyAlly, ws, out float vAx, out float vAy);
                 EquivariantVecPool(_moveBQ, _moveBK, ws.Emb96, ws.BKv, bldgTokens, bldgTokOffset, BldgFeatDim, bldgMask, bldgMaskOffset, KBldg, anyBldg, ws, out float vBx, out float vBy);
 
@@ -452,6 +461,15 @@ namespace TABCoopMod.AI
 
                 float vMoveX = vEx + vAx + vBx + ws0 * rCcX + ws1 * pCcX + ws2 * rGlX + ws3 * pGlX + ws4 * rAlX;
                 float vMoveY = vEy + vAy + vBy + ws0 * rCcY + ws1 * pCcY + ws2 * rGlY + ws3 * pGlY + ws4 * rAlY;
+
+                // Micro v6_1+ smooth unit-norm SO(2) bound: v_unit = v_move * rsqrt(||v_move||^2 + 1.0), dir_pref = (v_unit . dir8) * 2.8
+                // Prevents aligned multi-entity movement vectors from overpowering AttackMove/FocusEnemy logits!
+                if (_useBoundedEquivariantHead)
+                {
+                    float invNorm = (float)(1.0 / Math.Sqrt((double)(vMoveX * vMoveX + vMoveY * vMoveY) + 1.0));
+                    vMoveX = vMoveX * invNorm * 2.8f;
+                    vMoveY = vMoveY * invNorm * 2.8f;
+                }
 
                 Linear1D(_moveGateHead, ws.Emb96, 0, ws.Tmp1, 0);
                 float moveGate = ws.Tmp1[0];
@@ -540,7 +558,7 @@ namespace TABCoopMod.AI
             {
                 EvaluateUnit(
                     selfFeat, i * SelfFeatDim,
-                    enemyTokens, i * KEnemy * EnemyFeatDim,
+                    enemyTokens, i * KEnemy * EnemyFeatureDim,
                     enemyMask, i * KEnemy,
                     allyTokens, i * KAlly * AllyFeatDim,
                     allyMask, i * KAlly,
