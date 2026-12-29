@@ -130,6 +130,7 @@ namespace TABCoopMod.Determinism
         private static readonly List<int> _nonEmptyBucketTiles = new List<int>(1024);
         private static readonly byte[] _bucketTileQueued = new byte[MaxTileDim * MaxTileDim];
         private static readonly List<int> _wakeTilesScratch = new List<int>(256);
+        private static readonly List<DXEntity> _wakeEntitiesScratch = new List<DXEntity>(256);
         private static int _dormantBucketedCount;
 
         private const byte PreAct_Skip = 0;
@@ -1606,6 +1607,7 @@ namespace TABCoopMod.Determinism
             }
             _nonEmptyBucketTiles.Clear();
             _dormantByEntity.Clear();
+            _wakeEntitiesScratch.Clear();
             Array.Clear(_entityDormantIdByRawIdx, 0, _entityDormantIdByRawIdx.Length);
             Zone0FourColorParallelExecutor.Reset();
             Array.Clear(_entityDormantSimTick, 0, _entityDormantSimTick.Length);
@@ -1735,6 +1737,42 @@ namespace TABCoopMod.Determinism
             if (!entity.Disposed)
                 ActiveUpdateEntityManager.WakeDormantEntity(entity);
             StageDormantBodyMaskOp(entity, strip: false);
+        }
+
+        /// <summary>
+        /// Deterministically wakes all Stage 5A bucket-parked dormant entities matching
+        /// <paramref name="predicate"/> in ascending Entity.ID order, clearing any parked slot
+        /// metadata and queuing CollisionMask/PhysicPosition restoration.
+        /// </summary>
+        internal static int WakeDormantEntitiesMatching(Predicate<DXEntity> predicate, List<DXEntity> wokenOut = null)
+        {
+            if (predicate == null || (_dormantBucketedCount <= 0 && _dormantByEntity.Count == 0))
+                return 0;
+
+            _wakeEntitiesScratch.Clear();
+            foreach (var kv in _dormantByEntity)
+            {
+                DXEntity ent = kv.Key;
+                if (ent != null && !ent.Disposed && predicate(ent))
+                    _wakeEntitiesScratch.Add(ent);
+            }
+
+            int woken = _wakeEntitiesScratch.Count;
+            if (woken == 0)
+                return 0;
+
+            if (woken > 1)
+                _wakeEntitiesScratch.Sort(_dormantEntityIdComparer);
+
+            for (int i = 0; i < woken; i++)
+            {
+                DXEntity ent = _wakeEntitiesScratch[i];
+                ActiveUpdateEntityManager.ClearParkedSlot(ent);
+                WakeDormantEntity(ent);
+                wokenOut?.Add(ent);
+            }
+            _wakeEntitiesScratch.Clear();
+            return woken;
         }
 
         internal static void RemoveFromDormantBucket(DXEntity entity)

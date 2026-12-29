@@ -2312,6 +2312,266 @@ namespace TABCoopMod.Tests
         }
 
         [Fact]
+        public void SwarmOptM6_TryResolveKinematicCrossCellStep_ExhaustiveFlankMasksNeverDeadlockOrCrossSaturated()
+        {
+            // Regression test for M6 diagonal-first flank deadlock (v0.3.11..v0.3.15):
+            // When primary (11,10) is saturated (crowd >= 5), all 15 non-empty open combinations
+            // across {(11,11), (10,11), (11,9), (10,9)} must exit (10,10) cleanly without stalling,
+            // oscillating, or stepping into a saturated cell.
+            const int gW = 24, gH = 24, nCells = 24;
+            const double scale = 1024.0;
+            const double invScale = 1.0 / scale;
+            const float maxCoord = nCells - (float)invScale;
+            var crowd = new byte[gW * gH];
+            var flankX = new int[4];
+            var flankY = new int[4];
+            bool AlwaysOpen(int x, int y) => true;
+
+            var startPositions = new[]
+            {
+                new PointF(10.88f, 10.50f),
+                new PointF(10.90f, 10.80f),
+                new PointF(10.95f, 10.20f)
+            };
+            var stepDists = new[] { 0.20f, 0.50f };
+            var laneShifts = new[] { 0.10f, -0.32f };
+            var flankCoords = new[] { (11, 11), (10, 11), (11, 9), (10, 9) };
+
+            for (int mask = 1; mask < 16; mask++)
+            {
+                Array.Clear(crowd, 0, crowd.Length);
+                crowd[10 * gW + 11] = 5; // Saturated primary cell (11,10)
+                for (int bit = 0; bit < 4; bit++)
+                {
+                    if ((mask & (1 << bit)) == 0)
+                        crowd[flankCoords[bit].Item2 * gW + flankCoords[bit].Item1] = 5;
+                }
+
+                foreach (PointF startPos in startPositions)
+                foreach (float stepDist in stepDists)
+                foreach (float laneShift in laneShifts)
+                foreach (bool preferPos in new[] { true, false })
+                {
+                    PointF curPos = startPos;
+                    Point curCell = new Point((int)curPos.X, (int)curPos.Y);
+                    bool exited = false;
+
+                    for (int step = 0; step < 14; step++)
+                    {
+                        float candX = curPos.X + stepDist;
+                        float candY = curPos.Y;
+                        int nextX = (int)candX;
+                        int nextY = (int)candY;
+
+                        bool ok = SwarmAlgorithmicOptManager.TryResolveKinematicCrossCellStep(
+                            curPos, curCell, candX, candY, nextX, nextY,
+                            dx: 10f, dy: 0f, stepDist, laneShift, preferPos,
+                            crowd, gW, gH, nCells, scale, invScale, maxCoord, 1u,
+                            flankX, flankY,
+                            out float qx, out float qy, out int finalCx, out int finalCy,
+                            out bool flanked, out bool allTerrainBlocked, AlwaysOpen);
+
+                        Assert.True(ok, $"Deadlocked on mask={mask}, start={startPos}, stepDist={stepDist}, lane={laneShift}, preferPos={preferPos}, step={step}, curPos={curPos}");
+                        Assert.False(allTerrainBlocked);
+
+                        if (finalCx != curCell.X || finalCy != curCell.Y)
+                        {
+                            Assert.True(crowd[finalCy * gW + finalCx] < 5,
+                                $"Entered saturated cell ({finalCx},{finalCy}) on mask={mask}");
+                            Assert.True(flanked || (finalCx == 11 && finalCy != 10));
+                            exited = true;
+                            break;
+                        }
+
+                        Assert.True(qx != curPos.X || qy != curPos.Y,
+                            $"Zero-progress step on mask={mask}, step={step}, curPos={curPos}");
+                        curPos = new PointF(qx, qy);
+                    }
+
+                    Assert.True(exited,
+                        $"Failed to exit (10,10) within 14 ticks on mask={mask}, start={startPos}, stepDist={stepDist}, lane={laneShift}, preferPos={preferPos}, endPos={curPos}");
+                }
+            }
+        }
+
+        [Fact]
+        public void SwarmOptM6_TryResolveKinematicCrossCellStep_SlidesToCornerWhenOnlyDiagonalFlankOpen()
+        {
+            const int gW = 24, gH = 24, nCells = 24;
+            const double scale = 1024.0;
+            const double invScale = 1.0 / scale;
+            const float maxCoord = nCells - (float)invScale;
+            var crowd = new byte[gW * gH];
+            var flankX = new int[4];
+            var flankY = new int[4];
+            bool AlwaysOpen(int x, int y) => true;
+
+            // Primary (11,10), both lateral cardinals (10,11)/(10,9), and south-east diagonal (11,9) saturated;
+            // ONLY north-east diagonal (11,11) is open.
+            crowd[10 * gW + 11] = 5;
+            crowd[11 * gW + 10] = 5;
+            crowd[9 * gW + 10] = 5;
+            crowd[9 * gW + 11] = 5;
+
+            foreach (float laneShift in new[] { -0.32f, 0.32f })
+            {
+                // Case 1: Normal walker starting mid-cell slides to NE corner and enters (11,11).
+                PointF curPos = new PointF(10.88f, 10.50f);
+                Point curCell = new Point(10, 10);
+                int finalCx = 10, finalCy = 10;
+                for (int step = 0; step < 8; step++)
+                {
+                    bool ok = SwarmAlgorithmicOptManager.TryResolveKinematicCrossCellStep(
+                        curPos, curCell, curPos.X + 0.20f, curPos.Y, (int)(curPos.X + 0.20f), (int)curPos.Y,
+                        dx: 10f, dy: 0f, stepDist: 0.20f, laneShift, preferPosPerp: true,
+                        crowd, gW, gH, nCells, scale, invScale, maxCoord, 1u,
+                        flankX, flankY,
+                        out float qx, out float qy, out finalCx, out finalCy,
+                        out bool flanked, out bool allTerrainBlocked, AlwaysOpen);
+                    Assert.True(ok);
+                    Assert.True(flanked);
+                    Assert.False(allTerrainBlocked);
+                    curPos = new PointF(qx, qy);
+                    if (finalCx != 10 || finalCy != 10)
+                        break;
+                }
+                Assert.Equal(11, finalCx);
+                Assert.Equal(11, finalCy);
+
+                // Case 2: Minimum stepDist (0.02f) at the shared corner still crosses cleanly into (11,11).
+                PointF cornerPos = new PointF(10.998047f, 10.998047f);
+                bool cornerOk = SwarmAlgorithmicOptManager.TryResolveKinematicCrossCellStep(
+                    cornerPos, curCell, cornerPos.X + 0.02f, cornerPos.Y, 11, 10,
+                    dx: 10f, dy: 0f, stepDist: 0.02f, laneShift, preferPosPerp: true,
+                    crowd, gW, gH, nCells, scale, invScale, maxCoord, 1u,
+                    flankX, flankY,
+                    out _, out _, out int cCx, out int cCy,
+                    out bool cFlanked, out bool cAllBlocked, AlwaysOpen);
+                Assert.True(cornerOk);
+                Assert.True(cFlanked);
+                Assert.False(cAllBlocked);
+                Assert.Equal(11, cCx);
+                Assert.Equal(11, cCy);
+            }
+        }
+
+        [Fact]
+        public void SwarmOptM6_TryResolveKinematicCrossCellStep_DistinguishesTerrainUPocketFromCrowdSaturation()
+        {
+            const int gW = 24, gH = 24, nCells = 24;
+            const double scale = 1024.0;
+            const double invScale = 1.0 / scale;
+            const float maxCoord = nCells - (float)invScale;
+            var crowd = new byte[gW * gH];
+            var flankX = new int[4];
+            var flankY = new int[4];
+
+            // Subcase A: Concave 1-cell U-pocket — (11,10), (10,11), (10,9) all blocked by terrain.
+            // Diagonals (11,11) and (11,9) also fail non-corner-cutting CanStepBetweenCells.
+            bool UPocketOpen(int x, int y) =>
+                !((x == 11 && y == 10) || (x == 10 && y == 11) || (x == 10 && y == 9));
+
+            bool pocketOk = SwarmAlgorithmicOptManager.TryResolveKinematicCrossCellStep(
+                new PointF(10.88f, 10.50f), new Point(10, 10), 11.08f, 10.50f, 11, 10,
+                dx: 10f, dy: 0f, stepDist: 0.20f, laneShift: 0.10f, preferPosPerp: true,
+                crowd, gW, gH, nCells, scale, invScale, maxCoord, 1u,
+                flankX, flankY,
+                out _, out _, out _, out _, out _, out bool pocketTerrainBlocked, UPocketOpen);
+
+            Assert.False(pocketOk);
+            Assert.True(pocketTerrainBlocked);
+
+            // Subcase B: Open terrain, but primary + all 4 flanks are crowd-saturated (crowd >= 5).
+            // Must queue in place WITHOUT signaling terrain-blocked unpark.
+            crowd[10 * gW + 11] = 5;
+            crowd[11 * gW + 11] = 5;
+            crowd[11 * gW + 10] = 5;
+            crowd[9 * gW + 11] = 5;
+            crowd[9 * gW + 10] = 5;
+
+            bool crowdOk = SwarmAlgorithmicOptManager.TryResolveKinematicCrossCellStep(
+                new PointF(10.88f, 10.50f), new Point(10, 10), 11.08f, 10.50f, 11, 10,
+                dx: 10f, dy: 0f, stepDist: 0.20f, laneShift: 0.10f, preferPosPerp: true,
+                crowd, gW, gH, nCells, scale, invScale, maxCoord, 1u,
+                flankX, flankY,
+                out _, out _, out _, out _, out _, out bool crowdTerrainBlocked, (x, y) => true);
+
+            Assert.False(crowdOk);
+            Assert.False(crowdTerrainBlocked);
+        }
+
+        [Fact]
+        public void ZombieLod_WakeDormantEntitiesMatching_WakesOnlyMatchingEntitiesInAscendingIdOrder()
+        {
+            // Regression test for Stage 5A dormant bucket wakeup leak when AllInfectedToCommandCenter
+            // fires while The Silent Beholder (ShowFullMap=true) was already built.
+            MethodInfo mPark = typeof(ZombieSimulationLodManager).GetMethod(
+                "ParkIntoDormantBucket", BindingFlags.NonPublic | BindingFlags.Static);
+            Assert.NotNull(mPark);
+
+            FieldInfo fId = AccessTools.Field(typeof(DXEntity), "_ID") ?? AccessTools.Field(typeof(DXEntity), "ID");
+            MethodInfo mSetId = AccessTools.Property(typeof(DXEntity), "ID")?.GetSetMethod(true);
+
+            DXEntity MakeStub(ulong id)
+            {
+                var e = (DXEntity)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(DXEntity));
+                if (fId != null) fId.SetValue(e, id);
+                else mSetId?.Invoke(e, new object[] { id });
+                return e;
+            }
+
+            ZombieSimulationLodManager.Invalidate();
+            try
+            {
+                var e500 = MakeStub(500UL);
+                var e100 = MakeStub(100UL);
+                var e300 = MakeStub(300UL);
+                var e200 = MakeStub(200UL);
+                var e400 = MakeStub(400UL);
+
+                // Park in unsorted order across multiple dormant tiles.
+                mPark.Invoke(null, new object[] { e500, 0, -1, 10 });
+                mPark.Invoke(null, new object[] { e100, 1, -1, 25 });
+                mPark.Invoke(null, new object[] { e300, 2, -1, 10 });
+                mPark.Invoke(null, new object[] { e200, 3, -1, 25 });
+                mPark.Invoke(null, new object[] { e400, 4, -1, 42 });
+
+                Assert.Equal(5, ZombieSimulationLodManager.DormantBucketedCount);
+                Assert.True(ZombieSimulationLodManager.IsEntityInDormantBucket(e500));
+                Assert.True(ZombieSimulationLodManager.IsEntityInDormantBucket(e200));
+
+                // Wake only entities matching AttackCommandCenter=true (100, 300, 500); staggered
+                // outer-ring entities (200, 400) remain parked in their dormant buckets.
+                var wokenFirst = new List<DXEntity>();
+                int count1 = ZombieSimulationLodManager.WakeDormantEntitiesMatching(
+                    e => e.ID == 500UL || e.ID == 100UL || e.ID == 300UL, wokenFirst);
+
+                Assert.Equal(3, count1);
+                Assert.Equal(new ulong[] { 100UL, 300UL, 500UL },
+                    new[] { wokenFirst[0].ID, wokenFirst[1].ID, wokenFirst[2].ID });
+                Assert.False(ZombieSimulationLodManager.IsEntityInDormantBucket(e100));
+                Assert.False(ZombieSimulationLodManager.IsEntityInDormantBucket(e300));
+                Assert.False(ZombieSimulationLodManager.IsEntityInDormantBucket(e500));
+                Assert.True(ZombieSimulationLodManager.IsEntityInDormantBucket(e200));
+                Assert.True(ZombieSimulationLodManager.IsEntityInDormantBucket(e400));
+                Assert.Equal(2, ZombieSimulationLodManager.DormantBucketedCount);
+
+                // Second sweep wakes the remaining dormant entities in deterministic ascending ID order.
+                var wokenSecond = new List<DXEntity>();
+                int count2 = ZombieSimulationLodManager.WakeDormantEntitiesMatching(_ => true, wokenSecond);
+
+                Assert.Equal(2, count2);
+                Assert.Equal(new ulong[] { 200UL, 400UL },
+                    new[] { wokenSecond[0].ID, wokenSecond[1].ID });
+                Assert.Equal(0, ZombieSimulationLodManager.DormantBucketedCount);
+            }
+            finally
+            {
+                ZombieSimulationLodManager.Invalidate();
+            }
+        }
+
+        [Fact]
         public void DeterministicAStarSolver_OctileHeuristicFindsOptimalDetourWithoutCornerCut()
         {
             Type solverType = typeof(DeterministicPathfindingPatch).GetNestedType("DeterministicAStarSolver", BindingFlags.NonPublic);

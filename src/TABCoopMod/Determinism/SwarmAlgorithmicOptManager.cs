@@ -2932,6 +2932,35 @@ namespace TABCoopMod.Determinism
             return true;
         }
 
+        internal static bool IsAllInfectedToCommandCenterEvent(object levelEvent)
+        {
+            if (!LockstepClock.IsDeterministicModeActive || LockstepClock.LoadingLevel || levelEvent == null)
+                return false;
+            EnsureMeta();
+            return _pEvtAllInfectedToCC != null && (bool)_pEvtAllInfectedToCC.GetValue(levelEvent, null);
+        }
+
+        internal static void WakeDormantAttackCcZombiesAfterLevelEvent(bool isAllInfectedEvent)
+        {
+            if (!LockstepClock.IsDeterministicModeActive || LockstepClock.LoadingLevel)
+                return;
+            if (ZombieSimulationLodManager.DormantBucketedCount <= 0)
+                return;
+            EnsureMeta();
+            if (_tZombie == null || _pUnitAttackCC == null)
+                return;
+
+            int woken = ZombieSimulationLodManager.WakeDormantEntitiesMatching(
+                ent => _tZombie.IsInstanceOfType(ent)
+                    && (ent.ID & 0x8000000000000000UL) == 0UL
+                    && (bool)_pUnitAttackCC.GetValue(ent, null));
+            if (woken > 0)
+            {
+                string src = isAllInfectedEvent ? "AllInfectedToCommandCenter" : "ZXLevelEvent";
+                ModLogger.Info($"[SwarmOpt-M5] Woke {woken} Stage 5A dormant AttackCommandCenter zombie(s) after {src}.");
+            }
+        }
+
         internal static HashSet<ulong> CapturePreEventAttackCcZombies(object levelEvent)
         {
             if (!OptRoamerStaggerActive || !LockstepClock.IsDeterministicModeActive || LockstepClock.LoadingLevel || levelEvent == null)
@@ -3132,7 +3161,15 @@ namespace TABCoopMod.Determinism
                 if (_fastIsAlive != null && !_fastIsAlive(z))
                     continue;
                 if ((bool)_pUnitAttackCC.GetValue(z, null))
+                {
+                    if (ZombieSimulationLodManager.IsEntityInDormantBucket(z))
+                    {
+                        ActiveUpdateEntityManager.ClearParkedSlot(z);
+                        ZombieSimulationLodManager.WakeDormantEntity(z);
+                        wokenCount++;
+                    }
                     continue;
+                }
 
                 _pUnitAttackCC.SetValue(z, true, null);
                 ActiveUpdateEntityManager.ClearParkedSlot(z);
@@ -4226,17 +4263,19 @@ namespace TABCoopMod.Determinism
             int pSign = preferPosPerp ? 1 : -1;
             if (py == 0)
             {
+                // Pair preferred-side diagonal + cardinal before alternate-side so flank fallback never
+                // oscillates across opposite lateral directions when one side's diagonal is blocked.
                 outX[0] = curX + px; outY[0] = curY + pSign;
-                outX[1] = curX + px; outY[1] = curY - pSign;
-                outX[2] = curX;      outY[2] = curY + pSign;
+                outX[1] = curX;      outY[1] = curY + pSign;
+                outX[2] = curX + px; outY[2] = curY - pSign;
                 outX[3] = curX;      outY[3] = curY - pSign;
                 return 4;
             }
             if (px == 0)
             {
                 outX[0] = curX + pSign; outY[0] = curY + py;
-                outX[1] = curX - pSign; outY[1] = curY + py;
-                outX[2] = curX + pSign; outY[2] = curY;
+                outX[1] = curX + pSign; outY[1] = curY;
+                outX[2] = curX - pSign; outY[2] = curY + py;
                 outX[3] = curX - pSign; outY[3] = curY;
                 return 4;
             }
@@ -4256,6 +4295,282 @@ namespace TABCoopMod.Determinism
                 outX[3] = curX + px; outY[3] = curY - py;
             }
             return 4;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static bool CanStepBetweenCellsCore(
+            int curX,
+            int curY,
+            int dstX,
+            int dstY,
+            int g0,
+            int g1,
+            uint pathMask,
+            Func<int, int, bool> isCellAvailableOverride)
+        {
+            return isCellAvailableOverride != null
+                ? CanStepBetweenCells(curX, curY, dstX, dstY, g0, g1, isCellAvailableOverride)
+                : CanStepBetweenCells(curX, curY, dstX, dstY, g0, g1, pathMask);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void QuantizeAndClampKinematicCoord(
+            float rawX,
+            float rawY,
+            int nCells,
+            double scale,
+            double invScale,
+            float maxCoord,
+            out float qx,
+            out float qy,
+            out int cellX,
+            out int cellY)
+        {
+            qx = (float)(Math.Round(rawX * scale) * invScale);
+            qy = (float)(Math.Round(rawY * scale) * invScale);
+            if (qx < 0f) qx = 0f; else if (qx >= nCells) qx = maxCoord;
+            if (qy < 0f) qy = 0f; else if (qy >= nCells) qy = maxCoord;
+            cellX = (int)qx;
+            cellY = (int)qy;
+        }
+
+        /// <summary>
+        /// Stateless deterministic cross-cell step &amp; flank resolver for M6 kinematic crowds.
+        /// Validates the actual quantized landing cell inside the flank loop (preventing diagonal-first
+        /// steps from accidentally crossing into the saturated cardinal primary cell and stalling forever),
+        /// prefers direct cross-cell exits (Tier 1), and falls back to monotonic same-cell positioning
+        /// toward an open cardinal or shared diagonal corner (Tier 2). Signals
+        /// <paramref name="outAllDirectionsTerrainBlocked"/> when primary and all 4 non-retreating flanks
+        /// are terrain-blocked (concave U-pocket) so the caller can unpark cleanly to vanilla physics.
+        /// </summary>
+        internal static bool TryResolveKinematicCrossCellStep(
+            PointF curPos,
+            Point curCell,
+            float candX,
+            float candY,
+            int nextCellX,
+            int nextCellY,
+            float dx,
+            float dy,
+            float stepDist,
+            float laneShift,
+            bool preferPosPerp,
+            byte[] crowd,
+            int g0,
+            int g1,
+            int nCells,
+            double scale,
+            double invScale,
+            float maxCoord,
+            uint pathMask,
+            int[] flankX,
+            int[] flankY,
+            out float outQx,
+            out float outQy,
+            out int outFinalCx,
+            out int outFinalCy,
+            out bool outFlanked,
+            out bool outAllDirectionsTerrainBlocked,
+            Func<int, int, bool> isCellAvailableOverride = null)
+        {
+            outQx = curPos.X;
+            outQy = curPos.Y;
+            outFinalCx = curCell.X;
+            outFinalCy = curCell.Y;
+            outFlanked = false;
+            outAllDirectionsTerrainBlocked = false;
+
+            // 1. Primary step validation (including quantized landing cell check)
+            bool primaryTerrainPassable = false;
+            if (nextCellX == curCell.X && nextCellY == curCell.Y)
+            {
+                QuantizeAndClampKinematicCoord(candX, candY, nCells, scale, invScale, maxCoord,
+                    out _, out _, out nextCellX, out nextCellY);
+            }
+            if ((uint)nextCellX < (uint)g0 && (uint)nextCellY < (uint)g1)
+            {
+                bool sameCellPrimary = nextCellX == curCell.X && nextCellY == curCell.Y;
+                primaryTerrainPassable = sameCellPrimary
+                    || CanStepBetweenCellsCore(curCell.X, curCell.Y, nextCellX, nextCellY, g0, g1, pathMask, isCellAvailableOverride);
+                if (primaryTerrainPassable && (sameCellPrimary || crowd[nextCellY * g0 + nextCellX] < MaxCellCrowdDensity))
+                {
+                    QuantizeAndClampKinematicCoord(candX, candY, nCells, scale, invScale, maxCoord,
+                        out float pqx, out float pqy, out int pfCx, out int pfCy);
+                    bool landingOk = (pfCx == curCell.X && pfCy == curCell.Y)
+                        || ((uint)pfCx < (uint)g0 && (uint)pfCy < (uint)g1
+                            && CanStepBetweenCellsCore(curCell.X, curCell.Y, pfCx, pfCy, g0, g1, pathMask, isCellAvailableOverride)
+                            && crowd[pfCy * g0 + pfCx] < MaxCellCrowdDensity);
+                    if (landingOk)
+                    {
+                        outQx = pqx;
+                        outQy = pqy;
+                        outFinalCx = pfCx;
+                        outFinalCy = pfCy;
+                        outFlanked = false;
+                        return true;
+                    }
+                }
+            }
+
+            // 2. Deterministic 4-way forward/perpendicular flank search.
+            // Tier 1: Accept the first open flank whose quantized step immediately exits curCell into a valid open cell.
+            // Simultaneously record the first open cardinal and first open diagonal (independent of curPos) for Tier 2.
+            bool anyTerrainPassable = primaryTerrainPassable;
+            bool hasOpenCardinal = false;
+            int openCardX = 0, openCardY = 0;
+            bool hasOpenDiagonal = false;
+            int openDiagX = 0, openDiagY = 0;
+
+            int flankCount = GetFlankCandidates(
+                curCell.X, curCell.Y, nextCellX, nextCellY,
+                dx, dy, preferPosPerp, flankX, flankY);
+
+            for (int attempt = 0; attempt < flankCount; attempt++)
+            {
+                int fx = flankX[attempt];
+                int fy = flankY[attempt];
+                if ((uint)fx >= (uint)g0 || (uint)fy >= (uint)g1)
+                    continue;
+                if (!CanStepBetweenCellsCore(curCell.X, curCell.Y, fx, fy, g0, g1, pathMask, isCellAvailableOverride))
+                    continue;
+
+                anyTerrainPassable = true;
+                if (crowd[fy * g0 + fx] >= MaxCellCrowdDensity)
+                    continue;
+
+                bool isDiag = fx != curCell.X && fy != curCell.Y;
+                if (!isDiag)
+                {
+                    if (!hasOpenCardinal)
+                    {
+                        hasOpenCardinal = true;
+                        openCardX = fx;
+                        openCardY = fy;
+                    }
+                }
+                else if (!hasOpenDiagonal)
+                {
+                    hasOpenDiagonal = true;
+                    openDiagX = fx;
+                    openDiagY = fy;
+                }
+
+                float fTargetX = fx + 0.5f + laneShift * 0.5f;
+                float fTargetY = fy + 0.5f - laneShift * 0.5f;
+                float fdx = fTargetX - curPos.X;
+                float fdy = fTargetY - curPos.Y;
+                float fLen = (float)Math.Sqrt(fdx * fdx + fdy * fdy);
+                if (fLen > 1e-4f)
+                {
+                    float s = Math.Min(stepDist, fLen) / fLen;
+                    float fCandX = curPos.X + fdx * s;
+                    float fCandY = curPos.Y + fdy * s;
+                    QuantizeAndClampKinematicCoord(fCandX, fCandY, nCells, scale, invScale, maxCoord,
+                        out float fqx, out float fqy, out int ffCx, out int ffCy);
+                    if ((ffCx != curCell.X || ffCy != curCell.Y)
+                        && (uint)ffCx < (uint)g0 && (uint)ffCy < (uint)g1
+                        && CanStepBetweenCellsCore(curCell.X, curCell.Y, ffCx, ffCy, g0, g1, pathMask, isCellAvailableOverride)
+                        && crowd[ffCy * g0 + ffCx] < MaxCellCrowdDensity)
+                    {
+                        outQx = fqx;
+                        outQy = fqy;
+                        outFinalCx = ffCx;
+                        outFinalCy = ffCy;
+                        outFlanked = true;
+                        return true;
+                    }
+                }
+            }
+
+            // 3. Tier 2A: Monotonic same-cell advance toward the highest-priority open cardinal flank.
+            // Because openCard depends only on crowd/terrain/preferPosPerp (not curPos), repeated steps
+            // always converge straight across the shared cell edge with zero oscillation.
+            if (hasOpenCardinal)
+            {
+                float cTargetX = openCardX + 0.5f + laneShift * 0.5f;
+                float cTargetY = openCardY + 0.5f - laneShift * 0.5f;
+                float cdx = cTargetX - curPos.X;
+                float cdy = cTargetY - curPos.Y;
+                float cLen = (float)Math.Sqrt(cdx * cdx + cdy * cdy);
+                if (cLen > 1e-4f)
+                {
+                    float s = Math.Min(stepDist, cLen) / cLen;
+                    float cCandX = curPos.X + cdx * s;
+                    float cCandY = curPos.Y + cdy * s;
+                    QuantizeAndClampKinematicCoord(cCandX, cCandY, nCells, scale, invScale, maxCoord,
+                        out float cqx, out float cqy, out int cfCx, out int cfCy);
+                    bool validSameOrOpen = (cfCx == curCell.X && cfCy == curCell.Y && (cqx != curPos.X || cqy != curPos.Y))
+                        || ((cfCx != curCell.X || cfCy != curCell.Y)
+                            && (uint)cfCx < (uint)g0 && (uint)cfCy < (uint)g1
+                            && CanStepBetweenCellsCore(curCell.X, curCell.Y, cfCx, cfCy, g0, g1, pathMask, isCellAvailableOverride)
+                            && crowd[cfCy * g0 + cfCx] < MaxCellCrowdDensity);
+                    if (validSameOrOpen)
+                    {
+                        outQx = cqx;
+                        outQy = cqy;
+                        outFinalCx = cfCx;
+                        outFinalCy = cfCy;
+                        outFlanked = true;
+                        return true;
+                    }
+                }
+            }
+
+            // 4. Tier 2B: All cardinal flanks are saturated/blocked, but a forward diagonal flank is open.
+            // Slide inside curCell toward the shared corner, then cross diagonally at 45 degrees directly
+            // into (openDiagX, openDiagY) without ever touching the saturated cardinal neighbors.
+            if (hasOpenDiagonal)
+            {
+                float cornerMargin = (float)Math.Max(invScale * 2.0, 0.002);
+                if (cornerMargin > 0.02f) cornerMargin = 0.02f;
+                float cornerX = curCell.X + (openDiagX > curCell.X ? (1f - cornerMargin) : cornerMargin);
+                float cornerY = curCell.Y + (openDiagY > curCell.Y ? (1f - cornerMargin) : cornerMargin);
+                float cdx = cornerX - curPos.X;
+                float cdy = cornerY - curPos.Y;
+                float cLen = (float)Math.Sqrt(cdx * cdx + cdy * cdy);
+                if (cLen > cornerMargin * 2f)
+                {
+                    float s = Math.Min(stepDist, cLen) / cLen;
+                    float sCandX = curPos.X + cdx * s;
+                    float sCandY = curPos.Y + cdy * s;
+                    QuantizeAndClampKinematicCoord(sCandX, sCandY, nCells, scale, invScale, maxCoord,
+                        out float sqx, out float sqy, out int sfCx, out int sfCy);
+                    if (sfCx == curCell.X && sfCy == curCell.Y && (sqx != curPos.X || sqy != curPos.Y))
+                    {
+                        outQx = sqx;
+                        outQy = sqy;
+                        outFinalCx = sfCx;
+                        outFinalCy = sfCy;
+                        outFlanked = true;
+                        return true;
+                    }
+                }
+
+                // Already at or within 2*cornerMargin of the shared corner: cross directly toward diagonal center.
+                float ddx = (openDiagX + 0.5f) - curPos.X;
+                float ddy = (openDiagY + 0.5f) - curPos.Y;
+                float dLen = (float)Math.Sqrt(ddx * ddx + ddy * ddy);
+                if (dLen > 1e-4f)
+                {
+                    float s = Math.Min(stepDist, dLen) / dLen;
+                    float dCandX = curPos.X + ddx * s;
+                    float dCandY = curPos.Y + ddy * s;
+                    QuantizeAndClampKinematicCoord(dCandX, dCandY, nCells, scale, invScale, maxCoord,
+                        out float dqx, out float dqy, out int dfCx, out int dfCy);
+                    if (dfCx == openDiagX && dfCy == openDiagY)
+                    {
+                        outQx = dqx;
+                        outQy = dqy;
+                        outFinalCx = dfCx;
+                        outFinalCy = dfCy;
+                        outFlanked = true;
+                        return true;
+                    }
+                }
+            }
+
+            outAllDirectionsTerrainBlocked = !anyTerrainPassable;
+            return false;
         }
 
         internal static void AdvanceKinematicCrowdPostPhysicsStep()
@@ -4346,79 +4661,42 @@ namespace TABCoopMod.Determinism
                     DXPhysicBody body = item.Body;
                     PointF curPos = item.CurPos;
                     Point curCell = item.CurCell;
-                    float candX = item.CandX;
-                    float candY = item.CandY;
-                    int nextCellX = item.NextCellX;
-                    int nextCellY = item.NextCellY;
-                    int chosenX = nextCellX;
-                    int chosenY = nextCellY;
-                    bool accepted = false;
-                    bool flanked = false;
+                    bool preferPosPerp = (ent.HashCode & 1) == 0;
 
-                    if ((uint)nextCellX < (uint)g0 && (uint)nextCellY < (uint)g1)
-                    {
-                        if (crowd[nextCellY * g0 + nextCellX] < MaxCellCrowdDensity
-                            && CanStepBetweenCells(curCell.X, curCell.Y, nextCellX, nextCellY, g0, g1, item.PathMask))
-                        {
-                            accepted = true;
-                        }
-                        else
-                        {
-                            // Deterministic 4-way forward/perpendicular flanking around saturated or blocked primary cells.
-                            bool preferPosPerp = (ent.HashCode & 1) == 0;
-                            int flankCount = GetFlankCandidates(
-                                curCell.X, curCell.Y, nextCellX, nextCellY,
-                                item.Dx, item.Dy, preferPosPerp, flankX, flankY);
-                            for (int attempt = 0; attempt < flankCount && !accepted; attempt++)
-                            {
-                                int fx = flankX[attempt];
-                                int fy = flankY[attempt];
-                                if ((uint)fx >= (uint)g0 || (uint)fy >= (uint)g1) continue;
-                                if (crowd[fy * g0 + fx] < MaxCellCrowdDensity
-                                    && CanStepBetweenCells(curCell.X, curCell.Y, fx, fy, g0, g1, item.PathMask))
-                                {
-                                    float fTargetX = fx + 0.5f + item.LaneShift * 0.5f;
-                                    float fTargetY = fy + 0.5f - item.LaneShift * 0.5f;
-                                    float fdx = fTargetX - curPos.X;
-                                    float fdy = fTargetY - curPos.Y;
-                                    float fLen = (float)Math.Sqrt(fdx * fdx + fdy * fdy);
-                                    if (fLen > 1e-4f)
-                                    {
-                                        float s = Math.Min(item.StepDist, fLen) / fLen;
-                                        candX = curPos.X + fdx * s;
-                                        candY = curPos.Y + fdy * s;
-                                        chosenX = fx;
-                                        chosenY = fy;
-                                        accepted = true;
-                                        flanked = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    float qx = 0f, qy = 0f;
-                    int finalCx = curCell.X, finalCy = curCell.Y;
-                    if (accepted)
-                    {
-                        qx = (float)(Math.Round(candX * scale) * invScale);
-                        qy = (float)(Math.Round(candY * scale) * invScale);
-                        if (qx < 0f) qx = 0f; else if (qx >= nCells) qx = maxCoord;
-                        if (qy < 0f) qy = 0f; else if (qy >= nCells) qy = maxCoord;
-                        finalCx = (int)qx;
-                        finalCy = (int)qy;
-                        if (finalCx != curCell.X || finalCy != curCell.Y)
-                        {
-                            if (!CanStepBetweenCells(curCell.X, curCell.Y, finalCx, finalCy, g0, g1, item.PathMask)
-                                || ((finalCx != chosenX || finalCy != chosenY) && crowd[finalCy * g0 + finalCx] >= MaxCellCrowdDensity))
-                            {
-                                accepted = false;
-                            }
-                        }
-                    }
+                    bool accepted = TryResolveKinematicCrossCellStep(
+                        curPos,
+                        curCell,
+                        item.CandX,
+                        item.CandY,
+                        item.NextCellX,
+                        item.NextCellY,
+                        item.Dx,
+                        item.Dy,
+                        item.StepDist,
+                        item.LaneShift,
+                        preferPosPerp,
+                        crowd,
+                        g0,
+                        g1,
+                        nCells,
+                        scale,
+                        invScale,
+                        maxCoord,
+                        item.PathMask,
+                        flankX,
+                        flankY,
+                        out float qx,
+                        out float qy,
+                        out int finalCx,
+                        out int finalCy,
+                        out bool flanked,
+                        out bool allDirectionsTerrainBlocked);
 
                     if (!accepted)
                     {
+                        if (allDirectionsTerrainBlocked)
+                            UnparkKinematicBody(ent);
+
                         // Queue cleanly in place without discarding Path[0] so corners/chokepoints never desync waypoints.
                         queuedSteps++;
                         body.LastPositionComputed = curPos;
@@ -4599,6 +4877,8 @@ namespace TABCoopMod.Determinism
                         _fastSetRawPos(ent, finalPos);
                         continue;
                     }
+                    nextCellX = finalCx;
+                    nextCellY = finalCy;
                 }
 
                 cq.Add(new KinStepItem
@@ -4873,10 +5153,19 @@ namespace TABCoopMod.Determinism
     /// Module M5-B: Radially staggers outer-ring (>52 cells) map-roamer mobilization when a FinalSwarm
     /// ZXLevelEvent with AllInfectedToCommandCenter triggers, preventing 25k+ dormant outer roamers
     /// from jamming outer mountain passes on frame 0 while inner/mid roamers &amp; Bosses charge immediately.
+    /// Also guarantees that any Stage 5A bucket-parked dormant zombies whose AttackCommandCenter became
+    /// true during a ZXLevelEvent.Trigger() are woken deterministically in ascending Entity.ID order even
+    /// when The Silent Beholder (ShowFullMap=true) was already built or radial staggering did not engage.
     /// </summary>
     [HarmonyPatch]
     public static class FinalSwarmRoamerStaggerPatch
     {
+        public struct EventTriggerState
+        {
+            public bool IsAllInfectedToCC;
+            public HashSet<ulong> PreAttackCcIds;
+        }
+
         public static MethodBase TargetMethod()
         {
             Type tEvt = GameBridge.GameAssembly?.GetType(ObfuscatedSymbols.Type_ZXLevelEvent);
@@ -4884,16 +5173,26 @@ namespace TABCoopMod.Determinism
         }
 
         [HarmonyPrefix]
-        public static void Prefix(object __instance, out HashSet<ulong> __state)
+        public static void Prefix(object __instance, out EventTriggerState __state)
         {
-            __state = SwarmAlgorithmicOptManager.CapturePreEventAttackCcZombies(__instance);
+            bool isAllInf = SwarmAlgorithmicOptManager.IsAllInfectedToCommandCenterEvent(__instance);
+            __state = new EventTriggerState
+            {
+                IsAllInfectedToCC = isAllInf,
+                PreAttackCcIds = isAllInf
+                    ? SwarmAlgorithmicOptManager.CapturePreEventAttackCcZombies(__instance)
+                    : null
+            };
         }
 
         [HarmonyPostfix]
-        public static void Postfix(object __instance, HashSet<ulong> __state)
+        public static void Postfix(object __instance, EventTriggerState __state)
         {
-            if (__state != null)
-                SwarmAlgorithmicOptManager.ApplyRadialStaggerAfterAllInfectedEvent(__instance, __state);
+            if (__state.PreAttackCcIds != null)
+                SwarmAlgorithmicOptManager.ApplyRadialStaggerAfterAllInfectedEvent(__instance, __state.PreAttackCcIds);
+
+            if (__state.IsAllInfectedToCC || ZombieSimulationLodManager.DormantBucketedCount > 0)
+                SwarmAlgorithmicOptManager.WakeDormantAttackCcZombiesAfterLevelEvent(__state.IsAllInfectedToCC);
         }
     }
 

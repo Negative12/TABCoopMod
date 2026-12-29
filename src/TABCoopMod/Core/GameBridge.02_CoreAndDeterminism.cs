@@ -3148,6 +3148,11 @@ namespace TABCoopMod.Core
             try
             {
                 _propZombieAttackCC.SetValue(entity, enabled);
+                if (enabled && Determinism.ZombieSimulationLodManager.IsEntityInDormantBucket(entity))
+                {
+                    Determinism.ActiveUpdateEntityManager.ClearParkedSlot(entity);
+                    Determinism.ZombieSimulationLodManager.WakeDormantEntity(entity);
+                }
                 return true;
             }
             catch
