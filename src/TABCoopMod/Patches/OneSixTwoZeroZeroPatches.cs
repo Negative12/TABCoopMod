@@ -28,6 +28,9 @@ namespace TABCoopMod.Patches
         [HarmonyPriority(Priority.High)]
         public static bool Prefix(DXEntity __instance)
         {
+            if (!CoopSessionManager.IsSessionActive)
+                return true;
+
             if (OneSixTwoZeroZeroManager.ShouldScaleAndSuppressSplitForEntity(__instance, out _))
                 return false;
 
@@ -68,7 +71,7 @@ namespace TABCoopMod.Patches
         public static void Prefix(object __instance, object __0, object __1, ref int __2, out NoSplitHitState __state)
         {
             __state = default;
-            if (__2 <= 0)
+            if (__2 <= 0 || !CoopSessionManager.IsSessionActive)
                 return;
 
             if (!(__1 is DXEntity targetEnt) || targetEnt.Disposed)
@@ -223,6 +226,8 @@ namespace TABCoopMod.Patches
         public static void Postfix(object __instance, MethodBase __originalMethod, ref int __result)
         {
             if (__result <= 0)
+                return;
+            if (!CoopSessionManager.IsMultiFactionActive && !CoopBalanceManager.TestOverrideMultiFaction.HasValue)
                 return;
             bool isOil = __originalMethod != null
                 && string.Equals(__originalMethod.Name, "get_TotalOilSupply", StringComparison.Ordinal);

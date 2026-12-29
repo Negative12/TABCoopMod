@@ -90,16 +90,47 @@ namespace TABCoopMod.Core
         private sealed class FastAuditCacheEntry
         {
             public int AssemblyEpoch;
+            public long FastRootStamp;
+            public string[] TrackedSimFiles;
+            public long TrackedFilesStamp;
             public long DirLastWriteUtcTicks;
             public long CheckedWallMs;
             public SubModAuditRecord Record;
         }
 
         private const long FastCacheTtlMs = 5000L;
+        private static readonly string[] FastKeyFiles = new[]
+        {
+            "ZXRules.dat",
+            "ZXCampaign.dat",
+            "ModInfo.xml",
+            "manifest.json",
+            "ModInfo.json"
+        };
+        private static readonly string[] SimFileExtensions = new[]
+        {
+            "*.dat",
+            "*.dxprj",
+            "*.zxlvl",
+            "*.dxlevel",
+            "*.dll"
+        };
+
         private static readonly object _auditCacheLock = new object();
         private static readonly Dictionary<string, FastAuditCacheEntry> FastPreCache =
             new Dictionary<string, FastAuditCacheEntry>(StringComparer.Ordinal);
         private static int _assemblyLoadEpoch;
+
+        /// <summary>
+        /// Monotonically incremented whenever any assembly loads into the AppDomain.
+        /// Used by hot-path ModLoader caches to invalidate negative probes with zero polling.
+        /// </summary>
+        internal static int AssemblyLoadEpoch => Volatile.Read(ref _assemblyLoadEpoch);
+
+        /// <summary>
+        /// Diagnostic counter tracking full recursive directory scans (only executed on FastPreCache misses).
+        /// </summary>
+        internal static long DiagFullDirScanCount;
 
         private static readonly Dictionary<string, SubModAuditRecord> Cache =
             new Dictionary<string, SubModAuditRecord>(StringComparer.Ordinal);
@@ -131,34 +162,98 @@ namespace TABCoopMod.Core
             }
         }
 
-        private static long GetDirectoryWriteTicksSafe(string path)
+        /// <summary>
+        /// Cheap non-recursive directory stamp (root mtime + top-level key files only) used to validate
+        /// FastPreCache hits without triggering expensive SearchOption.AllDirectories filesystem walks.
+        /// </summary>
+        private static long GetFastDirectoryStampSafe(string path, out bool dirExists)
         {
+            dirExists = false;
             if (string.IsNullOrEmpty(path))
                 return 0L;
             try
             {
                 if (!Directory.Exists(path))
                     return -1L;
+                dirExists = true;
                 long stamp = Directory.GetLastWriteTimeUtc(path).Ticks;
-                foreach (string keyFile in new[] { "ZXRules.dat", "ZXCampaign.dat", "ModInfo.xml", "manifest.json", "ModInfo.json" })
+                for (int i = 0; i < FastKeyFiles.Length; i++)
                 {
-                    string fp = Path.Combine(path, keyFile);
+                    string fp = Path.Combine(path, FastKeyFiles[i]);
                     if (File.Exists(fp))
-                        stamp ^= File.GetLastWriteTimeUtc(fp).Ticks * 397L;
+                        stamp = unchecked(stamp ^ (File.GetLastWriteTimeUtc(fp).Ticks * 397L));
                 }
+                return stamp;
+            }
+            catch
+            {
+                return -2L;
+            }
+        }
+
+        /// <summary>
+        /// Non-recursive mtime stamp over the exact simulation/DLL files discovered on the last full scan.
+        /// Detects in-place edits to known .zxlvl/.dxprj/.dat/.dll files without walking subdirectories.
+        /// </summary>
+        private static long ComputeTrackedFilesStampSafe(string[] trackedFiles)
+        {
+            if (trackedFiles == null || trackedFiles.Length == 0)
+                return 0L;
+            long stamp = unchecked((long)trackedFiles.Length * 1000003L);
+            for (int i = 0; i < trackedFiles.Length; i++)
+            {
+                try
+                {
+                    string fp = trackedFiles[i];
+                    long t = File.Exists(fp) ? File.GetLastWriteTimeUtc(fp).Ticks : -1L;
+                    stamp = unchecked(stamp ^ (t * (31L + i)));
+                }
+                catch
+                {
+                    stamp = unchecked(stamp ^ (-2L * (31L + i)));
+                }
+            }
+            return stamp;
+        }
+
+        /// <summary>
+        /// Full recursive directory stamp across all simulation/DLL extensions. Invoked only on FastPreCache miss.
+        /// </summary>
+        private static long GetFullDirectoryWriteTicksSafe(
+            string path,
+            bool dirExists,
+            long fastRootStamp,
+            out string[] trackedFiles,
+            out long trackedFilesStamp)
+        {
+            trackedFiles = Array.Empty<string>();
+            trackedFilesStamp = 0L;
+            if (string.IsNullOrEmpty(path) || !dirExists)
+                return fastRootStamp;
+
+            Interlocked.Increment(ref DiagFullDirScanCount);
+            try
+            {
+                var found = new List<string>(8);
+                long stamp = fastRootStamp;
                 try
                 {
                     int simFileCount = 0;
-                    foreach (string ext in new[] { "*.dat", "*.dxprj", "*.zxlvl", "*.dxlevel", "*.dll" })
+                    for (int e = 0; e < SimFileExtensions.Length; e++)
                     {
-                        string[] matches = Directory.GetFiles(path, ext, SearchOption.AllDirectories);
+                        string[] matches = Directory.GetFiles(path, SimFileExtensions[e], SearchOption.AllDirectories);
                         simFileCount += matches.Length;
                         for (int i = 0; i < matches.Length; i++)
-                            stamp ^= File.GetLastWriteTimeUtc(matches[i]).Ticks * (31L + i);
+                        {
+                            found.Add(matches[i]);
+                            stamp = unchecked(stamp ^ (File.GetLastWriteTimeUtc(matches[i]).Ticks * (31L + i)));
+                        }
                     }
-                    stamp ^= (long)simFileCount * 1000003L;
+                    stamp = unchecked(stamp ^ ((long)simFileCount * 1000003L));
                 }
                 catch { }
+                trackedFiles = found.Count > 0 ? found.ToArray() : Array.Empty<string>();
+                trackedFilesStamp = ComputeTrackedFilesStampSafe(trackedFiles);
                 return stamp;
             }
             catch
@@ -182,22 +277,36 @@ namespace TABCoopMod.Core
 
             int primaryAsmHash = primaryModAssembly != null ? RuntimeHelpers.GetHashCode(primaryModAssembly) : 0;
             int asmEpoch = Volatile.Read(ref _assemblyLoadEpoch);
-            long dirWriteTicks = GetDirectoryWriteTicksSafe(safePath);
+            long fastRootStamp = GetFastDirectoryStampSafe(safePath, out bool dirExists);
             long nowMs = Stopwatch.GetTimestamp() * 1000L / Stopwatch.Frequency;
             string langKey = Loc.IsChinese ? "zh" : "en";
             string fastKey = $"{safeId}|{safeVer}|{safePath}|{isCampaign}|{primaryAsmHash}|{langKey}";
 
+            FastAuditCacheEntry candidateFast = null;
             lock (_auditCacheLock)
             {
                 if (FastPreCache.TryGetValue(fastKey, out var fast)
                     && fast.AssemblyEpoch == asmEpoch
-                    && fast.DirLastWriteUtcTicks == dirWriteTicks
+                    && fast.FastRootStamp == fastRootStamp
                     && (nowMs - fast.CheckedWallMs) < FastCacheTtlMs)
                 {
-                    return fast.Record;
+                    candidateFast = fast;
                 }
             }
 
+            if (candidateFast != null)
+            {
+                long curTrackedStamp = ComputeTrackedFilesStampSafe(candidateFast.TrackedSimFiles);
+                if (curTrackedStamp == candidateFast.TrackedFilesStamp)
+                    return candidateFast.Record;
+            }
+
+            long dirWriteTicks = GetFullDirectoryWriteTicksSafe(
+                safePath,
+                dirExists,
+                fastRootStamp,
+                out string[] trackedFiles,
+                out long trackedFilesStamp);
             var modAssemblies = CollectLoadedModAssemblies(safePath, primaryModAssembly, out int diskDllCount);
             var ownedPatchedTargets = CollectOwnedHarmonyTargets(modAssemblies);
 
@@ -214,6 +323,9 @@ namespace TABCoopMod.Core
                     FastPreCache[fastKey] = new FastAuditCacheEntry
                     {
                         AssemblyEpoch = asmEpoch,
+                        FastRootStamp = fastRootStamp,
+                        TrackedSimFiles = trackedFiles,
+                        TrackedFilesStamp = trackedFilesStamp,
                         DirLastWriteUtcTicks = dirWriteTicks,
                         CheckedWallMs = nowMs,
                         Record = cached
@@ -231,6 +343,9 @@ namespace TABCoopMod.Core
                 FastPreCache[fastKey] = new FastAuditCacheEntry
                 {
                     AssemblyEpoch = asmEpoch,
+                    FastRootStamp = fastRootStamp,
+                    TrackedSimFiles = trackedFiles,
+                    TrackedFilesStamp = trackedFilesStamp,
                     DirLastWriteUtcTicks = dirWriteTicks,
                     CheckedWallMs = nowMs,
                     Record = record

@@ -736,7 +736,7 @@ namespace TABCoopMod.Patches
         public static bool Prefix(object __0, ref Action __1, out int __state)
         {
             __state = 0;
-            if (OneSixTwoZeroZeroManager.IsInTechShopReplay)
+            if (OneSixTwoZeroZeroManager.IsInTechShopReplay || CustomLevelRuntimeManager.IsSuppressingInnerPerPlayerModal)
             {
                 __1?.Invoke();
                 return false;
@@ -800,7 +800,7 @@ namespace TABCoopMod.Patches
             Action<int> dummyAccept = null;
             Action dummyCancel = null;
             Action wOk = __2;
-            if (CustomLevelRuntimeManager.TryInterceptMessageBoxCall(2, __1, null, null, replayApplyAndOk, null, ref dummyAccept, ref dummyCancel, ref wOk, out __state))
+            if (CustomLevelRuntimeManager.TryInterceptMessageBoxCall(2, __1, null, null, replayApplyAndOk, null, ref dummyAccept, ref dummyCancel, ref wOk, out __state, pendingModalPack: pack))
                 __2 = wOk;
             return true;
         }
@@ -852,7 +852,7 @@ namespace TABCoopMod.Patches
             Action<int> dummyAccept = null;
             Action dummyCancel = null;
             Action wOk = __2;
-            if (CustomLevelRuntimeManager.TryInterceptMessageBoxCall(3, __0, null, null, replayApplyAndOk, null, ref dummyAccept, ref dummyCancel, ref wOk, out __state))
+            if (CustomLevelRuntimeManager.TryInterceptMessageBoxCall(3, __0, null, null, replayApplyAndOk, null, ref dummyAccept, ref dummyCancel, ref wOk, out __state, pendingModalPack: pack))
                 __2 = wOk;
             return true;
         }
@@ -970,14 +970,15 @@ namespace TABCoopMod.Patches
         }
 
         [HarmonyPrefix]
-        public static bool Prefix()
+        public static bool Prefix(object __instance)
         {
             if (CoopSessionManager.IsSessionActive
-                && CustomLevelRuntimeManager.HasActiveBlockingPopup
                 && !CommandExecutor.IsReplayingCommand
-                && !CustomLevelRuntimeManager.IsSuppressingInnerPerPlayerModal)
+                && !CustomLevelRuntimeManager.IsSuppressingInnerPerPlayerModal
+                && CustomLevelRuntimeManager.IsPendingModalPack(__instance))
             {
-                // Suppress premature local UI button AddToColony; NetCommand replay executes it deterministically
+                // Suppress premature local UI button AddToColony ONLY for the pack owned by an
+                // active synced modal; silent (ShowWindow=false) reward packs pass through untouched.
                 return false;
             }
             return true;

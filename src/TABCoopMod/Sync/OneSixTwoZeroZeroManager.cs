@@ -1,5 +1,7 @@
 using System;
+using System.Diagnostics;
 using System.Reflection;
+using System.Threading;
 using DXVision;
 using TABCoopMod.Core;
 using TABCoopMod.Localization;
@@ -25,10 +27,26 @@ namespace TABCoopMod.Sync
         public const double FinalSwarmTriggerColonyDays = 95.5;
         public const int FinalSwarmTriggerGameTimeMs = 5730000;
 
-        // Test-only override and cached AppDomain assembly probe.
+        // Test-only override and epoch/TTL-cached environment probes (prevents hot-path reflection/I/O storms).
         private static bool? _testOverrideActive;
         private static bool _probedCoreAssembly;
+        private static int _probedCoreAssemblyEpoch = -1;
         private static Assembly _cachedCoreAssembly;
+
+        private const long RulesModCacheTtlMs = 2000L;
+        private static bool _cachedRulesModActiveValid;
+        private static bool _cachedRulesModActive;
+        private static int _cachedRulesModActiveEpoch = -1;
+        private static long _cachedRulesModActiveWallMs;
+
+        private static DXLevel _cachedWorkshopMapLevel;
+        private static ulong _cachedWorkshopMapLevelId;
+        private static bool _cachedWorkshopMapCcMatches;
+        private static bool _cachedWorkshopMapResult;
+        private static int _cachedWorkshopMapScriptVarCount = -1;
+
+        internal static int DiagCoreAssemblyScanCount;
+        internal static int DiagRulesModProbeCount;
 
         public readonly struct NoSplitZombieSpec
         {
@@ -137,16 +155,21 @@ namespace TABCoopMod.Sync
 
         /// <summary>
         /// Finds the loaded <c>16200Core</c> mod assembly if present in the current AppDomain.
+        /// Negative results are cached per <see cref="ModLoaderSubModAuditor.AssemblyLoadEpoch"/>
+        /// so hot paths never repeatedly scan AppDomain.GetAssemblies() on ModLoader runtimes.
         /// </summary>
         public static Assembly TryGet16200CoreAssembly()
         {
             if (_cachedCoreAssembly != null)
                 return _cachedCoreAssembly;
 
-            if (_probedCoreAssembly && !ModLoaderCompat.IsModLoaderRuntime)
+            int curEpoch = ModLoaderSubModAuditor.AssemblyLoadEpoch;
+            if (_probedCoreAssembly && (!ModLoaderCompat.IsModLoaderRuntime || _probedCoreAssemblyEpoch == curEpoch))
                 return null;
 
             _probedCoreAssembly = true;
+            _probedCoreAssemblyEpoch = curEpoch;
+            Interlocked.Increment(ref DiagCoreAssemblyScanCount);
             try
             {
                 var asms = AppDomain.CurrentDomain.GetAssemblies();
@@ -169,6 +192,7 @@ namespace TABCoopMod.Sync
 
         /// <summary>
         /// True when the <c>16200ZXRules</c> ModLoader sub-mod or <c>16200Core.dll</c> assembly is loaded.
+        /// Cached per AssemblyLoadEpoch + TTL (and frozen during active synced matches) for O(1) hot-path checks.
         /// </summary>
         public static bool Is16200RulesModActive
         {
@@ -177,15 +201,32 @@ namespace TABCoopMod.Sync
                 if (_testOverrideActive.HasValue)
                     return _testOverrideActive.Value;
 
-                if (ModLoaderCompat.HasActiveMod(SubModId16200Rules))
-                    return true;
+                int curEpoch = ModLoaderSubModAuditor.AssemblyLoadEpoch;
+                long nowMs = Stopwatch.GetTimestamp() * 1000L / Stopwatch.Frequency;
+                bool inSyncedLevel = CoopSessionManager.IsInSyncedLevel;
 
-                return TryGet16200CoreAssembly() != null;
+                if (_cachedRulesModActiveValid
+                    && _cachedRulesModActiveEpoch == curEpoch
+                    && (inSyncedLevel || (nowMs - _cachedRulesModActiveWallMs) < RulesModCacheTtlMs))
+                {
+                    return _cachedRulesModActive;
+                }
+
+                Interlocked.Increment(ref DiagRulesModProbeCount);
+                bool active = ModLoaderCompat.HasActiveMod(SubModId16200Rules, freezeCache: inSyncedLevel)
+                    || TryGet16200CoreAssembly() != null;
+
+                _cachedRulesModActive = active;
+                _cachedRulesModActiveEpoch = curEpoch;
+                _cachedRulesModActiveWallMs = nowMs;
+                _cachedRulesModActiveValid = true;
+                return active;
             }
         }
 
         /// <summary>
         /// True when the provided (or current) level matches the 16200 companion Workshop map.
+        /// Caches negative/positive results per DXLevel instance to avoid per-hit reflection.
         /// </summary>
         public static bool Is16200WorkshopMap(DXLevel level = null)
         {
@@ -193,8 +234,20 @@ namespace TABCoopMod.Sync
             if (target == null)
                 return false;
 
-            if (target.ID == WorkshopMapLevelId)
+            ulong targetId = target.ID;
+            if (targetId == WorkshopMapLevelId)
                 return true;
+
+            if (ReferenceEquals(target, _cachedWorkshopMapLevel) && targetId == _cachedWorkshopMapLevelId)
+            {
+                if (_cachedWorkshopMapResult || !_cachedWorkshopMapCcMatches)
+                    return _cachedWorkshopMapResult;
+
+                var cachedVars = GameBridge.GetCurrentLevelScriptVariables();
+                int curVarCount = cachedVars != null ? cachedVars.Count : -1;
+                if (curVarCount == _cachedWorkshopMapScriptVarCount)
+                    return false;
+            }
 
             try
             {
@@ -202,13 +255,19 @@ namespace TABCoopMod.Sync
                 if (ext != null)
                 {
                     string ccId = GameBridge.GetExtensionCustomCommandId(ext);
-                    if (string.Equals(ccId, TechShopCustomCommandId, StringComparison.Ordinal)
+                    bool ccMatches = string.Equals(ccId, TechShopCustomCommandId, StringComparison.Ordinal);
+                    bool matched = ccMatches
                         && (GameBridge.HasLevelScriptVariable("HeroLevel_Current")
                             || GameBridge.HasLevelScriptVariable("HeroDead")
-                            || GameBridge.HasLevelScriptVariable("\u79d1\u6280\u70b9")))
-                    {
-                        return true;
-                    }
+                            || GameBridge.HasLevelScriptVariable("\u79d1\u6280\u70b9"));
+
+                    var vars = ccMatches ? GameBridge.GetCurrentLevelScriptVariables() : null;
+                    _cachedWorkshopMapLevel = target;
+                    _cachedWorkshopMapLevelId = targetId;
+                    _cachedWorkshopMapCcMatches = ccMatches;
+                    _cachedWorkshopMapResult = matched;
+                    _cachedWorkshopMapScriptVarCount = vars != null ? vars.Count : -1;
+                    return matched;
                 }
             }
             catch { }
@@ -233,13 +292,18 @@ namespace TABCoopMod.Sync
 
         /// <summary>
         /// True when running an active co-op session under 16200 rules or map.
+        /// Checks session flag first to short-circuit cleanly outside co-op.
         /// </summary>
-        public static bool IsActive => IsEnvironmentActive && CoopSessionManager.IsSessionActive;
+        public static bool IsActive => CoopSessionManager.IsSessionActive && IsEnvironmentActive;
 
         /// <summary>
         /// True when running a Multi-Faction co-op session under 16200 rules or map.
+        /// Checks session and mode flags before probing 16200 environment.
         /// </summary>
-        public static bool IsMultiFactionActive => IsActive && CoopSessionManager.IsMultiFactionActive;
+        public static bool IsMultiFactionActive =>
+            CoopSessionManager.IsSessionActive
+            && CoopSessionManager.IsMultiFactionActive
+            && IsEnvironmentActive;
 
         /// <summary>
         /// Effective active player count for Multi-Faction 16200 scaling (supports test overrides cleanly).
@@ -269,9 +333,8 @@ namespace TABCoopMod.Sync
             if (rawValue <= 0 || building == null)
                 return rawValue;
 
-            bool multiActive = IsMultiFactionActive
-                || (_testOverrideActive == true && (CoopBalanceManager.TestOverrideMultiFaction ?? false));
-            if (!multiActive)
+            bool testMulti = _testOverrideActive == true && (CoopBalanceManager.TestOverrideMultiFaction ?? false);
+            if (!testMulti && !IsMultiFactionActive)
                 return rawValue;
 
             CoopBalancePreset preset = CoopBalanceManager.NormalizePresetForCurrentEnvironment(
@@ -358,16 +421,19 @@ namespace TABCoopMod.Sync
 
         public static bool IsNoSplitScalingCurrentlyActive()
         {
-            return IsActive && _noSplitEnabled && !UpdateAndCheckFinalSwarmTriggered();
+            return _noSplitEnabled && IsActive && !UpdateAndCheckFinalSwarmTriggered();
         }
 
         public static bool ShouldScaleAndSuppressSplitForEntity(object entity, out NoSplitZombieSpec spec)
         {
             spec = default;
-            if (entity == null || !IsNoSplitScalingCurrentlyActive())
+            if (entity == null || !_noSplitEnabled || !CoopSessionManager.IsSessionActive)
                 return false;
 
             if (!TryGetNoSplitSpecByTypeName(entity.GetType().Name, out spec))
+                return false;
+
+            if (!IsEnvironmentActive || UpdateAndCheckFinalSwarmTriggered())
                 return false;
 
             if (!GameBridge.TryGetEntitySplitParams(entity, out bool infectable, out int extraUnits))
@@ -1088,6 +1154,20 @@ namespace TABCoopMod.Sync
             _finalSwarmTriggered = true;
         }
 
+        internal static void ClearEnvironmentProbeCaches()
+        {
+            _cachedRulesModActiveValid = false;
+            _cachedRulesModActive = false;
+            _cachedRulesModActiveEpoch = -1;
+            _cachedRulesModActiveWallMs = 0L;
+            _cachedWorkshopMapLevel = null;
+            _cachedWorkshopMapLevelId = 0UL;
+            _cachedWorkshopMapCcMatches = false;
+            _cachedWorkshopMapResult = false;
+            _cachedWorkshopMapScriptVarCount = -1;
+            ModLoaderCompat.InvalidateActiveModIdsCache();
+        }
+
         /// <summary>
         /// Clears runtime state accumulated during a live match or snapshot reload.
         /// </summary>
@@ -1096,6 +1176,7 @@ namespace TABCoopMod.Sync
             _finalSwarmTriggered = false;
             _lastScaledHitTick = -1;
             _hitSeqWithinTick = 0;
+            ClearEnvironmentProbeCaches();
             ResetMultiHeroStateArrays();
             EndLocalTechShopBrowsing();
             _inTechShopReplay = false;
@@ -1110,10 +1191,13 @@ namespace TABCoopMod.Sync
         public static void ResetSessionState()
         {
             _testOverrideActive = null;
+            _probedCoreAssembly = false;
+            _probedCoreAssemblyEpoch = -1;
             _finalSwarmTriggered = false;
             _noSplitEnabled = true;
             _lastScaledHitTick = -1;
             _hitSeqWithinTick = 0;
+            ClearEnvironmentProbeCaches();
             ResetMultiHeroStateArrays();
             EndLocalTechShopBrowsing();
             _inTechShopReplay = false;

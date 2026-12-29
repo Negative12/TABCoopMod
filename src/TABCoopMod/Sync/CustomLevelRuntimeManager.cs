@@ -34,6 +34,7 @@ namespace TABCoopMod.Sync
             public bool HostOnly;
             public bool WasPausedBefore;
             public object ActiveModalWindow;
+            public object PendingModalPack;
             public Action<int> OnSharedAccept;
             public Action OnSharedCancel;
             public Action OnSharedOk;
@@ -46,9 +47,13 @@ namespace TABCoopMod.Sync
             public string[] OptionsPreview = Array.Empty<string>();
         }
 
+        private const int MaxBufferedEarlyEpochs = 16;
+        private const int MaxBufferedChoicesPerEpoch = 6;
         private static readonly object _sync = new object();
         private static readonly Dictionary<int, PendingChoiceEpoch> _pendingEpochs = new Dictionary<int, PendingChoiceEpoch>();
         private static readonly Dictionary<object, int> _windowToEpoch = new Dictionary<object, int>();
+        private static readonly Dictionary<int, List<NetCommand>> _earlyArrivedChoices = new Dictionary<int, List<NetCommand>>();
+        private static readonly HashSet<int> _resolvedEpochIds = new HashSet<int>();
         private static int _activeCurrentEpochId;
         private static int _choiceEpochCounter;
         private static bool _pausedByPopupChain;
@@ -121,6 +126,27 @@ namespace TABCoopMod.Sync
             }
         }
 
+        /// <summary>
+        /// Returns true only when <paramref name="pack"/> is the exact ZXResourcesPack or
+        /// ZXEntityBonusPack bound to an active synced modal epoch waiting for OK confirmation.
+        /// Silent (ShowWindow=false) reward packs from concurrent events return false so they are
+        /// never swallowed while an unrelated modal is open.
+        /// </summary>
+        public static bool IsPendingModalPack(object pack)
+        {
+            if (pack == null)
+                return false;
+            lock (_sync)
+            {
+                foreach (var kv in _pendingEpochs)
+                {
+                    if (ReferenceEquals(kv.Value?.PendingModalPack, pack))
+                        return true;
+                }
+            }
+            return false;
+        }
+
         public static void Reset()
         {
             List<object> windowsToClose = new List<object>();
@@ -133,6 +159,8 @@ namespace TABCoopMod.Sync
                 }
                 _pendingEpochs.Clear();
                 _windowToEpoch.Clear();
+                _earlyArrivedChoices.Clear();
+                _resolvedEpochIds.Clear();
                 _activeCurrentEpochId = 0;
                 _choiceEpochCounter = 0;
                 _pausedByPopupChain = false;
@@ -173,6 +201,8 @@ namespace TABCoopMod.Sync
                 }
                 _pendingEpochs.Clear();
                 _windowToEpoch.Clear();
+                _earlyArrivedChoices.Clear();
+                _resolvedEpochIds.Clear();
                 _activeCurrentEpochId = 0;
                 _pausedByPopupChain = false;
                 _wasPausedBeforePopupChain = false;
@@ -210,6 +240,8 @@ namespace TABCoopMod.Sync
                 }
                 _pendingEpochs.Clear();
                 _windowToEpoch.Clear();
+                _earlyArrivedChoices.Clear();
+                _resolvedEpochIds.Clear();
                 _activeCurrentEpochId = 0;
                 _pausedByPopupChain = false;
                 _wasPausedBeforePopupChain = false;
@@ -909,6 +941,7 @@ namespace TABCoopMod.Sync
             {
                 // Exiled local player: auto-submit dummy choice so required barrier can progress
                 GameBridge.ShowTopBanner(Loc.T("custom.ally_choosing"), Color.Gold, 2500);
+                ScheduleEarlyChoiceDrainIfBuffered(epoch.EpochId);
             }
 
             AutoResolveDisconnectedSlots(epoch);
@@ -928,7 +961,8 @@ namespace TABCoopMod.Sync
             ref Action<int> wrappedOnOption,
             ref Action wrappedOnCancel,
             ref Action wrappedOnOk,
-            out int epochId)
+            out int epochId,
+            object pendingModalPack = null)
         {
             epochId = 0;
             wrappedOnOption = origOnOption;
@@ -962,6 +996,7 @@ namespace TABCoopMod.Sync
                 IsPerPlayer = false,
                 HostOnly = hostOnlyDifficulty,
                 WasPausedBefore = CapturePauseStateForPopupChain(),
+                PendingModalPack = pendingModalPack,
                 OnSharedAccept = origOnOption,
                 OnSharedCancel = origOnCancel,
                 OnSharedOk = origOnOk,
@@ -1003,6 +1038,52 @@ namespace TABCoopMod.Sync
                 if (_pendingEpochs.TryGetValue(epochId, out var epoch))
                     epoch.ActiveModalWindow = zxWindow;
                 _windowToEpoch[zxWindow] = epochId;
+            }
+            ScheduleEarlyChoiceDrainIfBuffered(epochId);
+        }
+
+        private static void ScheduleEarlyChoiceDrainIfBuffered(int epochId)
+        {
+            if (epochId <= 0) return;
+            bool hasBuffered;
+            lock (_sync)
+            {
+                hasBuffered = _pendingEpochs.ContainsKey(epochId)
+                    && _earlyArrivedChoices.TryGetValue(epochId, out var list)
+                    && list.Count > 0;
+            }
+            if (!hasBuffered)
+                return;
+
+            if (DXGame.Current != null)
+                DXGame.Current.InvokeOnStartFrame(() => DrainEarlyArrivedChoicesForEpoch(epochId));
+            else
+                DrainEarlyArrivedChoicesForEpoch(epochId);
+        }
+
+        private static void DrainEarlyArrivedChoicesForEpoch(int epochId)
+        {
+            List<NetCommand> queued = null;
+            lock (_sync)
+            {
+                if (!_pendingEpochs.ContainsKey(epochId))
+                    return;
+                if (_earlyArrivedChoices.TryGetValue(epochId, out var list) && list.Count > 0)
+                {
+                    queued = new List<NetCommand>(list);
+                    _earlyArrivedChoices.Remove(epochId);
+                }
+            }
+            if (queued == null || queued.Count == 0)
+                return;
+
+            ModLogger.Info($"[CustomLevel] Draining {queued.Count} buffered early CustomEventChoice command(s) for epoch={epochId}.");
+            for (int i = 0; i < queued.Count; i++)
+            {
+                if (DXGame.Current != null)
+                    CommandExecutor.Execute(queued[i]);
+                else
+                    ApplySyncedChoiceCommand(queued[i]);
             }
         }
 
@@ -1052,10 +1133,66 @@ namespace TABCoopMod.Sync
             bool isCancel = netCmd.IsMayorFinalDecision;
 
             PendingChoiceEpoch epoch;
+            bool bufferedEarly = false;
             lock (_sync)
             {
                 if (!_pendingEpochs.TryGetValue(epochId, out epoch))
-                    return;
+                {
+                    if (_resolvedEpochIds.Contains(epochId))
+                        return;
+
+                    if (_earlyArrivedChoices.Count >= MaxBufferedEarlyEpochs && !_earlyArrivedChoices.ContainsKey(epochId))
+                    {
+                        int oldestEpoch = int.MaxValue;
+                        foreach (var k in _earlyArrivedChoices.Keys)
+                        {
+                            if (k < oldestEpoch) oldestEpoch = k;
+                        }
+                        if (oldestEpoch != int.MaxValue)
+                            _earlyArrivedChoices.Remove(oldestEpoch);
+                    }
+
+                    if (!_earlyArrivedChoices.TryGetValue(epochId, out var earlyList))
+                    {
+                        earlyList = new List<NetCommand>(3);
+                        _earlyArrivedChoices[epochId] = earlyList;
+                    }
+
+                    bool dup = false;
+                    for (int i = 0; i < earlyList.Count; i++)
+                    {
+                        var existing = earlyList[i];
+                        if (existing.PlayerId == pickerSlot
+                            && existing.MayorOptionIndex == optionIdx
+                            && existing.IsMayorFinalDecision == isCancel
+                            && existing.QueueSlotIndex == netCmd.QueueSlotIndex)
+                        {
+                            dup = true;
+                            break;
+                        }
+                    }
+
+                    if (!dup && earlyList.Count < MaxBufferedChoicesPerEpoch)
+                    {
+                        earlyList.Add(new NetCommand
+                        {
+                            Type = netCmd.Type,
+                            PlayerId = pickerSlot,
+                            TargetSimTick = netCmd.TargetSimTick,
+                            CommandId = epochId,
+                            MayorOptionIndex = optionIdx,
+                            IsMayorFinalDecision = isCancel,
+                            QueueSlotIndex = netCmd.QueueSlotIndex
+                        });
+                        bufferedEarly = true;
+                    }
+                }
+            }
+            if (epoch == null)
+            {
+                if (bufferedEarly)
+                    ModLogger.Info($"[CustomLevel] Buffered early CustomEventChoice epoch={epochId}, player=P{pickerSlot}, option={optionIdx}, cancel={isCancel} (epoch not yet opened locally).");
+                return;
             }
 
             if (epoch.HostOnly && pickerSlot != 1)
@@ -1363,6 +1500,7 @@ namespace TABCoopMod.Sync
             if (pickerSlot < 1 || pickerSlot > 3 || !aliveSlots.Contains(pickerSlot))
                 pickerSlot = aliveSlots.Count > 0 ? aliveSlots[0] : (byte)1;
 
+            bool anyGranted = false;
             foreach (var entry in GameBridge.EnumerateEntityBonusPack(entityBonusPack))
             {
                 DXEntityTemplate tpl = entry.Template;
@@ -1379,8 +1517,13 @@ namespace TABCoopMod.Sync
                     }
                     else
                     {
-                        ExecuteForTargetFaction(pickerSlot, () => GameBridge.GrantBonusTemplateCount(tpl, qty));
-                        ModLogger.Info($"[CustomLevel-MF] Granted shared Functional Wonder '{entType.Name}' x{qty} to P{pickerSlot} (crowdfund gate waived on placement).");
+                        bool granted = false;
+                        ExecuteForTargetFaction(pickerSlot, () => granted = GameBridge.GrantBonusTemplateCount(tpl, qty));
+                        if (granted)
+                        {
+                            anyGranted = true;
+                            ModLogger.Info($"[CustomLevel-MF] Granted shared Functional Wonder '{entType.Name}' x{qty} to P{pickerSlot} (crowdfund gate waived on placement).");
+                        }
                     }
                     continue;
                 }
@@ -1394,9 +1537,14 @@ namespace TABCoopMod.Sync
                     }
                     else
                     {
-                        ExecuteForTargetFaction(pickerSlot, () => GameBridge.GrantBonusTemplateCount(tpl, qty));
-                        CoopSharedInnStore.ArmNextPlacedInnAsShared(pickerSlot);
-                        ModLogger.Info($"[CustomLevel-MF] Granted shared TheInn x{qty} to P{pickerSlot} with 3-player mirrored store armed.");
+                        bool granted = false;
+                        ExecuteForTargetFaction(pickerSlot, () => granted = GameBridge.GrantBonusTemplateCount(tpl, qty));
+                        if (granted)
+                        {
+                            anyGranted = true;
+                            CoopSharedInnStore.ArmNextPlacedInnAsShared(pickerSlot);
+                            ModLogger.Info($"[CustomLevel-MF] Granted shared TheInn x{qty} to P{pickerSlot} with 3-player mirrored store armed.");
+                        }
                     }
                     continue;
                 }
@@ -1417,9 +1565,18 @@ namespace TABCoopMod.Sync
                     }
                     else
                     {
-                        ExecuteForTargetFaction(pid, () => GameBridge.GrantBonusTemplateCount(tpl, qty));
+                        bool granted = false;
+                        ExecuteForTargetFaction(pid, () => granted = GameBridge.GrantBonusTemplateCount(tpl, qty));
+                        if (granted)
+                            anyGranted = true;
                     }
                 }
+            }
+
+            if (anyGranted)
+            {
+                GameBridge.RefreshCommandPanel();
+                CommandExecutor.RequestCommandPanelRefresh();
             }
         }
 
@@ -1528,8 +1685,11 @@ namespace TABCoopMod.Sync
             lock (_sync)
             {
                 _pendingEpochs.Remove(epoch.EpochId);
+                _earlyArrivedChoices.Remove(epoch.EpochId);
+                _resolvedEpochIds.Add(epoch.EpochId);
                 win = epoch.ActiveModalWindow;
                 epoch.ActiveModalWindow = null;
+                epoch.PendingModalPack = null;
                 if (win != null)
                     _windowToEpoch.Remove(win);
                 if (_activeCurrentEpochId == epoch.EpochId)

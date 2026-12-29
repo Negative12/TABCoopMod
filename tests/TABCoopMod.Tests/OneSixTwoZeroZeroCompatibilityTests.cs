@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Reflection;
 using TABCoopMod.Commands;
 using TABCoopMod.Core;
 using TABCoopMod.Sync;
@@ -298,6 +299,99 @@ namespace TABCoopMod.Tests
             Assert.False(MultiBaseMapGenerator.IsWithinSafePlayable(181, 10, playable362, 362, 45f));
             Assert.False(MultiBaseMapGenerator.IsWithinSafePlayable(10, 181, playable362, 362, 45f));
             Assert.False(MultiBaseMapGenerator.IsWithinSafePlayable(350, 181, playable362, 362, 45f));
+        }
+
+        [Fact]
+        public void ModLoaderHotPath_16200EnvironmentAndCoreAssemblyProbes_AreCachedAndShortCircuited()
+        {
+            const BindingFlags StaticAll = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+            PropertyInfo propIsModLoader = typeof(ModLoaderCompat).GetProperty("IsModLoaderRuntime", StaticAll);
+            Assert.NotNull(propIsModLoader);
+            bool origModLoader = (bool)propIsModLoader.GetValue(null, null);
+
+            OneSixTwoZeroZeroManager.ResetSessionState();
+            CoopSessionManager.StopSession();
+
+            try
+            {
+                // Simulate TABModLoader runtime without 16200Core / 16200ZXRules installed.
+                propIsModLoader.SetValue(null, true, null);
+                OneSixTwoZeroZeroManager.ResetSessionState();
+                OneSixTwoZeroZeroManager.DiagCoreAssemblyScanCount = 0;
+                OneSixTwoZeroZeroManager.DiagRulesModProbeCount = 0;
+
+                // Repeated TryGet16200CoreAssembly calls must scan AppDomain only ONCE per AssemblyLoadEpoch.
+                for (int i = 0; i < 50; i++)
+                    Assert.Null(OneSixTwoZeroZeroManager.TryGet16200CoreAssembly());
+                Assert.Equal(1, OneSixTwoZeroZeroManager.DiagCoreAssemblyScanCount);
+
+                // Repeated Is16200RulesModActive calls within TTL must hit cache without re-probing.
+                for (int i = 0; i < 50; i++)
+                    Assert.False(OneSixTwoZeroZeroManager.Is16200RulesModActive);
+                Assert.Equal(1, OneSixTwoZeroZeroManager.DiagRulesModProbeCount);
+                Assert.Equal(1, OneSixTwoZeroZeroManager.DiagCoreAssemblyScanCount);
+
+                // After clearing caches, hot-path guards outside co-op / multi-faction must short-circuit
+                // BEFORE probing IsEnvironmentActive at all (0 additional probes).
+                OneSixTwoZeroZeroManager.ResetSessionState();
+                OneSixTwoZeroZeroManager.DiagCoreAssemblyScanCount = 0;
+                OneSixTwoZeroZeroManager.DiagRulesModProbeCount = 0;
+
+                object dummyEntity = new object();
+                for (int i = 0; i < 50; i++)
+                {
+                    Assert.False(OneSixTwoZeroZeroManager.ShouldScaleAndSuppressSplitForEntity(dummyEntity, out _));
+                    Assert.Equal(15, OneSixTwoZeroZeroManager.ScalePositiveBuildingSupplyIfApplicable(dummyEntity, 15, isOil: false));
+                }
+                Assert.Equal(0, OneSixTwoZeroZeroManager.DiagRulesModProbeCount);
+                Assert.Equal(0, OneSixTwoZeroZeroManager.DiagCoreAssemblyScanCount);
+            }
+            finally
+            {
+                propIsModLoader.SetValue(null, origModLoader, null);
+                OneSixTwoZeroZeroManager.ResetSessionState();
+            }
+        }
+
+        [Fact]
+        public void ModLoaderSubModAuditor_FastCacheHit_AvoidsRecursiveDirectoryScansAndInvalidatesOnChange()
+        {
+            string tempRoot = Path.Combine(Path.GetTempPath(), "TABCoop_FastScanTest_" + Guid.NewGuid().ToString("N"));
+            string subDir = Path.Combine(tempRoot, "Assets", "Nested");
+            Directory.CreateDirectory(subDir);
+
+            try
+            {
+                File.WriteAllText(Path.Combine(tempRoot, "ModInfo.json"), "{ \"name\": \"ScanPerfMod\" }");
+                File.WriteAllBytes(Path.Combine(subDir, "extra.dat"), new byte[] { 1, 2, 3 });
+
+                long before = System.Threading.Interlocked.Read(ref ModLoaderSubModAuditor.DiagFullDirScanCount);
+                var rec1 = ModLoaderSubModAuditor.AuditMod("test.scanperf", "ScanPerfMod", "1.0.0", false, tempRoot, null);
+                long afterFirst = System.Threading.Interlocked.Read(ref ModLoaderSubModAuditor.DiagFullDirScanCount);
+                Assert.Equal(before + 1, afterFirst);
+                Assert.Equal(SubModSyncSafety.CertifiedSynced, rec1.Safety);
+
+                // Repeated queries within FastCacheTtlMs must hit FastPreCache with ZERO recursive scans.
+                for (int i = 0; i < 20; i++)
+                {
+                    var repeat = ModLoaderSubModAuditor.AuditMod("test.scanperf", "ScanPerfMod", "1.0.0", false, tempRoot, null);
+                    Assert.Same(rec1, repeat);
+                }
+                long afterRepeats = System.Threading.Interlocked.Read(ref ModLoaderSubModAuditor.DiagFullDirScanCount);
+                Assert.Equal(afterFirst, afterRepeats);
+
+                // Changing top-level ZXRules.dat must immediately invalidate FastPreCache and re-digest.
+                File.WriteAllBytes(Path.Combine(tempRoot, "ZXRules.dat"), new byte[] { 9, 8, 7, 6 });
+                Directory.SetLastWriteTimeUtc(tempRoot, DateTime.UtcNow.AddSeconds(2));
+                var rec2 = ModLoaderSubModAuditor.AuditMod("test.scanperf", "ScanPerfMod", "1.0.0", false, tempRoot, null);
+                long afterInvalidate = System.Threading.Interlocked.Read(ref ModLoaderSubModAuditor.DiagFullDirScanCount);
+                Assert.Equal(afterFirst + 1, afterInvalidate);
+                Assert.NotEqual(rec1.ContentDigestHex, rec2.ContentDigestHex);
+            }
+            finally
+            {
+                try { Directory.Delete(tempRoot, recursive: true); } catch { }
+            }
         }
     }
 }

@@ -4,6 +4,8 @@ using System.IO;
 using System.Reflection;
 using TABCoopMod.Commands;
 using TABCoopMod.Core;
+using TABCoopMod.Networking;
+using TABCoopMod.Patches;
 using TABCoopMod.Sync;
 using Xunit;
 
@@ -377,6 +379,221 @@ namespace TABCoopMod.Tests
                 TABCoopMod.Determinism.LockstepClock.SetSessionPause(false);
                 CustomLevelRuntimeManager.Reset();
             }
+        }
+
+        [Fact]
+        public void GrantBonusTemplateCount_WritesIntoLevelStateDictionaryAndNotBrokenIListCast()
+        {
+            TestRuntimeBootstrap.EnsureVanillaGameBridgeInitialized();
+
+            PropertyInfo propBonus = GameBridge.LevelStateType.GetProperty("BonusEntityTemplates", BindingFlags.Public | BindingFlags.Instance);
+            Assert.NotNull(propBonus);
+            Assert.Equal(typeof(Dictionary<ulong, int>), propBonus.PropertyType);
+
+            var bonusDict = new Dictionary<ulong, int>();
+            Assert.False(GameBridge.GrantBonusTemplateCountCore(null, 12345UL, 1));
+            Assert.False(GameBridge.GrantBonusTemplateCountCore(bonusDict, 0UL, 1));
+            Assert.False(GameBridge.GrantBonusTemplateCountCore(bonusDict, 12345UL, 0));
+
+            Assert.True(GameBridge.GrantBonusTemplateCountCore(bonusDict, 9001UL, 2));
+            Assert.Equal(2, bonusDict[9001UL]);
+
+            Assert.True(GameBridge.GrantBonusTemplateCountCore(bonusDict, 9001UL, 3));
+            Assert.Equal(5, bonusDict[9001UL]);
+
+            Assert.True(GameBridge.GrantBonusTemplateCountCore(bonusDict, 9002UL, 1));
+            Assert.Equal(1, bonusDict[9002UL]);
+            Assert.Equal(2, bonusDict.Count);
+        }
+
+        [Fact]
+        public void SuppressPrematureUiPackApplyPatch_OnlySuppressesPendingModalPack_NeverSilentRewards()
+        {
+            TestRuntimeBootstrap.EnsureVanillaGameBridgeInitialized();
+
+            const BindingFlags StaticAll = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+            PropertyInfo propTransport = typeof(CoopSessionManager).GetProperty("Transport", StaticAll);
+            PropertyInfo propInSynced = typeof(CoopSessionManager).GetProperty("IsInSyncedLevel", StaticAll);
+            object origTransport = propTransport.GetValue(null, null);
+            bool origInSynced = (bool)propInSynced.GetValue(null, null);
+
+            CustomLevelRuntimeManager.Reset();
+            var stubTransport = new StubCustomLevelTransport();
+            try
+            {
+                propTransport.SetValue(null, stubTransport, null);
+                propInSynced.SetValue(null, true, null);
+                CustomLevelRuntimeManager.EnterScriptScope();
+
+                object modalPack = new object();
+                object silentPack = new object();
+                bool okApplied = false;
+
+                Action<int> wAccept = null;
+                Action wCancel = null;
+                Action wOk = null;
+                bool intercepted = CustomLevelRuntimeManager.TryInterceptMessageBoxCall(
+                    modalKind: 2,
+                    windowMessage: null,
+                    origOnOption: null,
+                    origOnCancel: null,
+                    origOnOk: () => okApplied = true,
+                    optionLabels: null,
+                    wrappedOnOption: ref wAccept,
+                    wrappedOnCancel: ref wCancel,
+                    wrappedOnOk: ref wOk,
+                    epochId: out int epochId,
+                    pendingModalPack: modalPack);
+
+                Assert.True(intercepted);
+                Assert.True(epochId > 0);
+                Assert.True(CustomLevelRuntimeManager.HasActiveBlockingPopup);
+                Assert.True(CustomLevelRuntimeManager.IsPendingModalPack(modalPack));
+                Assert.False(CustomLevelRuntimeManager.IsPendingModalPack(silentPack));
+
+                // The pack owned by the open modal MUST be suppressed on local UI click...
+                Assert.False(SuppressPrematureUiPackApplyPatch.Prefix(modalPack));
+                // ...while unrelated silent (ShowWindow=false) packs MUST pass through even while modal is open!
+                Assert.True(SuppressPrematureUiPackApplyPatch.Prefix(silentPack));
+                Assert.True(SuppressPrematureUiPackApplyPatch.Prefix(null));
+
+                // Once the synced choice commits, modalPack is released and callback executes.
+                CustomLevelRuntimeManager.ApplySyncedChoiceCommand(new NetCommand
+                {
+                    Type = NetCommandType.CustomEventChoice,
+                    PlayerId = 1,
+                    CommandId = epochId,
+                    MayorOptionIndex = 255
+                });
+
+                Assert.True(okApplied);
+                Assert.False(CustomLevelRuntimeManager.HasActiveBlockingPopup);
+                Assert.False(CustomLevelRuntimeManager.IsPendingModalPack(modalPack));
+                Assert.True(SuppressPrematureUiPackApplyPatch.Prefix(modalPack));
+            }
+            finally
+            {
+                CustomLevelRuntimeManager.ExitScriptScope();
+                TABCoopMod.Determinism.LockstepClock.SetSessionPause(false);
+                CustomLevelRuntimeManager.Reset();
+                propInSynced.SetValue(null, origInSynced, null);
+                propTransport.SetValue(null, origTransport, null);
+            }
+        }
+
+        [Fact]
+        public void ApplySyncedChoiceCommand_BuffersEarlyArrivedChoiceAndDrainsWhenEpochOpens()
+        {
+            TestRuntimeBootstrap.EnsureVanillaGameBridgeInitialized();
+
+            const BindingFlags StaticAll = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+            PropertyInfo propTransport = typeof(CoopSessionManager).GetProperty("Transport", StaticAll);
+            PropertyInfo propInSynced = typeof(CoopSessionManager).GetProperty("IsInSyncedLevel", StaticAll);
+            object origTransport = propTransport.GetValue(null, null);
+            bool origInSynced = (bool)propInSynced.GetValue(null, null);
+
+            CustomLevelRuntimeManager.Reset();
+            var stubTransport = new StubCustomLevelTransport();
+            try
+            {
+                propTransport.SetValue(null, stubTransport, null);
+                propInSynced.SetValue(null, true, null);
+                CustomLevelRuntimeManager.EnterScriptScope();
+
+                // Simulate Peer A's CustomEventChoice arriving for epoch 1 BEFORE Peer B opens epoch 1 locally.
+                CustomLevelRuntimeManager.ApplySyncedChoiceCommand(new NetCommand
+                {
+                    Type = NetCommandType.CustomEventChoice,
+                    PlayerId = 1,
+                    CommandId = 1,
+                    MayorOptionIndex = 255
+                });
+
+                int okCount = 0;
+                Action<int> wAccept = null;
+                Action wCancel = null;
+                Action wOk = null;
+                bool intercepted = CustomLevelRuntimeManager.TryInterceptMessageBoxCall(
+                    modalKind: 2,
+                    windowMessage: null,
+                    origOnOption: null,
+                    origOnCancel: null,
+                    origOnOk: () => okCount++,
+                    optionLabels: null,
+                    wrappedOnOption: ref wAccept,
+                    wrappedOnCancel: ref wCancel,
+                    wrappedOnOk: ref wOk,
+                    epochId: out int epochId);
+
+                Assert.True(intercepted);
+                Assert.Equal(1, epochId);
+                Assert.Equal(0, okCount);
+
+                // Registering the tracked modal window drains the buffered early choice immediately in headless tests.
+                CustomLevelRuntimeManager.RegisterTrackedWindow(epochId, new object());
+                Assert.Equal(1, okCount);
+                Assert.False(CustomLevelRuntimeManager.HasActiveBlockingPopup);
+
+                // Duplicate choice for already-resolved epoch 1 must be ignored (never re-buffered or re-executed).
+                CustomLevelRuntimeManager.ApplySyncedChoiceCommand(new NetCommand
+                {
+                    Type = NetCommandType.CustomEventChoice,
+                    PlayerId = 2,
+                    CommandId = 1,
+                    MayorOptionIndex = 255
+                });
+                Assert.Equal(1, okCount);
+                var earlyMap = (System.Collections.IDictionary)typeof(CustomLevelRuntimeManager)
+                    .GetField("_earlyArrivedChoices", StaticAll).GetValue(null);
+                Assert.Empty(earlyMap);
+
+                // Verify MsgBoxShowMessageSyncPatch skips modal and runs continuation during PerPlayer inner resolution.
+                FieldInfo fSuppressInner = typeof(CustomLevelRuntimeManager).GetField("_suppressInnerModalForResolvedPerPlayer", StaticAll);
+                fSuppressInner.SetValue(null, true);
+                try
+                {
+                    bool continued = false;
+                    Action cont = () => continued = true;
+                    bool runVanilla = MsgBoxShowMessageSyncPatch.Prefix(null, ref cont, out int state);
+                    Assert.False(runVanilla);
+                    Assert.True(continued);
+                    Assert.Equal(0, state);
+                }
+                finally
+                {
+                    fSuppressInner.SetValue(null, false);
+                }
+            }
+            finally
+            {
+                CustomLevelRuntimeManager.ExitScriptScope();
+                TABCoopMod.Determinism.LockstepClock.SetSessionPause(false);
+                CustomLevelRuntimeManager.Reset();
+                propInSynced.SetValue(null, origInSynced, null);
+                propTransport.SetValue(null, origTransport, null);
+            }
+        }
+
+        private sealed class StubCustomLevelTransport : INetworkTransport
+        {
+            private readonly List<PeerInfo> _peers = new List<PeerInfo>();
+            public bool IsActive { get; private set; } = true;
+            public bool IsHost => true;
+            public byte LocalPlayerId => 1;
+            public IReadOnlyList<PeerInfo> ConnectedPeers => _peers;
+            public event Action<byte, PacketType, BinaryReader> OnPacketReceived { add { } remove { } }
+            public event Action<PeerInfo> OnPeerConnected { add { } remove { } }
+            public event Action<byte> OnPeerDisconnected { add { } remove { } }
+            public event Action<string, string, string> OnVersionMismatch { add { } remove { } }
+            public void StartHost(int maxPlayers = 3) { }
+            public void ConnectToHost(string targetAddressOrSteamId) { }
+            public void SendToPeer(byte targetPlayerId, SendChannel channel, PacketType type, Action<BinaryWriter> writePayload) { }
+            public void Broadcast(SendChannel channel, PacketType type, Action<BinaryWriter> writePayload) { }
+            public void PollEvents() { }
+            public void SyncPeers(IEnumerable<PeerInfo> peers) { }
+            public void DisconnectPeer(byte playerId) { }
+            public void OnReturningToLobby() { }
+            public void Dispose() { IsActive = false; }
         }
     }
 }

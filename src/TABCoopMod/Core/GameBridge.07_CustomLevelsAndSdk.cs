@@ -1047,21 +1047,35 @@ namespace TABCoopMod.Core
             _mCodeVarsGiveEntities.Invoke(null, new object[] { symbolOrTemplateName, count });
         }
 
-        public static IList<DXEntityTemplate> GetCurrentBonusEntityTemplates()
+        public static Dictionary<ulong, int> GetCurrentBonusEntityTemplatesDict()
         {
+            var dict = GetLevelBonusTemplatesDict();
+            if (dict != null) return dict;
             var ls = CurrentLevelState;
             if (ls == null || _pLevelStateBonusTemplates == null) return null;
-            try { return _pLevelStateBonusTemplates.GetValue(ls, null) as IList<DXEntityTemplate>; }
+            try { return _pLevelStateBonusTemplates.GetValue(ls, null) as Dictionary<ulong, int>; }
             catch { return null; }
         }
 
-        public static void GrantBonusTemplateCount(DXEntityTemplate template, int count)
+        internal static bool GrantBonusTemplateCountCore(Dictionary<ulong, int> bonusDict, ulong templateId, int count)
         {
-            if (template == null || count <= 0) return;
-            var list = GetCurrentBonusEntityTemplates();
-            if (list == null) return;
-            for (int i = 0; i < count; i++)
-                list.Add(template);
+            if (bonusDict == null || templateId == 0UL || count <= 0)
+                return false;
+            bonusDict.TryGetValue(templateId, out int existing);
+            bonusDict[templateId] = existing + count;
+            return true;
+        }
+
+        public static bool GrantBonusTemplateCount(DXEntityTemplate template, int count)
+        {
+            if (template == null || template.ID == 0UL || count <= 0) return false;
+            var dict = GetCurrentBonusEntityTemplatesDict();
+            if (!GrantBonusTemplateCountCore(dict, template.ID, count))
+            {
+                ModLogger.Warn($"[GameBridge] GrantBonusTemplateCount failed: BonusEntityTemplates dictionary unavailable (template={template.Name}, id={template.ID}, count={count}).");
+                return false;
+            }
+            return true;
         }
 
         public static void ReadResourcesPackAmounts(object pack, out int gold, out int wood, out int stone, out int iron, out int oil, out int food, out int energy, out int workers)

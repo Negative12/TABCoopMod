@@ -1,7 +1,9 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Reflection;
+using System.Threading;
 using HarmonyLib;
 using TABCoopMod.Localization;
 
@@ -43,6 +45,34 @@ namespace TABCoopMod.Core
         private static PropertyInfo _propLoadedMods;
         private static FieldInfo _fieldConfig;
         private static MethodInfo _methodIsGloballyDisabled;
+
+        // Cached member descriptors for AX.ModLoader LoadedMod / ModInfo objects (avoids repeated GetProperty/GetField per mod).
+        private static Type _cachedModObjType;
+        private static PropertyInfo _pModIsLoaded;
+        private static PropertyInfo _pModInfo;
+        private static FieldInfo _fModInfo;
+        private static PropertyInfo _pModPath;
+        private static FieldInfo _fModPath;
+        private static PropertyInfo _pModAssembly;
+        private static FieldInfo _fModAssembly;
+
+        private static Type _cachedInfoObjType;
+        private static PropertyInfo _pInfoId;
+        private static FieldInfo _fInfoId;
+        private static PropertyInfo _pInfoEnabled;
+        private static PropertyInfo _pInfoName;
+        private static FieldInfo _fInfoName;
+        private static PropertyInfo _pInfoVersion;
+        private static FieldInfo _fInfoVersion;
+        private static PropertyInfo _pInfoIsCampaign;
+
+        // Zero-disk-I/O cache for HasActiveMod() hot-path lookups.
+        private const long ActiveModIdsCacheTtlMs = 2000L;
+        private static readonly object _activeModIdsLock = new object();
+        private static HashSet<string> _cachedActiveModIds;
+        private static int _cachedActiveModIdsEpoch = -1;
+        private static long _cachedActiveModIdsWallMs;
+        internal static long DiagActiveModIdsRefreshCount;
 
         public static void Initialize(Assembly gameAssembly)
         {
@@ -109,6 +139,152 @@ namespace TABCoopMod.Core
             return "unknown";
         }
 
+        internal static void InvalidateActiveModIdsCache()
+        {
+            lock (_activeModIdsLock)
+            {
+                _cachedActiveModIds = null;
+                _cachedActiveModIdsEpoch = -1;
+                _cachedActiveModIdsWallMs = 0L;
+            }
+        }
+
+        private static void EnsureModObjReflection(Type modType)
+        {
+            if (modType == null || ReferenceEquals(modType, _cachedModObjType))
+                return;
+            const BindingFlags FI = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+            _pModIsLoaded = modType.GetProperty("IsLoaded", FI);
+            _pModInfo = modType.GetProperty("Info", FI);
+            _fModInfo = modType.GetField("Info", FI);
+            _pModPath = modType.GetProperty("ModPath", FI);
+            _fModPath = modType.GetField("ModPath", FI);
+            _pModAssembly = modType.GetProperty("ModAssembly", FI);
+            _fModAssembly = modType.GetField("ModAssembly", FI);
+            _cachedModObjType = modType;
+        }
+
+        private static void EnsureInfoObjReflection(Type infoType)
+        {
+            if (infoType == null || ReferenceEquals(infoType, _cachedInfoObjType))
+                return;
+            const BindingFlags FI = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+            _pInfoId = infoType.GetProperty("Id", FI);
+            _fInfoId = infoType.GetField("Id", FI);
+            _pInfoEnabled = infoType.GetProperty("Enabled", FI);
+            _pInfoName = infoType.GetProperty("Name", FI);
+            _fInfoName = infoType.GetField("Name", FI);
+            _pInfoVersion = infoType.GetProperty("Version", FI);
+            _fInfoVersion = infoType.GetField("Version", FI);
+            _pInfoIsCampaign = infoType.GetProperty("IsCampaign", FI);
+            _cachedInfoObjType = infoType;
+        }
+
+        private static bool TryGetLoadedModsEnumeration(out object configObj, out IEnumerable valuesEnum)
+        {
+            configObj = null;
+            valuesEnum = null;
+            if (!IsModLoaderRuntime || _typeModManager == null)
+                return false;
+
+            object mgr = _propModManagerInstance != null
+                ? _propModManagerInstance.GetValue(null, null)
+                : _fieldModManagerInstance?.GetValue(null);
+            if (mgr == null)
+                return false;
+
+            configObj = _fieldConfig?.GetValue(mgr);
+            if (configObj != null && _methodIsGloballyDisabled == null)
+                _methodIsGloballyDisabled = AccessTools.Method(configObj.GetType(), "IsGloballyDisabled", new[] { typeof(string) });
+
+            object dictObj = _fieldLoadedMods != null
+                ? _fieldLoadedMods.GetValue(mgr)
+                : _propLoadedMods?.GetValue(mgr, null);
+
+            if (dictObj is IDictionary nonGenericDict)
+            {
+                valuesEnum = nonGenericDict.Values;
+            }
+            else if (dictObj != null)
+            {
+                var propValues = dictObj.GetType().GetProperty("Values", BindingFlags.Public | BindingFlags.Instance);
+                valuesEnum = propValues?.GetValue(dictObj, null) as IEnumerable;
+            }
+
+            return valuesEnum != null;
+        }
+
+        private static bool TryReadActiveExternalModHeader(
+            object modObj,
+            object configObj,
+            out string id,
+            out object infoObj)
+        {
+            id = null;
+            infoObj = null;
+            if (modObj == null)
+                return false;
+
+            EnsureModObjReflection(modObj.GetType());
+
+            bool isLoaded = true;
+            if (_pModIsLoaded != null && _pModIsLoaded.PropertyType == typeof(bool))
+                isLoaded = (bool)_pModIsLoaded.GetValue(modObj, null);
+
+            infoObj = _pModInfo?.GetValue(modObj, null) ?? _fModInfo?.GetValue(modObj);
+            if (infoObj == null)
+                return false;
+
+            EnsureInfoObjReflection(infoObj.GetType());
+
+            id = (_pInfoId?.GetValue(infoObj, null) ?? _fInfoId?.GetValue(infoObj)) as string ?? string.Empty;
+            if (string.Equals(id, SelfModId, StringComparison.OrdinalIgnoreCase)
+                || id.IndexOf("tabcoopmod", StringComparison.OrdinalIgnoreCase) >= 0)
+                return false;
+
+            bool enabled = true;
+            if (_pInfoEnabled != null && _pInfoEnabled.PropertyType == typeof(bool))
+                enabled = (bool)_pInfoEnabled.GetValue(infoObj, null);
+
+            if (!isLoaded || !enabled)
+                return false;
+
+            if (configObj != null && _methodIsGloballyDisabled != null && !string.IsNullOrEmpty(id))
+            {
+                try
+                {
+                    if ((bool)_methodIsGloballyDisabled.Invoke(configObj, new object[] { id }))
+                        return false;
+                }
+                catch { }
+            }
+
+            return true;
+        }
+
+        private static HashSet<string> QueryActiveExternalModIdsCore()
+        {
+            var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                if (!TryGetLoadedModsEnumeration(out object configObj, out IEnumerable valuesEnum))
+                    return ids;
+
+                foreach (object modObj in valuesEnum)
+                {
+                    if (!TryReadActiveExternalModHeader(modObj, configObj, out string id, out _))
+                        continue;
+                    if (!string.IsNullOrEmpty(id))
+                        ids.Add(id);
+                }
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Verbose($"[ModLoaderCompat] Failed querying active external mod IDs: {ex.Message}");
+            }
+            return ids;
+        }
+
         /// <summary>
         /// Queries AX.ModLoader.ModManager.Instance at runtime for all currently loaded &amp; enabled
         /// third-party sub-mods (excluding TABCoopMod itself) and runs static sync-safety auditing.
@@ -122,94 +298,40 @@ namespace TABCoopMod.Core
 
             try
             {
-                object mgr = _propModManagerInstance != null
-                    ? _propModManagerInstance.GetValue(null, null)
-                    : _fieldModManagerInstance?.GetValue(null);
-                if (mgr == null)
+                if (!TryGetLoadedModsEnumeration(out object configObj, out IEnumerable valuesEnum))
                     return result;
 
-                object configObj = _fieldConfig?.GetValue(mgr);
-                if (configObj != null && _methodIsGloballyDisabled == null)
-                {
-                    _methodIsGloballyDisabled = AccessTools.Method(configObj.GetType(), "IsGloballyDisabled", new[] { typeof(string) });
-                }
-
-                IEnumerable valuesEnum = null;
-                object dictObj = _fieldLoadedMods != null
-                    ? _fieldLoadedMods.GetValue(mgr)
-                    : _propLoadedMods?.GetValue(mgr, null);
-
-                if (dictObj is IDictionary nonGenericDict)
-                {
-                    valuesEnum = nonGenericDict.Values;
-                }
-                else if (dictObj != null)
-                {
-                    var propValues = dictObj.GetType().GetProperty("Values", BindingFlags.Public | BindingFlags.Instance);
-                    valuesEnum = propValues?.GetValue(dictObj, null) as IEnumerable;
-                }
-
-                if (valuesEnum == null)
-                    return result;
-
-                const BindingFlags FI = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+                var activeIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (object modObj in valuesEnum)
                 {
-                    if (modObj == null)
+                    if (!TryReadActiveExternalModHeader(modObj, configObj, out string id, out object infoObj))
                         continue;
 
-                    Type modType = modObj.GetType();
-                    bool isLoaded = true;
-                    var pIsLoaded = modType.GetProperty("IsLoaded", FI);
-                    if (pIsLoaded != null && pIsLoaded.PropertyType == typeof(bool))
-                        isLoaded = (bool)pIsLoaded.GetValue(modObj, null);
+                    if (!string.IsNullOrEmpty(id))
+                        activeIds.Add(id);
 
-                    object infoObj = modType.GetProperty("Info", FI)?.GetValue(modObj, null)
-                        ?? modType.GetField("Info", FI)?.GetValue(modObj);
-                    if (infoObj == null)
-                        continue;
-
-                    Type infoType = infoObj.GetType();
-                    string id = (infoType.GetProperty("Id", FI)?.GetValue(infoObj, null)
-                        ?? infoType.GetField("Id", FI)?.GetValue(infoObj)) as string ?? string.Empty;
-                    if (string.Equals(id, SelfModId, StringComparison.OrdinalIgnoreCase)
-                        || id.IndexOf("tabcoopmod", StringComparison.OrdinalIgnoreCase) >= 0)
-                        continue;
-
-                    bool enabled = true;
-                    var pEnabled = infoType.GetProperty("Enabled", FI);
-                    if (pEnabled != null && pEnabled.PropertyType == typeof(bool))
-                        enabled = (bool)pEnabled.GetValue(infoObj, null);
-
-                    if (!isLoaded || !enabled)
-                        continue;
-
-                    if (configObj != null && _methodIsGloballyDisabled != null && !string.IsNullOrEmpty(id))
-                    {
-                        try
-                        {
-                            if ((bool)_methodIsGloballyDisabled.Invoke(configObj, new object[] { id }))
-                                continue;
-                        }
-                        catch { }
-                    }
-
-                    string displayName = (infoType.GetProperty("Name", FI)?.GetValue(infoObj, null)
-                        ?? infoType.GetField("Name", FI)?.GetValue(infoObj)) as string;
-                    string version = (infoType.GetProperty("Version", FI)?.GetValue(infoObj, null)
-                        ?? infoType.GetField("Version", FI)?.GetValue(infoObj)) as string ?? string.Empty;
+                    string displayName = (_pInfoName?.GetValue(infoObj, null)
+                        ?? _fInfoName?.GetValue(infoObj)) as string;
+                    string version = (_pInfoVersion?.GetValue(infoObj, null)
+                        ?? _fInfoVersion?.GetValue(infoObj)) as string ?? string.Empty;
                     bool isCampaign = false;
-                    var pCampaign = infoType.GetProperty("IsCampaign", FI);
-                    if (pCampaign != null && pCampaign.PropertyType == typeof(bool))
-                        isCampaign = (bool)pCampaign.GetValue(infoObj, null);
+                    if (_pInfoIsCampaign != null && _pInfoIsCampaign.PropertyType == typeof(bool))
+                        isCampaign = (bool)_pInfoIsCampaign.GetValue(infoObj, null);
 
-                    string modPath = (modType.GetProperty("ModPath", FI)?.GetValue(modObj, null)
-                        ?? modType.GetField("ModPath", FI)?.GetValue(modObj)) as string ?? string.Empty;
-                    Assembly modAsm = (modType.GetProperty("ModAssembly", FI)?.GetValue(modObj, null)
-                        ?? modType.GetField("ModAssembly", FI)?.GetValue(modObj)) as Assembly;
+                    string modPath = (_pModPath?.GetValue(modObj, null)
+                        ?? _fModPath?.GetValue(modObj)) as string ?? string.Empty;
+                    Assembly modAsm = (_pModAssembly?.GetValue(modObj, null)
+                        ?? _fModAssembly?.GetValue(modObj)) as Assembly;
 
                     var audit = ModLoaderSubModAuditor.AuditMod(id, displayName, version, isCampaign, modPath, modAsm);
                     result.Add(audit);
+                }
+
+                lock (_activeModIdsLock)
+                {
+                    _cachedActiveModIds = activeIds;
+                    _cachedActiveModIdsEpoch = ModLoaderSubModAuditor.AssemblyLoadEpoch;
+                    _cachedActiveModIdsWallMs = Stopwatch.GetTimestamp() * 1000L / Stopwatch.Frequency;
                 }
 
                 if (result.Count > 1)
@@ -261,15 +383,47 @@ namespace TABCoopMod.Core
 
         public static bool HasActiveMod(string modId)
         {
-            if (string.IsNullOrEmpty(modId))
+            return HasActiveMod(modId, freezeCache: false);
+        }
+
+        /// <summary>
+        /// Checks whether an external sub-mod ID is currently loaded and enabled in ModLoader
+        /// without invoking filesystem auditing or CIL scanning. Cached by AssemblyLoadEpoch + TTL
+        /// (or frozen for the duration of a synced match when <paramref name="freezeCache"/> is true).
+        /// </summary>
+        internal static bool HasActiveMod(string modId, bool freezeCache)
+        {
+            if (string.IsNullOrEmpty(modId) || !IsModLoaderRuntime || _typeModManager == null)
                 return false;
-            var audits = GetActiveExternalModAudits();
-            for (int i = 0; i < audits.Count; i++)
+
+            int asmEpoch = ModLoaderSubModAuditor.AssemblyLoadEpoch;
+            long nowMs = Stopwatch.GetTimestamp() * 1000L / Stopwatch.Frequency;
+
+            HashSet<string> snapshot = Volatile.Read(ref _cachedActiveModIds);
+            if (snapshot != null
+                && Volatile.Read(ref _cachedActiveModIdsEpoch) == asmEpoch
+                && (freezeCache || (nowMs - Interlocked.Read(ref _cachedActiveModIdsWallMs)) < ActiveModIdsCacheTtlMs))
             {
-                if (string.Equals(audits[i].Id, modId, StringComparison.OrdinalIgnoreCase))
-                    return true;
+                return snapshot.Contains(modId);
             }
-            return false;
+
+            lock (_activeModIdsLock)
+            {
+                snapshot = _cachedActiveModIds;
+                if (snapshot != null
+                    && _cachedActiveModIdsEpoch == asmEpoch
+                    && (freezeCache || (nowMs - _cachedActiveModIdsWallMs) < ActiveModIdsCacheTtlMs))
+                {
+                    return snapshot.Contains(modId);
+                }
+
+                snapshot = QueryActiveExternalModIdsCore();
+                _cachedActiveModIds = snapshot;
+                Volatile.Write(ref _cachedActiveModIdsEpoch, asmEpoch);
+                Interlocked.Exchange(ref _cachedActiveModIdsWallMs, nowMs);
+                Interlocked.Increment(ref DiagActiveModIdsRefreshCount);
+                return snapshot.Contains(modId);
+            }
         }
 
         /// <summary>
@@ -389,8 +543,16 @@ namespace TABCoopMod.Core
             }
 
             string loaderVer = string.IsNullOrEmpty(ModLoaderVersion) ? "unknown" : ModLoaderVersion;
-            var certifiedMods = GetActiveCertifiedSyncedMods();
-            var syncMods = GetActiveSyncAffectingMods();
+            var allAudits = GetActiveExternalModAudits();
+            var certifiedMods = new List<SubModAuditRecord>();
+            var syncMods = new List<SubModAuditRecord>();
+            for (int i = 0; i < allAudits.Count; i++)
+            {
+                if (allAudits[i].Safety == SubModSyncSafety.CertifiedSynced)
+                    certifiedMods.Add(allAudits[i]);
+                else if (allAudits[i].Safety == SubModSyncSafety.SyncAffecting)
+                    syncMods.Add(allAudits[i]);
+            }
 
             string certifiedSuffix = string.Empty;
             if (certifiedMods.Count > 0)
