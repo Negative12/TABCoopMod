@@ -516,6 +516,7 @@ namespace TABCoopMod.Determinism
             FireOnUpdateDeterministicPatch.ResetFadeStates();
             DXHelperTaskExecuteOnlyAfterTimePatch.ResetCache();
             Core.GameBridge.ResetDeterministicEnhancerCache();
+            ResetPhys2DiagCounters();
             SyncedDynamicBodyCount = 0;
         }
 
@@ -3167,6 +3168,22 @@ namespace TABCoopMod.Determinism
         private static int[] _physModCounts;
         private static int[] _physDynCounts;
 
+        // T1-4 fine-grained physFor2 breakdown telemetry (EMA ms/step, sampled only when DiagPerfSamplingActive)
+        internal static double DiagPhys2Phase1Ms;
+        internal static double DiagPhys2Phase2AMs;
+        internal static double DiagPhys2Phase2BMs;
+        internal static double DiagPhys2M6AdvMs;
+        internal static double DiagPhys2CrossedAvg;
+
+        internal static void ResetPhys2DiagCounters()
+        {
+            DiagPhys2Phase1Ms = 0.0;
+            DiagPhys2Phase2AMs = 0.0;
+            DiagPhys2Phase2BMs = 0.0;
+            DiagPhys2M6AdvMs = 0.0;
+            DiagPhys2CrossedAvg = 0.0;
+        }
+
         internal static unsafe class NativePhysicsDirectAccessor
         {
             private const string NativeDll = "DXPhysicsNative.dll";
@@ -4188,19 +4205,21 @@ namespace TABCoopMod.Determinism
             int heteroTick = DXGame.Current?.IAIterationInt ?? 0;
             int midpointMode = detPhysActive ? ZombieMidpointCanceller.ModeOff : ZombieMidpointCanceller.BeginPhysicsStep(posScaleInt, velScaleInt, workerCount);
 
+            long tPhys1Start = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
             if (workerCount == 1)
             {
                 ProcessPhysicsReadbackWorker(0, bodies, start, end, posScaleInt, posScale, invPosScale, velScaleInt, velScale, invVelScale, nCells, maxCoord, collectPull, pullColdScan, activePullSet, midpointMode, heteroUlp, heteroTick);
             }
             else
             {
-                Parallel.For(0, workerCount, w =>
+                SimWorkerPool.Shared.Run(workerCount, w =>
                 {
                     int wStart = start + (int)(((long)total * w) / workerCount);
                     int wEnd = start + (int)(((long)total * (w + 1)) / workerCount);
                     ProcessPhysicsReadbackWorker(w, bodies, wStart, wEnd, posScaleInt, posScale, invPosScale, velScaleInt, velScale, invVelScale, nCells, maxCoord, collectPull, pullColdScan, activePullSet, midpointMode, heteroUlp, heteroTick);
                 });
             }
+            long tPhys2AStart = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
 
             if (collectPull)
             {
@@ -4236,9 +4255,12 @@ namespace TABCoopMod.Determinism
 
             // Phase 2B: Drain ALL crossed writes (Chipmunk + managed ent.Position / DXWorldGrid.SetNewCellFor)
             // sequentially in ascending worker + body index order.
+            long tPhys2BStart = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
+            int crossedTotal = 0;
             for (int w = 0; w < workerCount; w++)
             {
                 var cq = _physCrossedQueues[w];
+                crossedTotal += cq.Count;
                 for (int i = 0; i < cq.Count; i++)
                 {
                     var c = cq[i];
@@ -4266,7 +4288,22 @@ namespace TABCoopMod.Determinism
                 cq.Clear();
             }
 
+            long tM6AdvStart = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
             SwarmAlgorithmicOptManager.AdvanceKinematicCrowdPostPhysicsStep();
+            if (samplePerf)
+            {
+                long tM6AdvEnd = System.Diagnostics.Stopwatch.GetTimestamp();
+                double toMs = 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                double p1 = (tPhys2AStart - tPhys1Start) * toMs;
+                double p2a = (tPhys2BStart - tPhys2AStart) * toMs;
+                double p2b = (tM6AdvStart - tPhys2BStart) * toMs;
+                double m6 = (tM6AdvEnd - tM6AdvStart) * toMs;
+                DiagPhys2Phase1Ms = DiagPhys2Phase1Ms <= 0.0 ? p1 : DiagPhys2Phase1Ms * 0.85 + p1 * 0.15;
+                DiagPhys2Phase2AMs = DiagPhys2Phase2AMs <= 0.0 ? p2a : DiagPhys2Phase2AMs * 0.85 + p2a * 0.15;
+                DiagPhys2Phase2BMs = DiagPhys2Phase2BMs <= 0.0 ? p2b : DiagPhys2Phase2BMs * 0.85 + p2b * 0.15;
+                DiagPhys2M6AdvMs = DiagPhys2M6AdvMs <= 0.0 ? m6 : DiagPhys2M6AdvMs * 0.85 + m6 * 0.15;
+                DiagPhys2CrossedAvg = DiagPhys2CrossedAvg <= 0.0 ? crossedTotal : DiagPhys2CrossedAvg * 0.85 + crossedTotal * 0.15;
+            }
 
             if (midpointMode != ZombieMidpointCanceller.ModeOff)
             {

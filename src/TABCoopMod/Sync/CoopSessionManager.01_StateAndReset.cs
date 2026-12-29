@@ -1615,6 +1615,8 @@ namespace TABCoopMod.Sync
         private const byte SessionStartProtoFlag_DisableResumeCountdown = 1 << 6;
         private const byte SessionStartProtoFlag_DetPhysics = 1 << 7;
         private const byte SessionStartSwarmFlag_ExpParLogic = 1 << 3;
+        private const byte SessionStartSwarmFlag_ExpZone0FourColor = 1 << 4;
+        private const byte SessionStartSwarmFlag_M4Precomp = 1 << 5;
         private static bool _useCompactWireProtocol;
         public static bool SyncedAdaptivePhysicsIterations { get; private set; }
         public static bool SyncedDeterministicPhysics { get; private set; }
@@ -1622,6 +1624,8 @@ namespace TABCoopMod.Sync
         public static bool ExperimentalPhysicsOverride { get; private set; }
         public static bool IsExperimentalPhysicsLockedByEnv => TestHarnessConfig.HasDeterministicPhysicsEnv;
         public static bool SyncedExperimentalParallelLogic { get; private set; }
+        public static bool SyncedExpZone0FourColor { get; private set; } = true;
+        public static bool SyncedOptHumanWatchPrecomp { get; private set; } = true;
         /// <summary>Host-controlled lobby toggle for experimental two-phase parallel logic executor (synced via LobbyRosterSync &amp; SessionStart).</summary>
         public static bool ExperimentalParallelLogic { get; private set; }
         public static bool IsExperimentalParallelLogicLockedByEnv => TestHarnessConfig.HasExperimentalParallelLogicEnv;

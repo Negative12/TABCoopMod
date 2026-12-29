@@ -62,6 +62,7 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
             public ulong CreationSeq;
             public bool IsLocalCosmetic;
             public bool HasCollisionCallback;
+            public int GridCell;
             public DXPhysicBody ManagedBody;
             public object UserData;
         }
@@ -158,6 +159,24 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
         private ulong _creationSeq;
         private int _aliveCount;
 
+        // Immutable read-only snapshot published by RebuildDynamicTopologyInternal so lock-free
+        // spatial query readers never race with concurrent topology rebuilds or array resizes.
+        private sealed class DynTopologySnapshot
+        {
+            public static readonly DynTopologySnapshot Empty = new DynTopologySnapshot
+            {
+                DynSlots = Array.Empty<int>(),
+                DynCount = 0,
+                RectSlots = Array.Empty<int>(),
+                RectCount = 0
+            };
+
+            public int[] DynSlots;
+            public int DynCount;
+            public int[] RectSlots;
+            public int RectCount;
+        }
+
         // Canonical sorted slot lists (rebuilt lazily when topology changes)
         private readonly object _gridRebuildLock = new object();
         private readonly object _movedOutsideLock = new object();
@@ -167,6 +186,7 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
         private int _cosmeticCount;
         private int[] _dynRectSlots = new int[64];
         private int _dynRectCount;
+        private volatile DynTopologySnapshot _dynTopoSnap = DynTopologySnapshot.Empty;
         private volatile bool _dynTopologyDirty = true;
 
         // Static spatial CSR grid (rebuilt lazily when any static body mutates)
@@ -187,12 +207,23 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
         private readonly int[][] _colorCells = new int[9][];
         private readonly int[] _colorCounts = new int[9];
 
-        // Dynamic query grid cache (retains last step's cell-sorted regular dynamic bodies for RayCast/Query)
+        // Dynamic query grid cache (retains last step's cell-sorted regular dynamic bodies for RayCast/Query).
+        // Mutations between 12Hz Steps (CreateBody, SetPosition cell-cross, SetSize, SetCollisionMask,
+        // SetBodyType -> dynamic) record into a deduplicated growable delta overlay so DisposeBody/CreateBody
+        // never invalidate the spatial grid or trigger mid-tick 30k Array.Sort rebuilds.
         private volatile bool _dynQueryGridValid;
         private int[] _onMapUngriddedDynSlots = new int[256];
         private int _onMapUngriddedDynCount;
-        private readonly int[] _movedOutsideStepSlots = new int[256];
-        private int _movedOutsideStepCount;
+        private int _offMapNearDynCount;
+        private int _offMapFarDynCount;
+        private int[] _outsideDeltaSlots = new int[1024];
+        private int _outsideDeltaCount;
+        private int[] _outsideDeltaStamp = new int[4096];
+        private int _outsideDeltaEpoch = 1;
+        private long _diagTopoRebuildCount;
+        private long _diagFallbackFullScanCount;
+        private long _diagQueryTicks;
+        private long _diagQueryCount;
 
         // Precomputed per-(color, worker) contact lists built once per Step() before the solver iterations.
         // Eliminates (iters - 1)x redundant ISqrt64, 64-bit divisions, and non-touching neighbor scans.
@@ -252,6 +283,20 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
         public int LastActiveDynamicCount { get; private set; }
         public int LastStaticCount => _staticCount;
         public int AliveBodyCount => _aliveCount;
+        public long DiagTopoRebuildCount => Volatile.Read(ref _diagTopoRebuildCount);
+        public long DiagFallbackFullScanCount => Volatile.Read(ref _diagFallbackFullScanCount);
+        public long DiagQueryCount => Volatile.Read(ref _diagQueryCount);
+        public double DiagQueryMs => Volatile.Read(ref _diagQueryTicks) * (1000.0 / Stopwatch.Frequency);
+        public int LastOutsideDeltaCount => Volatile.Read(ref _outsideDeltaCount);
+        public bool IsDynamicQueryGridValid => _dynQueryGridValid;
+
+        public void ResetQueryDiagnostics()
+        {
+            Volatile.Write(ref _diagTopoRebuildCount, 0L);
+            Volatile.Write(ref _diagFallbackFullScanCount, 0L);
+            Volatile.Write(ref _diagQueryTicks, 0L);
+            Volatile.Write(ref _diagQueryCount, 0L);
+        }
 
         public DeterministicPhysicsEngine()
         {
@@ -321,29 +366,65 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
             _dynTopologyDirty = true;
             _staticGridDirty = true;
             _dynQueryGridValid = false;
+            _dynTopoSnap = DynTopologySnapshot.Empty;
             _onMapUngriddedDynCount = 0;
-            _movedOutsideStepCount = 0;
+            _offMapNearDynCount = 0;
+            _offMapFarDynCount = 0;
+            ResetOutsideDeltaTracker();
+            Volatile.Write(ref _diagTopoRebuildCount, 0L);
+            Volatile.Write(ref _diagFallbackFullScanCount, 0L);
+            Volatile.Write(ref _diagQueryTicks, 0L);
+            Volatile.Write(ref _diagQueryCount, 0L);
             ClearTouchedDynamicCells();
             _pool.Park();
         }
 
+        private void ResetOutsideDeltaTracker()
+        {
+            Volatile.Write(ref _outsideDeltaCount, 0);
+            int nextEpoch = _outsideDeltaEpoch + 1;
+            if (nextEpoch <= 0)
+            {
+                Array.Clear(_outsideDeltaStamp, 0, _outsideDeltaStamp.Length);
+                nextEpoch = 1;
+            }
+            Volatile.Write(ref _outsideDeltaEpoch, nextEpoch);
+        }
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private void MarkDynamicMovedOutsideStep(int slotIdx)
+        private void MarkDynamicOutsideStep(int slotIdx)
         {
             if (!_dynQueryGridValid) return;
+            int ep = Volatile.Read(ref _outsideDeltaEpoch);
+            int[] st = Volatile.Read(ref _outsideDeltaStamp);
+            if ((uint)slotIdx < (uint)st.Length && Volatile.Read(ref st[slotIdx]) == ep)
+                return;
+
             lock (_movedOutsideLock)
             {
                 if (!_dynQueryGridValid) return;
-                int cnt = _movedOutsideStepCount;
-                if (cnt < _movedOutsideStepSlots.Length)
+                ep = _outsideDeltaEpoch;
+                if (slotIdx >= _outsideDeltaStamp.Length)
                 {
-                    _movedOutsideStepSlots[cnt] = slotIdx;
-                    Volatile.Write(ref _movedOutsideStepCount, cnt + 1);
+                    int newLen = _outsideDeltaStamp.Length;
+                    while (newLen <= slotIdx) newLen *= 2;
+                    var grown = new int[newLen];
+                    Array.Copy(_outsideDeltaStamp, grown, _outsideDeltaStamp.Length);
+                    Volatile.Write(ref _outsideDeltaStamp, grown);
                 }
-                else
+                if (_outsideDeltaStamp[slotIdx] == ep)
+                    return;
+                Volatile.Write(ref _outsideDeltaStamp[slotIdx], ep);
+
+                int cnt = _outsideDeltaCount;
+                if (cnt >= _outsideDeltaSlots.Length)
                 {
-                    _dynQueryGridValid = false;
+                    var grown = new int[_outsideDeltaSlots.Length * 2];
+                    Array.Copy(_outsideDeltaSlots, grown, cnt);
+                    Volatile.Write(ref _outsideDeltaSlots, grown);
                 }
+                _outsideDeltaSlots[cnt] = slotIdx;
+                Volatile.Write(ref _outsideDeltaCount, cnt + 1);
             }
         }
 
@@ -409,14 +490,21 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
             s.CreationSeq = ++_creationSeq;
             s.IsLocalCosmetic = (entId & 0x8000000000000000UL) != 0UL;
             s.HasCollisionCallback = ent != null && ent.BodyCollisionCallbackActive;
+            s.GridCell = -1;
             s.ManagedBody = managedBody;
             s.UserData = userData;
 
             _aliveCount++;
             if (bodyType == DXBodyType.Static)
+            {
                 _staticGridDirty = true;
+            }
             else
+            {
                 _dynTopologyDirty = true;
+                if (!s.IsLocalCosmetic && _dynQueryGridValid)
+                    MarkDynamicOutsideStep(idx);
+            }
 
             return MakeHandle(idx, nextGen);
         }
@@ -463,14 +551,24 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
             int qy = FixedMath.FloatToQ16(y);
             if (s.Px != qx || s.Py != qy)
             {
-                int oldPx = s.Px;
-                int oldPy = s.Py;
                 s.Px = qx;
                 s.Py = qy;
                 if (s.BodyType == DXBodyType.Static)
+                {
                     _staticGridDirty = true;
-                else if (_dynQueryGridValid && ((oldPx >> FixedMath.Shift) != (qx >> FixedMath.Shift) || (oldPy >> FixedMath.Shift) != (qy >> FixedMath.Shift)))
-                    MarkDynamicMovedOutsideStep(idx);
+                }
+                else if (_dynQueryGridValid)
+                {
+                    // Compare against the actual Step()-indexed cell (s.GridCell) rather than pre-call Px/Py
+                    // so bodies shifted during Step() Phase 4 cannot silently move >1 cell away from their grid bucket.
+                    int newCx = qx >> FixedMath.Shift;
+                    int newCy = qy >> FixedMath.Shift;
+                    int clampedCx = newCx < 0 ? 0 : (newCx >= GridW ? GridW - 1 : newCx);
+                    int clampedCy = newCy < 0 ? 0 : (newCy >= GridH ? GridH - 1 : newCy);
+                    int newCid = (clampedCy << 9) | clampedCx;
+                    if (s.GridCell != newCid || newCx < 0 || newCx >= GridW || newCy < 0 || newCy >= GridH)
+                        MarkDynamicOutsideStep(idx);
+                }
             }
         }
 
@@ -637,6 +735,8 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                     _staticGridDirty = true;
                 s.BodyType = type;
                 _dynTopologyDirty = true;
+                if ((type == DXBodyType.Dynamic || type == DXBodyType.Kinematic) && !s.IsLocalCosmetic && _dynQueryGridValid)
+                    MarkDynamicOutsideStep(idx);
             }
         }
 
@@ -673,7 +773,7 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
             if (s.BodyType == DXBodyType.Static)
                 _staticGridDirty = true;
             else if (_dynQueryGridValid)
-                MarkDynamicMovedOutsideStep(idx);
+                MarkDynamicOutsideStep(idx);
         }
 
         public uint GetCategoryMask(IntPtr handle)
@@ -725,7 +825,7 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                 if (s.BodyType == DXBodyType.Static)
                     _staticGridDirty = true;
                 else if (_dynQueryGridValid)
-                    MarkDynamicMovedOutsideStep(idx);
+                    MarkDynamicOutsideStep(idx);
             }
         }
 
@@ -735,13 +835,16 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
             ref BodySlot s = ref _slots[idx];
             ulong entId = entity != null ? entity.ID : 0UL;
             bool cosmetic = (entId & 0x8000000000000000UL) != 0UL;
-            if (s.EntityId != entId || s.IsLocalCosmetic != cosmetic)
+            bool wasCosmetic = s.IsLocalCosmetic;
+            if (s.EntityId != entId || wasCosmetic != cosmetic)
             {
                 s.EntityId = entId;
                 s.IsLocalCosmetic = cosmetic;
                 _dynTopologyDirty = true;
                 if (s.BodyType == DXBodyType.Static)
                     _staticGridDirty = true;
+                else if (wasCosmetic && !cosmetic && _dynQueryGridValid)
+                    MarkDynamicOutsideStep(idx);
             }
             s.HasCollisionCallback = entity != null && entity.BodyCollisionCallbackActive;
         }
@@ -750,6 +853,7 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
         {
             _dynTopologyDirty = true;
             _staticGridDirty = true;
+            _dynQueryGridValid = false;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -801,13 +905,16 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
         private SlotCanonicalComparer _slotComparerCached;
 
         /// <summary>
-        /// Pre-rebuilds dirty static CSR grid and canonical dynamic topology on the main thread
-        /// before parallel perception or ExperimentalParallelLogic workers issue concurrent spatial queries.
+        /// Pre-rebuilds dirty static CSR grid on the main thread before parallel perception or
+        /// ExperimentalParallelLogic workers issue concurrent spatial queries.
+        /// When _dynQueryGridValid is already true, dynamic queries use the persistent 12Hz grid
+        /// plus stamped delta overlay directly, avoiding redundant 30Hz 30k-body Array.Sort rebuilds.
         /// </summary>
         public void PrepareForParallelQueries()
         {
             RebuildStaticGridIfNeeded();
-            EnsureDynamicTopologyReady();
+            if (!_dynQueryGridValid || _offMapNearDynCount > 0)
+                EnsureDynamicTopologyReady();
         }
 
         private void EnsureDynamicTopologyReady()
@@ -995,7 +1102,7 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
 
             EnsureSoaCapacity(Math.Max(dynN, 256));
 
-            // Choose worker count politely: 1 thread for small worlds, up to ConfiguredWorkers (max 4) for large swarms
+            // Choose worker count politely: 1 thread for small worlds, up to ConfiguredWorkers (max 8) for large swarms
             int workers = dynN >= 256 ? Math.Max(1, Math.Min(DeterministicPhysicsWorkerPool.MaxWorkers, ConfiguredWorkers)) : 1;
             _pool.EnsureWorkers(workers);
 
@@ -1069,6 +1176,8 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
             int touched = 0;
             _largeCount = 0;
             _onMapUngriddedDynCount = 0;
+            int offMapNear = 0;
+            int offMapFar = 0;
 
             for (int i = 0; i < dynN; i++)
             {
@@ -1084,11 +1193,23 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                 if (s.Shape == DXPhysicalShape.None || s.CollisionMask == 0u)
                 {
                     _bodyCell[i] = -2;
-                    if (s.Shape != DXPhysicalShape.None && inMapWindow)
+                    s.GridCell = -1;
+                    if (s.Shape != DXPhysicalShape.None)
                     {
-                        if (_onMapUngriddedDynCount >= _onMapUngriddedDynSlots.Length)
-                            Array.Resize(ref _onMapUngriddedDynSlots, _onMapUngriddedDynSlots.Length * 2);
-                        _onMapUngriddedDynSlots[_onMapUngriddedDynCount++] = slotIdx;
+                        if (inMapWindow)
+                        {
+                            if (_onMapUngriddedDynCount >= _onMapUngriddedDynSlots.Length)
+                                Array.Resize(ref _onMapUngriddedDynSlots, _onMapUngriddedDynSlots.Length * 2);
+                            _onMapUngriddedDynSlots[_onMapUngriddedDynCount++] = slotIdx;
+                        }
+                        else if (cx >= -64 && cx < GridW + 64 && cy >= -64 && cy < GridH + 64)
+                        {
+                            offMapNear++;
+                        }
+                        else
+                        {
+                            offMapFar++;
+                        }
                     }
                     continue;
                 }
@@ -1097,12 +1218,18 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                 if (!inMapWindow)
                 {
                     _bodyCell[i] = -2;
+                    s.GridCell = -1;
+                    if (cx >= -64 && cx < GridW + 64 && cy >= -64 && cy < GridH + 64)
+                        offMapNear++;
+                    else
+                        offMapFar++;
                     continue;
                 }
 
                 if (s.RadiusQ16 > FixedMath.HalfCellQ16)
                 {
                     _bodyCell[i] = -1;
+                    s.GridCell = -1;
                     _largeSlots[_largeCount++] = slotIdx;
                     continue;
                 }
@@ -1111,6 +1238,7 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                 if (cy < 0) cy = 0; else if (cy >= GridH) cy = GridH - 1;
                 int cid = (cy << 9) | cx;
                 _bodyCell[i] = cid;
+                s.GridCell = cid;
                 if (_cellCounts[cid] == 0)
                 {
                     if (touched >= _touchedCells.Length)
@@ -1120,6 +1248,8 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                 _cellCounts[cid]++;
             }
             _touchedCount = touched;
+            _offMapNearDynCount = offMapNear;
+            _offMapFarDynCount = offMapFar;
 
             for (int c = 0; c < 9; c++) _colorCounts[c] = 0;
             int running = 0;
@@ -1529,6 +1659,11 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                 }
             }
 
+            // Reset delta tracker BEFORE Phase 4 so any ultra-fast body moving >1 cell during Phase 4
+            // is recorded into _outsideDeltaSlots (protecting 3x3 RayCastBody and +-1 QueryRadius scans).
+            ResetOutsideDeltaTracker();
+            _dynQueryGridValid = true;
+
             // Phase 4: Integrate p += v*dt + b + Swept-Slide Static Clamp + Write Back (100% parallel)
             if (regCount > 0)
             {
@@ -1563,6 +1698,17 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                             // Keep SoA positions updated for subsequent spatial queries before next step!
                             sPx[i] = s.Px;
                             sPy[i] = s.Py;
+
+                            int gCid = s.GridCell;
+                            if (gCid >= 0)
+                            {
+                                int gx = gCid & 511;
+                                int gy = gCid >> 9;
+                                int ncx = s.Px >> FixedMath.Shift;
+                                int ncy = s.Py >> FixedMath.Shift;
+                                if (Math.Abs(ncx - gx) > 1 || Math.Abs(ncy - gy) > 1 || ncx < 0 || ncx >= GridW || ncy < 0 || ncy >= GridH)
+                                    MarkDynamicOutsideStep(slotIdx);
+                            }
                         }
                     }
                 });
@@ -1628,8 +1774,6 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                 }
             }
 
-            _movedOutsideStepCount = 0;
-            _dynQueryGridValid = true;
             _pool.Park();
 
             long tEnd = Stopwatch.GetTimestamp();
@@ -1639,6 +1783,7 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
 
         private void RebuildDynamicTopologyInternal(SlotCanonicalComparer cmp)
         {
+            Interlocked.Increment(ref _diagTopoRebuildCount);
             _dynCount = 0;
             _cosmeticCount = 0;
             _dynRectCount = 0;
@@ -1670,6 +1815,18 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
             if (_dynCount > 1) Array.Sort(_dynSlots, 0, _dynCount, cmp);
             if (_dynRectCount > 1) Array.Sort(_dynRectSlots, 0, _dynRectCount, cmp);
             if (_cosmeticCount > 1) Array.Sort(_cosmeticSlots, 0, _cosmeticCount, cmp);
+
+            int[] dynSnap = _dynCount > 0 ? new int[_dynCount] : Array.Empty<int>();
+            if (_dynCount > 0) Array.Copy(_dynSlots, dynSnap, _dynCount);
+            int[] rectSnap = _dynRectCount > 0 ? new int[_dynRectCount] : Array.Empty<int>();
+            if (_dynRectCount > 0) Array.Copy(_dynRectSlots, rectSnap, _dynRectCount);
+            _dynTopoSnap = new DynTopologySnapshot
+            {
+                DynSlots = dynSnap,
+                DynCount = _dynCount,
+                RectSlots = rectSnap,
+                RectCount = _dynRectCount
+            };
         }
 
         // =========================================================================
@@ -2404,6 +2561,25 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
         {
             hitFraction = 1f;
             if (mask == 0u) return null;
+            bool samplePerf = DeterministicSandboxPatches.DiagPerfSamplingActive;
+            long qt0 = samplePerf ? Stopwatch.GetTimestamp() : 0L;
+            try
+            {
+                return RayCastBodyCore(a, b, mask, out hitFraction);
+            }
+            finally
+            {
+                if (samplePerf)
+                {
+                    Interlocked.Add(ref _diagQueryTicks, Stopwatch.GetTimestamp() - qt0);
+                    Interlocked.Increment(ref _diagQueryCount);
+                }
+            }
+        }
+
+        private DXPhysicBody RayCastBodyCore(PointF a, PointF b, uint mask, out float hitFraction)
+        {
+            hitFraction = 1f;
             RebuildStaticGridIfNeeded();
 
             long ax = FixedMath.FloatToQ16(a.X), ay = FixedMath.FloatToQ16(a.Y);
@@ -2445,7 +2621,7 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
             if (steps <= 0) steps = 1;
             int prevCid = -1;
 
-            bool useDynGrid = (mask & ~1u) != 0u && _dynQueryGridValid && !_dynTopologyDirty;
+            bool useDynGrid = (mask & ~1u) != 0u && _dynQueryGridValid;
 
             for (int st = 0; st <= steps; st++)
             {
@@ -2484,10 +2660,10 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                             int j0 = _cellStart[ncid], j1 = j0 + cnt;
                             for (int j = j0; j < j1; j++)
                             {
-                                if ((_sCat[j] & mask) == 0u) continue;
                                 int slotIdx = _sortedToSlot[j];
                                 ref BodySlot ds = ref _slots[slotIdx];
-                                if (!ds.Alive) continue;
+                                if (!ds.Alive || ds.Shape == DXPhysicalShape.None || (ds.CategoryMask & mask) == 0u) continue;
+                                if ((ds.BodyType != DXBodyType.Dynamic && ds.BodyType != DXBodyType.Kinematic) || ds.IsLocalCosmetic || ds.Shape == DXPhysicalShape.Rectangle) continue;
                                 if (SegmentIntersectsCircle(ax, ay, bx, by, ds.Px, ds.Py, ds.RadiusQ16, out long tQ20))
                                     ConsiderHit(slotIdx, tQ20);
                             }
@@ -2496,7 +2672,7 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                 }
             }
 
-            // Check remaining dynamic bodies (large, ungridded/moved outside Step, full-scan fallback before first Step, & dynamic rects)
+            // Check remaining dynamic bodies (large, ungridded/delta outside Step, full-scan fallback before first Step, & dynamic rects)
             if ((mask & ~1u) != 0u)
             {
                 if (useDynGrid)
@@ -2505,7 +2681,8 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                     {
                         int slotIdx = _largeSlots[li];
                         ref BodySlot ds = ref _slots[slotIdx];
-                        if (!ds.Alive || (ds.CategoryMask & mask) == 0u) continue;
+                        if (!ds.Alive || ds.Shape == DXPhysicalShape.None || (ds.CategoryMask & mask) == 0u) continue;
+                        if ((ds.BodyType != DXBodyType.Dynamic && ds.BodyType != DXBodyType.Kinematic) || ds.IsLocalCosmetic || ds.Shape == DXPhysicalShape.Rectangle) continue;
                         if (SegmentIntersectsCircle(ax, ay, bx, by, ds.Px, ds.Py, ds.RadiusQ16, out long tQ20))
                             ConsiderHit(slotIdx, tQ20);
                     }
@@ -2514,18 +2691,27 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                         int slotIdx = _onMapUngriddedDynSlots[ui];
                         ref BodySlot ds = ref _slots[slotIdx];
                         if (!ds.Alive || ds.Shape == DXPhysicalShape.None || (ds.CategoryMask & mask) == 0u) continue;
+                        if ((ds.BodyType != DXBodyType.Dynamic && ds.BodyType != DXBodyType.Kinematic) || ds.IsLocalCosmetic || ds.Shape == DXPhysicalShape.Rectangle) continue;
                         if (ds.Px + ds.RadiusQ16 < minX || ds.Px - ds.RadiusQ16 > maxX || ds.Py + ds.RadiusQ16 < minY || ds.Py - ds.RadiusQ16 > maxY) continue;
                         if (SegmentIntersectsCircle(ax, ay, bx, by, ds.Px, ds.Py, ds.RadiusQ16, out long tQ20))
                             ConsiderHit(slotIdx, tQ20);
                     }
-                    int movedCnt = Volatile.Read(ref _movedOutsideStepCount);
-                    for (int mi = 0; mi < movedCnt; mi++)
+                    int deltaCnt = Volatile.Read(ref _outsideDeltaCount);
+                    int[] deltaSlots = Volatile.Read(ref _outsideDeltaSlots);
+                    for (int mi = 0; mi < deltaCnt; mi++)
                     {
-                        int slotIdx = _movedOutsideStepSlots[mi];
+                        int slotIdx = deltaSlots[mi];
                         ref BodySlot ds = ref _slots[slotIdx];
                         if (!ds.Alive || ds.Shape == DXPhysicalShape.None || (ds.CategoryMask & mask) == 0u) continue;
-                        if (ds.BodyType != DXBodyType.Dynamic && ds.BodyType != DXBodyType.Kinematic) continue;
-                        if (ds.IsLocalCosmetic || ds.Shape == DXPhysicalShape.Rectangle) continue;
+                        if ((ds.BodyType != DXBodyType.Dynamic && ds.BodyType != DXBodyType.Kinematic) || ds.IsLocalCosmetic) continue;
+                        if (ds.Shape == DXPhysicalShape.Rectangle)
+                        {
+                            StaticGeom obb = BuildTempRectGeom(slotIdx, in ds);
+                            if (obb.MaxX < minX || obb.MinX > maxX || obb.MaxY < minY || obb.MinY > maxY) continue;
+                            if (SegmentIntersectsStatic(ax, ay, bx, by, in obb, out long tRectQ20))
+                                ConsiderHit(slotIdx, tRectQ20);
+                            continue;
+                        }
                         if (ds.Px + ds.RadiusQ16 < minX || ds.Px - ds.RadiusQ16 > maxX || ds.Py + ds.RadiusQ16 < minY || ds.Py - ds.RadiusQ16 > maxY) continue;
                         if (SegmentIntersectsCircle(ax, ay, bx, by, ds.Px, ds.Py, ds.RadiusQ16, out long tQ20))
                             ConsiderHit(slotIdx, tQ20);
@@ -2533,10 +2719,14 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                 }
                 else
                 {
+                    Interlocked.Increment(ref _diagFallbackFullScanCount);
                     EnsureDynamicTopologyReady();
-                    for (int i = 0; i < _dynCount; i++)
+                    var fbTopo = _dynTopoSnap;
+                    int[] fbDynSlots = fbTopo.DynSlots;
+                    int fbDynCnt = fbTopo.DynCount;
+                    for (int i = 0; i < fbDynCnt; i++)
                     {
-                        int slotIdx = _dynSlots[i];
+                        int slotIdx = fbDynSlots[i];
                         ref BodySlot ds = ref _slots[slotIdx];
                         if (!ds.Alive || ds.Shape == DXPhysicalShape.None || (ds.CategoryMask & mask) == 0u) continue;
                         if (ds.Px + ds.RadiusQ16 < minX || ds.Px - ds.RadiusQ16 > maxX || ds.Py + ds.RadiusQ16 < minY || ds.Py - ds.RadiusQ16 > maxY) continue;
@@ -2544,11 +2734,15 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                             ConsiderHit(slotIdx, tQ20);
                     }
                 }
-                for (int ri = 0; ri < _dynRectCount; ri++)
+                var rectTopo = _dynTopoSnap;
+                int[] rectSlots = rectTopo.RectSlots;
+                int rectCnt = rectTopo.RectCount;
+                for (int ri = 0; ri < rectCnt; ri++)
                 {
-                    int slotIdx = _dynRectSlots[ri];
+                    int slotIdx = rectSlots[ri];
                     ref BodySlot sr = ref _slots[slotIdx];
-                    if (!sr.Alive || (sr.CategoryMask & mask) == 0u) continue;
+                    if (!sr.Alive || sr.Shape != DXPhysicalShape.Rectangle || (sr.CategoryMask & mask) == 0u) continue;
+                    if ((sr.BodyType != DXBodyType.Dynamic && sr.BodyType != DXBodyType.Kinematic) || sr.IsLocalCosmetic) continue;
                     StaticGeom obb = BuildTempRectGeom(slotIdx, in sr);
                     if (SegmentIntersectsStatic(ax, ay, bx, by, in obb, out long tQ20))
                         ConsiderHit(slotIdx, tQ20);
@@ -2594,6 +2788,24 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
         public void QueryRadius(PointF center, float radius, uint mask, List<DXEntity> outList, int maxResults = int.MaxValue)
         {
             if (outList == null || mask == 0u) return;
+            bool samplePerf = DeterministicSandboxPatches.DiagPerfSamplingActive;
+            long qt0 = samplePerf ? Stopwatch.GetTimestamp() : 0L;
+            try
+            {
+                QueryRadiusCore(center, radius, mask, outList, maxResults);
+            }
+            finally
+            {
+                if (samplePerf)
+                {
+                    Interlocked.Add(ref _diagQueryTicks, Stopwatch.GetTimestamp() - qt0);
+                    Interlocked.Increment(ref _diagQueryCount);
+                }
+            }
+        }
+
+        private void QueryRadiusCore(PointF center, float radius, uint mask, List<DXEntity> outList, int maxResults)
+        {
             RebuildStaticGridIfNeeded();
 
             long qx = FixedMath.FloatToQ16(center.X);
@@ -2642,11 +2854,14 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                 }
             }
 
-            // 2. Dynamic bodies (O(K_local) spatial grid when valid, exact full-scan fallback otherwise)
+            // 2. Dynamic bodies (O(K_local) persistent spatial grid + stamped delta overlay when valid)
             if ((mask & ~1u) != 0u)
             {
-                bool useGrid = _dynQueryGridValid && !_dynTopologyDirty
-                    && rawX0 >= -4 && rawX1 < GridW + 4 && rawY0 >= -4 && rawY1 < GridH + 4;
+                bool touchesNearOffMap = _offMapNearDynCount > 0
+                    && (rawX0 < -4 || rawX1 >= GridW + 4 || rawY0 < -4 || rawY1 >= GridH + 4);
+                bool touchesFarOffMap = _offMapFarDynCount > 0
+                    && (rawX0 < -64 || rawX1 >= GridW + 64 || rawY0 < -64 || rawY1 >= GridH + 64);
+                bool useGrid = _dynQueryGridValid && !touchesNearOffMap && !touchesFarOffMap;
                 if (useGrid)
                 {
                     // Expand cell window by +1 cell to cover bodies that shifted across a cell boundary during Step Phase 4
@@ -2670,6 +2885,7 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                                 if (seenStamp[slotIdx] == stamp) continue;
                                 ref BodySlot ds = ref _slots[slotIdx];
                                 if (!ds.Alive || ds.Shape == DXPhysicalShape.None || (ds.CategoryMask & mask) == 0u) continue;
+                                if ((ds.BodyType != DXBodyType.Dynamic && ds.BodyType != DXBodyType.Kinematic) || ds.IsLocalCosmetic || ds.Shape == DXPhysicalShape.Rectangle) continue;
                                 long sumR = qr + ds.RadiusQ16;
                                 long dx = ds.Px - qx, dy = ds.Py - qy;
                                 if (Math.Abs(dx) > sumR || Math.Abs(dy) > sumR) continue;
@@ -2682,13 +2898,14 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                         }
                     }
 
-                    // Large dynamic circles (>0.5 radius), on-map CollisionMask==0 bodies, and bodies moved outside Step()
+                    // Large dynamic circles (>0.5 radius), on-map CollisionMask==0 bodies, and bodies spawned/moved outside Step()
                     for (int li = 0; li < _largeCount; li++)
                     {
                         int slotIdx = _largeSlots[li];
                         if (seenStamp[slotIdx] == stamp) continue;
                         ref BodySlot ds = ref _slots[slotIdx];
                         if (!ds.Alive || ds.Shape == DXPhysicalShape.None || (ds.CategoryMask & mask) == 0u) continue;
+                        if ((ds.BodyType != DXBodyType.Dynamic && ds.BodyType != DXBodyType.Kinematic) || ds.IsLocalCosmetic || ds.Shape == DXPhysicalShape.Rectangle) continue;
                         long sumR = qr + ds.RadiusQ16;
                         long dx = ds.Px - qx, dy = ds.Py - qy;
                         if (Math.Abs(dx) > sumR || Math.Abs(dy) > sumR) continue;
@@ -2704,6 +2921,7 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                         if (seenStamp[slotIdx] == stamp) continue;
                         ref BodySlot ds = ref _slots[slotIdx];
                         if (!ds.Alive || ds.Shape == DXPhysicalShape.None || (ds.CategoryMask & mask) == 0u) continue;
+                        if ((ds.BodyType != DXBodyType.Dynamic && ds.BodyType != DXBodyType.Kinematic) || ds.IsLocalCosmetic || ds.Shape == DXPhysicalShape.Rectangle) continue;
                         long sumR = qr + ds.RadiusQ16;
                         long dx = ds.Px - qx, dy = ds.Py - qy;
                         if (Math.Abs(dx) > sumR || Math.Abs(dy) > sumR) continue;
@@ -2713,16 +2931,25 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                             hitSlots.Add(slotIdx);
                         }
                     }
-                    int movedCnt = Volatile.Read(ref _movedOutsideStepCount);
-                    for (int mi = 0; mi < movedCnt; mi++)
+                    int deltaCnt = Volatile.Read(ref _outsideDeltaCount);
+                    int[] deltaSlots = Volatile.Read(ref _outsideDeltaSlots);
+                    for (int mi = 0; mi < deltaCnt; mi++)
                     {
-                        int slotIdx = _movedOutsideStepSlots[mi];
+                        int slotIdx = deltaSlots[mi];
                         if (seenStamp[slotIdx] == stamp) continue;
                         ref BodySlot ds = ref _slots[slotIdx];
                         if (!ds.Alive || ds.Shape == DXPhysicalShape.None || (ds.CategoryMask & mask) == 0u) continue;
-                        if (ds.BodyType != DXBodyType.Dynamic && ds.BodyType != DXBodyType.Kinematic) continue;
-                        if (ds.IsLocalCosmetic) continue;
-                        if (ds.Shape == DXPhysicalShape.Rectangle) continue;
+                        if ((ds.BodyType != DXBodyType.Dynamic && ds.BodyType != DXBodyType.Kinematic) || ds.IsLocalCosmetic) continue;
+                        if (ds.Shape == DXPhysicalShape.Rectangle)
+                        {
+                            StaticGeom obb = BuildTempRectGeom(slotIdx, in ds);
+                            if (IsNearStatic(qx, qy, qr, qr2, &obb))
+                            {
+                                seenStamp[slotIdx] = stamp;
+                                hitSlots.Add(slotIdx);
+                            }
+                            continue;
+                        }
                         long sumR = qr + ds.RadiusQ16;
                         long dx = ds.Px - qx, dy = ds.Py - qy;
                         if (Math.Abs(dx) > sumR || Math.Abs(dy) > sumR) continue;
@@ -2735,10 +2962,14 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                 }
                 else
                 {
+                    Interlocked.Increment(ref _diagFallbackFullScanCount);
                     EnsureDynamicTopologyReady();
-                    for (int i = 0; i < _dynCount; i++)
+                    var fbTopo = _dynTopoSnap;
+                    int[] fbDynSlots = fbTopo.DynSlots;
+                    int fbDynCnt = fbTopo.DynCount;
+                    for (int i = 0; i < fbDynCnt; i++)
                     {
-                        int slotIdx = _dynSlots[i];
+                        int slotIdx = fbDynSlots[i];
                         if (seenStamp[slotIdx] == stamp) continue;
                         ref BodySlot ds = ref _slots[slotIdx];
                         if (!ds.Alive || ds.Shape == DXPhysicalShape.None || (ds.CategoryMask & mask) == 0u) continue;
@@ -2753,12 +2984,16 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                     }
                 }
 
-                for (int ri = 0; ri < _dynRectCount; ri++)
+                var rectTopo = _dynTopoSnap;
+                int[] rectSlots = rectTopo.RectSlots;
+                int rectCnt = rectTopo.RectCount;
+                for (int ri = 0; ri < rectCnt; ri++)
                 {
-                    int slotIdx = _dynRectSlots[ri];
+                    int slotIdx = rectSlots[ri];
                     if (seenStamp[slotIdx] == stamp) continue;
                     ref BodySlot sr = ref _slots[slotIdx];
-                    if (!sr.Alive || (sr.CategoryMask & mask) == 0u) continue;
+                    if (!sr.Alive || sr.Shape != DXPhysicalShape.Rectangle || (sr.CategoryMask & mask) == 0u) continue;
+                    if ((sr.BodyType != DXBodyType.Dynamic && sr.BodyType != DXBodyType.Kinematic) || sr.IsLocalCosmetic) continue;
                     StaticGeom obb = BuildTempRectGeom(slotIdx, in sr);
                     if (IsNearStatic(qx, qy, qr, qr2, &obb))
                     {
@@ -2782,6 +3017,24 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
         public void QueryArea(RectangleF area, uint mask, List<DXEntity> outList)
         {
             if (outList == null || mask == 0u) return;
+            bool samplePerf = DeterministicSandboxPatches.DiagPerfSamplingActive;
+            long qt0 = samplePerf ? Stopwatch.GetTimestamp() : 0L;
+            try
+            {
+                QueryAreaCore(area, mask, outList);
+            }
+            finally
+            {
+                if (samplePerf)
+                {
+                    Interlocked.Add(ref _diagQueryTicks, Stopwatch.GetTimestamp() - qt0);
+                    Interlocked.Increment(ref _diagQueryCount);
+                }
+            }
+        }
+
+        private void QueryAreaCore(RectangleF area, uint mask, List<DXEntity> outList)
+        {
             RebuildStaticGridIfNeeded();
 
             long minX = FixedMath.FloatToQ16(area.Left);
@@ -2828,8 +3081,11 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
 
             if ((mask & ~1u) != 0u)
             {
-                bool useGrid = _dynQueryGridValid && !_dynTopologyDirty
-                    && rawX0 >= -4 && rawX1 < GridW + 4 && rawY0 >= -4 && rawY1 < GridH + 4;
+                bool touchesNearOffMap = _offMapNearDynCount > 0
+                    && (rawX0 < -4 || rawX1 >= GridW + 4 || rawY0 < -4 || rawY1 >= GridH + 4);
+                bool touchesFarOffMap = _offMapFarDynCount > 0
+                    && (rawX0 < -64 || rawX1 >= GridW + 64 || rawY0 < -64 || rawY1 >= GridH + 64);
+                bool useGrid = _dynQueryGridValid && !touchesNearOffMap && !touchesFarOffMap;
                 if (useGrid)
                 {
                     int gx0 = Math.Max(0, rawX0 - 1);
@@ -2852,6 +3108,7 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                                 if (seenStamp[slotIdx] == stamp) continue;
                                 ref BodySlot ds = ref _slots[slotIdx];
                                 if (!ds.Alive || ds.Shape == DXPhysicalShape.None || (ds.CategoryMask & mask) == 0u) continue;
+                                if ((ds.BodyType != DXBodyType.Dynamic && ds.BodyType != DXBodyType.Kinematic) || ds.IsLocalCosmetic || ds.Shape == DXPhysicalShape.Rectangle) continue;
                                 if (ds.Px + ds.RadiusQ16 < minX || ds.Px - ds.RadiusQ16 > maxX || ds.Py + ds.RadiusQ16 < minY || ds.Py - ds.RadiusQ16 > maxY) continue;
                                 seenStamp[slotIdx] = stamp;
                                 hitSlots.Add(slotIdx);
@@ -2865,6 +3122,7 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                         if (seenStamp[slotIdx] == stamp) continue;
                         ref BodySlot ds = ref _slots[slotIdx];
                         if (!ds.Alive || ds.Shape == DXPhysicalShape.None || (ds.CategoryMask & mask) == 0u) continue;
+                        if ((ds.BodyType != DXBodyType.Dynamic && ds.BodyType != DXBodyType.Kinematic) || ds.IsLocalCosmetic || ds.Shape == DXPhysicalShape.Rectangle) continue;
                         if (ds.Px + ds.RadiusQ16 < minX || ds.Px - ds.RadiusQ16 > maxX || ds.Py + ds.RadiusQ16 < minY || ds.Py - ds.RadiusQ16 > maxY) continue;
                         seenStamp[slotIdx] = stamp;
                         hitSlots.Add(slotIdx);
@@ -2875,19 +3133,28 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                         if (seenStamp[slotIdx] == stamp) continue;
                         ref BodySlot ds = ref _slots[slotIdx];
                         if (!ds.Alive || ds.Shape == DXPhysicalShape.None || (ds.CategoryMask & mask) == 0u) continue;
+                        if ((ds.BodyType != DXBodyType.Dynamic && ds.BodyType != DXBodyType.Kinematic) || ds.IsLocalCosmetic || ds.Shape == DXPhysicalShape.Rectangle) continue;
                         if (ds.Px + ds.RadiusQ16 < minX || ds.Px - ds.RadiusQ16 > maxX || ds.Py + ds.RadiusQ16 < minY || ds.Py - ds.RadiusQ16 > maxY) continue;
                         seenStamp[slotIdx] = stamp;
                         hitSlots.Add(slotIdx);
                     }
-                    int movedCnt = Volatile.Read(ref _movedOutsideStepCount);
-                    for (int mi = 0; mi < movedCnt; mi++)
+                    int deltaCnt = Volatile.Read(ref _outsideDeltaCount);
+                    int[] deltaSlots = Volatile.Read(ref _outsideDeltaSlots);
+                    for (int mi = 0; mi < deltaCnt; mi++)
                     {
-                        int slotIdx = _movedOutsideStepSlots[mi];
+                        int slotIdx = deltaSlots[mi];
                         if (seenStamp[slotIdx] == stamp) continue;
                         ref BodySlot ds = ref _slots[slotIdx];
                         if (!ds.Alive || ds.Shape == DXPhysicalShape.None || (ds.CategoryMask & mask) == 0u) continue;
-                        if (ds.BodyType != DXBodyType.Dynamic && ds.BodyType != DXBodyType.Kinematic) continue;
-                        if (ds.IsLocalCosmetic || ds.Shape == DXPhysicalShape.Rectangle) continue;
+                        if ((ds.BodyType != DXBodyType.Dynamic && ds.BodyType != DXBodyType.Kinematic) || ds.IsLocalCosmetic) continue;
+                        if (ds.Shape == DXPhysicalShape.Rectangle)
+                        {
+                            StaticGeom obb = BuildTempRectGeom(slotIdx, in ds);
+                            if (obb.MaxX < minX || obb.MinX > maxX || obb.MaxY < minY || obb.MinY > maxY) continue;
+                            seenStamp[slotIdx] = stamp;
+                            hitSlots.Add(slotIdx);
+                            continue;
+                        }
                         if (ds.Px + ds.RadiusQ16 < minX || ds.Px - ds.RadiusQ16 > maxX || ds.Py + ds.RadiusQ16 < minY || ds.Py - ds.RadiusQ16 > maxY) continue;
                         seenStamp[slotIdx] = stamp;
                         hitSlots.Add(slotIdx);
@@ -2895,10 +3162,14 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                 }
                 else
                 {
+                    Interlocked.Increment(ref _diagFallbackFullScanCount);
                     EnsureDynamicTopologyReady();
-                    for (int i = 0; i < _dynCount; i++)
+                    var fbTopo = _dynTopoSnap;
+                    int[] fbDynSlots = fbTopo.DynSlots;
+                    int fbDynCnt = fbTopo.DynCount;
+                    for (int i = 0; i < fbDynCnt; i++)
                     {
-                        int slotIdx = _dynSlots[i];
+                        int slotIdx = fbDynSlots[i];
                         if (seenStamp[slotIdx] == stamp) continue;
                         ref BodySlot ds = ref _slots[slotIdx];
                         if (!ds.Alive || ds.Shape == DXPhysicalShape.None || (ds.CategoryMask & mask) == 0u) continue;
@@ -2906,6 +3177,22 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                         seenStamp[slotIdx] = stamp;
                         hitSlots.Add(slotIdx);
                     }
+                }
+
+                var rectTopo = _dynTopoSnap;
+                int[] rectSlots = rectTopo.RectSlots;
+                int rectCnt = rectTopo.RectCount;
+                for (int ri = 0; ri < rectCnt; ri++)
+                {
+                    int slotIdx = rectSlots[ri];
+                    if (seenStamp[slotIdx] == stamp) continue;
+                    ref BodySlot sr = ref _slots[slotIdx];
+                    if (!sr.Alive || sr.Shape != DXPhysicalShape.Rectangle || (sr.CategoryMask & mask) == 0u) continue;
+                    if ((sr.BodyType != DXBodyType.Dynamic && sr.BodyType != DXBodyType.Kinematic) || sr.IsLocalCosmetic) continue;
+                    StaticGeom obb = BuildTempRectGeom(slotIdx, in sr);
+                    if (obb.MaxX < minX || obb.MinX > maxX || obb.MaxY < minY || obb.MinY > maxY) continue;
+                    seenStamp[slotIdx] = stamp;
+                    hitSlots.Add(slotIdx);
                 }
             }
 

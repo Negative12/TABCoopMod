@@ -338,6 +338,7 @@ namespace TABCoopMod.Determinism
                 ActiveUpdateEntityManager.OnEntityMaskOrTeamRefreshed(__instance);
                 if (PrecomputedPerceptionManager.InWatchWindow)
                     PrecomputedPerceptionManager.NotifyEntityGridOrMaskMutated(__instance);
+                SwarmAlgorithmicOptManager.NotifyPlayerPrecompDirtyEntity(__instance, isDeath: false);
             }
         }
     }

@@ -715,6 +715,8 @@ namespace TABCoopMod.Tests
 
                 // Force engRef onto full-scan path via MarkTopologyDirty while engGrid stays on grid-accelerated path
                 engRef.MarkTopologyDirty();
+                engGrid.ResetQueryDiagnostics();
+                engRef.ResetQueryDiagnostics();
 
                 var listGrid = new List<DXEntity>(64);
                 var listRef = new List<DXEntity>(64);
@@ -742,6 +744,10 @@ namespace TABCoopMod.Tests
                     for (int k = 0; k < listRef.Count; k++)
                         Assert.Equal(listRef[k].ID, listGrid[k].ID);
                 }
+
+                // Ensure engRef genuinely executed brute-force full scans while engGrid stayed 100% grid-accelerated!
+                Assert.True(engRef.DiagFallbackFullScanCount >= 160, $"Expected brute-force fallback on engRef, got {engRef.DiagFallbackFullScanCount}");
+                Assert.Equal(0L, engGrid.DiagFallbackFullScanCount);
 
                 // Verify zero Gen0 allocations across 5,000 steady-state QueryRadius + QueryArea calls
                 listGrid.Clear();
@@ -1074,6 +1080,395 @@ namespace TABCoopMod.Tests
             Assert.Throws<MissingMethodException>(() =>
                 DeterministicPhysicsBodyReflection.InvokeConstructBody(
                     null, typeof(FakeModLoaderPhysicBody), mEntity, null, null));
+        }
+
+        [Fact]
+        public void DeltaOverlay_InterleavedCombatMutations_ZeroTopologyRebuilds_And_ExactMatches()
+        {
+            using (var eng = new DeterministicPhysicsEngine { ConfiguredWorkers = 2 })
+            {
+                const int InitialCount = 800;
+                var handles = new IntPtr[InitialCount];
+                var ents = new DXEntity[InitialCount];
+                var alive = new bool[InitialCount];
+                var posX = new float[InitialCount];
+                var posY = new float[InitialCount];
+
+                for (int i = 0; i < InitialCount; i++)
+                {
+                    float x = 100f + (i % 40) * 1.1f;
+                    float y = 100f + (i / 40) * 1.1f;
+                    ents[i] = MakeStubEntity(10000UL + (ulong)i);
+                    var b = MakeStubBody(ents[i], DXPhysicalShape.Circle);
+                    handles[i] = eng.CreateBody(DXPhysicalShape.Circle, 1f, x, y, 0.35f, 0f, DXBodyType.Dynamic, b, ents[i]);
+                    eng.SetCategoryMask(handles[i], 4u);
+                    eng.SetCollisionMask(handles[i], 1u | 4u);
+                    alive[i] = true;
+                    posX[i] = x;
+                    posY[i] = y;
+                }
+
+                // Initial 12Hz step builds persistent dynamic query grid
+                eng.Step();
+                Assert.True(eng.IsDynamicQueryGridValid);
+                eng.ResetQueryDiagnostics();
+
+                // 1) Regression test for Bug Probe: CreateBody WITHOUT SetCollisionMask/SetPosition
+                //    must remain visible across Query#1, Query#2, RayCastBody, and QueryArea.
+                var freshEnt = MakeStubEntity(990001UL);
+                var freshBody = MakeStubBody(freshEnt, DXPhysicalShape.Circle);
+                IntPtr hFresh = eng.CreateBody(DXPhysicalShape.Circle, 1f, 212.4f, 218.6f, 0.35f, 0f, DXBodyType.Dynamic, freshBody, freshEnt);
+                eng.SetCategoryMask(hFresh, 4u);
+
+                var q1 = new List<DXEntity>();
+                var q2 = new List<DXEntity>();
+                eng.QueryRadius(new PointF(212.4f, 218.6f), 2.0f, 4u, q1);
+                eng.QueryRadius(new PointF(212.4f, 218.6f), 2.0f, 4u, q2);
+                Assert.Contains(freshEnt, q1);
+                Assert.Contains(freshEnt, q2);
+
+                var rayHitFresh = eng.RayCastBody(new PointF(210f, 218.6f), new PointF(215f, 218.6f), 4u, out _);
+                Assert.Same(freshBody, rayHitFresh);
+
+                var areaFresh = new List<DXEntity>();
+                eng.QueryArea(new RectangleF(211f, 217f, 3f, 3f), 4u, areaFresh);
+                Assert.Contains(freshEnt, areaFresh);
+
+                // 2) >256 external cell-crossing SetPosition calls (previously overflowed 256 cap & disabled grid!)
+                for (int i = 0; i < 320; i++)
+                {
+                    posX[i] += 2.25f;
+                    posY[i] += 1.75f;
+                    eng.SetPosition(handles[i], posX[i], posY[i]);
+                }
+                Assert.True(eng.IsDynamicQueryGridValid);
+                Assert.True(eng.LastOutsideDeltaCount >= 321);
+
+                // 3) Dispose 60 bodies & reuse freed slots via CreateBody (including dynamic circle,
+                //    dynamic rectangle, static body, and local cosmetic body) interleaved with queries!
+                var spawnedCircles = new List<(DXEntity Ent, float X, float Y)>();
+                for (int k = 0; k < 60; k++)
+                {
+                    eng.DisposeBody(handles[k]);
+                    alive[k] = false;
+
+                    if (k < 20)
+                    {
+                        var ne = MakeStubEntity(991000UL + (ulong)k);
+                        var nb = MakeStubBody(ne, DXPhysicalShape.Circle);
+                        float nx = 115f + k * 0.8f, ny = 108f;
+                        IntPtr nh = eng.CreateBody(DXPhysicalShape.Circle, 1f, nx, ny, 0.35f, 0f, DXBodyType.Dynamic, nb, ne);
+                        eng.SetCategoryMask(nh, 4u);
+                        spawnedCircles.Add((ne, nx, ny));
+                    }
+                    else if (k == 20)
+                    {
+                        // Reused slot as a Static obstacle (must not appear in dynamic-only mask 4u query)
+                        var se = MakeStubEntity(992000UL);
+                        var sb = MakeStubBody(se, DXPhysicalShape.Rectangle);
+                        IntPtr sh = eng.CreateBody(DXPhysicalShape.Rectangle, 0f, 100f, 100f, 1f, 1f, DXBodyType.Static, sb, se);
+                        eng.SetCategoryMask(sh, 1u);
+                    }
+                    else if (k == 21)
+                    {
+                        // Reused slot as local cosmetic (0x8000...) must never appear in synced queries
+                        var ce = MakeStubEntity(0x8000000000000001UL);
+                        var cb = MakeStubBody(ce, DXPhysicalShape.Circle);
+                        IntPtr ch = eng.CreateBody(DXPhysicalShape.Circle, 1f, 100f, 100f, 0.35f, 0f, DXBodyType.Dynamic, cb, ce);
+                        eng.SetCategoryMask(ch, 4u);
+                    }
+                    else if (k == 22)
+                    {
+                        // Reused slot as mid-tick Dynamic Rectangle (e.g., TrainCarriage) must be found!
+                        var re = MakeStubEntity(992022UL);
+                        var rb = MakeStubBody(re, DXPhysicalShape.Rectangle);
+                        IntPtr rh = eng.CreateBody(DXPhysicalShape.Rectangle, 5f, 250f, 250f, 2f, 2f, DXBodyType.Dynamic, rb, re);
+                        eng.SetCategoryMask(rh, 4u);
+                    }
+
+                    // Interleaved queries + PrepareForParallelQueries must NEVER trigger topology rebuild or full scan!
+                    eng.PrepareForParallelQueries();
+                    var qTmp = new List<DXEntity>();
+                    eng.QueryRadius(new PointF(115f, 108f), 4.0f, 4u, qTmp);
+                    eng.RayCastBody(new PointF(110f, 108f), new PointF(135f, 108f), 4u, out _);
+                }
+
+                // Zero mid-tick 30k Array.Sort rebuilds and zero O(N) full-scan fallbacks!
+                Assert.Equal(0L, eng.DiagTopoRebuildCount);
+                Assert.Equal(0L, eng.DiagFallbackFullScanCount);
+
+                // Verify mid-tick dynamic rectangle is found by both QueryRadius and RayCastBody
+                var rectHits = new List<DXEntity>();
+                eng.QueryRadius(new PointF(250f, 250f), 1.5f, 4u, rectHits);
+                Assert.Contains(rectHits, e => e.ID == 992022UL);
+                var rectRay = eng.RayCastBody(new PointF(247f, 250f), new PointF(253f, 250f), 4u, out _);
+                Assert.Equal(992022UL, (rectRay?.UserData as DXEntity)?.ID);
+
+                // Verify SetCategoryMask live update without stale _sCat in RayCastBody
+                eng.SetCategoryMask(handles[500], 8u);
+                var p500 = eng.GetPosition(handles[500]);
+                var hitCat8 = eng.RayCastBody(new PointF(p500.X - 1f, p500.Y), new PointF(p500.X + 1f, p500.Y), 8u, out _);
+                Assert.Equal(ents[500].ID, (hitCat8?.UserData as DXEntity)?.ID);
+
+                // Verify QueryRadius hits match exact ground-truth surviving/moved/spawned set
+                var actual = new List<DXEntity>();
+                eng.QueryRadius(new PointF(118f, 108f), 6.0f, 4u, actual);
+                // Ensure none of the disposed bodies appear and spawned bodies inside radius appear
+                foreach (var e in actual)
+                {
+                    Assert.NotEqual(0x8000000000000001UL, e.ID);
+                    Assert.NotEqual(992000UL, e.ID);
+                    if (e.ID >= 10000UL && e.ID < 10000UL + InitialCount)
+                        Assert.True(alive[(int)(e.ID - 10000UL)], $"Disposed entity {e.ID} leaked into QueryRadius");
+                }
+                foreach (var sc in spawnedCircles)
+                {
+                    float dx = sc.X - 118f, dy = sc.Y - 108f;
+                    if (dx * dx + dy * dy <= 5.5f * 5.5f)
+                        Assert.Contains(sc.Ent, actual);
+                }
+
+                // Verify Step() resets outside delta overlay cleanly and stays exact
+                eng.Step();
+                Assert.Equal(0, eng.LastOutsideDeltaCount);
+                Assert.Equal(1L, eng.DiagTopoRebuildCount);
+            }
+        }
+
+        [Fact]
+        public void DeterministicPhysics_IsBitExactAcrossWorkers_1_2_4_6_8()
+        {
+            ulong RunWithWorkers(int workers)
+            {
+                using (var eng = new DeterministicPhysicsEngine { ConfiguredWorkers = workers })
+                {
+                    ulong id = 100UL;
+                    for (int s = 0; s < 40; s++)
+                    {
+                        var ent = MakeStubEntity(id++);
+                        var b = MakeStubBody(ent, DXPhysicalShape.Rectangle);
+                        IntPtr h = eng.CreateBody(DXPhysicalShape.Rectangle, 0f, 100f + s * 1.0f, 105f, 1f, 1f, DXBodyType.Static, b, ent);
+                        eng.SetCategoryMask(h, 1u);
+                        eng.SetCollisionMask(h, 0u);
+                    }
+                    var dynH = new IntPtr[600];
+                    for (int i = 0; i < dynH.Length; i++)
+                    {
+                        float x = 102f + (i % 35) * 0.9f;
+                        float y = 100f + (i / 35) * 0.7f;
+                        var ent = MakeStubEntity(50000UL + (ulong)i);
+                        var b = MakeStubBody(ent, DXPhysicalShape.Circle);
+                        IntPtr h = eng.CreateBody(DXPhysicalShape.Circle, 1f, x, y, 0.35f, 0f, DXBodyType.Dynamic, b, ent);
+                        eng.SetCategoryMask(h, 4u);
+                        eng.SetCollisionMask(h, 1u | 4u);
+                        dynH[i] = h;
+                    }
+                    for (int step = 0; step < 8; step++)
+                    {
+                        for (int i = 0; i < dynH.Length; i++)
+                            ApplyMovableForce(eng, dynH[i], 120f, 112f, 2.5f, 1f);
+                        eng.Step();
+                    }
+                    return eng.ComputeExactFixedHash();
+                }
+            }
+
+            ulong h1 = RunWithWorkers(1);
+            Assert.Equal(h1, RunWithWorkers(2));
+            Assert.Equal(h1, RunWithWorkers(4));
+            Assert.Equal(h1, RunWithWorkers(6));
+            Assert.Equal(h1, RunWithWorkers(8));
+        }
+
+        [Fact]
+        public void SimWorkerPool_VaryingWorkerCounts_SleepWake_Reentrancy_And_WorkStealing()
+        {
+            using (var pool = new SimWorkerPool("TestPool-"))
+            {
+                // 1) Varying worker counts including grow-after-sleep (2 -> sleep -> 4 -> 1 -> 6 -> 3)
+                int[] counts = { 2, 4, 1, 6, 3, 2, 6 };
+                foreach (int wc in counts)
+                {
+                    int[] seen = new int[wc];
+                    pool.Run(wc, w => System.Threading.Interlocked.Increment(ref seen[w]));
+                    for (int i = 0; i < wc; i++)
+                        Assert.Equal(1, seen[i]);
+                    if (wc == 2)
+                        System.Threading.Thread.Sleep(5); // force workers through spin -> Dekker sleep
+                }
+
+                // 2) Nested reentrant Run must fall back cleanly without deadlock
+                int outerSum = 0;
+                int innerSum = 0;
+                pool.Run(4, w =>
+                {
+                    System.Threading.Interlocked.Add(ref outerSum, w + 1);
+                    if (w == 0)
+                    {
+                        pool.Run(3, iw => System.Threading.Interlocked.Add(ref innerSum, iw + 1));
+                    }
+                });
+                Assert.Equal(10, outerSum); // 1+2+3+4
+                Assert.Equal(6, innerSum);  // 1+2+3
+
+                // 3) RunChunks dynamic work-stealing covers every chunk exactly once
+                const int Chunks = 64;
+                int[] chunkHits = new int[Chunks];
+                pool.RunChunks(Chunks, 4, c => System.Threading.Interlocked.Increment(ref chunkHits[c]));
+                for (int c = 0; c < Chunks; c++)
+                    Assert.Equal(1, chunkHits[c]);
+
+                // 4) Exception propagation never hangs the barrier
+                Assert.Throws<InvalidOperationException>(() =>
+                {
+                    pool.Run(4, w =>
+                    {
+                        if (w == 2) throw new InvalidOperationException("worker-2-boom");
+                    });
+                });
+
+                // Pool stays completely healthy after an exception
+                int afterOk = 0;
+                pool.Run(4, _ => System.Threading.Interlocked.Increment(ref afterOk));
+                Assert.Equal(4, afterOk);
+
+                // 5) Overflow worker request (> MaxWorkers) still runs EVERY index 0..requestedWorkers-1 exactly once
+                int[] overflowSeen = new int[12];
+                pool.Run(12, w => System.Threading.Interlocked.Increment(ref overflowSeen[w]));
+                for (int i = 0; i < 12; i++)
+                    Assert.Equal(1, overflowSeen[i]);
+            }
+        }
+
+        [Fact]
+        public void SimWorkerPool_RapidAlternatingWorkerCounts_And_Dispose_NoDoubleExecOrHang()
+        {
+            using (var pool = new SimWorkerPool("TestAlt-"))
+            {
+                // Rapidly alternate small -> large worker counts (e.g. 4-color wave Color0=2 -> Color1=8)
+                // to verify per-worker epochs never double-execute idle workers or release barrier early.
+                int[] seq = { 2, 8, 3, 7, 1, 8, 2, 6, 4, 8, 2, 5 };
+                for (int iter = 0; iter < 500; iter++)
+                {
+                    for (int s = 0; s < seq.Length; s++)
+                    {
+                        int wc = seq[s];
+                        int[] seen = new int[8];
+                        pool.Run(wc, w =>
+                        {
+                            // Brief variable work to widen preemption windows across workers
+                            int acc = 0;
+                            for (int k = 0; k < (w + 1) * 16; k++) acc += k;
+                            if (acc < 0) throw new InvalidOperationException();
+                            System.Threading.Interlocked.Increment(ref seen[w]);
+                        });
+                        for (int w = 0; w < 8; w++)
+                            Assert.Equal(w < wc ? 1 : 0, seen[w]);
+                    }
+                }
+            }
+
+            // Concurrent Run + Dispose must never hang, and post-Dispose Run must execute all slices cleanly.
+            var dPool = new SimWorkerPool("TestDisp-");
+            int dummy = 0;
+            dPool.Run(4, _ => System.Threading.Interlocked.Increment(ref dummy));
+            Assert.Equal(4, dummy);
+            dPool.Dispose();
+
+            int[] postSeen = new int[4];
+            dPool.Run(4, w => System.Threading.Interlocked.Increment(ref postSeen[w]));
+            for (int w = 0; w < 4; w++)
+                Assert.Equal(1, postSeen[w]);
+        }
+
+        [Fact]
+        public void DeterministicPhysics_BorderParallelQueries_DynRectQueryArea_And_Phase4SetPosRayCast()
+        {
+            using (var eng = new DeterministicPhysicsEngine { ConfiguredWorkers = 4 })
+            {
+                // 1) Dynamic rectangle (e.g. TrainCarriage) must remain visible in QueryArea AFTER Step() clears delta!
+                var rectEnt = MakeStubEntity(88001UL);
+                var rectBody = MakeStubBody(rectEnt, DXPhysicalShape.Rectangle);
+                IntPtr hRect = eng.CreateBody(DXPhysicalShape.Rectangle, 10f, 30f, 30f, 3f, 2f, DXBodyType.Dynamic, rectBody, rectEnt);
+                eng.SetCategoryMask(hRect, 4u);
+                eng.SetCollisionMask(hRect, uint.MaxValue);
+
+                // Off-map far-parked dormant zombie (CollisionMask=0 at -10000,-10000) must NOT force map-edge fallback
+                var parkedEnt = MakeStubEntity(88002UL);
+                var parkedBody = MakeStubBody(parkedEnt, DXPhysicalShape.Circle);
+                IntPtr hParked = eng.CreateBody(DXPhysicalShape.Circle, 1f, -10000f, -10000f, 0.3f, 0f, DXBodyType.Dynamic, parkedBody, parkedEnt);
+                eng.SetCategoryMask(hParked, 4u);
+                eng.SetCollisionMask(hParked, 0u);
+
+                // Edge unit near West/North map border (x=2, y=2)
+                var edgeEnt = MakeStubEntity(88003UL);
+                var edgeBody = MakeStubBody(edgeEnt, DXPhysicalShape.Circle);
+                IntPtr hEdge = eng.CreateBody(DXPhysicalShape.Circle, 1f, 2.0f, 2.0f, 0.35f, 0f, DXBodyType.Dynamic, edgeBody, edgeEnt);
+                eng.SetCategoryMask(hEdge, 4u);
+                eng.SetCollisionMask(hEdge, uint.MaxValue);
+
+                // Phase-4 cell-shift + SetPosition regression body (starts at 10.95, velocity moves to 11.15 in Phase 4)
+                var shiftEnt = MakeStubEntity(88004UL);
+                var shiftBody = MakeStubBody(shiftEnt, DXPhysicalShape.Circle);
+                IntPtr hShift = eng.CreateBody(DXPhysicalShape.Circle, 1f, 10.95f, 20.0f, 0.35f, 0f, DXBodyType.Dynamic, shiftBody, shiftEnt);
+                eng.SetCategoryMask(hShift, 4u);
+                eng.SetCollisionMask(hShift, uint.MaxValue);
+                eng.SetVelocity(hShift, 2.6f, 0f); // 2.6 * (1/12) * damp ~= +0.21 -> crosses from cell 10 to cell 11!
+
+                eng.Step(1f / 12f);
+                Assert.True(eng.IsDynamicQueryGridValid);
+                eng.ResetQueryDiagnostics();
+
+                // Verify P1-13: QueryArea finds dynamic rectangle post-Step when _outsideDeltaCount == 0
+                var areaHits = new List<DXEntity>();
+                eng.QueryArea(new RectangleF(28f, 28f, 4f, 4f), 4u, areaHits);
+                Assert.Contains(areaHits, e => e.ID == 88001UL);
+
+                // Verify P1-12: SetPosition within cell 11 (11.15 -> 11.95) still triggers delta because GridCell == 10,
+                // so RayCastBody along x=12.2 (cell 12 -> 3x3 checks cells 11..13) MUST hit the body!
+                PointF afterStep = eng.GetPosition(hShift);
+                Assert.True(afterStep.X >= 11.0f && afterStep.X < 11.5f, $"Expected Phase 4 shift into cell 11, got X={afterStep.X}");
+                eng.SetPosition(hShift, 11.95f, 20.0f);
+                var rayHit = eng.RayCastBody(new PointF(12.2f, 18.0f), new PointF(12.2f, 22.0f), 4u, out _);
+                Assert.NotNull(rayHit);
+                Assert.Equal(88004UL, (rayHit.UserData as DXEntity)?.ID);
+
+                // Verify P0-3: With _dynTopologyDirty=true (via CreateBody) + border queries (rawX0 < -4),
+                // parallel queries must have ZERO races and ZERO full-scan fallbacks!
+                var tempEnt = MakeStubEntity(88005UL);
+                var tempBody = MakeStubBody(tempEnt, DXPhysicalShape.Circle);
+                eng.CreateBody(DXPhysicalShape.Circle, 1f, 3.0f, 3.0f, 0.35f, 0f, DXBodyType.Dynamic, tempBody, tempEnt);
+                eng.SetCategoryMask(eng.CreateBody(DXPhysicalShape.Circle, 1f, 4.0f, 4.0f, 0.35f, 0f, DXBodyType.Dynamic, null, null), 4u);
+                eng.PrepareForParallelQueries();
+
+                var exceptions = new System.Collections.Concurrent.ConcurrentBag<Exception>();
+                SimWorkerPool.Shared.Run(8, w =>
+                {
+                    try
+                    {
+                        var localList = new List<DXEntity>(16);
+                        for (int q = 0; q < 100; q++)
+                        {
+                            localList.Clear();
+                            // Border query: center=(2,2), radius=10 -> rawX0 = -9 < -4!
+                            eng.QueryRadius(new PointF(2f, 2f), 10f, 4u, localList);
+                            if (!localList.Exists(e => e.ID == 88003UL))
+                                throw new Exception("Missed edge unit in parallel border QueryRadius");
+
+                            localList.Clear();
+                            eng.QueryArea(new RectangleF(28f, 28f, 4f, 4f), 4u, localList);
+                            if (!localList.Exists(e => e.ID == 88001UL))
+                                throw new Exception("Missed dynamic rect in parallel QueryArea");
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        exceptions.Add(ex);
+                    }
+                });
+                Assert.Empty(exceptions);
+                Assert.Equal(0L, eng.DiagFallbackFullScanCount);
+            }
         }
     }
 }

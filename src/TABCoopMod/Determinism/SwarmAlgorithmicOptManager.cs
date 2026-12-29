@@ -61,7 +61,9 @@ namespace TABCoopMod.Determinism
         internal static bool OptHumanWatchPrecompActive
         {
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            get => TestHarnessConfig.OptHumanWatchPrecomp;
+            get => Sync.CoopSessionManager.IsInSyncedLevel
+                ? Sync.CoopSessionManager.SyncedOptHumanWatchPrecomp
+                : TestHarnessConfig.OptHumanWatchPrecomp;
         }
 
         internal static bool OptWaveMeteringActive
@@ -153,6 +155,10 @@ namespace TABCoopMod.Determinism
             DiagWaveMeterDeferred = 0;
             DiagFarKinematicActiveSum = 0;
             DiagFarKinematicQueuedSteps = 0;
+            DeterministicPhysics.DeterministicPhysicsWorld.Engine.ResetQueryDiagnostics();
+            LockstepClock.ResetPhys2DiagCounters();
+            ZombieSimulationLodManager.ResetPerfCounters();
+            Zone0FourColorParallelExecutor.ResetDiagCounters();
         }
 
         internal static string FormatPerfSummary(int tickCount, int physCount)
@@ -233,6 +239,7 @@ namespace TABCoopMod.Determinism
         private static Func<DXEntity, int> _fastGetLifeVal;
         private static Func<DXEntity, bool> _fastIsAlive;
         private static Func<DXEntity, bool> _fastIsAboutToDie;
+        private static Func<DXEntity, bool> _fastIsLifeUnstableForOverkill;
         private static Func<DXEntity, DXEntity, bool> _fastCanAttackTarget;
         private static GetPlayerWatcherCfgDel _fastGetPlayerWatcherCfg;
         private static Func<object, DXEntity> _fastGetCompEntity;
@@ -923,6 +930,8 @@ namespace TABCoopMod.Determinism
             var mGetLifeVal = tLife?.GetProperty("Life", F)?.GetGetMethod(true);
             var mIsAlive = tLife?.GetProperty("IsAlive", F)?.GetGetMethod(true);
             var mIsAboutToDie = tLife?.GetProperty("IsAboutToDie", F)?.GetGetMethod(true);
+            var mHasFullLife = tLife?.GetProperty("HasFullLife", F)?.GetGetMethod(true);
+            var fLifePendingDelta = tLife?.GetField(ObfuscatedSymbols.Field_CLife_PendingDelta, F);
 
             var mGetWatcher = _tZXEntity != null ? AccessTools.Method(_tZXEntity, ObfuscatedSymbols.Method_ZXEntity_GetWatcher, Type.EmptyTypes) : null;
             var fTargetMask = tWatcher?.GetField(ObfuscatedSymbols.Field_CEntityWatcher_TargetMask, F);
@@ -1034,6 +1043,41 @@ namespace TABCoopMod.Determinism
                 il.Emit(OpCodes.Ldc_I4_0);
                 il.Emit(OpCodes.Ret);
                 _fastIsAboutToDie = (Func<DXEntity, bool>)dm.CreateDelegate(typeof(Func<DXEntity, bool>));
+            }
+
+            if (mGetLife != null && mHasFullLife != null && fLifePendingDelta != null)
+            {
+                // Returns true if CLife.OnUpdate() could decay expectedIncomingDmg or regenerate Life this tick
+                // (pendingDelta != 0 || !HasFullLife), which could flip IsAboutToDie from true -> false mid-tick.
+                var dm = new DynamicMethod("TABCoop_SOpt_LifeUnstable", typeof(bool), new[] { typeof(DXEntity) }, mod, true);
+                var il = dm.GetILGenerator();
+                var locLife = il.DeclareLocal(tLife);
+                var lblRetTrue = il.DefineLabel();
+                var lblRetFalse = il.DefineLabel();
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Isinst, _tZXEntity);
+                il.Emit(OpCodes.Dup);
+                il.Emit(OpCodes.Brfalse_S, lblRetFalse);
+                il.Emit(OpCodes.Callvirt, mGetLife);
+                il.Emit(OpCodes.Stloc, locLife);
+                il.Emit(OpCodes.Ldloc, locLife);
+                il.Emit(OpCodes.Brfalse_S, lblRetFalse);
+                il.Emit(OpCodes.Ldloc, locLife);
+                il.Emit(OpCodes.Ldfld, fLifePendingDelta);
+                il.Emit(OpCodes.Brtrue_S, lblRetTrue);
+                il.Emit(OpCodes.Ldloc, locLife);
+                il.Emit(OpCodes.Callvirt, mHasFullLife);
+                il.Emit(OpCodes.Brfalse_S, lblRetTrue);
+                il.Emit(OpCodes.Ldc_I4_0);
+                il.Emit(OpCodes.Ret);
+                il.MarkLabel(lblRetFalse);
+                il.Emit(OpCodes.Pop);
+                il.Emit(OpCodes.Ldc_I4_0);
+                il.Emit(OpCodes.Ret);
+                il.MarkLabel(lblRetTrue);
+                il.Emit(OpCodes.Ldc_I4_1);
+                il.Emit(OpCodes.Ret);
+                _fastIsLifeUnstableForOverkill = (Func<DXEntity, bool>)dm.CreateDelegate(typeof(Func<DXEntity, bool>));
             }
 
             if (mCanAtkTarget != null)
@@ -1194,9 +1238,10 @@ namespace TABCoopMod.Determinism
                     il.Emit(OpCodes.Ldloc, locWr);
                     il.Emit(OpCodes.Stind_R4);
 
-                    // Defaults: actionRange = 0f, minDist = 0f, opaqueMask = 2u
+                    // Defaults when CurrentAttackCommand == null: actionRange = watchRange (vanilla keeps num = WatchRange + RangeBonus),
+                    // minDist = 0f, opaqueMask = 2u.
                     il.Emit(OpCodes.Ldarg_S, (byte)5);
-                    il.Emit(OpCodes.Ldc_R4, 0f);
+                    il.Emit(OpCodes.Ldloc, locWr);
                     il.Emit(OpCodes.Stind_R4);
                     il.Emit(OpCodes.Ldarg_S, (byte)6);
                     il.Emit(OpCodes.Ldc_R4, 0f);
@@ -1596,7 +1641,7 @@ namespace TABCoopMod.Determinism
             }
             else
             {
-                Parallel.For(0, workerCount, w =>
+                SimWorkerPool.Shared.Run(workerCount, w =>
                 {
                     int wStart = start + (int)(((long)total * w) / workerCount);
                     int wEnd = start + (int)(((long)total * (w + 1)) / workerCount);
@@ -2114,7 +2159,8 @@ namespace TABCoopMod.Determinism
             return idA < idB;
         }
 
-        // Phase 0 Parallel Precomputation for Armed Player Units & Defensive Structures (Nearest priority)
+        // Phase 0 Parallel Top-K (K=6) Precomputation for Armed Player Units & Defensive Structures
+        // Supports both Nearest (prio==0) and Strongest (prio==1), including full CanAvoidOverkill support!
         private struct PlayerWatchPrecomp
         {
             public int SimTick;
@@ -2123,34 +2169,129 @@ namespace TABCoopMod.Determinism
             public PointF SnapPos;
             public Point SnapCell;
             public uint SnapMask;
+            public int SnapPrio;
             public float WatchRange;
             public float ActionRange;
             public float MinDist;
             public uint OpaqueMask;
             public bool CanAvoidOverkill;
-            public bool EarlyNullFalse;
-            public bool EarlyNullTrue;
-            public DXEntity TargetFalse;
-            public DXEntity TargetTrue;
+            public bool TrueReusesFalse;
+            public int RawCountFalse;
+            public int RawCountTrue;
+            public DXEntity PrimaryFalse; // Nearest: Euclidean primary; Strongest: single(raw==1) or bestAny(raw>1)
+            public DXEntity PrimaryTrue;
+            public byte TopKCountFalse;
+            public byte TopKCountTrue;
+            public bool ExhaustedFalse;
+            public bool ExhaustedTrue;
+            public bool ValidFalse;
+            public bool ValidTrue;
         }
 
         private static readonly List<DXEntity> _playerCandidates = new List<DXEntity>(1024);
         private static PlayerWatchPrecomp[] _playerPrecomp = new PlayerWatchPrecomp[1024];
+        private static PlayerWatcherTopKCore.CandidateSlot<DXEntity>[] _playerTopKFalse =
+            new PlayerWatcherTopKCore.CandidateSlot<DXEntity>[1024 * PlayerWatcherTopKCore.TopKCapacity];
+        private static PlayerWatcherTopKCore.CandidateSlot<DXEntity>[] _playerTopKTrue =
+            new PlayerWatcherTopKCore.CandidateSlot<DXEntity>[1024 * PlayerWatcherTopKCore.TopKCapacity];
+        private static readonly List<DXEntity>[] _playerWorkerCircleScratch = CreatePlayerWorkerScratch();
         private static readonly Dictionary<object, int> _playerPrecompSlotByWatcher = new Dictionary<object, int>(1024);
+
+        private static List<DXEntity>[] CreatePlayerWorkerScratch()
+        {
+            var arr = new List<DXEntity>[MaxWorkers];
+            for (int w = 0; w < MaxWorkers; w++)
+                arr[w] = new List<DXEntity>(256);
+            return arr;
+        }
         private static int _playerPrecompTick = -1;
         private static DXLevel _playerPrecompLevel;
         private static volatile bool _playerWatchWindowActive;
+        private static int _playerWatchCallsThisTick;
+        private static int _playerWatchDemandHoldTicks;
+        private static readonly object _midTickPlayerDirtyLock = new object();
         private static int _midTickEnemySpawnDirtyCount;
-        private static Point[] _midTickEnemyDirtyCells = new Point[32];
+        private static Point[] _midTickEnemyDirtyCells = new Point[64];
+        private static int _midTickEnemyDeathDirtyCount;
+        private static Point[] _midTickEnemyDeathDirtyCells = new Point[64];
 
-        internal static void NotifyEnemyAddedMidTick(DXEntity ent)
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void RecordDirtyCellLocked(Point cell, bool isEnemyDeath)
         {
-            if (!_playerWatchWindowActive || ent == null || _tZombie == null || !_tZombie.IsInstanceOfType(ent))
+            lock (_midTickPlayerDirtyLock)
+            {
+                if (isEnemyDeath)
+                {
+                    int dIdx = _midTickEnemyDeathDirtyCount;
+                    if (dIdx < _midTickEnemyDeathDirtyCells.Length)
+                        _midTickEnemyDeathDirtyCells[dIdx] = cell;
+                    Volatile.Write(ref _midTickEnemyDeathDirtyCount, dIdx + 1);
+                }
+                else
+                {
+                    int idx = _midTickEnemySpawnDirtyCount;
+                    if (idx < _midTickEnemyDirtyCells.Length)
+                        _midTickEnemyDirtyCells[idx] = cell;
+                    Volatile.Write(ref _midTickEnemySpawnDirtyCount, idx + 1);
+                }
+            }
+        }
+
+        internal static void NotifyEnemyAddedMidTick(DXEntity ent) => NotifyPlayerPrecompDirtyEntity(ent, isDeath: false);
+
+        internal static void NotifyPlayerPrecompDirtyEntity(DXEntity ent, bool isDeath = false)
+        {
+            if (!_playerWatchWindowActive || ent == null)
                 return;
-            int idx = _midTickEnemySpawnDirtyCount;
-            if (idx < _midTickEnemyDirtyCells.Length)
-                _midTickEnemyDirtyCells[idx] = _fastGetRawCell != null ? _fastGetRawCell(ent) : ent.Cell;
-            _midTickEnemySpawnDirtyCount = idx + 1;
+            // Pure non-physical VFX (BodyCategoryMask == 0u, e.g. Fire) cannot affect enemy selection or LOS.
+            if (!isDeath && ent._BodyCategoryMask == 0u)
+                return;
+            Point cell = _fastGetRawCell != null ? _fastGetRawCell(ent) : ent.Cell;
+            if (isDeath)
+            {
+                bool isEnemy = _tZombie != null && _tZombie.IsInstanceOfType(ent);
+                if (isEnemy)
+                    RecordDirtyCellLocked(cell, isEnemyDeath: true);
+                else
+                    RecordDirtyCellLocked(cell, isEnemyDeath: false); // Opaque structure destroyed -> LOS changed!
+            }
+            else
+            {
+                RecordDirtyCellLocked(cell, isEnemyDeath: false);
+            }
+        }
+
+        internal static void NotifyPlayerPrecompDirtyPoint(DXEntity ent, PointF newPos)
+        {
+            if (!_playerWatchWindowActive || ent == null)
+                return;
+            if (ent._BodyCategoryMask == 0u)
+                return;
+            Point newCell = DXWorldGrid.CellFromPoint(newPos);
+            RecordDirtyCellLocked(newCell, isEnemyDeath: false);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static bool IsEntityWithinCircleCells(DXEntity cand, Point cc, Point originCell, int radiusSq)
+        {
+            if (cand.IsOneCellSize)
+            {
+                int dx = cc.X - originCell.X;
+                int dy = cc.Y - originCell.Y;
+                return dx * dx + dy * dy <= radiusSq;
+            }
+            Rectangle area = cand.CellArea;
+            if (area.Width <= 0 || area.Height <= 0)
+            {
+                int dx0 = cc.X - originCell.X;
+                int dy0 = cc.Y - originCell.Y;
+                return dx0 * dx0 + dy0 * dy0 <= radiusSq;
+            }
+            int clx = originCell.X < area.Left ? area.Left : (originCell.X >= area.Right ? area.Right - 1 : originCell.X);
+            int cly = originCell.Y < area.Top ? area.Top : (originCell.Y >= area.Bottom ? area.Bottom - 1 : originCell.Y);
+            int dxM = clx - originCell.X;
+            int dyM = cly - originCell.Y;
+            return dxM * dxM + dyM * dyM <= radiusSq;
         }
 
         internal static void EndPlayerWatchWindow()
@@ -2161,8 +2302,25 @@ namespace TABCoopMod.Determinism
         internal static void PrecomputePlayerWatchersForTick(DXGame game)
         {
             _playerWatchWindowActive = false;
-            _midTickEnemySpawnDirtyCount = 0;
+            Volatile.Write(ref _midTickEnemySpawnDirtyCount, 0);
+            Volatile.Write(ref _midTickEnemyDeathDirtyCount, 0);
+            int prevPlayerCalls = _playerWatchCallsThisTick;
+            _playerWatchCallsThisTick = 0;
             if (!OptHumanWatchParActive || !OptHumanWatchPrecompActive || TestHarnessConfig.DisablePerceptionPrecompute || game == null || LockstepClock.LoadingLevel)
+            {
+                _playerPrecompTick = -1;
+                _playerWatchDemandHoldTicks = 0;
+                return;
+            }
+
+            // Demand gate with 1s (30-tick) hysteresis: avoids ~0.2ms idle precomp scan on quiet maps
+            // when few player units are firing, engaging automatically during heavy sniper/tower volleys.
+            if (prevPlayerCalls >= 40)
+                _playerWatchDemandHoldTicks = 30;
+            else if (_playerWatchDemandHoldTicks > 0)
+                _playerWatchDemandHoldTicks--;
+
+            if (_playerWatchDemandHoldTicks <= 0)
             {
                 _playerPrecompTick = -1;
                 return;
@@ -2229,20 +2387,26 @@ namespace TABCoopMod.Determinism
             }
 
             if (_playerPrecomp.Length < candCount)
-                _playerPrecomp = new PlayerWatchPrecomp[Math.Max(candCount, _playerPrecomp.Length * 2)];
+            {
+                int newCap = Math.Max(candCount, _playerPrecomp.Length * 2);
+                _playerPrecomp = new PlayerWatchPrecomp[newCap];
+                _playerTopKFalse = new PlayerWatcherTopKCore.CandidateSlot<DXEntity>[newCap * PlayerWatcherTopKCore.TopKCapacity];
+                _playerTopKTrue = new PlayerWatcherTopKCore.CandidateSlot<DXEntity>[newCap * PlayerWatcherTopKCore.TopKCapacity];
+            }
 
             long built = 0;
             bool samplePerf = DeterministicSandboxPatches.DiagPerfSamplingActive;
             long t0 = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
 
-            Parallel.For(0, workers, w =>
+            SimWorkerPool.Shared.Run(workers, w =>
             {
                 int start = (int)(((long)candCount * w) / workers);
                 int end = (int)(((long)candCount * (w + 1)) / workers);
+                List<DXEntity> workerBuf = _playerWorkerCircleScratch[w];
                 long localBuilt = 0;
                 for (int i = start; i < end; i++)
                 {
-                    if (TryBuildSinglePlayerPrecomp(_playerCandidates[i], i, simTick))
+                    if (TryBuildSinglePlayerPrecomp(_playerCandidates[i], i, simTick, workerBuf))
                         localBuilt++;
                 }
                 if (localBuilt > 0)
@@ -2266,7 +2430,15 @@ namespace TABCoopMod.Determinism
             }
         }
 
-        private static bool TryBuildSinglePlayerPrecomp(DXEntity e, int slot, int simTick)
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static bool IsPlayerTargetLiveSelectable(DXEntity target)
+        {
+            if (target == null || target.Disposed) return false;
+            var so = target.SceneObject;
+            return so != null && so.Scene != null && _fastIsAlive(target);
+        }
+
+        private static bool TryBuildSinglePlayerPrecomp(DXEntity e, int slot, int simTick, List<DXEntity> workerBuf)
         {
             if (e == null || e.Disposed || !_fastIsAlive(e))
                 return false;
@@ -2282,49 +2454,249 @@ namespace TABCoopMod.Determinism
                     out bool canAvoidOverkill))
                 return false;
 
-            if (watcher == null || mask == 0u || prio != 0 || canAvoidOverkill || _fastGetWatcherWasAtk(watcher))
+            if (watcher == null || mask == 0u || _fastGetWatcherWasAtk(watcher))
+                return false;
+            if (prio != 0 && prio != 1)
+                return false;
+            if (prio == 1 && (_fastGetPower == null || _fastCanAttackTarget == null))
                 return false;
 
             DXEntity snapPrev = _fastGetWatcherTarget(watcher);
             PointF pos = _fastGetRawPos(e);
             Point cell = _fastGetRawCell(e);
+            int baseOff = slot * PlayerWatcherTopKCore.TopKCapacity;
 
-            if (!TrySelectNearestPlayerTargetReadOnly(pos, watchRange, mask, opaqueMask, minDist, out DXEntity candFalse))
-                return false;
-            DXEntity candTrue;
-            if (actionRange > 0f && actionRange < watchRange && candFalse != null)
+            if (prio == 0)
             {
-                if (!TrySelectNearestPlayerTargetReadOnly(pos, actionRange, mask, opaqueMask, minDist, out candTrue))
+                // Nearest priority (supports both !canAvoidOverkill and canAvoidOverkill via Top-K!)
+                if (!TrySelectNearestPlayerTargetReadOnly(pos, watchRange, mask, opaqueMask, minDist, out DXEntity primFalse))
                     return false;
-            }
-            else if (actionRange == 0f)
-            {
-                candTrue = null;
+
+                bool trueReusesFalse = actionRange >= watchRange || actionRange < 0f;
+                DXEntity primTrue;
+                if (trueReusesFalse)
+                {
+                    primTrue = primFalse;
+                }
+                else if (actionRange == 0f || primFalse == null)
+                {
+                    primTrue = null;
+                }
+                else if (!TrySelectNearestPlayerTargetReadOnly(pos, actionRange, mask, opaqueMask, minDist, out primTrue))
+                {
+                    return false;
+                }
+
+                int topKF = 0, topKT = 0;
+                bool exhF = true, exhT = true;
+                bool validF = true, validT = true;
+
+                if (canAvoidOverkill && primFalse != null)
+                {
+                    int rFalse = (int)watchRange;
+                    int rTrue = (int)actionRange;
+                    int rTrueSq = rTrue > 0 ? rTrue * rTrue : -1;
+                    bool buildTrueFromSameCircle = !trueReusesFalse && primTrue != null && rTrue > 0 && rTrue <= rFalse;
+
+                    workerBuf.Clear();
+                    DXWorldGrid.GetVisibleEntitiesInCircle(cell, rFalse, mask, opaqueMask, workerBuf);
+
+                    int totalNonOverkillF = 0;
+                    int totalNonOverkillT = 0;
+                    int n = workerBuf.Count;
+                    for (int i = 0; i < n; i++)
+                    {
+                        DXEntity cand = workerBuf[i];
+                        if (cand == null) continue;
+                        Point cc = _fastGetRawCell(cand);
+                        bool inTrueCircle = buildTrueFromSameCircle && IsEntityWithinCircleCells(cand, cc, cell, rTrueSq);
+                        if (_fastIsAboutToDie(cand))
+                        {
+                            // If CLife.OnUpdate() could decay expectedIncomingDmg or regen this tick, IsAboutToDie may
+                            // flip true -> false mid-tick; conservatively invalidate this variant to stay 100% vanilla-exact.
+                            if (_fastIsLifeUnstableForOverkill == null
+                                || _fastIsLifeUnstableForOverkill(cand)
+                                || (unchecked((uint)(simTick + cand.HashCode)) % 15u) == 0u)
+                            {
+                                validF = false;
+                                if (inTrueCircle || trueReusesFalse)
+                                    validT = false;
+                            }
+                            continue;
+                        }
+                        int dist = cc.DistanceFast(cell);
+                        ulong cid = cand.ID;
+                        totalNonOverkillF++;
+                        PlayerWatcherTopKCore.InsertSorted(_playerTopKFalse, baseOff, ref topKF, cand, 0, dist, cid);
+
+                        if (inTrueCircle)
+                        {
+                            totalNonOverkillT++;
+                            PlayerWatcherTopKCore.InsertSorted(_playerTopKTrue, baseOff, ref topKT, cand, 0, dist, cid);
+                        }
+                    }
+
+                    exhF = totalNonOverkillF <= PlayerWatcherTopKCore.TopKCapacity;
+                    if (trueReusesFalse)
+                    {
+                        topKT = topKF;
+                        exhT = exhF;
+                        validT = validF;
+                    }
+                    else if (buildTrueFromSameCircle)
+                    {
+                        exhT = totalNonOverkillT <= PlayerWatcherTopKCore.TopKCapacity;
+                    }
+                    else if (primTrue != null)
+                    {
+                        // Defensive rare case (rTrue > rFalse should not happen since actionRange <= watchRange)
+                        return false;
+                    }
+                }
+
+                if (!validF && !validT)
+                    return false;
+
+                _playerPrecomp[slot] = new PlayerWatchPrecomp
+                {
+                    SimTick = simTick,
+                    Watcher = watcher,
+                    SnapPrevTarget = snapPrev,
+                    SnapPos = pos,
+                    SnapCell = cell,
+                    SnapMask = mask,
+                    SnapPrio = 0,
+                    WatchRange = watchRange,
+                    ActionRange = actionRange,
+                    MinDist = minDist,
+                    OpaqueMask = opaqueMask,
+                    CanAvoidOverkill = canAvoidOverkill,
+                    TrueReusesFalse = trueReusesFalse,
+                    RawCountFalse = primFalse != null ? 1 : 0,
+                    RawCountTrue = primTrue != null ? 1 : 0,
+                    PrimaryFalse = primFalse,
+                    PrimaryTrue = primTrue,
+                    TopKCountFalse = (byte)topKF,
+                    TopKCountTrue = (byte)topKT,
+                    ExhaustedFalse = exhF,
+                    ExhaustedTrue = exhT,
+                    ValidFalse = validF,
+                    ValidTrue = validT
+                };
+                return true;
             }
             else
             {
-                candTrue = candFalse;
-            }
+                // Strongest priority (Power desc, CellDist asc, EntityId asc) — single circle scan populates BOTH
+                // onlyActionRange=false (InRange(actionRange)) and onlyActionRange=true (CanAttackTarget)!
+                int rFalse = (int)Math.Ceiling(watchRange);
+                int rTrue = actionRange > 0f ? (int)Math.Ceiling(actionRange) : 0;
+                int rTrueSq = rTrue * rTrue;
+                if (rFalse <= 0)
+                    return false;
 
-            _playerPrecomp[slot] = new PlayerWatchPrecomp
-            {
-                SimTick = simTick,
-                Watcher = watcher,
-                SnapPrevTarget = snapPrev,
-                SnapPos = pos,
-                SnapCell = cell,
-                SnapMask = mask,
-                WatchRange = watchRange,
-                ActionRange = actionRange,
-                MinDist = minDist,
-                OpaqueMask = opaqueMask,
-                CanAvoidOverkill = false,
-                EarlyNullFalse = false,
-                EarlyNullTrue = false,
-                TargetFalse = candFalse,
-                TargetTrue = candTrue
-            };
-            return true;
+                workerBuf.Clear();
+                DXWorldGrid.GetVisibleEntitiesInCircle(cell, rFalse, mask, opaqueMask, workerBuf);
+                int rawF = workerBuf.Count;
+
+                int rawT = 0;
+                DXEntity singleT = null;
+                DXEntity bestAnyT = null;
+                int bestAnyTP = 0, bestAnyTD = int.MaxValue;
+                ulong bestAnyTId = ulong.MaxValue;
+
+                int topKF = 0, topKT = 0;
+                int passNonOverkillF = 0, passNonOverkillT = 0;
+                bool validF = true, validT = true;
+                DXEntity primaryF = rawF == 1 ? workerBuf[0] : null;
+
+                for (int i = 0; i < rawF; i++)
+                {
+                    DXEntity cand = workerBuf[i];
+                    if (cand == null) continue;
+
+                    Point cc = _fastGetRawCell(cand);
+                    int dist = cc.DistanceFast(cell);
+                    int negPower = -_fastGetPower(cand);
+                    ulong cid = cand.ID;
+                    bool aboutToDie = canAvoidOverkill && _fastIsAboutToDie(cand);
+                    bool unstableOverkill = aboutToDie
+                        && (_fastIsLifeUnstableForOverkill == null
+                            || _fastIsLifeUnstableForOverkill(cand)
+                            || (unchecked((uint)(simTick + cand.HashCode)) % 15u) == 0u);
+
+                    // Variant False (onlyActionRange == false, rawF > 1)
+                    if (rawF > 1 && _fastGetRawPos(cand).InRange(pos, actionRange))
+                    {
+                        if (unstableOverkill)
+                            validF = false;
+                        else if (!aboutToDie)
+                        {
+                            passNonOverkillF++;
+                            PlayerWatcherTopKCore.InsertSorted(_playerTopKFalse, baseOff, ref topKF, cand, negPower, dist, cid);
+                        }
+                    }
+
+                    // Variant True (onlyActionRange == true, within ceil(actionRange), multi-cell exact)
+                    if (rTrue > 0 && IsEntityWithinCircleCells(cand, cc, cell, rTrueSq))
+                    {
+                        rawT++;
+                        if (rawT == 1) singleT = cand;
+                        if (_fastCanAttackTarget(e, cand))
+                        {
+                            if (bestAnyT == null || PlayerWatcherTopKCore.IsBetter(negPower, dist, cid, bestAnyTP, bestAnyTD, bestAnyTId))
+                            {
+                                bestAnyT = cand;
+                                bestAnyTP = negPower;
+                                bestAnyTD = dist;
+                                bestAnyTId = cid;
+                            }
+                            if (unstableOverkill)
+                                validT = false;
+                            else if (!aboutToDie)
+                            {
+                                passNonOverkillT++;
+                                PlayerWatcherTopKCore.InsertSorted(_playerTopKTrue, baseOff, ref topKT, cand, negPower, dist, cid);
+                            }
+                        }
+                    }
+                }
+
+                if (!validF && !validT)
+                    return false;
+
+                DXEntity primaryT = rawT == 1 ? singleT : bestAnyT;
+                if (rawF > 1 && primaryF == null && topKF > 0)
+                    primaryF = _playerTopKFalse[baseOff].Entity;
+
+                _playerPrecomp[slot] = new PlayerWatchPrecomp
+                {
+                    SimTick = simTick,
+                    Watcher = watcher,
+                    SnapPrevTarget = snapPrev,
+                    SnapPos = pos,
+                    SnapCell = cell,
+                    SnapMask = mask,
+                    SnapPrio = 1,
+                    WatchRange = watchRange,
+                    ActionRange = actionRange,
+                    MinDist = minDist,
+                    OpaqueMask = opaqueMask,
+                    CanAvoidOverkill = canAvoidOverkill,
+                    TrueReusesFalse = false,
+                    RawCountFalse = rawF,
+                    RawCountTrue = rawT,
+                    PrimaryFalse = primaryF,
+                    PrimaryTrue = primaryT,
+                    TopKCountFalse = (byte)topKF,
+                    TopKCountTrue = (byte)topKT,
+                    ExhaustedFalse = passNonOverkillF <= PlayerWatcherTopKCore.TopKCapacity,
+                    ExhaustedTrue = passNonOverkillT <= PlayerWatcherTopKCore.TopKCapacity,
+                    ValidFalse = validF,
+                    ValidTrue = validT
+                };
+                return true;
+            }
         }
 
         private static bool TrySelectNearestPlayerTargetReadOnly(
@@ -2347,7 +2719,20 @@ namespace TABCoopMod.Determinism
 
         internal static bool TryApplyPlayerPrecomputed(object watcher, bool onlyActionRange)
         {
-            if (!_playerWatchWindowActive || !OptHumanWatchParActive || watcher == null)
+            if (LockstepClock.IsParallelLogicSubWorker || !OptHumanWatchParActive || !OptHumanWatchPrecompActive || watcher == null)
+                return false;
+
+            if (!_metaInit)
+                EnsureMeta();
+
+            if (_fastGetCompEntity != null)
+            {
+                DXEntity wOwner = _fastGetCompEntity(watcher);
+                if (wOwner != null && (_tZombie == null || !_tZombie.IsInstanceOfType(wOwner)))
+                    _playerWatchCallsThisTick++;
+            }
+
+            if (!_playerWatchWindowActive)
                 return false;
             var game = DXGame.Current;
             var level = DXLevel.Current;
@@ -2361,6 +2746,10 @@ namespace TABCoopMod.Determinism
             if (entry.SimTick != game.IAIterationInt || !ReferenceEquals(entry.Watcher, watcher))
                 return false;
 
+            bool useTrueVariant = onlyActionRange && !entry.TrueReusesFalse;
+            if (useTrueVariant ? !entry.ValidTrue : !entry.ValidFalse)
+                return false;
+
             DXEntity owner = _fastGetCompEntity(watcher);
             if (owner == null || owner.Disposed || _fastGetWatcherWasAtk(watcher))
                 return false;
@@ -2368,7 +2757,7 @@ namespace TABCoopMod.Determinism
             if (!_fastGetPlayerWatcherCfg(owner, out _, out uint curMask, out int curPrio, out float curWr, out float curAr, out float curMin, out uint curOpaque, out bool curAvoid))
                 return false;
 
-            if (curPrio != 0 || curMask != entry.SnapMask || curWr != entry.WatchRange || curAr != entry.ActionRange ||
+            if (curPrio != entry.SnapPrio || curMask != entry.SnapMask || curWr != entry.WatchRange || curAr != entry.ActionRange ||
                 curMin != entry.MinDist || curOpaque != entry.OpaqueMask || curAvoid != entry.CanAvoidOverkill)
                 return false;
 
@@ -2380,13 +2769,13 @@ namespace TABCoopMod.Determinism
             if (curPos != entry.SnapPos || curCell != entry.SnapCell)
                 return false;
 
-            // Check mid-tick newly added enemies within watchRange
-            int dirtyCount = _midTickEnemySpawnDirtyCount;
+            // Check mid-tick spawns, damage, enemy movements, opaque structure build/destroy, and mask refreshes within watchRange
+            int rPad = (int)Math.Ceiling(entry.WatchRange) + 4;
+            int dirtyCount = Volatile.Read(ref _midTickEnemySpawnDirtyCount);
             if (dirtyCount > 0)
             {
                 if (dirtyCount > _midTickEnemyDirtyCells.Length)
                     return false;
-                int rPad = (int)Math.Ceiling(entry.WatchRange) + 3;
                 for (int i = 0; i < dirtyCount; i++)
                 {
                     Point dc = _midTickEnemyDirtyCells[i];
@@ -2395,26 +2784,71 @@ namespace TABCoopMod.Determinism
                 }
             }
 
-            bool earlyNull = onlyActionRange ? entry.EarlyNullTrue : entry.EarlyNullFalse;
-            if (earlyNull)
+            bool anyEnemyDiedNear = false;
+            int deathCount = Volatile.Read(ref _midTickEnemyDeathDirtyCount);
+            if (deathCount > 0)
             {
-                _fastSetWatcherTarget(watcher, null);
-                if (DeterministicSandboxPatches.DiagPerfSamplingActive)
-                    DiagHumanPrecompHits++;
-                return true;
+                if (deathCount > _midTickEnemyDeathDirtyCells.Length)
+                {
+                    anyEnemyDiedNear = true;
+                }
+                else
+                {
+                    for (int i = 0; i < deathCount; i++)
+                    {
+                        Point dc = _midTickEnemyDeathDirtyCells[i];
+                        if (Math.Abs(dc.X - curCell.X) <= rPad && Math.Abs(dc.Y - curCell.Y) <= rPad)
+                        {
+                            anyEnemyDiedNear = true;
+                            break;
+                        }
+                    }
+                }
             }
 
-            DXEntity target = onlyActionRange ? entry.TargetTrue : entry.TargetFalse;
-            if (target != null)
+            int baseOff = slot * PlayerWatcherTopKCore.TopKCapacity;
+            var topKBuf = useTrueVariant ? _playerTopKTrue : _playerTopKFalse;
+            int topKCount = useTrueVariant ? entry.TopKCountTrue : entry.TopKCountFalse;
+            bool exhausted = useTrueVariant ? entry.ExhaustedTrue : entry.ExhaustedFalse;
+            DXEntity primary = useTrueVariant ? entry.PrimaryTrue : entry.PrimaryFalse;
+
+            DXEntity chosen;
+            PlayerWatcherTopKCore.ResolveStatus status;
+            if (entry.SnapPrio == 0)
             {
-                var so = target.SceneObject;
-                if (target.Disposed || so == null || so.Scene == null || !_fastIsAlive(target))
-                    return false;
-                if (entry.CanAvoidOverkill && _fastIsAboutToDie(target))
-                    return false;
+                status = PlayerWatcherTopKCore.ResolveNearest(
+                    primary,
+                    entry.CanAvoidOverkill,
+                    topKBuf,
+                    baseOff,
+                    topKCount,
+                    exhausted,
+                    IsPlayerTargetLiveSelectable,
+                    _fastIsAboutToDie,
+                    out chosen);
+            }
+            else
+            {
+                int rawCnt = useTrueVariant ? entry.RawCountTrue : entry.RawCountFalse;
+                status = PlayerWatcherTopKCore.ResolveStrongest(
+                    rawCnt,
+                    primary,
+                    onlyActionRange,
+                    entry.CanAvoidOverkill,
+                    topKBuf,
+                    baseOff,
+                    topKCount,
+                    exhausted,
+                    IsPlayerTargetLiveSelectable,
+                    _fastIsAboutToDie,
+                    out chosen,
+                    anyEnemyDiedInRange: anyEnemyDiedNear);
             }
 
-            _fastSetWatcherTarget(watcher, target);
+            if (status != PlayerWatcherTopKCore.ResolveStatus.Hit)
+                return false;
+
+            _fastSetWatcherTarget(watcher, chosen);
             _fastSetWatcherWasAtk(watcher, false);
             if (DeterministicSandboxPatches.DiagPerfSamplingActive)
                 DiagHumanPrecompHits++;
@@ -3883,7 +4317,7 @@ namespace TABCoopMod.Determinism
             }
             else
             {
-                Parallel.For(0, workers, w =>
+                SimWorkerPool.Shared.Run(workers, w =>
                 {
                     int wStart = (int)(((long)count * w) / workers);
                     int wEnd = (int)(((long)count * (w + 1)) / workers);
@@ -4192,9 +4626,17 @@ namespace TABCoopMod.Determinism
             _playerWatchWindowActive = false;
             _playerPrecompTick = -1;
             _playerPrecompLevel = null;
+            _playerWatchCallsThisTick = 0;
+            _playerWatchDemandHoldTicks = 0;
             _playerCandidates.Clear();
             _playerPrecompSlotByWatcher.Clear();
-            _midTickEnemySpawnDirtyCount = 0;
+            Array.Clear(_playerPrecomp, 0, _playerPrecomp.Length);
+            Array.Clear(_playerTopKFalse, 0, _playerTopKFalse.Length);
+            Array.Clear(_playerTopKTrue, 0, _playerTopKTrue.Length);
+            for (int w = 0; w < _playerWorkerCircleScratch.Length; w++)
+                _playerWorkerCircleScratch[w].Clear();
+            Volatile.Write(ref _midTickEnemySpawnDirtyCount, 0);
+            Volatile.Write(ref _midTickEnemyDeathDirtyCount, 0);
 
             _deferredMobilizations.Clear();
             _deferredMobHead = 0;
@@ -4348,7 +4790,37 @@ namespace TABCoopMod.Determinism
                 ["diagHumanPrecompBuilt"] = DiagHumanPrecompBuilt,
                 ["diagHumanPrecompHits"] = DiagHumanPrecompHits,
                 ["diagWaveMeterDeferred"] = DiagWaveMeterDeferred,
-                ["diagFarKinematicQueuedSteps"] = DiagFarKinematicQueuedSteps
+                ["diagFarKinematicQueuedSteps"] = DiagFarKinematicQueuedSteps,
+                // T1-4 fine-grained threading & physics telemetry
+                ["simPoolAllocatedWorkers"] = SimWorkerPool.Shared.AllocatedWorkers,
+                ["detPhysActive"] = DeterministicPhysics.DeterministicPhysicsWorld.IsActive,
+                ["detPhysWorkers"] = DeterministicPhysics.DeterministicPhysicsWorld.Engine.ConfiguredWorkers,
+                ["detPhysLastStepMs"] = Math.Round(DeterministicPhysics.DeterministicPhysicsWorld.Engine.LastStepMs, 2),
+                ["detPhysLastGridMs"] = Math.Round(DeterministicPhysics.DeterministicPhysicsWorld.Engine.LastGridMs, 2),
+                ["detPhysLastSolveMs"] = Math.Round(DeterministicPhysics.DeterministicPhysicsWorld.Engine.LastSolveMs, 2),
+                ["detPhysQueryMs"] = Math.Round(DeterministicPhysics.DeterministicPhysicsWorld.Engine.DiagQueryMs, 2),
+                ["detPhysQueryCount"] = DeterministicPhysics.DeterministicPhysicsWorld.Engine.DiagQueryCount,
+                ["detPhysTopoRebuilds"] = DeterministicPhysics.DeterministicPhysicsWorld.Engine.DiagTopoRebuildCount,
+                ["detPhysFullScanFallbacks"] = DeterministicPhysics.DeterministicPhysicsWorld.Engine.DiagFallbackFullScanCount,
+                ["detPhysOutsideDelta"] = DeterministicPhysics.DeterministicPhysicsWorld.Engine.LastOutsideDeltaCount,
+                ["phys2Phase1Ms"] = Math.Round(LockstepClock.DiagPhys2Phase1Ms, 2),
+                ["phys2Phase2AMs"] = Math.Round(LockstepClock.DiagPhys2Phase2AMs, 2),
+                ["phys2Phase2BMs"] = Math.Round(LockstepClock.DiagPhys2Phase2BMs, 2),
+                ["phys2M6AdvMs"] = Math.Round(LockstepClock.DiagPhys2M6AdvMs, 2),
+                ["phys2CrossedAvg"] = Math.Round(LockstepClock.DiagPhys2CrossedAvg, 1),
+                ["logicPhaseAMs"] = Math.Round(ZombieSimulationLodManager.DiagLogicPhaseAMs, 2),
+                ["logicPhaseBHumanMs"] = Math.Round(ZombieSimulationLodManager.DiagLogicPhaseBHumanMs, 2),
+                ["logicPhaseBZone0Ms"] = Math.Round(ZombieSimulationLodManager.DiagLogicPhaseBZone0Ms, 2),
+                ["logicPhaseBHumanCnt"] = ZombieSimulationLodManager.DiagLogicPhaseBHumanCount,
+                ["logicPhaseBZone0Cnt"] = ZombieSimulationLodManager.DiagLogicPhaseBZone0Count,
+                ["logicPhaseADoneCnt"] = ZombieSimulationLodManager.DiagLogicPhaseADoneCount,
+                // Tier-2A 4-Color Zone-0 parallel telemetry
+                ["expZone0FourColor"] = TestHarnessConfig.ExpZone0FourColor,
+                ["zone0FourColorMs"] = Math.Round(Zone0FourColorParallelExecutor.DiagZone0FourColorMs, 2),
+                ["zone0CommitMs"] = Math.Round(Zone0FourColorParallelExecutor.DiagZone0CommitMs, 2),
+                ["zone0Count"] = Zone0FourColorParallelExecutor.DiagZone0Count,
+                ["zone0DeferredCmds"] = Zone0FourColorParallelExecutor.DiagZone0DeferredCmds,
+                ["zone0DeferredPaths"] = Zone0FourColorParallelExecutor.DiagZone0DeferredPaths
             };
         }
     }
@@ -4446,6 +4918,7 @@ namespace TABCoopMod.Determinism
             if (__instance?.Entity != null)
             {
                 SwarmAlgorithmicOptManager.UnparkKinematicBody(__instance.Entity);
+                SwarmAlgorithmicOptManager.NotifyPlayerPrecompDirtyEntity(__instance.Entity, isDeath: false);
                 ZombieSimulationLodManager.WakeDormantEntity(__instance.Entity);
                 ZombieSimulationLodManager.MarkEntityPreSlotDirty(__instance.Entity);
             }

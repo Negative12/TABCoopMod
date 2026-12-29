@@ -1357,7 +1357,7 @@ namespace TABCoopMod.Determinism
             }
 
             int flowWorkers = Math.Min(Math.Max(1, maxWorkers), sortedFlowKeys.Count);
-            Parallel.For(0, flowWorkers, w =>
+            SimWorkerPool.Shared.Run(flowWorkers, w =>
             {
                 for (int fi = w; fi < sortedFlowKeys.Count; fi += flowWorkers)
                 {
@@ -1566,7 +1566,7 @@ namespace TABCoopMod.Determinism
             int flowHits = 0;
             int fallbackCount = 0;
 
-            Parallel.For(0, activeWorkers, w =>
+            SimWorkerPool.Shared.Run(activeWorkers, w =>
             {
                 int localFlowHits = 0;
                 int localFallback = 0;
@@ -1955,6 +1955,16 @@ namespace TABCoopMod.Determinism
                 return true;
             }
 
+            if (Zone0FourColorParallelExecutor.IsInZone0Worker)
+            {
+                int safeCs = cellSize < 1 ? 1 : (cellSize > 3 ? 3 : cellSize);
+                var deferredReq = new DXWorldGrid.PathFindingRequest(safeCs, p1, p2, mask, nearPath, onPathFound, userData, maxNodes, false);
+                deferredReq.Status = DXWorldGrid.PathFindingRequest.TStatus.Computing;
+                pfr = deferredReq;
+                Zone0FourColorParallelExecutor.RecordDeferredFindPath(deferredReq, safeCs, p1, p2, mask, nearPath, onPathFound, userData, maxNodes);
+                return false;
+            }
+
             if (LockstepClock.IsParallelLogicSubWorker)
             {
                 lock (_parallelSubWorkerPathLock)
@@ -1987,6 +1997,16 @@ namespace TABCoopMod.Determinism
             {
                 pfr = null;
                 return true;
+            }
+
+            if (Zone0FourColorParallelExecutor.IsInZone0Worker)
+            {
+                int safeCs = cellSize < 1 ? 1 : (cellSize > 3 ? 3 : cellSize);
+                var deferredReq = new DXWorldGrid.PathFindingRequest(safeCs, p1, p2, mask, nearPath, onPathFound, userData, maxNodes, false);
+                deferredReq.Status = DXWorldGrid.PathFindingRequest.TStatus.Computing;
+                pfr = deferredReq;
+                Zone0FourColorParallelExecutor.RecordDeferredFindPath(deferredReq, safeCs, p1, p2, mask, nearPath, onPathFound, userData, maxNodes);
+                return false;
             }
 
             if (LockstepClock.IsParallelLogicSubWorker)
@@ -2187,6 +2207,62 @@ namespace TABCoopMod.Determinism
             return ResolveClusteredPathWithFallback(safeCellSize, grids, p1, p2, mask, nearPath, maxNodes, gridVer, samplePerf: false);
         }
 
+        internal static void ExecuteDeferredSyncPathfinding(
+            DXWorldGrid.PathFindingRequest req,
+            int cellSize,
+            Point p1,
+            Point p2,
+            uint mask,
+            bool nearPath,
+            DXWorldGrid.PathFindingRequest.OnPathFoundDelegate onPathFound,
+            object userData,
+            int? maxNodes)
+        {
+            if (req == null) return;
+            if (userData is DXComponent uComp && (uComp.Entity == null || uComp.Entity.Disposed))
+                return;
+
+            bool isMovable = userData != null && CMovableImmediatePathConsumePatch.IsMovableInstance(userData);
+            if (isMovable && !CMovableImmediatePathConsumePatch.IsPendingRequestStillActive(userData, req))
+            {
+                req.Status = DXWorldGrid.PathFindingRequest.TStatus.Cancelled;
+                return;
+            }
+
+            bool samplePerf = DeterministicSandboxPatches.DiagPerfSamplingActive;
+            long t0 = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
+            int safeCellSize = cellSize < 1 ? 1 : (cellSize > 3 ? 3 : cellSize);
+
+            int curVer = System.Threading.Volatile.Read(ref _gridMutationVersion);
+            if (_cachedGridVersion != curVer || _exactPathCache.Count >= MaxExactPathCacheEntries)
+            {
+                _exactPathCache.Clear();
+                _cachedGridVersion = curVer;
+            }
+
+            EnsureGridAccessorBound();
+            var grids = _fastGetGrids?.Invoke();
+            req.Path = ResolveClusteredPathWithFallback(safeCellSize, grids, p1, p2, mask, nearPath, maxNodes, curVer, samplePerf);
+
+            req.Status = DXWorldGrid.PathFindingRequest.TStatus.Computed;
+            onPathFound?.Invoke(req);
+            req.Status = DXWorldGrid.PathFindingRequest.TStatus.Finished;
+
+            if (isMovable)
+            {
+                if (req.Path == null)
+                    CMovableImmediatePathConsumePatch.ClearPendingRequestIfMatches(userData, req);
+                else
+                    CMovableImmediatePathConsumePatch.ConsumePendingPathForDeferred(userData);
+            }
+
+            if (samplePerf)
+            {
+                System.Threading.Interlocked.Add(ref DeterministicSandboxPatches.DiagTickPathfindTicks, System.Diagnostics.Stopwatch.GetTimestamp() - t0);
+                System.Threading.Interlocked.Increment(ref DeterministicSandboxPatches.DiagTickPathfindCalls);
+            }
+        }
+
         private static void RunSyncPathfinding(
             out DXWorldGrid.PathFindingRequest pfr,
             int cellSize,
@@ -2282,54 +2358,176 @@ namespace TABCoopMod.Determinism
         private static bool _inRecursiveConsume;
         private static Type _tMovable;
         private static FieldInfo _fNewPath;
+        private static FieldInfo _fTargetPos;
+        private static FieldInfo _fPendingReq;
         private static MethodInfo _mUpdatePath;
         private static Func<object, object> _fastGetNewPath;
+        private static Func<object, PointF?> _fastGetTargetPos;
+        private static Func<object, object> _fastGetPendingReq;
+        private static Action<object, object> _fastSetPendingReq;
         private static Action<object, PointF, bool> _fastUpdatePath;
-        private static bool _compiled;
+        private static readonly object _compileLock = new object();
+        private static volatile bool _compiled;
 
         public static MethodBase TargetMethod()
         {
             _tMovable = GameBridge.GameAssembly?.GetType("ZX.Components.CMovable");
             if (_tMovable == null) return null;
             _fNewPath = AccessTools.Field(_tMovable, ObfuscatedSymbols.Field_CMovable_PendingPathResult);
+            _fTargetPos = AccessTools.Field(_tMovable, ObfuscatedSymbols.Field_CMovable_TargetPosition);
+            _fPendingReq = AccessTools.Field(_tMovable, ObfuscatedSymbols.Field_CMovable_PendingPathRequest);
             _mUpdatePath = AccessTools.Method(_tMovable, ObfuscatedSymbols.Method_CMovable_FindPath, new[] { typeof(PointF), typeof(bool) });
             return _mUpdatePath;
         }
 
+        internal static void PrewarmFastDelegates() => EnsureFastDelegates();
+
         private static void EnsureFastDelegates()
         {
             if (_compiled) return;
-            _compiled = true;
+            lock (_compileLock)
+            {
+                if (_compiled) return;
+                try
+                {
+                    if (_tMovable == null)
+                        _tMovable = GameBridge.GameAssembly?.GetType("ZX.Components.CMovable");
+                    if (_tMovable == null) return;
+                    if (_fNewPath == null)
+                        _fNewPath = AccessTools.Field(_tMovable, ObfuscatedSymbols.Field_CMovable_PendingPathResult);
+                    if (_fTargetPos == null)
+                        _fTargetPos = AccessTools.Field(_tMovable, ObfuscatedSymbols.Field_CMovable_TargetPosition);
+                    if (_fPendingReq == null)
+                        _fPendingReq = AccessTools.Field(_tMovable, ObfuscatedSymbols.Field_CMovable_PendingPathRequest);
+                    if (_mUpdatePath == null)
+                        _mUpdatePath = AccessTools.Method(_tMovable, ObfuscatedSymbols.Method_CMovable_FindPath, new[] { typeof(PointF), typeof(bool) });
+                    if (_fNewPath == null || _mUpdatePath == null) return;
+
+                    var dmGet = new DynamicMethod("TABCoop_GetMovableNewPath", typeof(object), new[] { typeof(object) },
+                        typeof(CMovableImmediatePathConsumePatch).Module, skipVisibility: true);
+                    var ilG = dmGet.GetILGenerator();
+                    ilG.Emit(OpCodes.Ldarg_0);
+                    ilG.Emit(OpCodes.Castclass, _tMovable);
+                    ilG.Emit(OpCodes.Ldfld, _fNewPath);
+                    ilG.Emit(OpCodes.Ret);
+                    _fastGetNewPath = (Func<object, object>)dmGet.CreateDelegate(typeof(Func<object, object>));
+
+                    if (_fTargetPos != null)
+                    {
+                        var dmTgt = new DynamicMethod("TABCoop_GetMovableTargetPos", typeof(PointF?), new[] { typeof(object) },
+                            typeof(CMovableImmediatePathConsumePatch).Module, skipVisibility: true);
+                        var ilT = dmTgt.GetILGenerator();
+                        ilT.Emit(OpCodes.Ldarg_0);
+                        ilT.Emit(OpCodes.Castclass, _tMovable);
+                        ilT.Emit(OpCodes.Ldfld, _fTargetPos);
+                        ilT.Emit(OpCodes.Ret);
+                        _fastGetTargetPos = (Func<object, PointF?>)dmTgt.CreateDelegate(typeof(Func<object, PointF?>));
+                    }
+
+                    if (_fPendingReq != null)
+                    {
+                        var dmReqG = new DynamicMethod("TABCoop_GetMovablePendingReq", typeof(object), new[] { typeof(object) },
+                            typeof(CMovableImmediatePathConsumePatch).Module, skipVisibility: true);
+                        var ilRG = dmReqG.GetILGenerator();
+                        ilRG.Emit(OpCodes.Ldarg_0);
+                        ilRG.Emit(OpCodes.Castclass, _tMovable);
+                        ilRG.Emit(OpCodes.Ldfld, _fPendingReq);
+                        ilRG.Emit(OpCodes.Ret);
+                        _fastGetPendingReq = (Func<object, object>)dmReqG.CreateDelegate(typeof(Func<object, object>));
+
+                        var dmReqS = new DynamicMethod("TABCoop_SetMovablePendingReq", typeof(void), new[] { typeof(object), typeof(object) },
+                            typeof(CMovableImmediatePathConsumePatch).Module, skipVisibility: true);
+                        var ilRS = dmReqS.GetILGenerator();
+                        ilRS.Emit(OpCodes.Ldarg_0);
+                        ilRS.Emit(OpCodes.Castclass, _tMovable);
+                        ilRS.Emit(OpCodes.Ldarg_1);
+                        ilRS.Emit(OpCodes.Castclass, _fPendingReq.FieldType);
+                        ilRS.Emit(OpCodes.Stfld, _fPendingReq);
+                        ilRS.Emit(OpCodes.Ret);
+                        _fastSetPendingReq = (Action<object, object>)dmReqS.CreateDelegate(typeof(Action<object, object>));
+                    }
+
+                    var dmCall = new DynamicMethod("TABCoop_CallMovableUpdatePath", typeof(void),
+                        new[] { typeof(object), typeof(PointF), typeof(bool) },
+                        typeof(CMovableImmediatePathConsumePatch).Module, skipVisibility: true);
+                    var ilC = dmCall.GetILGenerator();
+                    ilC.Emit(OpCodes.Ldarg_0);
+                    ilC.Emit(OpCodes.Castclass, _tMovable);
+                    ilC.Emit(OpCodes.Ldarg_1);
+                    ilC.Emit(OpCodes.Ldarg_2);
+                    ilC.Emit(OpCodes.Call, _mUpdatePath);
+                    ilC.Emit(OpCodes.Ret);
+                    _fastUpdatePath = (Action<object, PointF, bool>)dmCall.CreateDelegate(typeof(Action<object, PointF, bool>));
+                }
+                catch (Exception ex)
+                {
+                    _fastGetNewPath = null;
+                    _fastGetTargetPos = null;
+                    _fastGetPendingReq = null;
+                    _fastSetPendingReq = null;
+                    _fastUpdatePath = null;
+                    ModLogger.Warn($"[Perf] CMovableImmediatePathConsume compile failed (using reflection): {ex.Message}");
+                }
+                finally
+                {
+                    _compiled = true;
+                }
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static bool IsMovableInstance(object obj)
+        {
+            if (obj == null) return false;
+            EnsureFastDelegates();
+            return _tMovable != null && _tMovable.IsInstanceOfType(obj);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static bool IsPendingRequestStillActive(object movable, DXWorldGrid.PathFindingRequest req)
+        {
+            if (movable == null || req == null) return false;
+            EnsureFastDelegates();
+            object cur = _fastGetPendingReq != null ? _fastGetPendingReq(movable) : _fPendingReq?.GetValue(movable);
+            return ReferenceEquals(cur, req);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void ClearPendingRequestIfMatches(object movable, DXWorldGrid.PathFindingRequest req)
+        {
+            if (!IsPendingRequestStillActive(movable, req)) return;
+            if (_fastSetPendingReq != null)
+                _fastSetPendingReq(movable, null);
+            else
+                _fPendingReq?.SetValue(movable, null);
+        }
+
+        internal static void ConsumePendingPathForDeferred(object movable)
+        {
+            if (movable == null || _inRecursiveConsume) return;
+            EnsureFastDelegates();
+            object pending = _fastGetNewPath != null ? _fastGetNewPath(movable) : _fNewPath?.GetValue(movable);
+            if (pending == null) return;
+
+            PointF? targetOpt = _fastGetTargetPos != null
+                ? _fastGetTargetPos(movable)
+                : (_fTargetPos?.GetValue(movable) as PointF?);
+            if (!targetOpt.HasValue)
+                return;
+
+            _inRecursiveConsume = true;
             try
             {
-                if (_tMovable == null || _fNewPath == null || _mUpdatePath == null) return;
-
-                var dmGet = new DynamicMethod("TABCoop_GetMovableNewPath", typeof(object), new[] { typeof(object) },
-                    typeof(CMovableImmediatePathConsumePatch).Module, skipVisibility: true);
-                var ilG = dmGet.GetILGenerator();
-                ilG.Emit(OpCodes.Ldarg_0);
-                ilG.Emit(OpCodes.Castclass, _tMovable);
-                ilG.Emit(OpCodes.Ldfld, _fNewPath);
-                ilG.Emit(OpCodes.Ret);
-                _fastGetNewPath = (Func<object, object>)dmGet.CreateDelegate(typeof(Func<object, object>));
-
-                var dmCall = new DynamicMethod("TABCoop_CallMovableUpdatePath", typeof(void),
-                    new[] { typeof(object), typeof(PointF), typeof(bool) },
-                    typeof(CMovableImmediatePathConsumePatch).Module, skipVisibility: true);
-                var ilC = dmCall.GetILGenerator();
-                ilC.Emit(OpCodes.Ldarg_0);
-                ilC.Emit(OpCodes.Castclass, _tMovable);
-                ilC.Emit(OpCodes.Ldarg_1);
-                ilC.Emit(OpCodes.Ldarg_2);
-                ilC.Emit(OpCodes.Call, _mUpdatePath);
-                ilC.Emit(OpCodes.Ret);
-                _fastUpdatePath = (Action<object, PointF, bool>)dmCall.CreateDelegate(typeof(Action<object, PointF, bool>));
+                // Pass exact TargetPosition.Value so LastDestinyProcessed (#=z9JIKTWpp7Yq$MVAAK977uS0=)
+                // stays bit-identical (flag = false) and never triggers spurious re-pathing on the next tick.
+                if (_fastUpdatePath != null)
+                    _fastUpdatePath(movable, targetOpt.Value, true);
+                else
+                    _mUpdatePath?.Invoke(movable, new object[] { targetOpt.Value, true });
             }
-            catch (Exception ex)
+            finally
             {
-                _fastGetNewPath = null;
-                _fastUpdatePath = null;
-                ModLogger.Warn($"[Perf] CMovableImmediatePathConsume compile failed (using reflection): {ex.Message}");
+                _inRecursiveConsume = false;
             }
         }
 

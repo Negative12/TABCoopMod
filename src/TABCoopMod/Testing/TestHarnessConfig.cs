@@ -160,6 +160,9 @@ namespace TABCoopMod.Testing
         /// <summary>Opt-in experimental two-phase parallel logic executor for non-Zone0 safe zombies (TABCOOP_EXP_PAR_LOGIC=1, default false).</summary>
         public static bool ExperimentalParallelLogic { get; private set; }
 
+        /// <summary>Tier-2A: 4-Color 24x24 Super-Tile Zone-0 parallel execution inside ExperimentalParallelLogic (TABCOOP_EXP_ZONE0_4COLOR, default true).</summary>
+        public static bool ExpZone0FourColor { get; private set; } = true;
+
         /// <summary>True when TABCOOP_EXP_PAR_LOGIC was explicitly supplied in the process environment, overriding the lobby UI toggle.</summary>
         public static bool HasExperimentalParallelLogicEnv { get; private set; }
 
@@ -307,7 +310,8 @@ namespace TABCoopMod.Testing
             PhysicsVelQuantScale = Math.Max(0, Math.Min(32768, ParseInt(Env("TABCOOP_PHYSICS_VEL_QUANT"), DefaultPhysicsVelQuantScale)));
             SimMinFrameMs = Math.Max(0, ParseInt(Env("TABCOOP_SIM_MIN_FRAME_MS"), 0));
             SimExtraTickMs = Math.Max(0, ParseInt(Env("TABCOOP_SIM_EXTRA_TICK_MS"), 0));
-            int defaultWorkers = Math.Min(4, Math.Max(1, Environment.ProcessorCount));
+            int cpuCount = Math.Max(1, Environment.ProcessorCount);
+            int defaultWorkers = cpuCount <= 4 ? cpuCount : Math.Min(8, Math.Max(4, cpuCount - 2));
             ParallelWorkers = Math.Max(1, Math.Min(8, ParseInt(Env("TABCOOP_PARALLEL_WORKERS"), defaultWorkers)));
             InvulnerableCommandCenters = Env("TABCOOP_CC_INVULN") == "1";
             ForcePerfDiag = Env("TABCOOP_PERF_DIAG") == "1";
@@ -366,11 +370,12 @@ namespace TABCoopMod.Testing
             string expParLogicEnv = Env("TABCOOP_EXP_PAR_LOGIC");
             HasExperimentalParallelLogicEnv = !string.IsNullOrWhiteSpace(expParLogicEnv);
             ExperimentalParallelLogic = ParseOptBool(expParLogicEnv, false);
+            ExpZone0FourColor = ParseOptBool(Env("TABCOOP_EXP_ZONE0_4COLOR"), true);
             string detPhysEnv = Env("TABCOOP_DET_PHYSICS");
             HasDeterministicPhysicsEnv = !string.IsNullOrWhiteSpace(detPhysEnv);
             DeterministicPhysics = ParseOptBool(detPhysEnv, false);
             DeterministicPhysicsIterations = Math.Max(1, Math.Min(32, ParseInt(Env("TABCOOP_DET_PHYSICS_ITERS"), 8)));
-            DeterministicPhysicsWorkers = Math.Max(0, Math.Min(4, ParseInt(Env("TABCOOP_DET_PHYSICS_WORKERS"), 0)));
+            DeterministicPhysicsWorkers = Math.Max(0, Math.Min(8, ParseInt(Env("TABCOOP_DET_PHYSICS_WORKERS"), 0)));
             WaveActiveCap = Math.Max(4000, Math.Min(100000, ParseInt(Env("TABCOOP_WAVE_ACTIVE_CAP"), defWaveCap)));
             FarKinematicMinActive = Math.Max(0, Math.Min(100000, ParseInt(Env("TABCOOP_FAR_KIN_MIN_BODIES"), defFarKinMin)));
             HeteroPhysUlp = Math.Max(0, Math.Min(4096, ParseInt(Env("TABCOOP_HETERO_PHYS_ULP"), 0)));
@@ -474,7 +479,7 @@ namespace TABCoopMod.Testing
                 case "lossless":
                     normalizedPreset = "lossless";
                     m1 = m2 = m3 = m4 = true;
-                    m4Precomp = false;
+                    m4Precomp = true;
                     m5WaveMetering = false;
                     m5RoamerStagger = false;
                     m6FarKinematic = false;
@@ -484,7 +489,7 @@ namespace TABCoopMod.Testing
                 case "metering":
                     normalizedPreset = "metering";
                     m1 = m2 = m3 = m4 = true;
-                    m4Precomp = false;
+                    m4Precomp = true;
                     m5WaveMetering = true;
                     m5RoamerStagger = true;
                     m6FarKinematic = false;
@@ -494,7 +499,7 @@ namespace TABCoopMod.Testing
                 case "kinematic":
                     normalizedPreset = "kinematic";
                     m1 = m2 = m3 = m4 = true;
-                    m4Precomp = false;
+                    m4Precomp = true;
                     m5WaveMetering = false;
                     m5RoamerStagger = false;
                     m6FarKinematic = true;
@@ -505,7 +510,7 @@ namespace TABCoopMod.Testing
                 case "full":
                     normalizedPreset = "all";
                     m1 = m2 = m3 = m4 = true;
-                    m4Precomp = false;
+                    m4Precomp = true;
                     m5WaveMetering = true;
                     m5RoamerStagger = true;
                     m6FarKinematic = true;
@@ -518,7 +523,7 @@ namespace TABCoopMod.Testing
                 default:
                     normalizedPreset = "default";
                     m1 = m2 = m3 = m4 = true;
-                    m4Precomp = false;
+                    m4Precomp = true;
                     m5WaveMetering = true;
                     m5RoamerStagger = true;
                     m6FarKinematic = true;

@@ -1398,22 +1398,30 @@ namespace TABCoopMod.Patches
     [HarmonyPatch]
     public static class Patch_ZXBehaviour_RoamingMultiBaseClamp
     {
+        private static readonly object _cellsAwayLock = new object();
         private static PropertyInfo _propCellsAwayCC;
         private static Func<object, int> _fastGetCellsAwayCC;
-        private static bool _cellsAwayCompiled;
+        private static volatile bool _cellsAwayCompiled;
 
-        private static int GetCellsAwayCCFast(object owner)
+        internal static void PrewarmFastDelegate()
         {
-            if (owner == null) return 0;
-            if (_propCellsAwayCC == null)
-                _propCellsAwayCC = owner.GetType().GetProperty("CellsAwayCommandCenterWhenRoaming", BindingFlags.Public | BindingFlags.Instance);
-            if (_propCellsAwayCC == null) return 0;
+            if (_cellsAwayCompiled) return;
+            Type tUnit = GameBridge.GameAssembly?.GetType("ZX.Entities.Unit");
+            if (tUnit != null)
+                EnsureCellsAwayCompiled(tUnit);
+        }
 
-            if (!_cellsAwayCompiled)
+        private static void EnsureCellsAwayCompiled(Type candidateType)
+        {
+            if (_cellsAwayCompiled || candidateType == null) return;
+            lock (_cellsAwayLock)
             {
-                _cellsAwayCompiled = true;
+                if (_cellsAwayCompiled) return;
                 try
                 {
+                    if (_propCellsAwayCC == null)
+                        _propCellsAwayCC = candidateType.GetProperty("CellsAwayCommandCenterWhenRoaming", BindingFlags.Public | BindingFlags.Instance);
+                    if (_propCellsAwayCC == null) return;
                     var getter = _propCellsAwayCC.GetGetMethod(true);
                     var declType = _propCellsAwayCC.DeclaringType;
                     if (getter != null && declType != null)
@@ -1443,16 +1451,29 @@ namespace TABCoopMod.Patches
                 {
                     _fastGetCellsAwayCC = null;
                 }
+                finally
+                {
+                    _cellsAwayCompiled = true;
+                }
             }
+        }
 
-            if (_fastGetCellsAwayCC != null)
+        private static int GetCellsAwayCCFast(object owner)
+        {
+            if (owner == null) return 0;
+            if (!_cellsAwayCompiled)
+                EnsureCellsAwayCompiled(owner.GetType());
+
+            var fast = _fastGetCellsAwayCC;
+            if (fast != null)
             {
-                int val = _fastGetCellsAwayCC(owner);
+                int val = fast(owner);
                 return val >= 0 ? val : 0;
             }
-            if (!_propCellsAwayCC.DeclaringType.IsInstanceOfType(owner))
+            var prop = _propCellsAwayCC;
+            if (prop == null || !prop.DeclaringType.IsInstanceOfType(owner))
                 return 0;
-            return Convert.ToInt32(_propCellsAwayCC.GetValue(owner));
+            return Convert.ToInt32(prop.GetValue(owner));
         }
 
         public static MethodBase TargetMethod()

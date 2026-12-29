@@ -667,8 +667,10 @@ namespace TABCoopMod.Patches
         }
 
         [HarmonyPostfix]
-        public static void Postfix(object __instance, object __0)
+        public static void Postfix(object __instance, object __0, bool __runOriginal)
         {
+            if (!__runOriginal || Determinism.Zone0FourColorParallelExecutor.IsInZone0Worker)
+                return;
             if (!CoopTechManager.IsFeatureEnabled)
                 return;
             if (!(__0 is DXEntity attacker) || attacker.Disposed)

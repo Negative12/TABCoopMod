@@ -14,6 +14,7 @@ param(
     [string[]]$Configs = @("baseline", "lossless", "metering", "kinematic", "all"),
     [int]$ParallelWorkers = 4,
     [int]$WaveActiveCap = 0,
+    [int]$M4PrecompOverride = -1,
     [double]$GameSpeed = 1.0,
     [int]$ControlPort = 27915,
     [int]$TimeoutSeconds = 300,
@@ -115,7 +116,7 @@ function Parse-ConfigSpec([string]$Spec) {
 
 function Parse-PerfLines([string[]]$Lines) {
     $samples = @()
-    $rx = '\[Perf\] tick=(\d+)\s+frame=([\d\.]+)ms\s+logic=([\d\.]+)ms\(wait=([\d\.]+)ms\)\s+phys=([\d\.]+)ms\(x(\d+)/60t\)\s+\|\s+movSync=([\d\.]+)ms.*?pullSync=([\d\.]+)ms.*?physFor1=([\d\.]+)ms\(skip=(\d+)/p\)\s+physFor2=([\d\.]+)ms\s+quant=([\d\.]+)ms\((\d+)/(\d+)\)\s+pIter=(\d+)\s+path=([\d\.]+)ms\((\d+)/t,hit=(\d+)/t\)\s+p1uFast=(\d+)\+(\d+)/t\s+watch=([\d\.]+)ms\((\d+)/t,pre=(\d+)/t,skip=(\d+)/t\)\s+precomp=([\d\.]+)ms\((\d+)/t\)\s+zDorm=(\d+)/(\d+)\s+behSkip=(\d+)/t\s+actEnt=(\d+)/(\d+).*?opt\[p1Par=(\d+)/(\d+)\s+p2Arb=(\d+)\s+flat=(\d+)/t\s+topSel=(\d+)/t\s+hPre=(\d+)/(\d+)/t\s+wHold=(\d+)\(pend=(\d+)\)\s+fKin=(\d+)\(q=(\d+)\)\]'
+    $rx = '\[Perf\] tick=(\d+)\s+frame=([\d\.]+)ms\s+logic=([\d\.]+)ms\(wait=([\d\.]+)ms\)\s+phys=([\d\.]+)ms\(x(\d+)/60t\)\s+\|\s+movSync=([\d\.]+)ms.*?pullSync=([\d\.]+)ms.*?physFor1=([\d\.]+)ms\(skip=(\d+)/p\)\s+physFor2=([\d\.]+)ms\s+quant=([\d\.]+)ms\((\d+)/(\d+)\)\s+pIter=(\d+)\s+path=([\d\.]+)ms\((\d+)/t,hit=(\d+)/t\)\s+p1uFast=(\d+)\+(\d+)/t\s+watch=([\d\.]+)ms\((\d+)/t,pre=(\d+)/t,skip=(\d+)/t\)\s+precomp=([\d\.]+)ms\((\d+)/t\)\s+zDorm=(\d+)/(\d+)\s+behSkip=(\d+)/t\s+(?:parLogic=\d+/t\s+)?actEnt=(\d+)/(\d+).*?opt\[p1Par=(\d+)/(\d+)\s+p2Arb=(\d+)\s+flat=(\d+)/t\s+topSel=(\d+)/t\s+hPre=(\d+)/(\d+)/t\s+wHold=(\d+)\(pend=(\d+)\)\s+fKin=(\d+)\(q=(\d+)\)\]'
     foreach ($line in $Lines) {
         $m = [regex]::Match($line, $rx)
         if ($m.Success) {
@@ -234,6 +235,9 @@ foreach ($spec in $expandedConfigs) {
     if ($WaveActiveCap -gt 0) {
         $env:TABCOOP_WAVE_ACTIVE_CAP       = "$WaveActiveCap"
     }
+    if ($M4PrecompOverride -ge 0) {
+        $env:TABCOOP_OPT_HUMAN_WATCH_PRECOMP = "$M4PrecompOverride"
+    }
 
     Write-Host "`n================================================================"
     Write-Host "[AB-Bench] Running config '$($cfg.Name)' on $([System.IO.Path]::GetFileName($SavePath)) ($SimTicks ticks)..."
@@ -348,6 +352,7 @@ foreach ($spec in $expandedConfigs) {
         achievedTps              = $effectiveWallTps
         errorCount               = $errLines.Count
         perfWindows              = $perfSteady.Count
+        tier1Telemetry           = $diagEnd
         perfAvg                  = [ordered]@{
             cpuMsptEst    = Avg-Prop $perfSteady "cpuMsptEst"
             frameMs       = Avg-Prop $perfSteady "frameMs"

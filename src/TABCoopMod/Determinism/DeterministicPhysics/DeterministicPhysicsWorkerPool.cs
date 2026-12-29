@@ -1,5 +1,6 @@
 using System;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Threading;
 
 namespace TABCoopMod.Determinism.DeterministicPhysics
@@ -11,7 +12,7 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
     /// </summary>
     internal sealed class DeterministicPhysicsWorkerPool : IDisposable
     {
-        public const int MaxWorkers = 4;
+        public const int MaxWorkers = 8;
 
         private readonly object _lifecycleLock = new object();
         private Thread[] _threads;
@@ -21,6 +22,7 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
         private Action<int> _currentAction;
         private volatile int _epoch;
         private int _doneCount;
+        private Exception _capturedException;
 
         public int Workers => _workerCount;
 
@@ -103,6 +105,10 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                 {
                     action?.Invoke(workerId);
                 }
+                catch (Exception ex)
+                {
+                    Interlocked.CompareExchange(ref _capturedException, ex, null);
+                }
                 finally
                 {
                     Interlocked.Increment(ref _doneCount);
@@ -121,11 +127,19 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
             }
 
             _currentAction = action;
+            _capturedException = null;
             Volatile.Write(ref _doneCount, 0);
             _wake?.Set();
             Interlocked.Increment(ref _epoch);
 
-            action(0);
+            try
+            {
+                action(0);
+            }
+            catch (Exception ex)
+            {
+                Interlocked.CompareExchange(ref _capturedException, ex, null);
+            }
 
             int needed = w - 1;
             int spin = 0;
@@ -141,6 +155,12 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                     Thread.Yield();
                 }
             }
+
+            var captured = _capturedException;
+            _currentAction = null;
+            _capturedException = null;
+            if (captured != null)
+                ExceptionDispatchInfo.Capture(captured).Throw();
         }
 
         public void Park()

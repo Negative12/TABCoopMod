@@ -8,6 +8,7 @@ using System.Threading;
 using DXVision;
 using HarmonyLib;
 using TABCoopMod.Core;
+using ZX;
 
 namespace TABCoopMod.Determinism
 {
@@ -145,6 +146,8 @@ namespace TABCoopMod.Determinism
         private const int MaxParallelLogicWorkers = 8;
         private static readonly int[][] _parSeqQueues = new int[MaxParallelLogicWorkers][];
         private static readonly int[] _parSeqCounts = new int[MaxParallelLogicWorkers];
+        private static readonly int[][] _parZone0Queues = new int[MaxParallelLogicWorkers][];
+        private static readonly int[] _parZone0Counts = new int[MaxParallelLogicWorkers];
         private static readonly byte[][] _parWorkerSwarmSeen = new byte[MaxParallelLogicWorkers][];
         private static readonly int[][] _parWorkerSwarmTouched = new int[MaxParallelLogicWorkers][];
         private static readonly int[] _parWorkerSwarmTouchedCounts = new int[MaxParallelLogicWorkers];
@@ -168,6 +171,12 @@ namespace TABCoopMod.Determinism
 
         private static LodPreSlot[] _preSlots = new LodPreSlot[65536];
         private static int _preSlotLoopActiveSimTick = -1;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void SetPreSlotLoopActive(int simTick)
+        {
+            _preSlotLoopActiveSimTick = simTick;
+        }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static void MarkEntityPreSlotDirty(DXEntity entity)
@@ -199,7 +208,17 @@ namespace TABCoopMod.Determinism
         private static bool _prevShowFullMap;
         private static bool _curTickShowFullMap;
         private static bool _curTickHideEnemies;
+        private static bool _curTickInfectedDisabledUntilWatched;
+        private static ZXTerrainResourceType[,] _curTickTerrainCells;
+        private static int _curTickLiveZombieCount;
         private static object _curTickMapLayers;
+        private static PropertyInfo _propExtInfectedDisabled;
+        private static MethodInfo _methodExtGetCurrent;
+        private static readonly object _zone0RangeCacheLock = new object();
+        private static readonly Dictionary<RuntimeTypeHandle, bool> _zone0RangeSafeCache = new Dictionary<RuntimeTypeHandle, bool>(32);
+        private static MethodInfo _mZone0GetAtkCmd;
+        private static MethodInfo _mZone0GetCmdDefParams;
+        private static MethodInfo _mZone0GetActionRange;
         private static bool _hasLocalCamSceneBounds;
         private static RectangleF _localCamSceneBounds;
 
@@ -210,9 +229,19 @@ namespace TABCoopMod.Determinism
         internal static int CurrentOrLastDormantZombieCount =>
             _curTickDormantCount > 0 ? _curTickDormantCount : LastTickDormantZombieCount;
 
-        // Window diagnostics for [Perf] log
+        // Window diagnostics for [Perf] log & T1-4 fine-grained Phase A / Phase B split
         internal static long DiagWindowDormantTicks;
         internal static long DiagWindowZombieTotalTicks;
+        internal static double DiagLogicPhaseAMs;
+        internal static double DiagLogicPhaseBHumanMs;
+        internal static double DiagLogicPhaseBZone0Ms;
+        internal static int DiagLogicPhaseBHumanCount;
+        internal static int DiagLogicPhaseBZone0Count;
+        internal static int DiagLogicPhaseADoneCount;
+        private static long _curTickPhaseBHumanTicks;
+        private static long _curTickPhaseBZone0Ticks;
+        private static int _curTickPhaseBHumanCnt;
+        private static int _curTickPhaseBZone0Cnt;
         internal static long DiagWindowBehLodSkipped;
         internal static long DiagWindowPhys1Bypassed;
         internal static long DiagWindowParallelLogicHits;
@@ -223,6 +252,11 @@ namespace TABCoopMod.Determinism
                 : (Testing.TestHarnessConfig.HasExperimentalParallelLogicEnv
                     ? Testing.TestHarnessConfig.ExperimentalParallelLogic
                     : LocalPreferencesStore.ExperimentalParallelLogic);
+
+        internal static bool EffectiveExpZone0FourColorEnabled =>
+            Sync.CoopSessionManager.IsInSyncedLevel
+                ? Sync.CoopSessionManager.SyncedExpZone0FourColor
+                : Testing.TestHarnessConfig.ExpZone0FourColor;
 
         internal static bool EffectiveDormancyEnabled =>
             Sync.CoopSessionManager.IsInSyncedLevel
@@ -290,6 +324,12 @@ namespace TABCoopMod.Determinism
             DiagWindowBehLodSkipped = 0;
             DiagWindowPhys1Bypassed = 0;
             DiagWindowParallelLogicHits = 0;
+            DiagLogicPhaseAMs = 0.0;
+            DiagLogicPhaseBHumanMs = 0.0;
+            DiagLogicPhaseBZone0Ms = 0.0;
+            DiagLogicPhaseBHumanCount = 0;
+            DiagLogicPhaseBZone0Count = 0;
+            DiagLogicPhaseADoneCount = 0;
         }
 
         internal static void Invalidate()
@@ -300,6 +340,9 @@ namespace TABCoopMod.Determinism
             _hasSeededSwarmTiles = false;
             _bypassDormancyEndgame = false;
             _prevShowFullMap = false;
+            _curTickTerrainCells = null;
+            _curTickLiveZombieCount = 0;
+            _curTickInfectedDisabledUntilWatched = false;
             _activeSequentialZombie = null;
             _activeSequentialSkipStep = false;
             _preSlotLoopActiveSimTick = -1;
@@ -307,10 +350,12 @@ namespace TABCoopMod.Determinism
             _curTickZombieTotal = 0;
             LastTickDormantZombieCount = 0;
             LastTickTotalZombieCount = 0;
+            ResetPerfCounters();
             Array.Clear(_prevSwarmTiles, 0, _prevSwarmTiles.Length);
             Array.Clear(_nextSwarmTiles, 0, _nextSwarmTiles.Length);
             Array.Clear(_entityDormantSimTick, 0, _entityDormantSimTick.Length);
             Array.Clear(_entityDormantIdByRawIdx, 0, _entityDormantIdByRawIdx.Length);
+            Zone0FourColorParallelExecutor.Reset();
             ClearDormantBucketsOnReset(restoreLiveMasks: false);
         }
 
@@ -1038,6 +1083,8 @@ namespace TABCoopMod.Determinism
             {
                 if (_parSeqQueues[w] == null || _parSeqQueues[w].Length < perWorkerCap)
                     _parSeqQueues[w] = new int[perWorkerCap];
+                if (_parZone0Queues[w] == null || _parZone0Queues[w].Length < perWorkerCap)
+                    _parZone0Queues[w] = new int[perWorkerCap];
                 if (_parWorkerSwarmSeen[w] == null || _parWorkerSwarmSeen[w].Length < swarmCap)
                     _parWorkerSwarmSeen[w] = new byte[swarmCap];
                 if (_parWorkerSwarmTouched[w] == null || _parWorkerSwarmTouched[w].Length < swarmCap)
@@ -1115,6 +1162,11 @@ namespace TABCoopMod.Determinism
             _curTickShowFullMap = showFull;
             _curTickHideEnemies = GameBridge.IsHideEnemiesIfNotWatched();
             _curTickMapLayers = _fastGetMapLayersCurrent != null ? _fastGetMapLayersCurrent() : null;
+            _curTickTerrainCells = GameBridge.GetTerrainResourceCells();
+            _curTickLiveZombieCount = totalZombies;
+            _curTickInfectedDisabledUntilWatched = ReadInfectedDisabledUntilWatched();
+            if (Sync.CoopSessionManager.IsMultiFactionActive)
+                GameBridge.GetAliveCommandCentersCached();
 
             _hasLocalCamSceneBounds = false;
             if (!Testing.DeterministicReplayVerifier.IsRunning)
@@ -1555,6 +1607,7 @@ namespace TABCoopMod.Determinism
             _nonEmptyBucketTiles.Clear();
             _dormantByEntity.Clear();
             Array.Clear(_entityDormantIdByRawIdx, 0, _entityDormantIdByRawIdx.Length);
+            Zone0FourColorParallelExecutor.Reset();
             Array.Clear(_entityDormantSimTick, 0, _entityDormantSimTick.Length);
             _dormantBucketedCount = 0;
 
@@ -1820,7 +1873,9 @@ namespace TABCoopMod.Determinism
 
             int initialCount = activeList.Count;
             int wCount = Math.Min(8, Math.Max(1, Testing.TestHarnessConfig.ParallelWorkers));
-            if (wCount > 1 && initialCount >= 512 && _fieldReadyForTick && _metaValid)
+            bool bypassEndgamePreCheck = _bypassDormancyEndgame;
+            bool expParLogic = EffectiveExperimentalParallelLogicEnabled && !bypassEndgamePreCheck;
+            if (((wCount > 1 && initialCount >= 512) || expParLogic) && initialCount > 0 && _fieldReadyForTick && _metaValid)
             {
                 if (_preSlots.Length < initialCount)
                     _preSlots = new LodPreSlot[Math.Max(initialCount, _preSlots.Length * 2)];
@@ -1833,7 +1888,6 @@ namespace TABCoopMod.Determinism
                 bool bypassEndgame = _bypassDormancyEndgame;
                 bool detPhys = DeterministicPhysics.DeterministicPhysicsWorld.IsActive;
                 bool directPhys = detPhys || LockstepClock.NativePhysicsDirectAccessor.IsEnabled;
-                bool expParLogic = EffectiveExperimentalParallelLogicEnabled && !bypassEndgame;
                 bool perfActive = DeterministicSandboxPatches.DiagPerfSamplingActive;
                 int dim = _tileDim;
 
@@ -1841,22 +1895,29 @@ namespace TABCoopMod.Determinism
                 {
                     if (detPhys)
                         DeterministicPhysics.DeterministicPhysicsWorld.PrepareForParallelQueries();
-                    EnsureParallelLogicBuffers(wCount, initialCount, tileLen);
+                    int effWorkers = initialCount >= 256 ? wCount : 1;
+                    EnsureParallelLogicBuffers(effWorkers, initialCount, tileLen);
                     bool coarseReady = ZombieWatcherCoarseGrid.IsReadyForCurrentTick();
                     bool hasFallenBases = Sync.CoopSessionManager.IsMultiFactionActive
                         && Sync.FactionOwnershipTracker.HasFallenBasesOrExiledPlayers;
+                    bool zone0FourColorEnabled = EffectiveExpZone0FourColorEnabled && !hasFallenBases;
+                    var terrainCells = _curTickTerrainCells;
+                    int liveZombieCount = _curTickLiveZombieCount;
+                    bool infectedDisabledUntilWatched = _curTickInfectedDisabledUntilWatched;
 
-                    System.Threading.Tasks.Parallel.For(0, wCount, w =>
+                    long tPhaseAStart = perfActive ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
+                    SimWorkerPool.Shared.Run(effWorkers, w =>
                     {
-                        int wStart = (int)(((long)initialCount * w) / wCount);
-                        int wEnd = (int)(((long)initialCount * (w + 1)) / wCount);
+                        int wStart = (int)(((long)initialCount * w) / effWorkers);
+                        int wEnd = (int)(((long)initialCount * (w + 1)) / effWorkers);
                         LockstepClock.IsParallelLogicSubWorker = true;
                         try
                         {
                             PreClassifyAndExecuteSafeParallelSlots(
                                 w, activeList, wStart, wEnd, simTick, allowParking, dormEnabled, behLodEnabled,
                                 showFullMap, hideEnemies, bypassEndgame, directPhys, detPhys,
-                                coarseReady, hasFallenBases, perfActive, tileFlags, tileLen, dim);
+                                coarseReady, hasFallenBases, zone0FourColorEnabled, perfActive,
+                                terrainCells, liveZombieCount, infectedDisabledUntilWatched, tileFlags, tileLen, dim);
                         }
                         finally
                         {
@@ -1865,9 +1926,16 @@ namespace TABCoopMod.Determinism
                             LockstepClock.IsParallelLogicSubWorker = false;
                         }
                     });
+                    long tPhaseAEnd = perfActive ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
 
                     // Merge per-worker touched swarm presence tiles & diagnostic counters deterministically.
-                    for (int w = 0; w < wCount; w++)
+                    long phaseADoneThisTick = 0;
+                    int totalZone0 = 0;
+                    bool anyZone0KinUpdated = false;
+                    if (zone0FourColorEnabled)
+                        Zone0FourColorParallelExecutor.BeginTickBatch();
+
+                    for (int w = 0; w < effWorkers; w++)
                     {
                         _curTickZombieTotal += _parWorkerZombieTotals[w];
                         if (perfActive)
@@ -1875,6 +1943,7 @@ namespace TABCoopMod.Determinism
                             SwarmAlgorithmicOptManager.DiagFlatMarchHits += _parWorkerFlatHits[w];
                             DiagWindowBehLodSkipped += _parWorkerBehLodSkipped[w];
                             DiagWindowParallelLogicHits += _parWorkerParallelLogicHits[w];
+                            phaseADoneThisTick += _parWorkerParallelLogicHits[w];
                         }
                         int touchedCnt = _parWorkerSwarmTouchedCounts[w];
                         if (touchedCnt > 0)
@@ -1889,14 +1958,76 @@ namespace TABCoopMod.Determinism
                             }
                             _parWorkerSwarmTouchedCounts[w] = 0;
                         }
+                        if (zone0FourColorEnabled)
+                        {
+                            int zCnt = _parZone0Counts[w];
+                            if (zCnt > 0)
+                            {
+                                int[] zq = _parZone0Queues[w];
+                                for (int k = 0; k < zCnt; k++)
+                                {
+                                    int slotIdx = zq[k];
+                                    ref readonly LodPreSlot zs = ref _preSlots[slotIdx];
+                                    if (zs.NeedKinUpdate != 0)
+                                    {
+                                        SwarmAlgorithmicOptManager.UpdateZombieKinematicEligibility(
+                                            activeList[slotIdx], zs.RawIdx, zs.TileIdx, zs.TileFlags,
+                                            (zs.StateMask & (StateBit_UrgentActive | StateBit_Disabled)) != 0,
+                                            (zs.StateMask & StateBit_MovableMarchFar) != 0,
+                                            isSpecialRanged: (zs.NeedKinUpdate & 2) != 0);
+                                        anyZone0KinUpdated = true;
+                                    }
+                                    Zone0FourColorParallelExecutor.EnqueueSlot(slotIdx, zs.CellX, zs.CellY);
+                                }
+                                totalZone0 += zCnt;
+                                _parZone0Counts[w] = 0;
+                            }
+                        }
                     }
+
+                    if (anyZone0KinUpdated && detPhys)
+                        DeterministicPhysics.DeterministicPhysicsWorld.PrepareForParallelQueries();
 
                     int parkedLen = ActiveUpdateEntityManager.ParkedTilePlusOne.Length;
                     int bucketLen = _dormantBuckets.Length;
+
+                    // Phase A2 (Tier-2A): 4-Color 24x24 Super-Tile parallel execution for alive standard melee
+                    // Zone-0 / NoiseField / approaching / attacking zombies, with OrderKey deferred global commit.
+                    if (zone0FourColorEnabled && totalZone0 > 0)
+                    {
+                        _curTickZombieTotal += totalZone0;
+                        if (perfActive)
+                        {
+                            DiagWindowParallelLogicHits += totalZone0;
+                            phaseADoneThisTick += totalZone0;
+                        }
+                        var parkedArr = ActiveUpdateEntityManager.ParkedTilePlusOne;
+                        var streakArr = ActiveUpdateEntityManager.DormantStreakBySlot;
+                        Zone0FourColorParallelExecutor.ExecuteFourColorWaves(
+                            effWorkers,
+                            totalZone0,
+                            perfActive,
+                            simTick,
+                            slotIdx => ExecuteZone0ParallelPreSlot(
+                                activeList, slotIdx, simTick, showFullMap, hideEnemies,
+                                perfActive, parkedLen, parkedArr, streakArr),
+                            lodTileIdx => StampNextTickSwarmPresenceTile(lodTileIdx % dim, lodTileIdx / dim, dim));
+                    }
+                    else if (perfActive)
+                    {
+                        Zone0FourColorParallelExecutor.DiagZone0Count = 0;
+                        Zone0FourColorParallelExecutor.DiagZone0DeferredCmds = 0;
+                        Zone0FourColorParallelExecutor.DiagZone0DeferredPaths = 0;
+                    }
+
+                    _curTickPhaseBHumanTicks = 0L;
+                    _curTickPhaseBZone0Ticks = 0L;
+                    _curTickPhaseBHumanCnt = 0;
+                    _curTickPhaseBZone0Cnt = 0;
                     _preSlotLoopActiveSimTick = simTick;
                     try
                     {
-                        for (int w = 0; w < wCount; w++)
+                        for (int w = 0; w < effWorkers; w++)
                         {
                             int[] seqQ = _parSeqQueues[w];
                             int seqCnt = _parSeqCounts[w];
@@ -1919,10 +2050,24 @@ namespace TABCoopMod.Determinism
                     {
                         _preSlotLoopActiveSimTick = -1;
                     }
+                    if (perfActive)
+                    {
+                        double toMs = 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                        double pA = (tPhaseAEnd - tPhaseAStart) * toMs;
+                        double pBH = _curTickPhaseBHumanTicks * toMs;
+                        double pBZ = _curTickPhaseBZone0Ticks * toMs;
+                        DiagLogicPhaseAMs = DiagLogicPhaseAMs <= 0.0 ? pA : DiagLogicPhaseAMs * 0.85 + pA * 0.15;
+                        DiagLogicPhaseBHumanMs = DiagLogicPhaseBHumanMs <= 0.0 ? pBH : DiagLogicPhaseBHumanMs * 0.85 + pBH * 0.15;
+                        DiagLogicPhaseBZone0Ms = DiagLogicPhaseBZone0Ms <= 0.0 ? pBZ : DiagLogicPhaseBZone0Ms * 0.85 + pBZ * 0.15;
+                        DiagLogicPhaseBHumanCount = _curTickPhaseBHumanCnt;
+                        DiagLogicPhaseBZone0Count = _curTickPhaseBZone0Cnt;
+                        DiagLogicPhaseADoneCount = (int)phaseADoneThisTick;
+                    }
                     return;
                 }
 
-                System.Threading.Tasks.Parallel.For(0, wCount, w =>
+                long tStdAStart = perfActive ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
+                SimWorkerPool.Shared.Run(wCount, w =>
                 {
                     int wStart = (int)(((long)initialCount * w) / wCount);
                     int wEnd = (int)(((long)initialCount * (w + 1)) / wCount);
@@ -1930,9 +2075,14 @@ namespace TABCoopMod.Determinism
                         activeList, wStart, wEnd, simTick, allowParking, dormEnabled, behLodEnabled,
                         showFullMap, hideEnemies, bypassEndgame, directPhys, detPhys, tileFlags, tileLen, dim);
                 });
+                long tStdAEnd = perfActive ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
 
                 int stdParkedLen = ActiveUpdateEntityManager.ParkedTilePlusOne.Length;
                 int stdBucketLen = _dormantBuckets.Length;
+                _curTickPhaseBHumanTicks = 0L;
+                _curTickPhaseBZone0Ticks = 0L;
+                _curTickPhaseBHumanCnt = 0;
+                _curTickPhaseBZone0Cnt = 0;
 
                 _preSlotLoopActiveSimTick = simTick;
                 try
@@ -1954,6 +2104,19 @@ namespace TABCoopMod.Determinism
                 finally
                 {
                     _preSlotLoopActiveSimTick = -1;
+                }
+                if (perfActive)
+                {
+                    double toMs = 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                    double pA = (tStdAEnd - tStdAStart) * toMs;
+                    double pBH = _curTickPhaseBHumanTicks * toMs;
+                    double pBZ = _curTickPhaseBZone0Ticks * toMs;
+                    DiagLogicPhaseAMs = DiagLogicPhaseAMs <= 0.0 ? pA : DiagLogicPhaseAMs * 0.85 + pA * 0.15;
+                    DiagLogicPhaseBHumanMs = DiagLogicPhaseBHumanMs <= 0.0 ? pBH : DiagLogicPhaseBHumanMs * 0.85 + pBH * 0.15;
+                    DiagLogicPhaseBZone0Ms = DiagLogicPhaseBZone0Ms <= 0.0 ? pBZ : DiagLogicPhaseBZone0Ms * 0.85 + pBZ * 0.15;
+                    DiagLogicPhaseBHumanCount = _curTickPhaseBHumanCnt;
+                    DiagLogicPhaseBZone0Count = _curTickPhaseBZone0Cnt;
+                    DiagLogicPhaseADoneCount = 0;
                 }
                 return;
             }
@@ -2035,7 +2198,17 @@ namespace TABCoopMod.Determinism
             DXEntity ent = activeList[j];
             if (act == PreAct_InvokeRaw)
             {
-                InvokeEntityUpdate(ent);
+                if (perfActive)
+                {
+                    long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+                    InvokeEntityUpdate(ent);
+                    _curTickPhaseBHumanTicks += System.Diagnostics.Stopwatch.GetTimestamp() - t0;
+                    _curTickPhaseBHumanCnt++;
+                }
+                else
+                {
+                    InvokeEntityUpdate(ent);
+                }
                 return;
             }
 
@@ -2046,7 +2219,17 @@ namespace TABCoopMod.Determinism
                     ActiveUpdateEntityManager.ParkedTilePlusOne[j] = 0;
                     ActiveUpdateEntityManager.DormantStreakBySlot[j] = 0;
                 }
-                UpdateEntitySlotInDeterministicLoop(ent, j);
+                if (perfActive)
+                {
+                    long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+                    UpdateEntitySlotInDeterministicLoop(ent, j);
+                    _curTickPhaseBZone0Ticks += System.Diagnostics.Stopwatch.GetTimestamp() - t0;
+                    _curTickPhaseBZone0Cnt++;
+                }
+                else
+                {
+                    UpdateEntitySlotInDeterministicLoop(ent, j);
+                }
                 return;
             }
 
@@ -2109,6 +2292,7 @@ namespace TABCoopMod.Determinism
 
             if (act == PreAct_Flat)
             {
+                long tFlat = perfActive ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
                 if (SwarmAlgorithmicOptManager.RunFlatZombieStepDirect(ent))
                 {
                     if (s.SkipLodStep != 0 && ((simTick + ent.HashCode) & 1) == 0)
@@ -2121,11 +2305,17 @@ namespace TABCoopMod.Determinism
                         if (perfActive)
                             DiagWindowBehLodSkipped++;
                     }
+                    if (perfActive)
+                    {
+                        _curTickPhaseBZone0Ticks += System.Diagnostics.Stopwatch.GetTimestamp() - tFlat;
+                        _curTickPhaseBZone0Cnt++;
+                    }
                     return;
                 }
                 act = s.SkipLodStep != 0 ? PreAct_InvokeSkipStep : PreAct_InvokeFull;
             }
 
+            long tZ0 = perfActive ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
             if (act == PreAct_InvokeSkipStep)
             {
                 _activeSequentialZombie = ent;
@@ -2138,6 +2328,158 @@ namespace TABCoopMod.Determinism
             {
                 InvokeEntityUpdate(ent);
             }
+            if (perfActive)
+            {
+                _curTickPhaseBZone0Ticks += System.Diagnostics.Stopwatch.GetTimestamp() - tZ0;
+                _curTickPhaseBZone0Cnt++;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void ExecuteZone0ParallelPreSlot(
+            List<DXEntity> activeList,
+            int j,
+            int simTick,
+            bool showFullMap,
+            bool hideEnemies,
+            bool perfActive,
+            int parkedLen,
+            ushort[] parkedArr,
+            byte[] streakArr)
+        {
+            ref readonly LodPreSlot s = ref _preSlots[j];
+            DXEntity ent = activeList[j];
+            if (ent == null || (ent.Flags & (DXEntity.DXEntityFlags.Disposed | DXEntity.DXEntityFlags.FreeingToPool)) != 0)
+                return;
+
+            if ((uint)j < (uint)parkedLen)
+            {
+                parkedArr[j] = 0;
+                streakArr[j] = 0;
+            }
+
+            if ((s.StateMask & StateBit_AttackCC) != 0 && s.TileIdx >= 0)
+                Zone0FourColorParallelExecutor.RecordSwarmPresenceTile(s.TileIdx);
+
+            byte act = s.Action;
+            if (act == PreAct_Fallback)
+            {
+                // Marked dirty by an earlier Color Commit (e.g. splash damage/death): execute full update cleanly.
+                InvokeEntityUpdate(ent);
+                return;
+            }
+            if (act == PreAct_Flat)
+            {
+                if (SwarmAlgorithmicOptManager.RunFlatZombieStepDirectNoStats(ent))
+                {
+                    if (s.SkipLodStep != 0 && ((simTick + ent.HashCode) & 1) == 0)
+                    {
+                        if (!showFullMap && hideEnemies && _curTickMapLayers != null)
+                        {
+                            float fadeStep = SwarmAlgorithmicOptManager.IsKinematicBodyParked(ent) ? 0.18f : 0.09f;
+                            ApplyInlineFogVisibilityFade(ent, s.CellX, s.CellY, fadeStep);
+                        }
+                        if (perfActive)
+                            System.Threading.Interlocked.Increment(ref DiagWindowBehLodSkipped);
+                    }
+                    if (perfActive)
+                        System.Threading.Interlocked.Increment(ref SwarmAlgorithmicOptManager.DiagFlatMarchHits);
+                    return;
+                }
+                act = s.SkipLodStep != 0 ? PreAct_InvokeSkipStep : PreAct_InvokeFull;
+            }
+
+            if (act == PreAct_InvokeSkipStep)
+            {
+                _activeSequentialZombie = ent;
+                _activeSequentialSkipStep = true;
+                try
+                {
+                    InvokeEntityUpdate(ent);
+                }
+                finally
+                {
+                    _activeSequentialSkipStep = false;
+                    _activeSequentialZombie = null;
+                }
+            }
+            else
+            {
+                InvokeEntityUpdate(ent);
+            }
+        }
+
+        private static bool ReadInfectedDisabledUntilWatched()
+        {
+            try
+            {
+                if (_propExtInfectedDisabled == null)
+                {
+                    Type tExt = GameBridge.GameAssembly?.GetType(ObfuscatedSymbols.Type_ZXLevelExtension);
+                    if (tExt != null)
+                    {
+                        _propExtInfectedDisabled = AccessTools.Property(tExt, "InfectedDisabledUntilWatched");
+                        _methodExtGetCurrent = AccessTools.Method(tExt, ObfuscatedSymbols.Method_GetCurrentSingleton, Type.EmptyTypes);
+                    }
+                }
+                object ext = DXLevel.Current?.Extension ?? _methodExtGetCurrent?.Invoke(null, null);
+                if (ext != null && _propExtInfectedDisabled != null)
+                    return (bool)_propExtInfectedDisabled.GetValue(ext);
+            }
+            catch { }
+            return false;
+        }
+
+        private static bool IsZone0AttackRangeSafe(DXEntity ent)
+        {
+            if (ent == null) return false;
+            Type t = ent.GetType();
+            RuntimeTypeHandle h = t.TypeHandle;
+            lock (_zone0RangeCacheLock)
+            {
+                if (_zone0RangeSafeCache.TryGetValue(h, out bool cached))
+                    return cached;
+            }
+
+            bool safe = true;
+            try
+            {
+                const BindingFlags F = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+                if (_mZone0GetAtkCmd == null)
+                {
+                    Type tZx = GameBridge.TypeZXEntity ?? GameBridge.GameAssembly?.GetType("ZX.Entities.ZXEntity");
+                    _mZone0GetAtkCmd = tZx?.GetProperty("CurrentAttackCommand", F)?.GetGetMethod(true);
+                    Type tCmd = GameBridge.TypeZXCommand ?? GameBridge.GameAssembly?.GetType("ZX.Commands.ZXCommand");
+                    _mZone0GetCmdDefParams = tCmd != null ? AccessTools.Method(tCmd, ObfuscatedSymbols.Method_ZXEntity_GetDefaultParams, Type.EmptyTypes) : null;
+                    _mZone0GetActionRange = _mZone0GetCmdDefParams?.ReturnType?.GetProperty("ActionRange", F)?.GetGetMethod(true);
+                }
+                if (_mZone0GetAtkCmd != null && _mZone0GetCmdDefParams != null && _mZone0GetActionRange != null)
+                {
+                    object cmd = _mZone0GetAtkCmd.Invoke(ent, null);
+                    if (cmd != null)
+                    {
+                        object cp = _mZone0GetCmdDefParams.Invoke(cmd, null);
+                        if (cp != null)
+                        {
+                            float ar = Convert.ToSingle(_mZone0GetActionRange.Invoke(cp, null));
+                            // 24x24 4-Color separation guarantees >= 25 cells between distinct same-color tiles;
+                            // require ActionRange <= 11f so two same-color ranged zombies can never hit the same target.
+                            if (ar > 11f)
+                                safe = false;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                safe = true;
+            }
+
+            lock (_zone0RangeCacheLock)
+            {
+                _zone0RangeSafeCache[h] = safe;
+            }
+            return safe;
         }
 
         private static void PreClassifyAndExecuteSafeParallelSlots(
@@ -2156,7 +2498,11 @@ namespace TABCoopMod.Determinism
             bool detPhys,
             bool coarseReady,
             bool hasFallenBases,
+            bool zone0FourColorEnabled,
             bool perfActive,
+            ZXTerrainResourceType[,] terrainCells,
+            int liveZombieCount,
+            bool infectedDisabledUntilWatched,
             byte[] tileFlags,
             int tileLen,
             int dim)
@@ -2173,6 +2519,10 @@ namespace TABCoopMod.Determinism
             int[] seqQ = _parSeqQueues[workerIdx];
             int seqCap = seqQ.Length;
             int seqCnt = 0;
+
+            int[] z0Q = _parZone0Queues[workerIdx];
+            int z0Cap = z0Q != null ? z0Q.Length : 0;
+            int z0Cnt = 0;
 
             byte[] localSwarmSeen = _parWorkerSwarmSeen[workerIdx];
             int[] localSwarmTouched = _parWorkerSwarmTouched[workerIdx];
@@ -2453,11 +2803,63 @@ namespace TABCoopMod.Determinism
                 pre[j].Action = canFlat
                     ? PreAct_Flat
                     : (skipLodStep ? PreAct_InvokeSkipStep : PreAct_InvokeFull);
+
+                // Tier-2A: Route alive, enabled, non-urgent standard melee & special ranged (Harpy/Venom) zombies
+                // into 4-Color 24x24 Super-Tile waves with OrderKey deferred global commit.
+                // Safety guards:
+                // - Harpy jumping mutates Body.CollisionMask: safe under DetPhys (locked delta) but serial under native Chipmunk.
+                // - %15 ticks on Sea/Mountain/Wood/OOB cells can trigger CLife suffocation/drowning death -> serial Phase B.
+                // - %3600 ticks when liveZombieCount < 128 can trigger stuck-zombie suicide -> serial Phase B.
+                // - %30 ticks on custom maps with InfectedDisabledUntilWatched can toggle Enabled=false -> serial Phase B.
+                // - ModLoader zombie subclasses with buffed ActionRange > 11f -> serial Phase B.
+                if (zone0FourColorEnabled
+                    && !hasFallenBases
+                    && (kind == ZombieKind_StandardMelee || kind == ZombieKind_SpecialRanged)
+                    && isStdZombieUpdate
+                    && tileIdx >= 0
+                    && (stateMask & (StateBit_UrgentActive | StateBit_Disabled)) == 0)
+                {
+                    bool zone0Safe = true;
+                    if (kind == ZombieKind_SpecialRanged && !detPhys && SwarmAlgorithmicOptManager.IsJumpCapableZombieType(ent.GetType()))
+                        zone0Safe = false;
+                    else if ((phase % 3600u) == 0u && liveZombieCount < 128)
+                        zone0Safe = false;
+                    else if ((phase % 30u) == 0u && infectedDisabledUntilWatched)
+                        zone0Safe = false;
+                    else if ((phase % 15u) == 0u)
+                    {
+                        if (terrainCells == null
+                            || !DXWorldGrid.ExistCell(cellX, cellY)
+                            || (uint)cellX >= (uint)terrainCells.GetLength(0)
+                            || (uint)cellY >= (uint)terrainCells.GetLength(1))
+                        {
+                            zone0Safe = false;
+                        }
+                        else
+                        {
+                            ZXTerrainResourceType terr = terrainCells[cellX, cellY];
+                            if (terr == ZXTerrainResourceType.Sea || terr == ZXTerrainResourceType.Mountain || terr == ZXTerrainResourceType.Wood)
+                                zone0Safe = false;
+                        }
+                    }
+
+                    if (zone0Safe && kind == ZombieKind_SpecialRanged && !IsZone0AttackRangeSafe(ent))
+                        zone0Safe = false;
+
+                    if (zone0Safe)
+                    {
+                        if (z0Cnt == z0Cap) { Array.Resize(ref z0Q, Math.Max(256, z0Cap * 2)); _parZone0Queues[workerIdx] = z0Q; z0Cap = z0Q.Length; }
+                        z0Q[z0Cnt++] = j;
+                        continue;
+                    }
+                }
+
                 if (seqCnt == seqCap) { Array.Resize(ref seqQ, seqCap * 2); _parSeqQueues[workerIdx] = seqQ; seqCap = seqQ.Length; }
                 seqQ[seqCnt++] = j;
             }
 
             _parSeqCounts[workerIdx] = seqCnt;
+            _parZone0Counts[workerIdx] = z0Cnt;
             _parWorkerSwarmTouchedCounts[workerIdx] = swarmTouchedCnt;
             _parWorkerZombieTotals[workerIdx] = localZombieTotal;
             _parWorkerFlatHits[workerIdx] = localFlatHits;

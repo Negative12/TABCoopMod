@@ -664,7 +664,7 @@ namespace TABCoopMod.Determinism
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static void RecordNonSkippedWatchCall()
         {
-            _curTickNonSkippedWatchCalls++;
+            Interlocked.Increment(ref _curTickNonSkippedWatchCalls);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -674,12 +674,18 @@ namespace TABCoopMod.Determinism
             SwarmAlgorithmicOptManager.EndPlayerWatchWindow();
         }
 
+        private static readonly object _midTickDirtyLock = new object();
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static void NotifyEntityGridOrMaskMutated(DXEntity e)
         {
             if (!_watchWindowActive || e == null || _tZombie == null || _tZXEntity == null)
                 return;
             if (_tZombie.IsInstanceOfType(e) || !_tZXEntity.IsInstanceOfType(e))
+                return;
+            // Pure non-physical VFX (e.g. CInflamable.Fire) have BodyCategoryMask == 0u and cannot
+            // be watched by zombies or block LOS; skipping them avoids noise from burning zombies in Zone-0.
+            if (e._BodyCategoryMask == 0u)
                 return;
             if (_allMidTickDirty) return;
 
@@ -708,6 +714,8 @@ namespace TABCoopMod.Determinism
                 return;
             if (_tZombie.IsInstanceOfType(e) || !_tZXEntity.IsInstanceOfType(e))
                 return;
+            if (e._BodyCategoryMask == 0u)
+                return;
             if (_allMidTickDirty) return;
 
             Point newCell = DXWorldGrid.CellFromPoint(newPos);
@@ -726,21 +734,25 @@ namespace TABCoopMod.Determinism
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static void AddDirtyBox(int minX, int minY, int maxX, int maxY)
         {
-            int idx = _midTickDirtyCount;
-            if (idx >= MaxExactDirtyBoxes)
+            lock (_midTickDirtyLock)
             {
-                _allMidTickDirty = true;
-                return;
+                if (_allMidTickDirty) return;
+                int idx = _midTickDirtyCount;
+                if (idx >= MaxExactDirtyBoxes)
+                {
+                    Volatile.Write(ref _allMidTickDirty, true);
+                    return;
+                }
+                _midTickDirtyBoxes[idx] = new DirtyCellBox { MinX = minX, MinY = minY, MaxX = maxX, MaxY = maxY };
+                Volatile.Write(ref _midTickDirtyCount, idx + 1);
             }
-            _midTickDirtyBoxes[idx] = new DirtyCellBox { MinX = minX, MinY = minY, MaxX = maxX, MaxY = maxY };
-            _midTickDirtyCount = idx + 1;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static bool IsMidTickDirtyNear(int cellX, int cellY, float watchRange)
         {
-            if (_allMidTickDirty) return true;
-            int count = _midTickDirtyCount;
+            if (Volatile.Read(ref _allMidTickDirty)) return true;
+            int count = Volatile.Read(ref _midTickDirtyCount);
             if (count == 0) return false;
             int rPad = (int)Math.Ceiling(watchRange) + 4;
             for (int i = 0; i < count; i++)
@@ -841,7 +853,7 @@ namespace TABCoopMod.Determinism
             }
             else
             {
-                Parallel.For(0, chunkCount, new ParallelOptions { MaxDegreeOfParallelism = workers }, chunk =>
+                SimWorkerPool.Shared.RunChunks(chunkCount, workers, chunk =>
                 {
                     int start = (int)(((long)count * chunk) / chunkCount);
                     int end = (int)(((long)count * (chunk + 1)) / chunkCount);
@@ -1100,7 +1112,7 @@ namespace TABCoopMod.Determinism
                 || SwarmAlgorithmicOptManager.TryApplyPlayerPrecomputed(__instance, __0))
             {
                 if (samplePerf)
-                    DeterministicSandboxPatches.DiagTickWatcherPrecompHits++;
+                    Interlocked.Increment(ref DeterministicSandboxPatches.DiagTickWatcherPrecompHits);
                 return false;
             }
             // Ensure [ThreadStatic] _CurrentEntitiesAtCellList is non-null and cleared before vanilla UpdateWatch -> FirstEntityAtCellArea.
@@ -1113,8 +1125,8 @@ namespace TABCoopMod.Determinism
         {
             if (__state != 0L && DeterministicSandboxPatches.DiagPerfSamplingActive)
             {
-                DeterministicSandboxPatches.DiagTickWatcherTicks += System.Diagnostics.Stopwatch.GetTimestamp() - __state;
-                DeterministicSandboxPatches.DiagTickWatcherCalls++;
+                Interlocked.Add(ref DeterministicSandboxPatches.DiagTickWatcherTicks, System.Diagnostics.Stopwatch.GetTimestamp() - __state);
+                Interlocked.Increment(ref DeterministicSandboxPatches.DiagTickWatcherCalls);
             }
         }
     }
@@ -1127,6 +1139,7 @@ namespace TABCoopMod.Determinism
         {
             if (PrecomputedPerceptionManager.InWatchWindow)
                 PrecomputedPerceptionManager.NotifyEntityGridOrMaskMutated(__instance);
+            SwarmAlgorithmicOptManager.NotifyPlayerPrecompDirtyEntity(__instance, isDeath: true);
         }
     }
 
@@ -1147,6 +1160,7 @@ namespace TABCoopMod.Determinism
                 LockstepClock.AmbientDamagedEntityId = __0.ID;
             if (PrecomputedPerceptionManager.InWatchWindow)
                 PrecomputedPerceptionManager.NotifyEntityGridOrMaskMutated(__0);
+            SwarmAlgorithmicOptManager.NotifyPlayerPrecompDirtyEntity(__0, isDeath: true);
             ZombieSimulationLodManager.MarkEntityPreSlotDirty(__0);
             Sync.CoopSessionManager.OnSyncedEntityDied(__0);
         }
@@ -1166,7 +1180,7 @@ namespace TABCoopMod.Determinism
         {
             if (PrecomputedPerceptionManager.InWatchWindow)
                 PrecomputedPerceptionManager.NotifyEntityGridOrMaskMutated(__0);
-            SwarmAlgorithmicOptManager.NotifyEnemyAddedMidTick(__0);
+            SwarmAlgorithmicOptManager.NotifyPlayerPrecompDirtyEntity(__0, isDeath: false);
         }
     }
 
@@ -1181,6 +1195,7 @@ namespace TABCoopMod.Determinism
         {
             if (PrecomputedPerceptionManager.InWatchWindow)
                 PrecomputedPerceptionManager.NotifyEntityGridOrMaskMutated(__instance);
+            SwarmAlgorithmicOptManager.NotifyPlayerPrecompDirtyEntity(__instance, isDeath: false);
         }
     }
 
@@ -1199,6 +1214,8 @@ namespace TABCoopMod.Determinism
                     PrecomputedPerceptionManager.NotifyEntityGridOrMaskMutated(__instance);
                     PrecomputedPerceptionManager.NotifyPointMutated(__instance, __0);
                 }
+                SwarmAlgorithmicOptManager.NotifyPlayerPrecompDirtyEntity(__instance, isDeath: false);
+                SwarmAlgorithmicOptManager.NotifyPlayerPrecompDirtyPoint(__instance, __0);
             }
         }
     }

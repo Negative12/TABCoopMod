@@ -930,6 +930,8 @@ namespace TABCoopMod.Sync
                 ? TestHarnessConfig.ExperimentalParallelLogic
                 : ExperimentalParallelLogic;
             ExperimentalParallelLogic = SyncedExperimentalParallelLogic;
+            SyncedExpZone0FourColor = TestHarnessConfig.ExpZone0FourColor;
+            SyncedOptHumanWatchPrecomp = TestHarnessConfig.OptHumanWatchPrecomp;
             SyncedZombieDormancy = !TestHarnessConfig.DisableZombieDormancy;
             SyncedBehaviourLod = !TestHarnessConfig.DisableBehaviourLod;
             SyncedPhys1Bypass = !TestHarnessConfig.DisablePhys1Bypass;
@@ -1013,7 +1015,9 @@ namespace TABCoopMod.Sync
                 (SyncedOptWaveMetering ? 1 : 0)
                 | (SyncedOptFarKinematic ? 2 : 0)
                 | (SyncedOptRoamerStagger ? 4 : 0)
-                | (SyncedExperimentalParallelLogic ? SessionStartSwarmFlag_ExpParLogic : 0));
+                | (SyncedExperimentalParallelLogic ? SessionStartSwarmFlag_ExpParLogic : 0)
+                | (SyncedExpZone0FourColor ? SessionStartSwarmFlag_ExpZone0FourColor : 0)
+                | (SyncedOptHumanWatchPrecomp ? SessionStartSwarmFlag_M4Precomp : 0));
             ushort waveCapDiv10 = (ushort)Math.Max(400, Math.Min(65535, SyncedWaveActiveCap / 10));
             ushort farKinMinDiv10 = (ushort)Math.Max(0, Math.Min(65535, SyncedFarKinematicMinActive / 10));
             byte slotMask = GetOccupiedFactionSlotsMask();
@@ -1229,6 +1233,8 @@ namespace TABCoopMod.Sync
             SyncedOptRoamerStagger = (swarmOptFlags & 4) != 0;
             SyncedExperimentalParallelLogic = (swarmOptFlags & SessionStartSwarmFlag_ExpParLogic) != 0;
             ExperimentalParallelLogic = SyncedExperimentalParallelLogic;
+            SyncedExpZone0FourColor = (swarmOptFlags & SessionStartSwarmFlag_ExpZone0FourColor) != 0;
+            SyncedOptHumanWatchPrecomp = (swarmOptFlags & SessionStartSwarmFlag_M4Precomp) != 0;
             SyncedWaveActiveCap = Math.Max(4000, Math.Min(100000, (int)waveCapDiv10 * 10));
             SyncedFarKinematicMinActive = Math.Max(0, Math.Min(100000, (int)farKinMinDiv10 * 10));
             ApplySyncedResumeCountdownEnabled(
@@ -1448,6 +1454,8 @@ namespace TABCoopMod.Sync
                     ? TestHarnessConfig.ExperimentalParallelLogic
                     : ExperimentalParallelLogic;
                 ExperimentalParallelLogic = SyncedExperimentalParallelLogic;
+                SyncedExpZone0FourColor = TestHarnessConfig.ExpZone0FourColor;
+                SyncedOptHumanWatchPrecomp = TestHarnessConfig.OptHumanWatchPrecomp;
                 SyncedZombieDormancy = !TestHarnessConfig.DisableZombieDormancy;
                 SyncedBehaviourLod = !TestHarnessConfig.DisableBehaviourLod;
                 SyncedPhys1Bypass = !TestHarnessConfig.DisablePhys1Bypass;

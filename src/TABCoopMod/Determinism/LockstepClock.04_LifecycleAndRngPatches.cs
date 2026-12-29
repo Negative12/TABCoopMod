@@ -585,12 +585,31 @@ namespace TABCoopMod.Determinism
             }
         }
 
+        private static readonly object _zone0AudioLock = new object();
+
         [HarmonyPrefix]
         [HarmonyPriority(Priority.First)]
-        public static void Prefix() => LockstepClock.EnterAudioContext();
+        public static void Prefix(out bool __state)
+        {
+            LockstepClock.EnterAudioContext();
+            if (Zone0FourColorParallelExecutor.IsInZone0Worker)
+            {
+                System.Threading.Monitor.Enter(_zone0AudioLock);
+                __state = true;
+            }
+            else
+            {
+                __state = false;
+            }
+        }
 
         [HarmonyFinalizer]
-        public static void Finalizer() => LockstepClock.ExitAudioContext();
+        public static void Finalizer(bool __state)
+        {
+            if (__state)
+                System.Threading.Monitor.Exit(_zone0AudioLock);
+            LockstepClock.ExitAudioContext();
+        }
     }
 
     /// <summary>
