@@ -91,6 +91,8 @@ namespace TABCoopMod.Sync
         public static bool HasCompletedEndScript { get; private set; }
         private static bool _runningEndScript;
         private static object _scheduledStartForLevelState;
+        private static volatile bool _startupScriptScheduledPending;
+        private static volatile bool _startupScriptRunning;
 
         // Cached PerPlayerVar set (also persisted into ScriptVariables)
         private static readonly HashSet<string> _perPlayerVarNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -177,6 +179,8 @@ namespace TABCoopMod.Sync
             HasCompletedEndScript = false;
             _runningEndScript = false;
             _scheduledStartForLevelState = null;
+            _startupScriptScheduledPending = false;
+            _startupScriptRunning = false;
             _perPlayerVarNames.Clear();
             _perPlayerVarStack.Clear();
 
@@ -218,6 +222,8 @@ namespace TABCoopMod.Sync
             HasCompletedEndScript = false;
             _runningEndScript = false;
             _scheduledStartForLevelState = null;
+            _startupScriptScheduledPending = false;
+            _startupScriptRunning = false;
             _perPlayerVarStack.Clear();
 
             for (int i = 0; i < windowsToClose.Count; i++)
@@ -246,6 +252,8 @@ namespace TABCoopMod.Sync
                 _pausedByPopupChain = false;
                 _wasPausedBeforePopupChain = false;
             }
+            _startupScriptScheduledPending = false;
+            _startupScriptRunning = false;
 
             for (int i = 0; i < windowsToClose.Count; i++)
                 CloseWindowSafely(windowsToClose[i]);
@@ -625,37 +633,95 @@ namespace TABCoopMod.Sync
 
         public static void RequestStartupScriptOnStartFrame()
         {
+            RequestStartupScriptOrDeferLevelEvents();
+        }
+
+        internal static bool ShouldDeferProcessLevelEventsCore(
+            bool startupScheduledPending,
+            ref bool startupRunning,
+            bool hasActiveBlockingPopup,
+            int scriptExecutionDepth,
+            bool hasCurrentZxScript)
+        {
+            if (startupScheduledPending)
+                return true;
+
+            if (startupRunning)
+            {
+                if (hasActiveBlockingPopup || scriptExecutionDepth > 0 || hasCurrentZxScript)
+                    return true;
+                // Self-heal if a custom startup script terminated or threw without invoking onFinish.
+                startupRunning = false;
+            }
+
+            return hasActiveBlockingPopup;
+        }
+
+        /// <summary>
+        /// Ensures ScriptOnGameStart executes and finishes (including all opening choice/reward modals)
+        /// BEFORE ProcessLevelEvents() can trigger Hour-0 ZXLevelEvents — matching vanilla singleplayer
+        /// semantics where ScriptOnGameStart always runs prior to the first ProcessLevelEvents() tick.
+        /// Returns true when ProcessLevelEvents() must be deferred for this tick.
+        /// </summary>
+        public static bool RequestStartupScriptOrDeferLevelEvents()
+        {
             if (!CoopSessionManager.IsSessionActive || !CoopSessionManager.IsInSyncedLevel)
-                return;
+                return false;
             if (LockstepClock.LoadingLevel || GameBridge.IsGameLoading() || GameBridge.IsLevelEnded())
-                return;
+                return false;
 
             object ls = GameBridge.CurrentLevelState;
-            if (ls == null || ReferenceEquals(_scheduledStartForLevelState, ls))
-                return;
-
-            var vars = GameBridge.GetCurrentLevelScriptVariables();
-            if (vars != null && vars.TryGetValue(ScriptVarStartDone, out object doneObj) && doneObj is bool done && done)
+            if (ls != null && !ReferenceEquals(_scheduledStartForLevelState, ls))
             {
-                _scheduledStartForLevelState = ls;
-                return;
+                var vars = GameBridge.GetCurrentLevelScriptVariables();
+                if (vars != null && vars.TryGetValue(ScriptVarStartDone, out object doneObj) && doneObj is bool done && done)
+                {
+                    _scheduledStartForLevelState = ls;
+                }
+                else
+                {
+                    object ext = GameBridge.GetCurrentLevelExtension();
+                    object startScript = ext != null ? GameBridge.GetExtensionScript(ext, "Start") : null;
+                    if (startScript == null || GameBridge.IsScriptEmpty(startScript))
+                    {
+                        _scheduledStartForLevelState = ls;
+                        if (vars != null)
+                            vars[ScriptVarStartDone] = true;
+                        RefreshAuthorSdkProbeVariables();
+                        SyncPerPlayerVarsFromScriptVariables();
+                    }
+                    else
+                    {
+                        _scheduledStartForLevelState = ls;
+                        _startupScriptScheduledPending = true;
+                        if (DXGame.Current != null)
+                        {
+                            // Always defer via PostMethods_OnStartFrame so main-thread catchup ticks and
+                            // DedicatedSimWorker ticks execute ScriptOnGameStart at the exact same tick boundary,
+                            // while returning true here holds Hour-0 ZXLevelEvents until ScriptOnGameStart completes.
+                            DXGame.Current.InvokeOnStartFrame(TryRunStartupScriptOnce);
+                            return true;
+                        }
+                        TryRunStartupScriptOnce();
+                    }
+                }
             }
 
-            _scheduledStartForLevelState = ls;
-            if (DXGame.Current != null)
-            {
-                // Always defer via PostMethods_OnStartFrame so main-thread catchup ticks and
-                // DedicatedSimWorker ticks execute ScriptOnGameStart at the exact same tick boundary.
-                DXGame.Current.InvokeOnStartFrame(TryRunStartupScriptOnce);
-            }
-            else
-            {
-                TryRunStartupScriptOnce();
-            }
+            bool running = _startupScriptRunning;
+            bool defer = ShouldDeferProcessLevelEventsCore(
+                _startupScriptScheduledPending,
+                ref running,
+                HasActiveBlockingPopup,
+                _scriptExecutionDepth,
+                GameBridge.GetCurrentExecutingZxScript() != null);
+            if (!running && _startupScriptRunning)
+                _startupScriptRunning = false;
+            return defer;
         }
 
         public static void TryRunStartupScriptOnce()
         {
+            _startupScriptScheduledPending = false;
             if (!CoopSessionManager.IsSessionActive || !CoopSessionManager.IsInSyncedLevel)
                 return;
             if (LockstepClock.LoadingLevel || GameBridge.IsGameLoading() || GameBridge.IsLevelEnded())
@@ -675,8 +741,26 @@ namespace TABCoopMod.Sync
             object startScript = GameBridge.GetExtensionScript(ext, "Start");
             if (startScript != null && !GameBridge.IsScriptEmpty(startScript))
             {
+                _startupScriptRunning = true;
                 ModLogger.Info("[CustomLevel] Executing ScriptOnGameStart deterministically on synced level start.");
-                GameBridge.ExecuteZxScript(startScript, null);
+                try
+                {
+                    if (!GameBridge.ExecuteZxScript(startScript, () => { _startupScriptRunning = false; }))
+                        _startupScriptRunning = false;
+                }
+                catch
+                {
+                    _startupScriptRunning = false;
+                    throw;
+                }
+
+                if (_startupScriptRunning
+                    && !HasActiveBlockingPopup
+                    && _scriptExecutionDepth == 0
+                    && GameBridge.GetCurrentExecutingZxScript() == null)
+                {
+                    _startupScriptRunning = false;
+                }
             }
         }
 
@@ -1240,6 +1324,7 @@ namespace TABCoopMod.Sync
                         FactionContextManager.RecalculateAllFactions();
 
                     epoch.OnPerPlayerComplete?.Invoke();
+                    CommandExecutor.RequestCommandPanelRefresh();
                 }
                 finally
                 {
@@ -1275,6 +1360,7 @@ namespace TABCoopMod.Sync
 
                     if (CoopSessionManager.IsMultiFactionActive && FactionContextManager.IsInitialized)
                         FactionContextManager.RecalculateAllFactions();
+                    CommandExecutor.RequestCommandPanelRefresh();
                 }
                 finally
                 {

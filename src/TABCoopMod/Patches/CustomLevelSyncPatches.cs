@@ -236,10 +236,16 @@ namespace TABCoopMod.Patches
         }
 
         [HarmonyPrefix]
-        public static void Prefix(out bool __state)
+        public static bool Prefix(out bool __state, ref bool __result)
         {
+            __state = false;
+            if (CustomLevelRuntimeManager.RequestStartupScriptOrDeferLevelEvents())
+            {
+                __result = true;
+                return false;
+            }
             __state = CustomLevelCanonicalContextHelper.TryPushCanonicalContextIfNeeded();
-            CustomLevelRuntimeManager.RequestStartupScriptOnStartFrame();
+            return true;
         }
 
         [HarmonyFinalizer]
@@ -652,6 +658,13 @@ namespace TABCoopMod.Patches
                 return true;
             return !CustomLevelRuntimeManager.TryMirrorCodeVarGiveToAliveFactions(0, 0, 0, 0, 0, __0, __1);
         }
+
+        [HarmonyPostfix]
+        public static void Postfix()
+        {
+            if (CoopSessionManager.IsSessionActive)
+                CommandExecutor.RequestCommandPanelRefresh();
+        }
     }
 
     // ========================================================================
@@ -982,6 +995,13 @@ namespace TABCoopMod.Patches
                 return false;
             }
             return true;
+        }
+
+        [HarmonyPostfix]
+        public static void Postfix(bool __runOriginal)
+        {
+            if (__runOriginal && CoopSessionManager.IsSessionActive)
+                CommandExecutor.RequestCommandPanelRefresh();
         }
     }
 

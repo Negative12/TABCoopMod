@@ -574,6 +574,76 @@ namespace TABCoopMod.Tests
             }
         }
 
+        [Fact]
+        public void ProcessLevelEvents_DeferredUntilStartupScriptAndBlockingPopupsComplete()
+        {
+            TestRuntimeBootstrap.EnsureVanillaGameBridgeInitialized();
+
+            // 1. While ScriptOnGameStart is queued for PostMethods_OnStartFrame, Hour-0 events MUST wait.
+            bool running = false;
+            Assert.True(CustomLevelRuntimeManager.ShouldDeferProcessLevelEventsCore(
+                startupScheduledPending: true,
+                ref running,
+                hasActiveBlockingPopup: false,
+                scriptExecutionDepth: 0,
+                hasCurrentZxScript: false));
+
+            // 2. While ScriptOnGameStart is actively suspended on opening choice/reward modals, keep deferring.
+            running = true;
+            Assert.True(CustomLevelRuntimeManager.ShouldDeferProcessLevelEventsCore(
+                startupScheduledPending: false,
+                ref running,
+                hasActiveBlockingPopup: true,
+                scriptExecutionDepth: 0,
+                hasCurrentZxScript: true));
+            Assert.True(running);
+
+            // 3. Once ScriptOnGameStart completes (no modal, no script depth, no ZXScript.Current),
+            //    even if a broken action skipped onFinish, self-heal clears startupRunning and allows events.
+            Assert.False(CustomLevelRuntimeManager.ShouldDeferProcessLevelEventsCore(
+                startupScheduledPending: false,
+                ref running,
+                hasActiveBlockingPopup: false,
+                scriptExecutionDepth: 0,
+                hasCurrentZxScript: false));
+            Assert.False(running);
+
+            // 4. Mid-game blocking script popup also defers overlapping ProcessLevelEvents triggers.
+            Assert.True(CustomLevelRuntimeManager.ShouldDeferProcessLevelEventsCore(
+                startupScheduledPending: false,
+                ref running,
+                hasActiveBlockingPopup: true,
+                scriptExecutionDepth: 0,
+                hasCurrentZxScript: false));
+
+            // 5. Standard Survival / custom maps without startup script or active popup run immediately.
+            Assert.False(CustomLevelRuntimeManager.ShouldDeferProcessLevelEventsCore(
+                startupScheduledPending: false,
+                ref running,
+                hasActiveBlockingPopup: false,
+                scriptExecutionDepth: 0,
+                hasCurrentZxScript: false));
+
+            // 6. Verify Reset and ResetTransientRuntimeStateForReload clear startup deferral flags.
+            const BindingFlags StaticAll = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+            FieldInfo fPending = typeof(CustomLevelRuntimeManager).GetField("_startupScriptScheduledPending", StaticAll);
+            FieldInfo fRunning = typeof(CustomLevelRuntimeManager).GetField("_startupScriptRunning", StaticAll);
+            Assert.NotNull(fPending);
+            Assert.NotNull(fRunning);
+
+            fPending.SetValue(null, true);
+            fRunning.SetValue(null, true);
+            CustomLevelRuntimeManager.ResetTransientRuntimeStateForReload();
+            Assert.False((bool)fPending.GetValue(null));
+            Assert.False((bool)fRunning.GetValue(null));
+
+            fPending.SetValue(null, true);
+            fRunning.SetValue(null, true);
+            CustomLevelRuntimeManager.Reset();
+            Assert.False((bool)fPending.GetValue(null));
+            Assert.False((bool)fRunning.GetValue(null));
+        }
+
         private sealed class StubCustomLevelTransport : INetworkTransport
         {
             private readonly List<PeerInfo> _peers = new List<PeerInfo>();
