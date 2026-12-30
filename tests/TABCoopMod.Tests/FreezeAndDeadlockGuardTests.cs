@@ -337,11 +337,23 @@ namespace TABCoopMod.Tests
                 Assert.Equal(0, MiniMapTextureReloadQueue.PendingCount);
                 Assert.Equal(0, MiniMapTextureReloadQueue.PendingDisposeCount);
 
-                // On worker thread: native textures and already-loaded images pass straight through.
+                // On worker thread: already-loaded images pass through, while unloaded DXImageNativeTexture
+                // binds NativeData directly without entering DXImage.LoadTextureInGPU()'s lock(DXGame.SyncDrawing)
+                // (or defers cleanly if NativeData is still null).
                 mainTidSetter.Invoke(null, new object[] { workerTid });
+                var nativeBacking = new object();
+                ((DXImageNativeTexture)imgNative).NativeData = nativeBacking;
+                Assert.False(DxImageLoadInGpuDeferPatch.Prefix(imgNative));
+                Assert.Same(nativeBacking, imgNative.GPUTexture);
+                Assert.Equal(0, MiniMapTextureReloadQueue.PendingCount);
                 Assert.True(DxImageLoadInGpuDeferPatch.Prefix(imgNative));
                 Assert.True(DxImageLoadInGpuDeferPatch.Prefix(imgUnload));
                 Assert.Equal(0, MiniMapTextureReloadQueue.PendingCount);
+
+                var imgNativeEmpty = (DXImageNativeTexture)FormatterServices.GetUninitializedObject(typeof(DXImageNativeTexture));
+                Assert.False(DxImageLoadInGpuDeferPatch.Prefix(imgNativeEmpty));
+                Assert.Equal(1, MiniMapTextureReloadQueue.PendingCount);
+                MiniMapTextureReloadQueue.Clear();
 
                 // Unloaded image on worker thread is deferred with IsUsedInGPU set; Load->Reload upgrades cleanly.
                 Assert.False(DxImageLoadInGpuDeferPatch.Prefix(imgLoad));
@@ -477,6 +489,156 @@ namespace TABCoopMod.Tests
             finally
             {
                 CoopSessionManager.AllyStates.Clear();
+            }
+        }
+
+        [Fact]
+        public void DeterministicTaskPatch_SerializesAllForOverloadsWhenHoldingSyncDrawing_EvenOutsideDeterministicMode()
+        {
+            object prevSyncDrawing = DXGame.SyncDrawing;
+            bool prevDet = LockstepClock.IsDeterministicModeActive;
+            var testLock = new object();
+            try
+            {
+                DXGame.SyncDrawing = testLock;
+                typeof(LockstepClock).GetProperty(nameof(LockstepClock.IsDeterministicModeActive))
+                    ?.SetValue(null, false);
+
+                Assert.False(DeterministicTaskPatch.ShouldSerializeForSyncDrawing(null));
+                Assert.False(DeterministicTaskPatch.ShouldSerializeForSyncDrawing(testLock));
+
+                int sumIdx = 0;
+                int rangeStart = -1, rangeEnd = -1;
+                int threadArg = -1;
+
+                // Without holding DXGame.SyncDrawing and outside deterministic mode: passes through to TPL.
+                Assert.True(DeterministicTaskPatch.ForIndex.Prefix(0, 4, i => sumIdx += i));
+                Assert.True(DeterministicTaskPatch.ForRange.Prefix(2, 6, (a, b) => { rangeStart = a; rangeEnd = b; }));
+                Assert.True(DeterministicTaskPatch.ForRangeWithThread.Prefix(1, 5, (a, b, t) => { threadArg = t; }));
+                Assert.Equal(0, sumIdx);
+                Assert.Equal(-1, rangeStart);
+                Assert.Equal(-1, threadArg);
+
+                // While holding DXGame.SyncDrawing (e.g. ZXSystemGameLevel minimap terrain bake -> RenderObjectToBitmap):
+                // all 3 overloads must run sequentially on the calling thread instead of Task.WaitAll across TPL workers.
+                lock (testLock)
+                {
+                    Assert.True(DeterministicTaskPatch.ShouldSerializeForSyncDrawing(testLock));
+                    Assert.False(DeterministicTaskPatch.ForIndex.Prefix(1, 5, i => sumIdx += i));
+                    Assert.False(DeterministicTaskPatch.ForRange.Prefix(2, 7, (a, b) => { rangeStart = a; rangeEnd = b; }));
+                    Assert.False(DeterministicTaskPatch.ForRangeWithThread.Prefix(3, 9, (a, b, t) => { rangeStart += a; rangeEnd += b; threadArg = t; }));
+                }
+
+                Assert.Equal(1 + 2 + 3 + 4, sumIdx);
+                Assert.Equal(5, rangeStart);
+                Assert.Equal(16, rangeEnd);
+                Assert.Equal(0, threadArg);
+            }
+            finally
+            {
+                DXGame.SyncDrawing = prevSyncDrawing;
+                typeof(LockstepClock).GetProperty(nameof(LockstepClock.IsDeterministicModeActive))
+                    ?.SetValue(null, prevDet);
+            }
+        }
+
+        [Fact]
+        public void DXSystemLockSystemsLeakGuard_RecoversLeakedReadersSoEnterWriteLockDoesNotSpinForever()
+        {
+            int prevMainTid = LockstepClock.MainThreadId;
+            bool prevLogicActive = LockstepClock.LogicTickActive;
+            MethodInfo mainTidSetter = AccessTools.PropertySetter(typeof(LockstepClock), nameof(LockstepClock.MainThreadId));
+            Assert.NotNull(mainTidSetter);
+
+            try
+            {
+                var targets = new List<MethodBase>(DXSystemLockSystemsLeakGuardPatch.TargetMethods());
+                Assert.Equal(2, targets.Count);
+
+                mainTidSetter.Invoke(null, new object[] { Thread.CurrentThread.ManagedThreadId });
+                LockstepClock.LogicTickActive = false;
+
+                var rwLock = new DXSimpleReadWriteLock();
+
+                // Fast path: 0 readers -> does nothing and returns false immediately.
+                Assert.False(DXSystemLockSystemsLeakGuardPatch.RecoverLeakedReadersBeforeWriteLock(
+                    rwLock, game: null, maxWaitMs: 300, idleConfirmMs: 30));
+
+                // Active reader that releases promptly -> waits cleanly without forced recovery.
+                rwLock.EnterReadLock();
+                LockstepClock.LogicTickActive = true;
+                var releaser = new Thread(() =>
+                {
+                    Thread.Sleep(25);
+                    rwLock.ExitReadLock();
+                    LockstepClock.LogicTickActive = false;
+                });
+                releaser.Start();
+                Assert.False(DXSystemLockSystemsLeakGuardPatch.RecoverLeakedReadersBeforeWriteLock(
+                    rwLock, game: null, maxWaitMs: 500, idleConfirmMs: 40));
+                releaser.Join();
+
+                // Simulate a leaked EnterReadLock() (exception skipped ExitReadLock in DXGame.UpdateGameLogic/SetCamera).
+                rwLock.EnterReadLock();
+                LockstepClock.LogicTickActive = false;
+                Assert.True(DXSystemLockSystemsLeakGuardPatch.RecoverLeakedReadersBeforeWriteLock(
+                    rwLock, game: null, maxWaitMs: 500, idleConfirmMs: 30));
+
+                // EnterWriteLock must now succeed immediately instead of spinlocking forever at 100% CPU.
+                rwLock.EnterWriteLock();
+                rwLock.ExitWriteLock();
+            }
+            finally
+            {
+                LockstepClock.LogicTickActive = prevLogicActive;
+                mainTidSetter.Invoke(null, new object[] { prevMainTid });
+            }
+        }
+
+        [Fact]
+        public void CampaignLaunchNoticeAndSteamP2PTransport_MarshalOffThreadCallsToMainThread()
+        {
+            int curTid = Thread.CurrentThread.ManagedThreadId;
+            int otherTid = curTid + 77;
+
+            Assert.False(CampaignHubSyncManager.ShouldDeferHostLaunchNoticeToMainThread(0, curTid));
+            Assert.False(CampaignHubSyncManager.ShouldDeferHostLaunchNoticeToMainThread(curTid, curTid));
+            Assert.True(CampaignHubSyncManager.ShouldDeferHostLaunchNoticeToMainThread(otherTid, curTid));
+
+            Assert.False(SteamP2PTransport.ShouldMarshalSendToMainThread(0, curTid));
+            Assert.False(SteamP2PTransport.ShouldMarshalSendToMainThread(curTid, curTid));
+            Assert.True(SteamP2PTransport.ShouldMarshalSendToMainThread(otherTid, curTid));
+
+            // Verify SteamP2PTransport.SendToPeer / Broadcast called from a worker thread enqueue onto
+            // _mainThreadActions without touching non-thread-safe dictionaries.
+            int prevMainTid = LockstepClock.MainThreadId;
+            MethodInfo mainTidSetter = AccessTools.PropertySetter(typeof(LockstepClock), nameof(LockstepClock.MainThreadId));
+            Assert.NotNull(mainTidSetter);
+
+            var steam = (SteamP2PTransport)FormatterServices.GetUninitializedObject(typeof(SteamP2PTransport));
+            var mainActions = new System.Collections.Concurrent.ConcurrentQueue<Action>();
+            AccessTools.Field(typeof(SteamP2PTransport), "_mainThreadActions").SetValue(steam, mainActions);
+            AccessTools.Property(typeof(SteamP2PTransport), nameof(SteamP2PTransport.IsActive))
+                .GetSetMethod(true)
+                .Invoke(steam, new object[] { true });
+
+            try
+            {
+                mainTidSetter.Invoke(null, new object[] { otherTid });
+                steam.SendToPeer(2, SendChannel.ReliableCommand, PacketType.CampaignHubAction, w => w.Write((byte)6));
+                steam.Broadcast(SendChannel.ReliableCommand, PacketType.LobbyRosterSync, w => w.Write(123));
+
+                Assert.Equal(2, mainActions.Count);
+
+                // Verify CampaignHubSyncManager.Reset() clears any pending deferred host launch notice.
+                AccessTools.Field(typeof(CampaignHubSyncManager), "_hasPendingHostLaunchNotice").SetValue(null, true);
+                Assert.True(CampaignHubSyncManager.HasPendingHostLaunchNoticeForTest);
+                CampaignHubSyncManager.Reset();
+                Assert.False(CampaignHubSyncManager.HasPendingHostLaunchNoticeForTest);
+            }
+            finally
+            {
+                mainTidSetter.Invoke(null, new object[] { prevMainTid });
             }
         }
     }

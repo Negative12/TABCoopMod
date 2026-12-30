@@ -775,7 +775,7 @@ namespace TABCoopMod.Patches
         [HarmonyPrefix]
         public static bool Prefix(DXImage __instance)
         {
-            if (__instance == null || __instance.InGPU || __instance is DXImageNativeTexture)
+            if (__instance == null || __instance.InGPU)
                 return true;
 
             if (!MiniMapTextureReloadQueue.ShouldDeferCurrentThread(
@@ -790,6 +790,18 @@ namespace TABCoopMod.Patches
             if (scene != null)
                 __instance.LastTimeAccess = scene.VirtualTimeInt;
             __instance.IsUsedInGPU = true;
+            if (__instance is DXImageNativeTexture nativeTex)
+            {
+                // DXImage.LoadTextureInGPU() acquires lock(DXGame.SyncDrawing) before checking
+                // `this is DXImageNativeTexture`; bind NativeData directly without entering
+                // DXGame.SyncDrawing off-thread (or defer if NativeData is not ready yet).
+                object nativeData = nativeTex.NativeData;
+                if (nativeData != null)
+                {
+                    __instance.GPUTexture = nativeData;
+                    return false;
+                }
+            }
             MiniMapTextureReloadQueue.EnqueueLoad(__instance);
             return false;
         }

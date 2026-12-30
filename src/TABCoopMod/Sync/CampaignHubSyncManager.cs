@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
+using System.Threading;
 using DXVision;
 using DXVision.GUI;
 using TABCoopMod.Core;
@@ -68,6 +69,9 @@ namespace TABCoopMod.Sync
         private static string _hostActiveModalArg = string.Empty;
         private static int _hostActiveModalListIdx = -1;
         private static bool _hostModalWasOpenLastTick;
+        private static bool _hasPendingHostLaunchNotice;
+        private static string _pendingHostLaunchMissionId = string.Empty;
+        private static string _pendingHostLaunchMissionName = string.Empty;
 
         private static byte _lastSentSection = 255;
         private static float _lastSentMapX = -1f;
@@ -141,6 +145,9 @@ namespace TABCoopMod.Sync
                 _hostActiveModalArg = string.Empty;
                 _hostActiveModalListIdx = -1;
                 _hostModalWasOpenLastTick = false;
+                _hasPendingHostLaunchNotice = false;
+                _pendingHostLaunchMissionId = string.Empty;
+                _pendingHostLaunchMissionName = string.Empty;
 
                 _lastSentSection = 255;
                 _lastSentMapX = -1f;
@@ -334,7 +341,45 @@ namespace TABCoopMod.Sync
             ModLogger.Info($"[CampaignHubSync] Client loaded into read-only Campaign World Map (section={sec}, modal={mKind}).");
         }
 
+        internal static bool ShouldDeferHostLaunchNoticeToMainThread(int mainThreadId, int currentThreadId)
+        {
+            return mainThreadId != 0 && currentThreadId != mainThreadId;
+        }
+
+        internal static bool HasPendingHostLaunchNoticeForTest
+        {
+            get
+            {
+                lock (_syncLock) return _hasPendingHostLaunchNotice;
+            }
+        }
+
         public static void OnHostLaunchingCampaignMission(string missionId, string missionName)
+        {
+            if (!CoopSessionManager.IsSessionActive || CoopSessionManager.Transport == null || !CoopSessionManager.Transport.IsHost)
+                return;
+
+            // ZXSystemGameLevel.InitLevel runs on a background ThreadPool loader thread.
+            // Never mutate DXScene (ClearOverlayUi) or touch main-thread-owned SteamP2PTransport
+            // dictionaries off the main thread; marshal cleanly onto TickHost().
+            if (ShouldDeferHostLaunchNoticeToMainThread(LockstepClock.MainThreadId, Thread.CurrentThread.ManagedThreadId))
+            {
+                lock (_syncLock)
+                {
+                    _hostActiveModalKind = CampaignModalKind.None;
+                    _hostActiveModalArg = string.Empty;
+                    _hostSnapshotBroadcastPending = false;
+                    _hasPendingHostLaunchNotice = true;
+                    _pendingHostLaunchMissionId = missionId ?? string.Empty;
+                    _pendingHostLaunchMissionName = missionName ?? string.Empty;
+                }
+                return;
+            }
+
+            ExecuteHostLaunchingCampaignMissionOnMainThread(missionId, missionName);
+        }
+
+        private static void ExecuteHostLaunchingCampaignMissionOnMainThread(string missionId, string missionName)
         {
             if (!CoopSessionManager.IsSessionActive || CoopSessionManager.Transport == null || !CoopSessionManager.Transport.IsHost)
                 return;
@@ -490,10 +535,22 @@ namespace TABCoopMod.Sync
 
         private static void TickHost()
         {
+            bool runPendingLaunch = false;
+            string pendingLaunchId = null;
+            string pendingLaunchName = null;
             bool exportNow = false;
             bool sendConfigNow = false;
             lock (_syncLock)
             {
+                if (_hasPendingHostLaunchNotice)
+                {
+                    _hasPendingHostLaunchNotice = false;
+                    pendingLaunchId = _pendingHostLaunchMissionId;
+                    pendingLaunchName = _pendingHostLaunchMissionName;
+                    _pendingHostLaunchMissionId = string.Empty;
+                    _pendingHostLaunchMissionName = string.Empty;
+                    runPendingLaunch = true;
+                }
                 if (_hostSnapshotBroadcastPending
                     && IsInCampaignHub
                     && !GameBridge.IsGameLoading()
@@ -509,6 +566,8 @@ namespace TABCoopMod.Sync
                 }
             }
 
+            if (runPendingLaunch)
+                ExecuteHostLaunchingCampaignMissionOnMainThread(pendingLaunchId, pendingLaunchName);
             if (exportNow)
                 ExportAndBroadcastHostCampaignHubSnapshot();
             if (sendConfigNow)

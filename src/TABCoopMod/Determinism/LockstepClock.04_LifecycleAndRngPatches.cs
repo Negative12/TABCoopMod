@@ -68,6 +68,8 @@ namespace TABCoopMod.Determinism
     [HarmonyPatch]
     public static class EntityUpdateBehaviourRandomPatch
     {
+        private static long _lastErrLogTs;
+
         public static MethodBase TargetMethod()
         {
             var t = Core.GameBridge.TypeZXSystemGameLevel ?? AccessTools.TypeByName(Core.ObfuscatedSymbols.Type_ZXSystemGameLevel);
@@ -77,7 +79,10 @@ namespace TABCoopMod.Determinism
         [HarmonyPrefix]
         public static void Prefix()
         {
-            if (LockstepClock.IsDeterministicModeActive)
+            if (!LockstepClock.IsDeterministicModeActive)
+                return;
+
+            try
             {
                 LockstepClock.CaptureLogicThread();
                 LockstepClock.EnsureHeteroMxcsrOnCurrentThread();
@@ -91,25 +96,177 @@ namespace TABCoopMod.Determinism
                 if (game != null)
                     LockstepClock.ReanchorSimulationRngForTick(game.IAIterationInt);
             }
+            catch (Exception ex)
+            {
+                ModLogger.WarnThrottled(ref _lastErrLogTs, 5000.0,
+                    $"[EntityUpdateBehaviourRandomPatch] Prefix error (contained to protect DXGame.LockSystems): {ex}");
+            }
         }
 
         [HarmonyPostfix]
         public static void Postfix()
         {
-            if (LockstepClock.IsDeterministicModeActive && !LockstepClock.LoadingLevel)
+            if (!LockstepClock.IsDeterministicModeActive || LockstepClock.LoadingLevel)
+                return;
+
+            var game = DXGame.Current;
+            if (game == null)
+                return;
+
+            // Runs inside DXGame.LockSystems.EnterReadLock() with no try/finally in DXGame.UpdateGameLogic;
+            // contain any unexpected mod exception so LockSystems.ExitReadLock() always executes.
+            try
             {
-                var game = DXGame.Current;
-                if (game != null)
+                ZombieWatcherCoarseGrid.RebuildForTick(game);
+                Physics1uGrid.EnsureSynced(game);
+                ActiveUpdateEntityManager.PrepareForTick(game);
+                SwarmAlgorithmicOptManager.PumpDeferredMobilizations(game);
+                ZombieSimulationLodManager.RebuildForTick(game);
+                DeterministicPhysics.DeterministicPhysicsWorld.PrepareForParallelQueries();
+                PrecomputedPerceptionManager.PrecomputeForTick(game);
+                SwarmAlgorithmicOptManager.PrecomputePlayerWatchersForTick(game);
+            }
+            catch (Exception ex)
+            {
+                ModLogger.WarnThrottled(ref _lastErrLogTs, 5000.0,
+                    $"[EntityUpdateBehaviourRandomPatch] Postfix error (contained to protect DXGame.LockSystems): {ex}");
+            }
+        }
+    }
+
+    /// <summary>
+    /// Guards DXSystem.Dispose() and DXSystem.Load(bool) against leaked DXGame.LockSystems._NReaders
+    /// counts. Vanilla DXGame calls LockSystems.EnterReadLock()/ExitReadLock() without try/finally
+    /// around OnStartUpdate/OnFinishUpdate/OnStartFrame/OnSetCamera/OnFinishFrame; any uncaught
+    /// exception permanently leaks _NReaders &gt;= 1 and turns the next loading screen's
+    /// CurrentGameSystem.Dispose() -> EnterWriteLock() into an infinite 100% CPU main-thread spinlock.
+    /// </summary>
+    [HarmonyPatch]
+    public static class DXSystemLockSystemsLeakGuardPatch
+    {
+        private static readonly FieldInfo FieldRwLock = AccessTools.Field(typeof(DXSimpleReadWriteLock), "_Lock");
+        private static readonly FieldInfo FieldRwReaders = AccessTools.Field(typeof(DXSimpleReadWriteLock), "_NReaders");
+        private static readonly FieldInfo FieldRwWriting = AccessTools.Field(typeof(DXSimpleReadWriteLock), "_Writing");
+        private static readonly PropertyInfo PropUpdatingGameLogic = AccessTools.Property(typeof(DXGame), "UpdatingGameLogic");
+        private static readonly FieldInfo FieldUpdatingGameLogic = AccessTools.Field(typeof(DXGame), "UpdatingGameLogic");
+
+        private static bool IsEngineUpdatingGameLogic(DXGame game)
+        {
+            try
+            {
+                if (PropUpdatingGameLogic != null)
                 {
-                    ZombieWatcherCoarseGrid.RebuildForTick(game);
-                    Physics1uGrid.EnsureSynced(game);
-                    ActiveUpdateEntityManager.PrepareForTick(game);
-                    SwarmAlgorithmicOptManager.PumpDeferredMobilizations(game);
-                    ZombieSimulationLodManager.RebuildForTick(game);
-                    DeterministicPhysics.DeterministicPhysicsWorld.PrepareForParallelQueries();
-                    PrecomputedPerceptionManager.PrecomputeForTick(game);
-                    SwarmAlgorithmicOptManager.PrecomputePlayerWatchersForTick(game);
+                    MethodInfo getter = PropUpdatingGameLogic.GetGetMethod(true);
+                    if (getter != null)
+                    {
+                        object val = getter.IsStatic ? getter.Invoke(null, null) : (game != null ? getter.Invoke(game, null) : null);
+                        if (val is bool b) return b;
+                    }
                 }
+                if (FieldUpdatingGameLogic != null)
+                {
+                    object val = FieldUpdatingGameLogic.IsStatic
+                        ? FieldUpdatingGameLogic.GetValue(null)
+                        : (game != null ? FieldUpdatingGameLogic.GetValue(game) : null);
+                    if (val is bool b) return b;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        public static IEnumerable<MethodBase> TargetMethods()
+        {
+            const BindingFlags InstanceDeclared = BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly;
+            MethodInfo mDispose = typeof(DXSystem).GetMethod(nameof(DXSystem.Dispose), InstanceDeclared, null, Type.EmptyTypes, null);
+            if (mDispose != null) yield return mDispose;
+
+            MethodInfo mLoad = typeof(DXSystem).GetMethod(nameof(DXSystem.Load), InstanceDeclared, null, new[] { typeof(bool) }, null);
+            if (mLoad != null) yield return mLoad;
+        }
+
+        [HarmonyPrefix]
+        public static void Prefix()
+        {
+            RecoverLeakedReadersBeforeWriteLock(DXGame.LockSystems, DXGame.Current);
+        }
+
+        internal static bool RecoverLeakedReadersBeforeWriteLock(
+            DXSimpleReadWriteLock rwLock,
+            DXGame game,
+            int maxWaitMs = 2500,
+            int idleConfirmMs = 350)
+        {
+            if (rwLock == null || FieldRwLock == null || FieldRwReaders == null || FieldRwWriting == null)
+                return false;
+
+            short readers = (short)FieldRwReaders.GetValue(rwLock);
+            if (readers <= 0)
+                return false;
+
+            bool isMainThread = LockstepClock.MainThreadId == 0
+                || Thread.CurrentThread.ManagedThreadId == LockstepClock.MainThreadId;
+            if (!isMainThread)
+                return false;
+
+            long startTs = System.Diagnostics.Stopwatch.GetTimestamp();
+            long idleSinceTs = 0L;
+            double swToMs = 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+
+            while (true)
+            {
+                readers = (short)FieldRwReaders.GetValue(rwLock);
+                if (readers <= 0)
+                    return false;
+
+                bool writing = (bool)FieldRwWriting.GetValue(rwLock);
+                bool logicBusy = LockstepClock.LogicTickActive || IsEngineUpdatingGameLogic(game);
+
+                long nowTs = System.Diagnostics.Stopwatch.GetTimestamp();
+                double totalWaitedMs = (nowTs - startTs) * swToMs;
+
+                if (!writing && !logicBusy)
+                {
+                    if (idleSinceTs == 0L)
+                        idleSinceTs = nowTs;
+                    double idleMs = (nowTs - idleSinceTs) * swToMs;
+                    if (idleMs >= idleConfirmMs || totalWaitedMs >= maxWaitMs)
+                    {
+                        var innerLock = FieldRwLock.GetValue(rwLock) as DXSimpleLock;
+                        if (innerLock == null)
+                            return false;
+
+                        innerLock.Enter();
+                        try
+                        {
+                            short lockedReaders = (short)FieldRwReaders.GetValue(rwLock);
+                            bool lockedWriting = (bool)FieldRwWriting.GetValue(rwLock);
+                            bool stillBusy = LockstepClock.LogicTickActive || IsEngineUpdatingGameLogic(game);
+                            if (lockedReaders > 0 && !lockedWriting && !stillBusy)
+                            {
+                                FieldRwReaders.SetValue(rwLock, (short)0);
+                                ModLogger.WarnImmediate(
+                                    $"[DXSystemLockSystemsLeakGuard] Recovered leaked DXGame.LockSystems._NReaders={lockedReaders} " +
+                                    $"before DXSystem write lock after {totalWaitedMs:F0}ms idle wait (prevented permanent spinlock).");
+                                return true;
+                            }
+                            if (lockedReaders <= 0)
+                                return false;
+                        }
+                        finally
+                        {
+                            innerLock.Exit();
+                        }
+                    }
+                }
+                else
+                {
+                    idleSinceTs = 0L;
+                    if (totalWaitedMs >= maxWaitMs)
+                        return false;
+                }
+
+                Thread.Sleep(5);
             }
         }
     }

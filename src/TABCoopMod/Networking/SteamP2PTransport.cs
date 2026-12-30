@@ -1292,9 +1292,25 @@ namespace TABCoopMod.Networking
             }
         }
 
+        internal static bool ShouldMarshalSendToMainThread(int mainThreadId, int currentThreadId)
+        {
+            return mainThreadId != 0 && currentThreadId != mainThreadId;
+        }
+
         public void SendToPeer(byte targetPlayerId, SendChannel channel, PacketType type, Action<BinaryWriter> writePayload)
         {
             if (!IsActive) return;
+            if (ShouldMarshalSendToMainThread(Determinism.LockstepClock.MainThreadId, System.Threading.Thread.CurrentThread.ManagedThreadId))
+            {
+                byte[] marshaledPayload = SerializePayload(writePayload);
+                _mainThreadActions.Enqueue(() =>
+                {
+                    if (!_disposed && IsActive)
+                        SendToPeerSerialized(targetPlayerId, channel, type, marshaledPayload);
+                });
+                return;
+            }
+
             if (_playerToSteamId.TryGetValue(targetPlayerId, out var remoteSteamId))
             {
                 byte[] payload = SerializePayload(writePayload);
@@ -1304,10 +1320,32 @@ namespace TABCoopMod.Networking
             }
         }
 
+        private void SendToPeerSerialized(byte targetPlayerId, SendChannel channel, PacketType type, byte[] payload)
+        {
+            if (_playerToSteamId.TryGetValue(targetPlayerId, out var remoteSteamId))
+            {
+                SendToPlayerWithRouting(targetPlayerId, remoteSteamId, channel, type, payload, forceSteamForSnapshot: true);
+            }
+        }
+
         public void Broadcast(SendChannel channel, PacketType type, Action<BinaryWriter> writePayload)
         {
             if (!IsActive) return;
             byte[] payload = SerializePayload(writePayload);
+            if (ShouldMarshalSendToMainThread(Determinism.LockstepClock.MainThreadId, System.Threading.Thread.CurrentThread.ManagedThreadId))
+            {
+                _mainThreadActions.Enqueue(() =>
+                {
+                    if (!_disposed && IsActive)
+                        BroadcastSerialized(channel, type, payload);
+                });
+                return;
+            }
+            BroadcastSerialized(channel, type, payload);
+        }
+
+        private void BroadcastSerialized(SendChannel channel, PacketType type, byte[] payload)
+        {
             if (IsHost)
             {
                 foreach (var kv in _playerToSteamId)
@@ -2253,13 +2291,18 @@ namespace TABCoopMod.Networking
                 }
 
                 // Legacy ISteamNetworking RX (always drained for seamless backwards compatibility & fallback)
+                const int MaxLegacyPacketsPerChannelPerPoll = 256;
                 for (int ci = 0; ci < pollChannels.Length; ci++)
                 {
                     int ch = pollChannels[ci];
-                    while (SteamNetworking.IsP2PPacketAvailable(out uint msgSize, ch))
+                    int drained = 0;
+                    while (drained < MaxLegacyPacketsPerChannelPerPoll && SteamNetworking.IsP2PPacketAvailable(out uint msgSize, ch))
                     {
+                        drained++;
                         byte[] buf = new byte[msgSize];
-                        if (SteamNetworking.ReadP2PPacket(buf, msgSize, out uint bytesRead, out CSteamID remoteId, ch) && bytesRead >= 8)
+                        if (!SteamNetworking.ReadP2PPacket(buf, msgSize, out uint bytesRead, out CSteamID remoteId, ch))
+                            break;
+                        if (bytesRead >= 8)
                         {
                             if (buf[0] != 0x54 || buf[1] != 0x42) continue;
 

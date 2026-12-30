@@ -340,6 +340,13 @@ namespace TABCoopMod.Patches
                 try
                 {
                     if (!IsActiveHost) return;
+                    // Never emit a fresh Campaign mission launch notice or overwrite RoomPhase
+                    // during Host symmetric snapshot reloads / mid-game desync reloads.
+                    if (CoopSessionManager.IsHostSnapshotReloadPending
+                        || CoopSessionManager.IsSnapshotReloadOrBarrierInProgress)
+                    {
+                        return;
+                    }
                     object cs = GameBridge.CurrentCampaignStateObject;
                     if (cs == null) return;
 
@@ -494,7 +501,16 @@ namespace TABCoopMod.Patches
             [HarmonyPostfix]
             public static void Postfix()
             {
-                TABCoopMod.UI.CampaignHubMissionSkipOverlay.Tick();
+                try
+                {
+                    // Runs inside DXGame.LockSystems.EnterReadLock() without try/finally;
+                    // never let any exception escape and leak _NReaders (which would spinlock MainThread on Dispose).
+                    TABCoopMod.UI.CampaignHubMissionSkipOverlay.Tick();
+                }
+                catch (Exception ex)
+                {
+                    ModLogger.Warn($"[CampaignHubPatches] CampaignHubMissionSkipOverlay.Tick failed: {ex.Message}");
+                }
             }
         }
 

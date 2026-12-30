@@ -517,41 +517,58 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
             if (!DeterministicPhysicsWorld.IsSyntheticBodyHandle(h))
                 return true;
 
-            if (DeterministicPhysicsBodyReflection.GetDisposing(__instance))
-                return false;
-            DeterministicPhysicsBodyReflection.SetDisposing(__instance, true);
-
-            if (__instance.GameEntity != null)
-                __instance.GameEntity.Body = null;
-
-            var bodies = DXPhysicWorld.Bodies;
-            if (bodies != null && bodies.Count > 0)
+            object syncObj = DXPhysicWorld.Sync;
+            bool lockTaken = false;
+            try
             {
-                int start = Math.Min(bodies.Count - 1, DeterministicPhysicsBodyReflection.GetIndex(__instance));
-                for (int i = start; i >= 0; i--)
+                if (syncObj != null)
+                    System.Threading.Monitor.Enter(syncObj, ref lockTaken);
+
+                h = __instance.Handle;
+                if (!DeterministicPhysicsWorld.IsSyntheticBodyHandle(h))
+                    return true;
+
+                if (DeterministicPhysicsBodyReflection.GetDisposing(__instance))
+                    return false;
+                DeterministicPhysicsBodyReflection.SetDisposing(__instance, true);
+
+                if (__instance.GameEntity != null)
+                    __instance.GameEntity.Body = null;
+
+                var bodies = DXPhysicWorld.Bodies;
+                if (bodies != null && bodies.Count > 0)
                 {
-                    if (ReferenceEquals(bodies[i], __instance))
+                    int start = Math.Min(bodies.Count - 1, DeterministicPhysicsBodyReflection.GetIndex(__instance));
+                    for (int i = start; i >= 0; i--)
                     {
-                        bodies.RemoveAt(i);
-                        break;
+                        if (ReferenceEquals(bodies[i], __instance))
+                        {
+                            bodies.RemoveAt(i);
+                            break;
+                        }
                     }
                 }
-            }
 
-            __instance.GameEntity = null;
-            __instance.UserData = null;
-            DeterministicPhysicsWorld.Engine.DisposeBody(h);
-            __instance.Handle = IntPtr.Zero;
+                __instance.GameEntity = null;
+                __instance.UserData = null;
+                DeterministicPhysicsWorld.Engine.DisposeBody(h);
+                __instance.Handle = IntPtr.Zero;
 
-            var sensors = DeterministicPhysicsBodyReflection.GetAndClearSensors(__instance);
-            if (sensors != null)
-            {
-                foreach (var sen in sensors.Values)
+                var sensors = DeterministicPhysicsBodyReflection.GetAndClearSensors(__instance);
+                if (sensors != null)
                 {
-                    if (sen != null) sen.Handle = IntPtr.Zero;
+                    foreach (var sen in sensors.Values)
+                    {
+                        if (sen != null) sen.Handle = IntPtr.Zero;
+                    }
                 }
+                return false;
             }
-            return false;
+            finally
+            {
+                if (lockTaken)
+                    System.Threading.Monitor.Exit(syncObj);
+            }
         }
     }
 

@@ -246,6 +246,21 @@ namespace TABCoopMod.Determinism
             && ((LockstepClock.InPhysicsReadback && LockstepClock.IsPhysicsThreadActive())
                 || LockstepClock.InMapDrawer);
 
+        /// <summary>
+        /// True when the calling thread already holds DXGame.SyncDrawing (notably inside
+        /// ZXSystemGameLevel minimap terrain baking -> DXScene.RenderObjectToBitmap -> RenderScene).
+        /// Spawning TPL workers and blocking in Task.WaitAll while holding DXGame.SyncDrawing
+        /// deadlocks the main thread permanently if any worker touches DXGame.SyncDrawing;
+        /// running the loop sequentially on the calling thread eliminates that deadlock class
+        /// across both Vanilla and TABModLoader runtimes without affecting normal frame rendering.
+        /// </summary>
+        internal static bool ShouldSerializeForSyncDrawing(object syncDrawingLock)
+        {
+            return syncDrawingLock != null && System.Threading.Monitor.IsEntered(syncDrawingLock);
+        }
+
+        private static bool HoldingSyncDrawing => ShouldSerializeForSyncDrawing(DXGame.SyncDrawing);
+
         [HarmonyPatch]
         public static class ForIndex
         {
@@ -256,7 +271,7 @@ namespace TABCoopMod.Determinism
             [HarmonyPrefix]
             public static bool Prefix(int __0, int __1, Action<int> __2)
             {
-                if (!Active) return true;
+                if (!HoldingSyncDrawing && !Active) return true;
                 for (int i = __0; i < __1; i++) __2(i);
                 return false;
             }
@@ -272,6 +287,12 @@ namespace TABCoopMod.Determinism
             [HarmonyPrefix]
             public static bool Prefix(int __0, int __1, Action<int, int> __2)
             {
+                if (HoldingSyncDrawing)
+                {
+                    __2(__0, __1);
+                    return false;
+                }
+
                 if (!LockstepClock.IsDeterministicModeActive) return true;
 
                 bool inPhysThread = LockstepClock.InPhysicsStep && LockstepClock.IsPhysicsThreadActive();
@@ -347,7 +368,7 @@ namespace TABCoopMod.Determinism
             [HarmonyPrefix]
             public static bool Prefix(int __0, int __1, Action<int, int, int> __2)
             {
-                if (!Active) return true;
+                if (!HoldingSyncDrawing && !Active) return true;
                 __2(__0, __1, 0);
                 return false;
             }

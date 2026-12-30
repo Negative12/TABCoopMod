@@ -2989,37 +2989,46 @@ namespace TABCoopMod.Determinism
             if (scene == null)
                 return true;
 
-            // In FullBorderless mode, an unfocused window's ResetInput() (or a virtual-display
-            // idle cursor at (0,0)) matches ViewArea.TopLeft (0,0) and causes vanilla OnSetCamera
-            // to continuously edge-scroll toward the top-left corner of the map.
-            var game = DXGame.Current;
-            bool suppressIdleDrift = !IsGameWindowForeground(game)
-                || (Testing.TestHarnessConfig.ControlPort > 0 && DXMouseState.Current.Position.IsEmpty);
-            if (suppressIdleDrift && __instance != null)
+            try
             {
-                if (_fIntroAnim == null)
-                    _fIntroAnim = AccessTools.Field(__instance.GetType(), ObfuscatedSymbols.Field_LevelSys_CameraIntroAnim);
-                if (_pNewCamCenter == null)
-                    _pNewCamCenter = AccessTools.Property(__instance.GetType(), "NewCameraCenter");
-                bool introActive = _fIntroAnim != null && _fIntroAnim.GetValue(null) is bool b && b;
-                bool hasNewCenter = _pNewCamCenter != null && _pNewCamCenter.GetValue(__instance, null) != null;
-                if (!introActive && !hasNewCenter)
-                    return false;
+                // In FullBorderless mode, an unfocused window's ResetInput() (or a virtual-display
+                // idle cursor at (0,0)) matches ViewArea.TopLeft (0,0) and causes vanilla OnSetCamera
+                // to continuously edge-scroll toward the top-left corner of the map.
+                var game = DXGame.Current;
+                bool suppressIdleDrift = !IsGameWindowForeground(game)
+                    || (Testing.TestHarnessConfig.ControlPort > 0 && DXMouseState.Current.Position.IsEmpty);
+                if (suppressIdleDrift && __instance != null)
+                {
+                    if (_fIntroAnim == null)
+                        _fIntroAnim = AccessTools.Field(__instance.GetType(), ObfuscatedSymbols.Field_LevelSys_CameraIntroAnim);
+                    if (_pNewCamCenter == null)
+                        _pNewCamCenter = AccessTools.Property(__instance.GetType(), "NewCameraCenter");
+                    bool introActive = _fIntroAnim != null && _fIntroAnim.GetValue(null) is bool b && b;
+                    bool hasNewCenter = _pNewCamCenter != null && _pNewCamCenter.GetValue(__instance, null) != null;
+                    if (!introActive && !hasNewCenter)
+                        return false;
+                }
+
+                long nowTs = System.Diagnostics.Stopwatch.GetTimestamp();
+                double rawDtMs = _lastCamTs > 0 ? (nowTs - _lastCamTs) * _swToMs : 16.67;
+                _lastCamTs = nowTs;
+                if (rawDtMs < 2.0 || rawDtMs > 200.0) rawDtMs = 16.67;
+                _smoothedDtMs = _smoothedDtMs * 0.65 + rawDtMs * 0.35;
+                double useDtMs = _smoothedDtMs < 4.0 ? 4.0 : (_smoothedDtMs > 55.0 ? 55.0 : _smoothedDtMs);
+
+                __state.Active = true;
+                __state.OrigElapsed = scene.ElapsedTime;
+                __state.PrevCam = scene.CameraArea;
+                __state.UsedDtMs = useDtMs;
+                scene.ElapsedTime = useDtMs;
+                return true;
             }
-
-            long nowTs = System.Diagnostics.Stopwatch.GetTimestamp();
-            double rawDtMs = _lastCamTs > 0 ? (nowTs - _lastCamTs) * _swToMs : 16.67;
-            _lastCamTs = nowTs;
-            if (rawDtMs < 2.0 || rawDtMs > 200.0) rawDtMs = 16.67;
-            _smoothedDtMs = _smoothedDtMs * 0.65 + rawDtMs * 0.35;
-            double useDtMs = _smoothedDtMs < 4.0 ? 4.0 : (_smoothedDtMs > 55.0 ? 55.0 : _smoothedDtMs);
-
-            __state.Active = true;
-            __state.OrigElapsed = scene.ElapsedTime;
-            __state.PrevCam = scene.CameraArea;
-            __state.UsedDtMs = useDtMs;
-            scene.ElapsedTime = useDtMs;
-            return true;
+            catch (Exception ex)
+            {
+                __state = default;
+                ModLogger.Warn($"[SmoothCameraPanPatch] Prefix error (contained): {ex.Message}");
+                return true;
+            }
         }
 
         [HarmonyFinalizer]
@@ -3031,33 +3040,40 @@ namespace TABCoopMod.Determinism
             if (scene == null)
                 return;
 
-            scene.ElapsedTime = __state.OrigElapsed;
-
-            RectangleF curCam = scene.CameraArea;
-            RectangleF prevCam = __state.PrevCam;
-            if (Math.Abs(curCam.Width - prevCam.Width) < 0.001f
-                && Math.Abs(curCam.Height - prevCam.Height) < 0.001f)
+            try
             {
-                float desiredStep = Math.Min(2.4f, 0.0007f * (float)__state.UsedDtMs * prevCam.Width);
-                if (desiredStep > 0.705f)
+                scene.ElapsedTime = __state.OrigElapsed;
+
+                RectangleF curCam = scene.CameraArea;
+                RectangleF prevCam = __state.PrevCam;
+                if (Math.Abs(curCam.Width - prevCam.Width) < 0.001f
+                    && Math.Abs(curCam.Height - prevCam.Height) < 0.001f)
                 {
-                    float dx = curCam.X - prevCam.X;
-                    float dy = curCam.Y - prevCam.Y;
-                    bool pannedX = Math.Abs(Math.Abs(dx) - 0.7f) < 0.02f;
-                    bool pannedY = Math.Abs(Math.Abs(dy) - 0.7f) < 0.02f;
-                    if (pannedX || pannedY)
+                    float desiredStep = Math.Min(2.4f, 0.0007f * (float)__state.UsedDtMs * prevCam.Width);
+                    if (desiredStep > 0.705f)
                     {
-                        float scale = desiredStep / 0.7f;
-                        var adjusted = new RectangleF(
-                            prevCam.X + (pannedX ? dx * scale : dx),
-                            prevCam.Y + (pannedY ? dy * scale : dy),
-                            curCam.Width,
-                            curCam.Height);
-                        if (_mApplyCamBounds == null && __instance != null)
-                            _mApplyCamBounds = AccessTools.Method(__instance.GetType(), ObfuscatedSymbols.Method_LevelSys_SetCameraArea, new[] { typeof(RectangleF) });
-                        _mApplyCamBounds?.Invoke(__instance, new object[] { adjusted });
+                        float dx = curCam.X - prevCam.X;
+                        float dy = curCam.Y - prevCam.Y;
+                        bool pannedX = Math.Abs(Math.Abs(dx) - 0.7f) < 0.02f;
+                        bool pannedY = Math.Abs(Math.Abs(dy) - 0.7f) < 0.02f;
+                        if (pannedX || pannedY)
+                        {
+                            float scale = desiredStep / 0.7f;
+                            var adjusted = new RectangleF(
+                                prevCam.X + (pannedX ? dx * scale : dx),
+                                prevCam.Y + (pannedY ? dy * scale : dy),
+                                curCam.Width,
+                                curCam.Height);
+                            if (_mApplyCamBounds == null && __instance != null)
+                                _mApplyCamBounds = AccessTools.Method(__instance.GetType(), ObfuscatedSymbols.Method_LevelSys_SetCameraArea, new[] { typeof(RectangleF) });
+                            _mApplyCamBounds?.Invoke(__instance, new object[] { adjusted });
+                        }
                     }
                 }
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[SmoothCameraPanPatch] Finalizer error (contained): {ex.Message}");
             }
         }
     }
