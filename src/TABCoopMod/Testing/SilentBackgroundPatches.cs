@@ -298,6 +298,8 @@ namespace TABCoopMod.Testing
                 return 0;
             if (enginePaused || sessionPaused || !hasLevelState || isLoading)
                 return 4;
+            if (ControlServer.SyncStepMode && ControlServer.PendingStepTicks <= 0)
+                return 1;
             if (isCoopSessionActive && !simTickAdvanced)
                 return 1;
             return 0;
@@ -372,6 +374,14 @@ namespace TABCoopMod.Testing
             if (!ReferenceEquals(scene, DXScene.Current))
                 return false;
             if (ScreenshotService.HasPendingWork)
+                return false;
+            // While any DXModalScreen is active (e.g. Mayor selection fade-out DXAnimation),
+            // allow normal RenderObject traversal so ZXWindow.Close()'s 150ms opacity animation
+            // completes and calls DXModalScreen.RemoveModal(this). Skipping RenderObject while
+            // a modal is closing left DXModalScreen.IsInModal == true forever, causing
+            // ZXSystemGameLevel.OnStartUpdate() to early-return on every tick (disabling
+            // LayerActivity >>= 1 noise decay and all 200/600/1200-pop Mayor triggers!).
+            if (DXVision.GUI.DXModalScreen.IsInModal)
                 return false;
             if (GameBridge.CurrentLevelState == null || GameBridge.IsGameLoading() || GameBridge.IsLoadingFadeInScene())
                 return false;

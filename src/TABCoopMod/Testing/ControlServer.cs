@@ -59,6 +59,14 @@ namespace TABCoopMod.Testing
         private static Point? _syntheticMousePos;
         private static long _observedSceneRightClickCount;
 
+        /// <summary>
+        /// When true in HeadlessNoRender + SoloDeterministicMode, UpdateGameLogic advances strictly
+        /// by <see cref="PendingStepTicks"/> at raw CPU max speed (bypassing wall-clock throttling)
+        /// and pauses deterministically at 0 for synchronous RL Gym step_ticks calls.
+        /// </summary>
+        internal static volatile bool SyncStepMode;
+        internal static volatile int PendingStepTicks;
+
         public static bool IsRunning => _running;
         public static int Port => _port;
 
@@ -146,6 +154,8 @@ namespace TABCoopMod.Testing
                         _queue.Enqueue(pending);
                         int waitMs = (line.IndexOf("start_survival_gen", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                       line.IndexOf("start_custom_level", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                      line.IndexOf("load_arena_save", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                      line.IndexOf("prune_arena", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                       line.IndexOf("capture_panorama", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                       line.IndexOf("trigger_final_swarm", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                       line.IndexOf("test_vlan_multipath", StringComparison.OrdinalIgnoreCase) >= 0)
@@ -450,6 +460,12 @@ namespace TABCoopMod.Testing
                     return AiLocalGrid48Tool(args);
                 case "adjutant_control":
                     return AdjutantControlTool(args);
+                case "prune_arena":
+                    return PruneArenaTool(args);
+                case "load_arena_save":
+                    return LoadArenaSaveTool(args);
+                case "step_ticks":
+                    return StepTicksTool(args);
                 default: throw new InvalidOperationException($"unknown tool '{tool}'");
             }
         }
@@ -4853,8 +4869,18 @@ namespace TABCoopMod.Testing
                 {
                     int uax = e.CellX >> 2;
                     int uay = e.CellY >> 2;
-                    if (uax >= 0 && uax < actW && uay >= 0 && uay < actH)
-                        unitAct = activityGrid[uax, uay];
+                    int x0 = Math.Max(0, uax - 1);
+                    int x1 = Math.Min(actW - 1, uax + 1);
+                    int y0 = Math.Max(0, uay - 1);
+                    int y1 = Math.Min(actH - 1, uay + 1);
+                    for (int ax = x0; ax <= x1; ax++)
+                    {
+                        for (int ay = y0; ay <= y1; ay++)
+                        {
+                            int av = activityGrid[ax, ay];
+                            if (av > unitAct) unitAct = av;
+                        }
+                    }
                 }
 
                 playerEnts.Add(new object[]
@@ -6016,6 +6042,319 @@ namespace TABCoopMod.Testing
                 ["totalManagedUnits"] = totalUnits,
                 ["squads"] = squadList
             };
+        }
+
+        private static int CountAliveZombiesFast(DXGame game)
+        {
+            if (game == null) return 0;
+            Type typeZombie = GameBridge.GameAssembly?.GetType("ZX.Entities.Zombie");
+            if (typeZombie == null) return 0;
+            int cnt = 0;
+            if (game.EntitiesOfType(typeZombie) is IEnumerable<DXEntity> zombies)
+            {
+                foreach (var e in zombies)
+                {
+                    if (e == null || e.Disposed || (e.ID & 0x8000000000000000UL) != 0) continue;
+                    if (GameBridge.GetLifeValue(e) > 0) cnt++;
+                }
+            }
+            return cnt;
+        }
+
+        private static object PruneArenaTool(Dictionary<string, object> args)
+        {
+            var game = DXGame.Current;
+            var ls = GameBridge.CurrentLevelState;
+            if (game == null || ls == null)
+                throw new InvalidOperationException("No active level loaded");
+
+            SyncStepMode = false;
+            PendingStepTicks = 0;
+            Determinism.SwarmAlgorithmicOptManager.FlushAllKinematicBodiesToPhysics();
+            Determinism.ZombieSimulationLodManager.FlushAllDormantBucketsAndRestoreMasks();
+
+            float radius = GetFloat(args, "radius", 45.0f);
+            bool removeNests = GetBool(args, "removeDoomVillages", false);
+            string savePath = GetStr(args, "savePath");
+
+            // Locate primary CommandCenter as default arena origin
+            float cx = GetFloat(args, "centerX", -1f);
+            float cy = GetFloat(args, "centerY", -1f);
+            if (cx < 0f || cy < 0f)
+            {
+                Type typeStruct = GameBridge.GameAssembly?.GetType("ZX.Entities.Structure");
+                if (typeStruct != null && game.EntitiesOfType(typeStruct) is IEnumerable<DXEntity> structs)
+                {
+                    foreach (var e in structs)
+                    {
+                        if (e == null || e.Disposed || !GameBridge.IsPlayerEntity(e)) continue;
+                        if (string.Equals(GetCachedAiObsTypeName(e.GetType()), "CommandCenter", StringComparison.Ordinal))
+                        {
+                            cx = e.Position.X;
+                            cy = e.Position.Y;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (cx < 0f || cy < 0f)
+                throw new InvalidOperationException("CommandCenter not found and centerX/centerY omitted");
+
+            float r2 = radius * radius;
+            var toRemove = new List<DXEntity>(4096);
+            int keptZombies = 0;
+            Type typeZombie = GameBridge.GameAssembly?.GetType("ZX.Entities.Zombie");
+            if (typeZombie != null && game.EntitiesOfType(typeZombie) is IEnumerable<DXEntity> zombies)
+            {
+                foreach (var e in zombies)
+                {
+                    if (e == null || e.Disposed || (e.ID & 0x8000000000000000UL) != 0) continue;
+                    float dx = e.Position.X - cx;
+                    float dy = e.Position.Y - cy;
+                    if (dx * dx + dy * dy > r2)
+                        toRemove.Add(e);
+                    else if (GameBridge.GetLifeValue(e) > 0)
+                        keptZombies++;
+                }
+            }
+
+            int prunedNests = 0;
+            if (removeNests)
+            {
+                Type typeStruct = GameBridge.GameAssembly?.GetType("ZX.Entities.Structure");
+                Type typeNest = GameBridge.GameAssembly?.GetType(ObfuscatedSymbols.Type_CInfectionNest);
+                if (typeStruct != null && typeNest != null && game.EntitiesOfType(typeStruct) is IEnumerable<DXEntity> structs)
+                {
+                    foreach (var e in structs)
+                    {
+                        if (e == null || e.Disposed || GameBridge.IsPlayerEntity(e)) continue;
+                        if (e.Components != null && e.Components.Exists(c => c != null && typeNest.IsInstanceOfType(c)))
+                        {
+                            float dx = e.Position.X - cx;
+                            float dy = e.Position.Y - cy;
+                            if (dx * dx + dy * dy > r2)
+                            {
+                                toRemove.Add(e);
+                                prunedNests++;
+                            }
+                        }
+                    }
+                }
+            }
+
+            int prunedTotal = 0;
+            for (int i = 0; i < toRemove.Count; i++)
+            {
+                var e = toRemove[i];
+                if (e == null || e.Disposed) continue;
+                try { if (e.InScene) e.RemoveFromScene(); } catch { }
+                try { e.Dispose(); } catch { }
+                prunedTotal++;
+            }
+
+            Determinism.ActiveUpdateEntityManager.Invalidate();
+            Determinism.ZombieWatcherCoarseGrid.Invalidate();
+
+            long saveSize = 0L;
+            if (!string.IsNullOrWhiteSpace(savePath))
+            {
+                string dir = Path.GetDirectoryName(savePath);
+                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+                    Directory.CreateDirectory(dir);
+                GameBridge.WriteSaveFile(savePath);
+                if (File.Exists(savePath))
+                    saveSize = new FileInfo(savePath).Length;
+            }
+
+            return new Dictionary<string, object>
+            {
+                ["ok"] = true,
+                ["cx"] = Math.Round(cx, 2),
+                ["cy"] = Math.Round(cy, 2),
+                ["radius"] = radius,
+                ["prunedZombies"] = prunedTotal - prunedNests,
+                ["prunedNests"] = prunedNests,
+                ["keptZombies"] = keptZombies,
+                ["savePath"] = savePath ?? string.Empty,
+                ["saveSizeBytes"] = saveSize
+            };
+        }
+
+        private static object LoadArenaSaveTool(Dictionary<string, object> args)
+        {
+            string path = GetStr(args, "path");
+            if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+                throw new InvalidOperationException($"Arena save not found: '{path}'");
+
+            bool enterSyncStep = GetBool(args, "enterSyncStep", true);
+            bool includeObs = GetBool(args, "includeObs", true);
+            long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+
+            SyncStepMode = false;
+            PendingStepTicks = 0;
+
+            // ZXGame.LoadGameAndEnter resolves relative/non-Saves paths inside SavesDirectory;
+            // stage _tabcoop_arena_* files with their exact filename (preserving .zxcheck binding) into SavesDirectory.
+            string loadPath = path;
+            string savesDir = GameBridge.GetSavesDirectory();
+            string srcDir = Path.GetDirectoryName(path) ?? string.Empty;
+            if (!string.IsNullOrEmpty(savesDir) && !string.Equals(Path.GetFullPath(srcDir).TrimEnd('\\'), Path.GetFullPath(savesDir).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
+            {
+                if (!Directory.Exists(savesDir)) Directory.CreateDirectory(savesDir);
+                string dstSav = Path.Combine(savesDir, Path.GetFileName(path));
+                File.Copy(path, dstSav, overwrite: true);
+                string srcChk = Path.ChangeExtension(path, ".zxcheck");
+                if (File.Exists(srcChk))
+                    File.Copy(srcChk, Path.ChangeExtension(dstSav, ".zxcheck"), overwrite: true);
+                loadPath = dstSav;
+            }
+
+            if (!GameBridge.IsSaveLoadable(loadPath))
+                throw new InvalidOperationException($"ZXGame rejected arena save as unloadable (check .zxcheck): '{loadPath}'");
+            object prevLs = GameBridge.CurrentLevelState;
+            GameBridge.PrepareForProgrammaticLoad();
+            GameBridge.LoadSaveFileAndEnter(loadPath);
+            CoopSessionManager.NotifyExternalLoadStarted();
+            GameBridge.KickLoadingFade(700.0);
+
+            int polls = 0;
+            Func<object> waitLoaded = null;
+            waitLoaded = () =>
+            {
+                polls++;
+                GameBridge.KickLoadingFade(700.0);
+                var g = DXGame.Current;
+                object curLs = GameBridge.CurrentLevelState;
+                bool isNewLevel = curLs != null && (prevLs == null || !ReferenceEquals(curLs, prevLs));
+                bool ready = g != null
+                    && isNewLevel
+                    && !GameBridge.IsGameLoading()
+                    && !GameBridge.IsLoadingFadeInScene();
+                if (!ready && polls < 2400)
+                {
+                    ScheduleDeferredStage(1, waitLoaded);
+                    return null;
+                }
+                if (!ready)
+                    throw new InvalidOperationException($"Timed out loading arena save '{loadPath}' (polls={polls}, hasLs={curLs != null}, isNew={isNewLevel}, isLoading={GameBridge.IsGameLoading()}, fadeInScene={GameBridge.IsLoadingFadeInScene()})");
+
+                if (enterSyncStep && TestHarnessConfig.HeadlessNoRender)
+                {
+                    SyncStepMode = true;
+                    PendingStepTicks = 0;
+                    g.Paused = false;
+                }
+
+                double loadMs = (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                var res = new Dictionary<string, object>
+                {
+                    ["ok"] = true,
+                    ["path"] = path,
+                    ["tick"] = g.IAIterationInt,
+                    ["loadWallMs"] = Math.Round(loadMs, 1),
+                    ["zombiesAlive"] = CountAliveZombiesFast(g),
+                    ["syncStepMode"] = SyncStepMode
+                };
+                if (includeObs)
+                    res["obs"] = AiLiveObsTool(args);
+                return res;
+            };
+
+            ScheduleDeferredStage(1, waitLoaded);
+            return null;
+        }
+
+        private static object StepTicksTool(Dictionary<string, object> args)
+        {
+            var game = DXGame.Current;
+            if (game == null || GameBridge.CurrentLevelState == null)
+                throw new InvalidOperationException("No active level loaded");
+
+            int ticks = GetInt(args, "ticks", 12);
+            bool includeObs = GetBool(args, "includeObs", true);
+            if (ticks < 0)
+            {
+                SyncStepMode = false;
+                PendingStepTicks = 0;
+                return new Dictionary<string, object> { ["ok"] = true, ["syncStepMode"] = false, ["tick"] = game.IAIterationInt };
+            }
+
+            if (!TestHarnessConfig.HeadlessNoRender)
+                throw new InvalidOperationException("step_ticks requires HeadlessNoRender mode");
+
+            // Optional atomic pre-step command batch (eliminates multi-RPC frame round-trip latency in Gym loop!)
+            if (args != null && args.TryGetValue("commands", out object rawCmds) && rawCmds is IEnumerable cmdList)
+            {
+                foreach (object item in cmdList)
+                {
+                    if (!(item is Dictionary<string, object> cd)) continue;
+                    string cTool = GetStr(cd, "tool");
+                    var cArgs = cd.TryGetValue("args", out object ca) ? ca as Dictionary<string, object> : null;
+                    if (string.IsNullOrEmpty(cTool)) continue;
+                    try
+                    {
+                        if (string.Equals(cTool, "move_units", StringComparison.OrdinalIgnoreCase))
+                            MoveUnits(cArgs ?? new Dictionary<string, object>());
+                        else if (string.Equals(cTool, "issue_command", StringComparison.OrdinalIgnoreCase))
+                            IssueRawCommand(cArgs ?? new Dictionary<string, object>());
+                    }
+                    catch { }
+                }
+            }
+
+            SyncStepMode = true;
+            game.Paused = false;
+            if (ticks == 0)
+            {
+                PendingStepTicks = 0;
+                var res0 = new Dictionary<string, object>
+                {
+                    ["ok"] = true,
+                    ["startTick"] = game.IAIterationInt,
+                    ["endTick"] = game.IAIterationInt,
+                    ["ticksRan"] = 0,
+                    ["stepWallMs"] = 0.0,
+                    ["zombiesAlive"] = CountAliveZombiesFast(game)
+                };
+                if (includeObs) res0["obs"] = AiLiveObsTool(args);
+                return res0;
+            }
+
+            long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+            int startTick = game.IAIterationInt;
+            PendingStepTicks = ticks;
+            int waitFrames = 0;
+
+            Func<object> waitStepped = null;
+            waitStepped = () =>
+            {
+                waitFrames++;
+                var g = DXGame.Current;
+                bool done = g == null || GameBridge.IsLevelEnded() || PendingStepTicks <= 0 || g.IAIterationInt >= startTick + ticks || waitFrames >= 64;
+                if (!done)
+                {
+                    ScheduleDeferredStage(1, waitStepped);
+                    return null;
+                }
+                PendingStepTicks = 0;
+                double stepMs = (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                int endTick = g != null ? g.IAIterationInt : startTick;
+                var res = new Dictionary<string, object>
+                {
+                    ["ok"] = true,
+                    ["startTick"] = startTick,
+                    ["endTick"] = endTick,
+                    ["ticksRan"] = Math.Max(0, endTick - startTick),
+                    ["stepWallMs"] = Math.Round(stepMs, 2),
+                    ["zombiesAlive"] = CountAliveZombiesFast(g)
+                };
+                if (includeObs && g != null && GameBridge.CurrentLevelState != null)
+                    res["obs"] = AiLiveObsTool(args);
+                return res;
+            };
+
+            ScheduleDeferredStage(1, waitStepped);
+            return null;
         }
     }
 }

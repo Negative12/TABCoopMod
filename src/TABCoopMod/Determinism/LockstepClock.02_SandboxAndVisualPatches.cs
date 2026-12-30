@@ -1014,15 +1014,23 @@ namespace TABCoopMod.Determinism
             }
             else if (Testing.TestHarnessConfig.SoloDeterministicMode && !Testing.DeterministicReplayVerifier.IsRunning)
             {
-                double soloSpeed = __instance.GameSpeed;
-                int soloMax = soloSpeed > 1.05 ? Math.Max(2, (int)Math.Ceiling(soloSpeed)) : 2;
-                if (Testing.TestHarnessConfig.HeadlessNoRender && soloMax > 8)
+                if (Testing.TestHarnessConfig.HeadlessNoRender && Testing.ControlServer.SyncStepMode)
                 {
-                    // Cap each zero-render outer iteration to 8 ticks (~0.267s game time) so ControlServer
-                    // RPCs and PostMethods drain with micro-level latency before immediately looping again.
-                    soloMax = 8;
+                    int reqStep = Testing.ControlServer.PendingStepTicks;
+                    maxTicksThisFrame = reqStep > 0 ? Math.Min(reqStep, 32) : 0;
                 }
-                maxTicksThisFrame = LockstepClock.ConsumeHostRealTimeTicks(soloSpeed, soloMax);
+                else
+                {
+                    double soloSpeed = __instance.GameSpeed;
+                    int soloMax = soloSpeed > 1.05 ? Math.Max(2, (int)Math.Ceiling(soloSpeed)) : 2;
+                    if (Testing.TestHarnessConfig.HeadlessNoRender && soloMax > 8)
+                    {
+                        // Cap each zero-render outer iteration to 8 ticks (~0.267s game time) so ControlServer
+                        // RPCs and PostMethods drain with micro-level latency before immediately looping again.
+                        soloMax = 8;
+                    }
+                    maxTicksThisFrame = LockstepClock.ConsumeHostRealTimeTicks(soloSpeed, soloMax);
+                }
             }
             else
             {
@@ -1129,11 +1137,14 @@ namespace TABCoopMod.Determinism
             int ticksRan = 0;
             // After running at least 1 tick, allow a wider budget when catching up multiple ticks
             // (especially late-game Client catchup where 1 tick alone takes >10ms).
-            double frameSimBudgetMs = __instance.GameSpeed > 1.05 && maxTicksThisFrame > 1
-                ? Math.Min(180.0, 28.0 * Math.Min(6.0, __instance.GameSpeed))
-                : ((!isHost && maxTicksThisFrame > 1)
-                    ? 28.0
-                    : (maxTicksThisFrame > 1 ? 18.0 : 10.0));
+            bool syncStepFullSpeed = Testing.TestHarnessConfig.HeadlessNoRender && Testing.ControlServer.SyncStepMode;
+            double frameSimBudgetMs = syncStepFullSpeed
+                ? 2000.0
+                : (__instance.GameSpeed > 1.05 && maxTicksThisFrame > 1
+                    ? Math.Min(180.0, 28.0 * Math.Min(6.0, __instance.GameSpeed))
+                    : ((!isHost && maxTicksThisFrame > 1)
+                        ? 28.0
+                        : (maxTicksThisFrame > 1 ? 18.0 : 10.0)));
             for (int step = 0; step < maxTicksThisFrame; step++)
             {
                 if (LockstepClock.PausedBySession) break;
@@ -1161,6 +1172,11 @@ namespace TABCoopMod.Determinism
             }
 
             DiagLastRanTicks = ticksRan;
+            if (syncStepFullSpeed && ticksRan > 0)
+            {
+                int remStep = Testing.ControlServer.PendingStepTicks - ticksRan;
+                Testing.ControlServer.PendingStepTicks = remStep > 0 ? remStep : 0;
+            }
             if (ticksRan > 0)
                 RenderVisualInterpolationPatch.OnLogicTickCompleted(ticksRan);
             if (isHost && !LockstepClock.PausedBySession && ticksRan < maxTicksThisFrame)

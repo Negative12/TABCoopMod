@@ -194,6 +194,7 @@ namespace TABCoopMod.Tests
         [Fact]
         public void Zone0DeferredCommandPatches_And_ShockSlowAtkGuard_And_SessionStartDigest()
         {
+            TestRuntimeBootstrap.EnsureVanillaGameBridgeInitialized();
             Assert.NotNull(Zone0DeferredCommandExecutePatch.TargetMethod());
             Assert.NotNull(Zone0DeferredCommandPerformEffectPatch.TargetMethod());
 
