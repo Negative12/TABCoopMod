@@ -514,6 +514,8 @@ namespace TABCoopMod.Determinism
             ZombieMidpointCanceller.Reset();
             SwarmAlgorithmicOptManager.Invalidate();
             FireOnUpdateDeterministicPatch.ResetFadeStates();
+            SpriteDeathLiftIsolationPatch.Reset();
+            StaticEntityDisposeGridSyncPatch.Reset();
             DXHelperTaskExecuteOnlyAfterTimePatch.ResetCache();
             Core.GameBridge.ResetDeterministicEnhancerCache();
             ResetPhys2DiagCounters();
@@ -954,16 +956,17 @@ namespace TABCoopMod.Determinism
 
         internal enum RngDomainTag : byte
         {
-            None               = 0,
-            EntityUpdate       = 1,
-            BehaviourRun       = 2,
-            SystemUpdate       = 3,
-            PhysicsCallback    = 4,
-            CommandReplay      = 5,
-            LevelLoad          = 6,
-            PostCallback       = 7,
-            CommandDamage      = 8,
-            ZombieBehaviourRun = 9
+            None                = 0,
+            EntityUpdate        = 1,
+            BehaviourRun        = 2,
+            SystemUpdate        = 3,
+            PhysicsCallback     = 4,
+            CommandReplay       = 5,
+            LevelLoad           = 6,
+            PostCallback        = 7,
+            CommandDamage       = 8,
+            ZombieBehaviourRun  = 9,
+            NoiseActivityDetect = 10
         }
 
         internal struct RngScopeFrame

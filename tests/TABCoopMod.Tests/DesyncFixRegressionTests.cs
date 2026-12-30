@@ -1209,6 +1209,444 @@ namespace TABCoopMod.Tests
         {
         }
 
+        private class DummyStaticBlockerEntity : DXEntity
+        {
+            public override DXBodyType PhysicalType => DXBodyType.Static;
+            public override uint PathfindingBlockMask => 2u;
+        }
+
+        private sealed class DummyGateBlockerEntity : DummyStaticBlockerEntity
+        {
+            public bool GateClosed { get; set; } = true;
+
+            public override void UpdateWorldGrid(bool add)
+            {
+                Rectangle cellArea = CellArea;
+                DXWorldGrid.SetCell(cellArea.Left, cellArea.Top, PathfindingBlockMask, !add);
+                DXWorldGrid.SetCell(cellArea.Left + 2, cellArea.Top, PathfindingBlockMask, !add);
+                if (GateClosed)
+                    DXWorldGrid.SetCell(cellArea.Left + 1, cellArea.Top, 4096u, !add);
+            }
+        }
+
+        [Fact]
+        public void Doc29_ResidualFixes_TargetsAndTranspilers_ResolveAndPatchCleanly()
+        {
+            TestRuntimeBootstrap.EnsureVanillaGameBridgeInitialized();
+
+            // #10: DetectCellWithActivity uses dedicated ScopedNoiseActivityRngPatch (NOT EntityUpdate or SpawnerGuid)
+            MethodInfo mDetectNoise = GameBridge.TypeZXEntity.GetMethod(
+                ObfuscatedSymbols.Method_ZXEntity_DetectCellWithActivity,
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+                null, Type.EmptyTypes, null);
+            Assert.NotNull(mDetectNoise);
+            Assert.Equal(mDetectNoise, ScopedNoiseActivityRngPatch.TargetMethod());
+            Assert.DoesNotContain(mDetectNoise, ScopedEntityAndComponentRngPatch.TargetMethods().ToList());
+            Assert.DoesNotContain(mDetectNoise, ScopedSpawnerGuidIsolationPatch.TargetMethods().ToList());
+
+            // #45: StaticEntityUpdateWorldGridDedupPatch covers DXEntity base AND Gate override
+            var dedupTargets = StaticEntityUpdateWorldGridDedupPatch.TargetMethods().ToList();
+            MethodInfo mBaseUpdateGrid = AccessTools.DeclaredMethod(typeof(DXEntity), nameof(DXEntity.UpdateWorldGrid), new[] { typeof(bool) });
+            Type tGate = GameBridge.GameAssembly.GetType("ZX.Entities.Gate");
+            Assert.NotNull(tGate);
+            MethodInfo mGateUpdateGrid = AccessTools.DeclaredMethod(tGate, nameof(DXEntity.UpdateWorldGrid), new[] { typeof(bool) });
+            Assert.NotNull(mBaseUpdateGrid);
+            Assert.NotNull(mGateUpdateGrid);
+            Assert.Contains(mBaseUpdateGrid, dedupTargets);
+            Assert.Contains(mGateUpdateGrid, dedupTargets);
+
+            // #21: VisualVfxIsolationPatch includes DXComponentAtlasClip.OnSceneAdded and DXProjectObject_Sprite.GetClip
+            var vfxMethods = VisualVfxIsolationPatch.TargetMethods().ToList();
+            MethodInfo mAtlasAdded = AccessTools.DeclaredMethod(typeof(DXComponentAtlasClip), "OnSceneAdded", Type.EmptyTypes);
+            MethodInfo mSpriteClip = AccessTools.DeclaredMethod(typeof(DXProjectObject_Sprite), "GetClip", Type.EmptyTypes);
+            Assert.NotNull(mAtlasAdded);
+            Assert.NotNull(mSpriteClip);
+            Assert.Contains(mAtlasAdded, vfxMethods);
+            Assert.Contains(mSpriteClip, vfxMethods);
+
+            // #21: ProyectileVenomVfxRngIsolationPatch replaces DXRandom.get_Global with GetVenomVfxRandom
+            MethodBase mProjImpact = ProyectileVenomVfxRngIsolationPatch.TargetMethod();
+            Assert.NotNull(mProjImpact);
+            var projIl = ProyectileVenomVfxRngIsolationPatch.Transpiler(PatchProcessor.GetOriginalInstructions(mProjImpact)).ToList();
+            MethodInfo mVenomRng = AccessTools.Method(typeof(ProyectileVenomVfxRngIsolationPatch), nameof(ProyectileVenomVfxRngIsolationPatch.GetVenomVfxRandom));
+            Assert.Equal(1, projIl.Count(ci => ci.operand is MethodInfo mi && mi == mVenomRng));
+
+            // #35: CSprite & CShadow death lift transpilers resolve uniquely and rewrite H/HInterpolated
+            MethodBase mSpriteUpd = SpriteDeathLiftIsolationPatch.TargetMethod();
+            MethodBase mShadowUpd = CShadowDeathLiftIsolationPatch.TargetMethod();
+            Assert.NotNull(mSpriteUpd);
+            Assert.NotNull(mShadowUpd);
+            var spriteIl = SpriteDeathLiftIsolationPatch.Transpiler(PatchProcessor.GetOriginalInstructions(mSpriteUpd)).ToList();
+            MethodInfo mSetLift = AccessTools.Method(typeof(SpriteDeathLiftIsolationPatch), nameof(SpriteDeathLiftIsolationPatch.SetDeathDrawingLift));
+            MethodInfo mRenderHInterp = AccessTools.Method(typeof(SpriteDeathLiftIsolationPatch), nameof(SpriteDeathLiftIsolationPatch.GetRenderHInterpolated));
+            MethodInfo mRenderH = AccessTools.Method(typeof(SpriteDeathLiftIsolationPatch), nameof(SpriteDeathLiftIsolationPatch.GetRenderH));
+            Assert.Equal(1, spriteIl.Count(ci => ci.operand is MethodInfo mi && mi == mSetLift));
+            Assert.True(spriteIl.Count(ci => ci.operand is MethodInfo mi && mi == mRenderHInterp) >= 1);
+            var shadowIl = CShadowDeathLiftIsolationPatch.Transpiler(PatchProcessor.GetOriginalInstructions(mShadowUpd)).ToList();
+            Assert.Equal(1, shadowIl.Count(ci => ci.operand is MethodInfo mi && mi == mRenderH));
+            Assert.Equal(1, shadowIl.Count(ci => ci.operand is MethodInfo mi && mi == mRenderHInterp));
+
+            // #38: DXComponentVisual.UpdateArea replaces DXEntity.set_Area exactly once
+            MethodInfo mUpdateArea = AccessTools.DeclaredMethod(typeof(DXComponentVisual), "UpdateArea", new[] { typeof(DXObject) });
+            Assert.NotNull(mUpdateArea);
+            var areaIl = DXComponentVisualUpdateAreaGuardPatch.Transpiler(PatchProcessor.GetOriginalInstructions(mUpdateArea)).ToList();
+            MethodInfo mSetAreaGuard = AccessTools.Method(typeof(DXComponentVisualUpdateAreaGuardPatch), nameof(DXComponentVisualUpdateAreaGuardPatch.SetEntityAreaGuarded));
+            Assert.Equal(1, areaIl.Count(ci => ci.operand is MethodInfo mi && mi == mSetAreaGuard));
+
+            // #39: CommandCenter.OnUpdateSceneObject replaces set_ShowFullMap exactly once, and OnUpdate resolves
+            MethodBase mCcRender = CommandCenterTelescopeRenderGuardPatch.TargetMethod();
+            MethodBase mCcLogic = CommandCenterTelescopeLogicSyncPatch.TargetMethod();
+            Assert.NotNull(mCcRender);
+            Assert.NotNull(mCcLogic);
+            var ccIl = CommandCenterTelescopeRenderGuardPatch.Transpiler(PatchProcessor.GetOriginalInstructions(mCcRender)).ToList();
+            MethodInfo mShowGuard = AccessTools.Method(typeof(CommandCenterTelescopeRenderGuardPatch), nameof(CommandCenterTelescopeRenderGuardPatch.SetShowFullMapFromRenderGuarded));
+            Assert.Equal(1, ccIl.Count(ci => ci.operand is MethodInfo mi && mi == mShowGuard));
+
+            // #30: CUnitsHolder extract slot + guards resolve cleanly
+            Assert.NotNull(CUnitsHolderExtractDeterministicPatch.TargetMethod());
+            Assert.NotNull(CUnitsHolderExtractDeterministicPatch.ResolveGetUnitAtSlotMethod());
+            Assert.NotNull(SelectableEnabledInsideBuildingGuardPatch.TargetMethod());
+        }
+
+        [Fact]
+        public void Doc29_Item10_NoiseActivityRng_UsesDedicatedDomainDistinctFromEntityUpdate()
+        {
+            bool prevDet = LockstepClock.IsDeterministicModeActive;
+            bool prevLoading = LockstepClock.LoadingLevel;
+            var pDet = typeof(LockstepClock).GetProperty(nameof(LockstepClock.IsDeterministicModeActive), BindingFlags.Public | BindingFlags.Static);
+            try
+            {
+                pDet.GetSetMethod(true).Invoke(null, new object[] { true });
+                LockstepClock.LoadingLevel = false;
+
+                var ent = new DummyEntity();
+                SetEntityIdAndCell(ent, 777UL, 10, 10);
+
+                // First draw in EntityUpdate domain (used by CInfectionNest.GenerateUnits)
+                LockstepClock.PushRngScope(ent.ID, LockstepClock.RngDomainTag.EntityUpdate);
+                Assert.True(LockstepClock.TryNextScopedRandomUInt(out uint entityUpdateDraw));
+                LockstepClock.PopRngScope();
+
+                // First draw in NoiseActivityDetect domain via ScopedNoiseActivityRngPatch
+                ScopedNoiseActivityRngPatch.Prefix(ent, out bool pushed);
+                Assert.True(pushed);
+                Assert.True(LockstepClock.TryNextScopedRandomUInt(out uint noisePatchDraw));
+                ScopedNoiseActivityRngPatch.Finalizer(pushed);
+
+                // Direct NoiseActivityDetect push must reproduce the exact same stream and differ from EntityUpdate
+                LockstepClock.PushRngScope(ent.ID, LockstepClock.RngDomainTag.NoiseActivityDetect);
+                Assert.True(LockstepClock.TryNextScopedRandomUInt(out uint noiseDirectDraw));
+                LockstepClock.PopRngScope();
+
+                Assert.Equal(noiseDirectDraw, noisePatchDraw);
+                Assert.NotEqual(entityUpdateDraw, noisePatchDraw);
+            }
+            finally
+            {
+                pDet.GetSetMethod(true).Invoke(null, new object[] { prevDet });
+                LockstepClock.LoadingLevel = prevLoading;
+            }
+        }
+
+        [Fact]
+        public void Doc29_Item35_SpriteDeathLift_IsolatesLogicalH_AndResetsOnReuse()
+        {
+            TestRuntimeBootstrap.EnsureVanillaGameBridgeInitialized();
+
+            bool prevDet = LockstepClock.IsDeterministicModeActive;
+            var pDet = typeof(LockstepClock).GetProperty(nameof(LockstepClock.IsDeterministicModeActive), BindingFlags.Public | BindingFlags.Static);
+            try
+            {
+                SpriteDeathLiftIsolationPatch.Reset();
+                pDet.GetSetMethod(true).Invoke(null, new object[] { true });
+
+                var ent = new DummyEntity();
+                ent.H = 0f;
+                ent.LastH = 0f;
+
+                // Simulate render-thread CSprite death bounce: logical H stays 0, visual lift is 0.22f.
+                SpriteDeathLiftIsolationPatch.SetDeathDrawingLift(ent, 0.22f);
+                Assert.Equal(0f, ent.H);
+                Assert.Equal(1, SpriteDeathLiftIsolationPatch.ActiveDeathLiftCountForTest);
+                Assert.Equal(0.22f, SpriteDeathLiftIsolationPatch.GetDeathDrawingLift(ent), 5);
+                Assert.Equal(0.22f, SpriteDeathLiftIsolationPatch.GetRenderH(ent), 5);
+                Assert.Equal(0.22f, SpriteDeathLiftIsolationPatch.GetRenderHInterpolated(ent), 5);
+
+                // When the next render pass finishes without hitting the death-bounce branch, Finalizer clears lift.
+                var fakeComp = (DXComponent)FormatterServices.GetUninitializedObject(typeof(DXComponentAnimation));
+                AccessTools.Field(typeof(DXComponent), "_Entity")?.SetValue(fakeComp, ent);
+                SpriteDeathLiftIsolationPatch.Prefix(fakeComp, out object stateBox);
+                Assert.NotNull(stateBox);
+                SpriteDeathLiftIsolationPatch.Finalizer(stateBox);
+                Assert.Equal(0f, SpriteDeathLiftIsolationPatch.GetDeathDrawingLift(ent));
+                Assert.Equal(0, SpriteDeathLiftIsolationPatch.ActiveDeathLiftCountForTest);
+
+                // Scene removal (DXEntityPool.Free under/over pool cap) immediately releases lift without waiting for GC.
+                SpriteDeathLiftIsolationPatch.SetDeathDrawingLift(ent, 0.19f);
+                Assert.Equal(1, SpriteDeathLiftIsolationPatch.ActiveDeathLiftCountForTest);
+                DXEntitySceneChangedMutationSafePatch.DispatchComponentsSceneChanged(ent, null);
+                Assert.Equal(0f, SpriteDeathLiftIsolationPatch.GetDeathDrawingLift(ent));
+                Assert.Equal(0, SpriteDeathLiftIsolationPatch.ActiveDeathLiftCountForTest);
+
+                // Dispose() also releases any active lift even without a scene removal callback.
+                SpriteDeathLiftIsolationPatch.SetDeathDrawingLift(ent, 0.25f);
+                Assert.Equal(1, SpriteDeathLiftIsolationPatch.ActiveDeathLiftCountForTest);
+                StaticEntityDisposeGridSyncPatch.Prefix(ent, out _);
+                Assert.Equal(0f, SpriteDeathLiftIsolationPatch.GetDeathDrawingLift(ent));
+                Assert.Equal(0, SpriteDeathLiftIsolationPatch.ActiveDeathLiftCountForTest);
+
+                // Pool reuse on non-projectile clears leftover H / LastH and death lift.
+                ent.H = 0.35f;
+                ent.LastH = 0.35f;
+                SpriteDeathLiftIsolationPatch.SetDeathDrawingLift(ent, 0.18f);
+                DXEntityOnPoolNewPatch.Prefix(ent, out byte kindState);
+                DXEntityOnPoolNewPatch.Finalizer(kindState);
+                Assert.Equal(0f, ent.H);
+                Assert.Equal(0f, ent.LastH);
+                Assert.Equal(0f, SpriteDeathLiftIsolationPatch.GetDeathDrawingLift(ent));
+                Assert.Equal(0, SpriteDeathLiftIsolationPatch.ActiveDeathLiftCountForTest);
+
+                // Lock-free parallel safety sanity: concurrent render workers reading/writing/clearing distinct corpses.
+                var parallelEnts = Enumerable.Range(0, 64).Select(_ => new DummyEntity()).ToArray();
+                System.Threading.Tasks.Parallel.For(0, parallelEnts.Length, i =>
+                {
+                    var e = parallelEnts[i];
+                    SpriteDeathLiftIsolationPatch.SetDeathDrawingLift(e, 0.1f + (i * 0.01f));
+                    float rh = SpriteDeathLiftIsolationPatch.GetRenderH(e);
+                    Assert.True(rh > 0f);
+                    SpriteDeathLiftIsolationPatch.ClearDeathLift(e);
+                });
+                Assert.Equal(0, SpriteDeathLiftIsolationPatch.ActiveDeathLiftCountForTest);
+
+                // Pool reuse on Proyectile preserves H = 0.5f set by OnDisposedFromPool.
+                Type tProj = GameBridge.GameAssembly.GetType("ZX.Entities.Proyectile");
+                Assert.NotNull(tProj);
+                var proj = (DXEntity)FormatterServices.GetUninitializedObject(tProj);
+                proj.H = 0.5f;
+                proj.LastH = 0.5f;
+                DXEntityOnPoolNewPatch.Prefix(proj, out byte projState);
+                DXEntityOnPoolNewPatch.Finalizer(projState);
+                Assert.Equal(0.5f, proj.H);
+                Assert.Equal(0.5f, proj.LastH);
+            }
+            finally
+            {
+                SpriteDeathLiftIsolationPatch.Reset();
+                pDet.GetSetMethod(true).Invoke(null, new object[] { prevDet });
+            }
+        }
+
+        [Fact]
+        public void Doc29_Item38_Free2DUpdateAreaGuard_PreservesLogicalAreaOnlyInDeterministicMode()
+        {
+            bool prevDet = LockstepClock.IsDeterministicModeActive;
+            var pDet = typeof(LockstepClock).GetProperty(nameof(LockstepClock.IsDeterministicModeActive), BindingFlags.Public | BindingFlags.Static);
+            try
+            {
+                var ent = new DummyEntity();
+                var origArea = new RectangleF(10f, 12f, 2f, 2f);
+                var visualArea = new RectangleF(99f, 88f, 4f, 4f);
+                ent.Area = origArea;
+
+                pDet.GetSetMethod(true).Invoke(null, new object[] { true });
+                DXComponentVisualUpdateAreaGuardPatch.SetEntityAreaGuarded(ent, visualArea);
+                Assert.Equal(origArea, ent.Area);
+
+                pDet.GetSetMethod(true).Invoke(null, new object[] { false });
+                DXComponentVisualUpdateAreaGuardPatch.SetEntityAreaGuarded(ent, visualArea);
+                Assert.Equal(visualArea, ent.Area);
+            }
+            finally
+            {
+                pDet.GetSetMethod(true).Invoke(null, new object[] { prevDet });
+            }
+        }
+
+        [Fact]
+        public void Doc29_Item30_InsideBuildingGuards_RejectStalePhysicsAndSelectableReEnable()
+        {
+            TestRuntimeBootstrap.EnsureVanillaGameBridgeInitialized();
+
+            bool prevDet = LockstepClock.IsDeterministicModeActive;
+            var pDet = typeof(LockstepClock).GetProperty(nameof(LockstepClock.IsDeterministicModeActive), BindingFlags.Public | BindingFlags.Static);
+            try
+            {
+                pDet.GetSetMethod(true).Invoke(null, new object[] { true });
+
+                var unit = new DummyEntity();
+                Type tInside = GameBridge.GameAssembly.GetType("ZX.Components.CInsideBuilding");
+                Type tSel = GameBridge.GameAssembly.GetType("ZX.Components.CSelectable");
+                Assert.NotNull(tInside);
+                Assert.NotNull(tSel);
+
+                var insideComp = (DXComponent)FormatterServices.GetUninitializedObject(tInside);
+                var selComp = (DXComponent)FormatterServices.GetUninitializedObject(tSel);
+                AccessTools.Field(typeof(DXComponent), "_Entity")?.SetValue(selComp, unit);
+                unit.AddComponent(insideComp);
+
+                // While garrisoned (has CInsideBuilding), stale false/true flips must be rejected.
+                Assert.False(EntityPhysicsDisabledInsideBuildingGuardPatch.Prefix(unit, false));
+                Assert.True(EntityPhysicsDisabledInsideBuildingGuardPatch.Prefix(unit, true));
+                Assert.False(SelectableEnabledInsideBuildingGuardPatch.Prefix(selComp, true));
+                Assert.True(SelectableEnabledInsideBuildingGuardPatch.Prefix(selComp, false));
+
+                // Once ungarrisoned, re-enabling physics and selection must succeed.
+                unit.RemoveComponent(insideComp);
+                Assert.True(EntityPhysicsDisabledInsideBuildingGuardPatch.Prefix(unit, false));
+                Assert.True(SelectableEnabledInsideBuildingGuardPatch.Prefix(selComp, true));
+            }
+            finally
+            {
+                pDet.GetSetMethod(true).Invoke(null, new object[] { prevDet });
+            }
+        }
+
+        private sealed class FakeLevelStateForTelescope
+        {
+            public bool ShowFullMap { get; set; }
+        }
+
+        [Fact]
+        public void Doc29_Item39_CommandCenterTelescopeRenderGuard_BlocksRenderWriteInDeterministicMode()
+        {
+            bool prevDet = LockstepClock.IsDeterministicModeActive;
+            var pDet = typeof(LockstepClock).GetProperty(nameof(LockstepClock.IsDeterministicModeActive), BindingFlags.Public | BindingFlags.Static);
+            try
+            {
+                var fakeLs = new FakeLevelStateForTelescope { ShowFullMap = false };
+                pDet.GetSetMethod(true).Invoke(null, new object[] { true });
+                CommandCenterTelescopeRenderGuardPatch.SetShowFullMapFromRenderGuarded(fakeLs, true);
+                Assert.False(fakeLs.ShowFullMap);
+
+                pDet.GetSetMethod(true).Invoke(null, new object[] { false });
+                CommandCenterTelescopeRenderGuardPatch.SetShowFullMapFromRenderGuarded(fakeLs, true);
+                Assert.True(fakeLs.ShowFullMap);
+            }
+            finally
+            {
+                pDet.GetSetMethod(true).Invoke(null, new object[] { prevDet });
+            }
+        }
+
+        [Fact]
+        public void Doc29_Item45_StaticDisposeGridSync_ClearsImmediatelyAndProtectsSameTickRebuild()
+        {
+            bool prevDet = LockstepClock.IsDeterministicModeActive;
+            bool prevLoading = LockstepClock.LoadingLevel;
+            int prevLogicTid = LockstepClock.LogicThreadId;
+            var pDet = typeof(LockstepClock).GetProperty(nameof(LockstepClock.IsDeterministicModeActive), BindingFlags.Public | BindingFlags.Static);
+            try
+            {
+                StaticEntityDisposeGridSyncPatch.Reset();
+                pDet.GetSetMethod(true).Invoke(null, new object[] { true });
+                LockstepClock.LoadingLevel = false;
+                LockstepClock.LogicThreadId = Thread.CurrentThread.ManagedThreadId;
+
+                DXWorldGrid.Create(16, nThreads: 1, nCellSizes: 2, usePathFinding: false);
+                var gridsDict = (AccessTools.Field(typeof(DXWorldGrid), "Grids")?.GetValue(null)
+                    ?? AccessTools.Property(typeof(DXWorldGrid), "Grids")?.GetValue(null, null)) as IDictionary;
+                Assert.NotNull(gridsDict);
+                gridsDict[1] = new uint[16, 16];
+                gridsDict[2] = new uint[16, 16];
+                AccessTools.Field(typeof(DXWorldGrid), "_NCellSizes")?.SetValue(null, 2);
+                var fakeScene = (DXScene)FormatterServices.GetUninitializedObject(typeof(DXScene));
+                var fakeObj = (DXObject)FormatterServices.GetUninitializedObject(typeof(DXObject));
+                AccessTools.Field(typeof(DXObject), "_Scene")?.SetValue(fakeObj, fakeScene);
+
+                var oldWall = new DummyStaticBlockerEntity();
+                oldWall.Position = new PointF(5.5f, 5.5f);
+                oldWall.Size = new SizeF(1f, 1f);
+                AccessTools.PropertySetter(typeof(DXEntity), nameof(DXEntity.SceneObject))?.Invoke(oldWall, new object[] { fakeObj });
+                Assert.True(oldWall.InScene);
+                oldWall.UpdateWorldGrid(add: true);
+                Assert.False(DXWorldGrid.IsCellAvailable(5, 5, oldWall.PathfindingBlockMask));
+
+                // Simulate DXEntity.Dispose() firing synchronously on logic tick.
+                StaticEntityDisposeGridSyncPatch.Prefix(oldWall, out bool shouldClear);
+                Assert.True(shouldClear);
+                AccessTools.PropertySetter(typeof(DXEntity), nameof(DXEntity.Disposed))?.Invoke(oldWall, new object[] { true });
+                StaticEntityDisposeGridSyncPatch.Postfix(oldWall, shouldClear);
+
+                // Cell must be unblocked immediately at Dispose(), not waiting for tick-end RemoveFromScene().
+                Assert.True(DXWorldGrid.IsCellAvailable(5, 5, oldWall.PathfindingBlockMask));
+
+                // Same tick: player builds a new wall on tile (5,5) before oldWall's deferred RemoveFromScene runs.
+                var newWall = new DummyStaticBlockerEntity();
+                newWall.Position = new PointF(5.5f, 5.5f);
+                newWall.Size = new SizeF(1f, 1f);
+                newWall.UpdateWorldGrid(add: true);
+                Assert.False(DXWorldGrid.IsCellAvailable(5, 5, newWall.PathfindingBlockMask));
+
+                // Tick-end deferred RemoveFromScene() invokes oldWall.UpdateWorldGrid(false): must be deduplicated!
+                bool allowSecondClear = StaticEntityUpdateWorldGridDedupPatch.Prefix(oldWall, false);
+                Assert.False(allowSecondClear);
+                Assert.False(DXWorldGrid.IsCellAvailable(5, 5, newWall.PathfindingBlockMask));
+
+                // Gate-like override that does not call base and calls UpdateWorldGrid(false) TWICE during SceneChanged(null):
+                var oldGate = new DummyGateBlockerEntity();
+                oldGate.Position = new PointF(9.5f, 5.5f);
+                oldGate.Size = new SizeF(3f, 1f);
+                AccessTools.PropertySetter(typeof(DXEntity), nameof(DXEntity.SceneObject))?.Invoke(oldGate, new object[] { fakeObj });
+                oldGate.UpdateWorldGrid(true);
+                Rectangle gateArea = oldGate.CellArea;
+                Assert.False(DXWorldGrid.IsCellAvailable(gateArea.Left, gateArea.Top, oldGate.PathfindingBlockMask));
+                Assert.False(DXWorldGrid.IsCellAvailable(gateArea.Left + 1, gateArea.Top, 4096u));
+                Assert.False(DXWorldGrid.IsCellAvailable(gateArea.Left + 2, gateArea.Top, oldGate.PathfindingBlockMask));
+
+                StaticEntityDisposeGridSyncPatch.Prefix(oldGate, out bool shouldClearGate);
+                Assert.True(shouldClearGate);
+                AccessTools.PropertySetter(typeof(DXEntity), nameof(DXEntity.Disposed))?.Invoke(oldGate, new object[] { true });
+                StaticEntityDisposeGridSyncPatch.Postfix(oldGate, shouldClearGate);
+                Assert.True(DXWorldGrid.IsCellAvailable(gateArea.Left, gateArea.Top, oldGate.PathfindingBlockMask));
+                Assert.True(DXWorldGrid.IsCellAvailable(gateArea.Left + 1, gateArea.Top, 4096u));
+                Assert.True(DXWorldGrid.IsCellAvailable(gateArea.Left + 2, gateArea.Top, oldGate.PathfindingBlockMask));
+
+                // Same-tick rebuild places a new gate on the exact same tiles; BOTH deferred UpdateWorldGrid(false) calls must be skipped!
+                var newGate = new DummyGateBlockerEntity();
+                newGate.Position = new PointF(9.5f, 5.5f);
+                newGate.Size = new SizeF(3f, 1f);
+                newGate.UpdateWorldGrid(true);
+                Assert.False(StaticEntityUpdateWorldGridDedupPatch.Prefix(oldGate, false)); // Gate.OnSceneRemoved()
+                Assert.False(StaticEntityUpdateWorldGridDedupPatch.Prefix(oldGate, false)); // DXEntity.SceneChanged(null)
+                Assert.False(DXWorldGrid.IsCellAvailable(gateArea.Left, gateArea.Top, newGate.PathfindingBlockMask));
+                Assert.False(DXWorldGrid.IsCellAvailable(gateArea.Left + 1, gateArea.Top, 4096u));
+                Assert.False(DXWorldGrid.IsCellAvailable(gateArea.Left + 2, gateArea.Top, newGate.PathfindingBlockMask));
+
+                // Re-adding (UpdateWorldGrid(true)) clears the pre-cleared marker cleanly.
+                Assert.True(StaticEntityUpdateWorldGridDedupPatch.Prefix(oldGate, true));
+                Assert.False(StaticEntityDisposeGridSyncPatch.IsPreCleared(oldGate));
+
+                // Parallel sub-worker thread must never run immediate world-grid clear.
+                var workerWall = new DummyStaticBlockerEntity();
+                workerWall.Position = new PointF(3.5f, 3.5f);
+                workerWall.Size = new SizeF(1f, 1f);
+                AccessTools.PropertySetter(typeof(DXEntity), nameof(DXEntity.SceneObject))?.Invoke(workerWall, new object[] { fakeObj });
+                LockstepClock.IsParallelLogicSubWorker = true;
+                try
+                {
+                    StaticEntityDisposeGridSyncPatch.Prefix(workerWall, out bool workerClear);
+                    Assert.False(workerClear);
+                }
+                finally
+                {
+                    LockstepClock.IsParallelLogicSubWorker = false;
+                }
+
+                // Upgrade safety: if entity was already removed from scene before Dispose(), Prefix does not clear.
+                var upgradedOld = new DummyStaticBlockerEntity();
+                upgradedOld.Position = new PointF(5.5f, 5.5f);
+                StaticEntityDisposeGridSyncPatch.Prefix(upgradedOld, out bool upgradeClear);
+                Assert.False(upgradeClear);
+            }
+            finally
+            {
+                StaticEntityDisposeGridSyncPatch.Reset();
+                pDet.GetSetMethod(true).Invoke(null, new object[] { prevDet });
+                LockstepClock.LoadingLevel = prevLoading;
+                LockstepClock.LogicThreadId = prevLogicTid;
+            }
+        }
+
         private static void SetEntityIdAndCell(DXEntity entity, ulong id, int cellX, int cellY)
         {
             var fId = AccessTools.Field(typeof(DXEntity), "_ID") ?? AccessTools.Field(typeof(DXEntity), "ID");
