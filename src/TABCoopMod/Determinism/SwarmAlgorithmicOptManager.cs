@@ -1053,11 +1053,12 @@ namespace TABCoopMod.Determinism
                 var il = dm.GetILGenerator();
                 var locLife = il.DeclareLocal(tLife);
                 var lblRetTrue = il.DefineLabel();
+                var lblPopRetFalse = il.DefineLabel();
                 var lblRetFalse = il.DefineLabel();
                 il.Emit(OpCodes.Ldarg_0);
                 il.Emit(OpCodes.Isinst, _tZXEntity);
                 il.Emit(OpCodes.Dup);
-                il.Emit(OpCodes.Brfalse_S, lblRetFalse);
+                il.Emit(OpCodes.Brfalse_S, lblPopRetFalse);
                 il.Emit(OpCodes.Callvirt, mGetLife);
                 il.Emit(OpCodes.Stloc, locLife);
                 il.Emit(OpCodes.Ldloc, locLife);
@@ -1070,8 +1071,9 @@ namespace TABCoopMod.Determinism
                 il.Emit(OpCodes.Brfalse_S, lblRetTrue);
                 il.Emit(OpCodes.Ldc_I4_0);
                 il.Emit(OpCodes.Ret);
-                il.MarkLabel(lblRetFalse);
+                il.MarkLabel(lblPopRetFalse);
                 il.Emit(OpCodes.Pop);
+                il.MarkLabel(lblRetFalse);
                 il.Emit(OpCodes.Ldc_I4_0);
                 il.Emit(OpCodes.Ret);
                 il.MarkLabel(lblRetTrue);

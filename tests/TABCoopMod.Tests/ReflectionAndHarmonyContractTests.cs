@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
 using HarmonyLib;
 using TABCoopMod.Bootstrap;
@@ -408,6 +409,113 @@ namespace TABCoopMod.Tests
 
             Assert.True(violations.Count == 0,
                 "Found hardcoded obfuscated string literal(s) outside ObfuscatedSymbols.cs:\n" + string.Join("\n", violations));
+        }
+
+        [Fact]
+        public void AllCompiledDynamicMethods_PassClrJitVerification_WithoutInvalidProgramException()
+        {
+            TestRuntimeBootstrap.EnsureVanillaGameBridgeInitialized();
+
+            Assembly modAsm = typeof(ModEntry).Assembly;
+            const BindingFlags StaticAll = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+
+            // Trigger every static DynamicMethod initializer across Core, Determinism, Patches, and Testing.
+            var initializerNames = new HashSet<string>(StringComparer.Ordinal)
+            {
+                "EnsureMeta",
+                "EnsureInit",
+                "EnsureFastDelegates",
+                "EnsureFastDelegate",
+                "EnsureEndgameMeta",
+                "EnsureDelegates",
+                "EnsureFastPerfDelegates",
+                "EnsureFastEconomyPerfDelegates",
+                "EnsureOverlayFastDelegates",
+                "EnsureFastRunLogicBody",
+                "EnsureMergedPhysicsReadbackDelegates",
+                "EnsureRawEntityPosDelegates",
+                "PrewarmFastDelegates",
+                "PrewarmFastDelegate",
+                "EnsureFixedCacheMeta",
+                "EnsureRawCellDelegate",
+                "EnsureSceneRenderDelegates",
+                "TryCompileFastPerfDelegates",
+            };
+
+            foreach (Type t in modAsm.GetTypes())
+            {
+                if (string.IsNullOrEmpty(t.Namespace))
+                    continue;
+                foreach (MethodInfo m in t.GetMethods(StaticAll))
+                {
+                    if (m.GetParameters().Length != 0 || !initializerNames.Contains(m.Name))
+                        continue;
+                    try { m.Invoke(null, null); } catch { }
+                }
+            }
+
+            // Also warm parameterized DynamicMethod factories that bind against concrete game types.
+            Type tResGen = GameBridge.GameAssembly?.GetType(ObfuscatedSymbols.Type_CResourceGenerator);
+            MethodInfo mResGenBind = typeof(Patch_CResourceGenerator_UpdateSceneObject_Guard)
+                .GetMethod("EnsureBound", StaticAll, null, new[] { typeof(Type) }, null);
+            if (tResGen != null && mResGenBind != null)
+                mResGenBind.Invoke(null, new object[] { tResGen });
+
+            Type tNest = GameBridge.GameAssembly?.GetType(ObfuscatedSymbols.Type_CInfectionNest);
+            MethodInfo mNestFactory = typeof(WorldSpawnScheduler)
+                .GetMethod("GetOrCreateNestListFactory", StaticAll, null, new[] { typeof(Type) }, null);
+            if (tNest != null && mNestFactory != null)
+                mNestFactory.Invoke(null, new object[] { tNest });
+
+            int totalDynamicMethods = 0;
+            var jitFailures = new List<string>();
+            bool verifiedLifeUnstable = false;
+
+            foreach (Type t in modAsm.GetTypes())
+            {
+                FieldInfo[] fields;
+                try { fields = t.GetFields(StaticAll); }
+                catch { continue; }
+
+                foreach (FieldInfo f in fields)
+                {
+                    if (!typeof(Delegate).IsAssignableFrom(f.FieldType))
+                        continue;
+                    Delegate del = null;
+                    try { del = f.GetValue(null) as Delegate; }
+                    catch { continue; }
+                    if (del == null)
+                        continue;
+
+                    MethodInfo meth = del.Method;
+                    if (meth == null || !string.Equals(meth.GetType().Name, "RTDynamicMethod", StringComparison.Ordinal))
+                        continue;
+
+                    totalDynamicMethods++;
+                    try
+                    {
+                        // Forces full CLR JIT compilation and IL stack/type verification on all basic blocks.
+                        RuntimeHelpers.PrepareDelegate(del);
+                    }
+                    catch (Exception ex)
+                    {
+                        Exception root = ex.GetBaseException();
+                        jitFailures.Add($"{t.FullName}.{f.Name} ({meth.Name}): {root.GetType().Name}: {root.Message}");
+                    }
+
+                    if (string.Equals(meth.Name, "TABCoop_SOpt_LifeUnstable", StringComparison.Ordinal))
+                    {
+                        verifiedLifeUnstable = true;
+                        var fn = Assert.IsType<Func<DXVision.DXEntity, bool>>(del);
+                        Assert.False(fn(null));
+                    }
+                }
+            }
+
+            Assert.True(totalDynamicMethods >= 145, $"Expected >=145 compiled DynamicMethods to be JIT-verified, found {totalDynamicMethods}.");
+            Assert.True(verifiedLifeUnstable, "Expected TABCoop_SOpt_LifeUnstable DynamicMethod to be compiled and JIT-verified.");
+            Assert.True(jitFailures.Count == 0,
+                "DynamicMethod CLR JIT verification failed:\n" + string.Join("\n", jitFailures));
         }
 
         private static void ValidateHookInstanceParameters(Type patchType, MethodBase target, List<string> failures)
