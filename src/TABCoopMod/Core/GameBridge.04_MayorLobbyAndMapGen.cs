@@ -2372,6 +2372,7 @@ namespace TABCoopMod.Core
                                 Sync.FactionOwnershipTracker.AssignInitialOwnershipFromLevel(pCount);
                                 Sync.FactionOwnershipTracker.SaveToLevelScriptVariables();
                                 Patches.MultiWaveSwarmContext.Reset();
+                                Sync.CoopTechManager.RefreshSceneStateAfterLoad();
                             }
                             else if (!Sync.CoopSessionManager.IsSessionActive)
                             {
@@ -2387,6 +2388,10 @@ namespace TABCoopMod.Core
                                     Sync.FactionOwnershipTracker.ConsumePendingModCreatedGeneration(out _, out _);
                                     Sync.FactionOwnershipTracker.SaveOriginMetaToLevelScriptVariables();
                                 }
+                                // FactionOwnershipTracker.Reset() calls CoopTechManager.Reset(), which clears
+                                // _realEnergyGrid AFTER EnterGameView/InitEnergyConnectivity already ran.
+                                // Re-snapshot immediately so the first EnergyWoodTower delta never sees a null mirror.
+                                Sync.CoopTechManager.RefreshSceneStateAfterLoad();
                             }
                         }
                         else
@@ -3079,6 +3084,8 @@ namespace TABCoopMod.Core
                                     Sync.CoopSessionManager.DefeatRule);
                                 Sync.CoopSessionManager.ApplySyncedBalancePreset(Sync.CoopBalancePreset.Vanilla);
                                 Sync.FactionOwnershipTracker.Reset(preservePendingGeneration: false);
+                                // Re-snapshot deterministic energy grid cleared by FactionOwnershipTracker.Reset() after EnterGameView.
+                                Sync.CoopTechManager.RefreshSceneStateAfterLoad();
                             }
                         }
                         else

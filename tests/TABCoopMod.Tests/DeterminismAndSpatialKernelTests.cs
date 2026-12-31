@@ -3343,6 +3343,72 @@ namespace TABCoopMod.Tests
         }
 
         [Fact]
+        public void CleanEnergyGrid_BootstrapGuardAfterReset_PreventsPostInitBlackoutOnFirstTeslaTower()
+        {
+            // Regression test for commit 6985bff P0 bug: StartSurvivalAsync / StartCampaignMissionAsync called
+            // FactionOwnershipTracker.Reset() -> CoopTechManager.Reset() -> ClearDeterministicEnergyGrid() AFTER
+            // EnterGameView, leaving _realEnergyGrid == null until the first EnergyWoodTower completed.
+            Assert.True(TABCoopMod.Sync.CoopTechManager.ShouldBootstrapCleanEnergyGridBeforeDelta(null, 64, energyInitDone: true));
+            Assert.False(TABCoopMod.Sync.CoopTechManager.ShouldBootstrapCleanEnergyGridBeforeDelta(null, 64, energyInitDone: false));
+            Assert.True(TABCoopMod.Sync.CoopTechManager.ShouldBootstrapCleanEnergyGridBeforeDelta(new ushort[32, 32], 64, energyInitDone: true));
+            Assert.False(TABCoopMod.Sync.CoopTechManager.ShouldBootstrapCleanEnergyGridBeforeDelta(new ushort[64, 64], 64, energyInitDone: true));
+
+            TABCoopMod.Sync.CoopTechManager.ClearDeterministicEnergyGrid();
+            try
+            {
+                // 1. After post-load Reset (tes == 0), mirror is null -> TryGetCleanEnergyCount returns false (vanilla fallback).
+                Assert.False(TABCoopMod.Sync.CoopTechManager.TryGetCleanEnergyCount(10, 10, out _));
+
+                // 2. Simulate live MapLayers.EnergyGrid after CC (16,16) + first EnergyWoodTower (24,16) completes:
+                //    Sawmill at (10,16) and Quarry at (16,10) are inside CC's circle (val=1), outside the new tower's circle;
+                //    CC at (16,16) and overlap bridge (17..23,16) have val >= 1; Tower at (24,16) has val=2.
+                var liveGrid = new uint[64, 64];
+                for (int x = 6; x <= 26; x++)
+                    for (int y = 6; y <= 26; y++)
+                        liveGrid[x, y] = 1u;
+                liveGrid[24, 16] = 2u; // CC + self
+
+                // Bootstrapping from liveGrid preserves CC + Sawmill + Quarry + TeslaTower (never all-zero blackout).
+                TABCoopMod.Sync.CoopTechManager.SnapshotCleanEnergyGridFrom(liveGrid);
+
+                Assert.True(TABCoopMod.Sync.CoopTechManager.TryGetCleanEnergyCount(10, 16, out uint sawmillVal));
+                Assert.Equal(1u, sawmillVal);
+                Assert.True(TABCoopMod.Sync.CoopTechManager.TryGetCleanEnergyCount(16, 10, out uint quarryVal));
+                Assert.Equal(1u, quarryVal);
+                Assert.True(TABCoopMod.Sync.CoopTechManager.TryGetCleanEnergyCount(24, 16, out uint towerVal));
+                Assert.Equal(2u, towerVal);
+
+                // When mapChanges increments 1 -> 2 after first Tesla Tower finishes, Sawmill & Quarry MUST stay powered!
+                var ccCells = new List<Point> { new Point(16, 16) };
+                var fMirror = typeof(TABCoopMod.Sync.CoopTechManager).GetField("_realEnergyGrid", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+                var mirror = (ushort[,])fMirror.GetValue(null);
+                Assert.NotNull(mirror);
+
+                bool sawmillConn = TABCoopMod.Patches.Patch_Building_RefreshEnergy_PreviewFree.EvaluatePreviewFreeBuildingEnergy(
+                    inScene: true, isCommandCenter: false, oldConnected: true, transferRadius: 0, isBeingBuilt: false,
+                    cleanCellEnergy: sawmillVal, forceCheck: false, isFrameMod180: true, mapChanges: 2u, buildingLastChanges: 1u,
+                    hasCleanPathToCc: () => TABCoopMod.Sync.CoopTechManager.HasCleanEnergyPathOnGrid(mirror, 64, new Point(10, 16), ccCells),
+                    out uint updSawmill, out bool didUpdSawmill);
+                Assert.True(sawmillConn);
+                Assert.True(didUpdSawmill);
+                Assert.Equal(2u, updSawmill);
+
+                bool quarryConn = TABCoopMod.Patches.Patch_Building_RefreshEnergy_PreviewFree.EvaluatePreviewFreeBuildingEnergy(
+                    inScene: true, isCommandCenter: false, oldConnected: true, transferRadius: 0, isBeingBuilt: false,
+                    cleanCellEnergy: quarryVal, forceCheck: false, isFrameMod180: true, mapChanges: 2u, buildingLastChanges: 1u,
+                    hasCleanPathToCc: () => TABCoopMod.Sync.CoopTechManager.HasCleanEnergyPathOnGrid(mirror, 64, new Point(16, 10), ccCells),
+                    out uint updQuarry, out bool didUpdQuarry);
+                Assert.True(quarryConn);
+                Assert.True(didUpdQuarry);
+                Assert.Equal(2u, updQuarry);
+            }
+            finally
+            {
+                TABCoopMod.Sync.CoopTechManager.ClearDeterministicEnergyGrid();
+            }
+        }
+
+        [Fact]
         public void CommandReplayVfxRewind_AlignsViewingAndNonViewingCallbackScopes()
         {
             bool prevDet = LockstepClock.IsDeterministicModeActive;

@@ -771,9 +771,10 @@ namespace TABCoopMod.Sync
         /// <summary>
         /// Rebuilds the preview-free _realEnergyGrid directly from completed CommandCenter and active
         /// CEnergyTransferer entities when TABModLoader triggers RebuildEnergyMap from DedicatedSimWorker
-        /// while the player's local UI hover cursor has an active energy preview on the shared grid.
+        /// while the player's local UI hover cursor has an active energy preview on the shared grid,
+        /// or when bootstrapping a missing mirror off-main-thread during live gameplay.
         /// </summary>
-        public static void RebuildCleanEnergyGridFromScene()
+        public static void RebuildCleanEnergyGridFromScene(DXEntity excludeEntity = null)
         {
             var game = DXGame.Current;
             var level = DXLevel.Current;
@@ -783,14 +784,28 @@ namespace TABCoopMod.Sync
                 return;
 
             var clean = new ushort[nCells, nCells];
+            int minX = nCells, maxX = -1, minY = nCells, maxY = -1;
+            void ExpandBounds(Point c, int r)
+            {
+                int eff = r + 1;
+                if (c.X - eff < minX) minX = c.X - eff;
+                if (c.X + eff > maxX) maxX = c.X + eff;
+                if (c.Y - eff < minY) minY = c.Y - eff;
+                if (c.Y + eff > maxY) maxY = c.Y + eff;
+            }
+
             var ccs = GameBridge.GetEnergyAnchorCommandCenters();
             for (int i = 0; i < ccs.Count; i++)
             {
                 var cc = ccs[i];
-                if (cc == null || cc.Disposed) continue;
+                if (cc == null || cc.Disposed || !cc.InScene) continue;
+                if (excludeEntity != null && ReferenceEquals(cc, excludeEntity)) continue;
                 int r = GameBridge.GetEntityEnergyTransferRadius(cc);
                 if (r > 0)
+                {
                     StampCleanEnergyCircle(clean, terrain, nCells, cc.Cell, r, isCc: true);
+                    ExpandBounds(cc.Cell, r);
+                }
             }
 
             Type tEt = GameBridge.TypeCEnergyTransferer;
@@ -799,13 +814,17 @@ namespace TABCoopMod.Sync
                 foreach (var comp in game.ComponentsOfType(tEt))
                 {
                     var ent = comp?.Entity;
-                    if (ent == null || ent.Disposed) continue;
+                    if (ent == null || ent.Disposed || !ent.InScene) continue;
+                    if (excludeEntity != null && ReferenceEquals(ent, excludeEntity)) continue;
                     if (GameBridge.IsCommandCenter(ent)) continue;
                     if (!GameBridge.IsEntityEnabled(ent) || GameBridge.IsBuildingBeingBuilt(ent) || GameBridge.IsBuildingInfected(ent))
                         continue;
                     int r = GameBridge.GetEntityEnergyTransferRadius(ent);
                     if (r > 0)
+                    {
                         StampCleanEnergyCircle(clean, terrain, nCells, ent.Cell, r, isCc: false);
+                        ExpandBounds(ent.Cell, r);
+                    }
                 }
             }
 
@@ -814,6 +833,9 @@ namespace TABCoopMod.Sync
                 _realEnergyGrid = clean;
                 _realEnergyGridNCells = nCells;
             }
+
+            if (minX <= maxX && minY <= maxY)
+                PruneCleanEnergyGridOrphans(terrain, minX, maxX, minY, maxY);
         }
 
         private static void StampCleanEnergyCircle(
@@ -838,16 +860,57 @@ namespace TABCoopMod.Sync
                 {
                     long dy = y - center.Y;
                     if (dx2 + dy * dy >= r2) continue;
-                    if (!isCc)
+                    var t = terrain[x, y];
+                    if (t == ZXTerrainResourceType.Sea
+                        || t == ZXTerrainResourceType.Mountain
+                        || t == ZXTerrainResourceType.Wood
+                        || (!isCc && !GameBridge.InvokeLevelSysIsCellPlayableForEnergy(x, y)))
                     {
-                        var t = terrain[x, y];
-                        if (t == ZXTerrainResourceType.Mountain || t == ZXTerrainResourceType.Sea)
-                            continue;
+                        continue;
                     }
                     if (grid[x, y] < ushort.MaxValue)
                         grid[x, y]++;
                 }
             }
+        }
+
+        private static long _lastEnergyBootstrapWarnTs;
+
+        internal static bool ShouldBootstrapCleanEnergyGridBeforeDelta(ushort[,] existingGrid, int nCells, bool energyInitDone)
+        {
+            if (!energyInitDone || nCells <= 0)
+                return false;
+            return existingGrid == null
+                || existingGrid.GetLength(0) != nCells
+                || existingGrid.GetLength(1) != nCells;
+        }
+
+        private static bool BootstrapCleanEnergyGridFromLiveState(object mapLayersInstance, int nCells, DXEntity excludeOnRemove)
+        {
+            uint[,] liveGrid = mapLayersInstance != null ? GameBridge.GetMapLayersEnergyGrid(mapLayersInstance) : null;
+            if (liveGrid != null && liveGrid.GetLength(0) == nCells && liveGrid.GetLength(1) == nCells)
+            {
+                object savedCursor = GameBridge.SuspendLocalBuildCursorEnergyPreview();
+                try
+                {
+                    if (savedCursor == null && GameBridge.HasActiveLocalBuildCursorEnergyPreview())
+                        RebuildCleanEnergyGridFromScene(excludeOnRemove);
+                    else
+                        SnapshotCleanEnergyGridFrom(liveGrid);
+                }
+                finally
+                {
+                    if (savedCursor != null)
+                        GameBridge.RestoreLocalBuildCursorEnergyPreview(savedCursor);
+                }
+            }
+            else
+            {
+                RebuildCleanEnergyGridFromScene(excludeOnRemove);
+            }
+
+            var rebuilt = _realEnergyGrid;
+            return rebuilt != null && rebuilt.GetLength(0) == nCells && rebuilt.GetLength(1) == nCells;
         }
 
         /// <summary>
@@ -870,6 +933,22 @@ namespace TABCoopMod.Sync
             if (terrain == null || nCells <= 0)
                 return;
 
+            bool initDone = mapLayersInstance != null && GameBridge.GetMapLayersEnergyInitDone(mapLayersInstance);
+
+            // Defense-in-depth: if _realEnergyGrid was cleared after EnergyInitDone (e.g. an unexpected
+            // post-load Reset), NEVER allocate an all-zero grid and stamp only this single incremental
+            // delta (which would omit CommandCenter and black out the entire base). Bootstrap cleanly
+            // from the already-updated MapLayers.EnergyGrid / scene and return without double-applying delta.
+            if (ShouldBootstrapCleanEnergyGridBeforeDelta(_realEnergyGrid, nCells, initDone))
+            {
+                bool ok = BootstrapCleanEnergyGridFromLiveState(mapLayersInstance, nCells, delta < 0 ? sourceEntity : null);
+                ModLogger.WarnThrottled(
+                    ref _lastEnergyBootstrapWarnTs,
+                    5000.0,
+                    $"[CoopTech] _realEnergyGrid was missing during post-init UpdateEnergyCells (delta={delta}, entity={sourceEntity?.GetType().Name ?? "null"}); bootstrapped clean mirror from live state (ok={ok}).");
+                return;
+            }
+
             bool isCc = sourceEntity != null && GameBridge.IsCommandCenter(sourceEntity);
             int effRadius = radius + 1;
 
@@ -877,6 +956,9 @@ namespace TABCoopMod.Sync
             {
                 if (_realEnergyGrid == null || _realEnergyGrid.GetLength(0) != nCells || _realEnergyGrid.GetLength(1) != nCells)
                 {
+                    // Only allocate an empty grid while initial energy build (EnergyInitDone == false) is in progress.
+                    if (initDone)
+                        return;
                     _realEnergyGrid = new ushort[nCells, nCells];
                     _realEnergyGridNCells = nCells;
                 }
@@ -898,7 +980,7 @@ namespace TABCoopMod.Sync
                     }
                 });
 
-                if (mapLayersInstance != null && GameBridge.GetMapLayersEnergyInitDone(mapLayersInstance) && delta > 0)
+                if (initDone && delta > 0)
                 {
                     var ccCells = CollectEnergyAnchorCells();
                     Point lastValid = new Point(-10, -10);
@@ -1147,7 +1229,10 @@ namespace TABCoopMod.Sync
             object savedCursor = GameBridge.SuspendLocalBuildCursorEnergyPreview();
             try
             {
-                SnapshotCleanEnergyGridFrom(grid);
+                if (savedCursor == null && GameBridge.HasActiveLocalBuildCursorEnergyPreview())
+                    RebuildCleanEnergyGridFromScene();
+                else
+                    SnapshotCleanEnergyGridFrom(grid);
             }
             finally
             {

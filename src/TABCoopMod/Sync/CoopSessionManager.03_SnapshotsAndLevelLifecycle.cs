@@ -216,6 +216,7 @@ namespace TABCoopMod.Sync
                             ApplySyncedBalancePreset(CoopBalancePreset.Vanilla);
                             SyncLocalFactionSlotFromRoster();
                             BroadcastLobbyRoster();
+                            CoopTechManager.RefreshSceneStateAfterLoad();
                         }
                     }
                 }
