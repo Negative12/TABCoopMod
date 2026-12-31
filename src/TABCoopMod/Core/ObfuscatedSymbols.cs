@@ -202,6 +202,7 @@ namespace TABCoopMod.Core
         public static string Method_CMovable_CheckJumping       = "#=zMgpsCOScDEumTw2atg==";
         public static string Method_CMovable_MoveTo             = "#=zi4HgedM=";
         public static string Method_CMovable_GetNextCell        = "#=zyRp4Y9IqSiCU";
+        public static string Method_CMovable_Stop               = "#=zUop5koAFnUhJ";
 
         public static string Method_CBehaviour_GetPerformFullReset = "#=zQ7EFlnErl4i5ynswrQ==";
         public static string Method_CBehaviour_SetPerformFullReset = "#=zhPQK_m4yjl9wB_DGFw==";
@@ -893,6 +894,7 @@ namespace TABCoopMod.Core
             Method_CMovable_CheckJumping           = "CheckJumping";
             Method_CMovable_MoveTo                 = "MoveTo";
             Method_CMovable_GetNextCell            = "get_NextCell";
+            Method_CMovable_Stop                   = "Stop";
 
             Method_CBehaviour_GetPerformFullReset  = "get_PerformFullReset";
             Method_CBehaviour_SetPerformFullReset  = "set_PerformFullReset";

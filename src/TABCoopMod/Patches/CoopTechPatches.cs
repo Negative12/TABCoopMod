@@ -530,7 +530,7 @@ namespace TABCoopMod.Patches
             object savedCursor = GameBridge.SuspendLocalBuildCursorEnergyPreview();
             try
             {
-                if (savedCursor == null && ModLoaderCompat.IsModLoaderRuntime && GameBridge.HasActiveLocalBuildCursorEnergyPreview())
+                if (savedCursor == null && GameBridge.HasActiveLocalBuildCursorEnergyPreview())
                     CoopTechManager.RebuildCleanEnergyGridFromScene();
                 else
                     CoopTechManager.SnapshotCleanEnergyGridFrom(grid);
@@ -559,7 +559,7 @@ namespace TABCoopMod.Patches
         [HarmonyPostfix]
         public static void Postfix(object __instance, object __0, Point __1, int __2, int __3, bool __4)
         {
-            if (ModLoaderCompat.IsModLoaderRuntime) return;
+            if (ModLoaderCompat.UsesRewrittenEnergySystem) return;
             // Ignore local OCellAreaCursor hover previews (__4 == true)
             if (__4) return;
             CoopTechManager.ApplyRealEnergyCellsDelta(__instance, __0 as DXEntity, __1, __2, __3, isPreview: false);

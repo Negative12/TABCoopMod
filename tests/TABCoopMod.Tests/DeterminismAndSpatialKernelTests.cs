@@ -3183,6 +3183,278 @@ namespace TABCoopMod.Tests
             Assert.False(TABCoopMod.UI.CoopQuickMenuPanel.IsOpen);
         }
 
+        [Fact]
+        public void NeedsKinematicEligibilityUpdate_CollisionSentinelMatchesNonCollidingPeer()
+        {
+            var e1 = (DXVision.DXEntity)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(DXVision.DXEntity));
+            var e2 = (DXVision.DXEntity)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(DXVision.DXEntity));
+            e1.ID = 7000000000001UL;
+            e2.ID = 7000000000002UL;
+
+            var tOpt = typeof(SwarmAlgorithmicOptManager);
+            var fEngaged = tOpt.GetField("_farKinematicEngaged", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+            var fMask = tOpt.GetField("_farZone10Mask", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+            var fArr = tOpt.GetField("_stagedDesiredIdByRawIdx", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+            var fReg = tOpt.GetMethod("RegisterStagedDesiredRawIdxLocked", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+            var fStaged = tOpt.GetField("_stagedKinematicDesired", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+            var fKinInfo = tOpt.GetField("_fastGetKinematicInfo", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+            var tState = tOpt.GetNestedType("StagedDesiredState", System.Reflection.BindingFlags.NonPublic);
+            var prevEngaged = fEngaged.GetValue(null);
+            var prevMask = fMask.GetValue(null);
+            var prevKinInfo = fKinInfo.GetValue(null);
+
+            SwarmAlgorithmicOptManager.FlushAllKinematicBodiesToPhysics();
+            try
+            {
+                fEngaged.SetValue(null, true);
+                var stubMethod = typeof(DeterminismAndSpatialKernelTests).GetMethod(nameof(StubKinInfoReader), System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+                fKinInfo.SetValue(null, Delegate.CreateDelegate(fKinInfo.FieldType, stubMethod));
+                var mask = new byte[64];
+                mask[5] = 1; // Inside hysteresis band (not farZone0, not nearPlayerExit) -> keep current state
+                fMask.SetValue(null, mask);
+
+                var dict = (System.Collections.IDictionary)fStaged.GetValue(null);
+                object stTrue = Activator.CreateInstance(tState);
+                tState.GetField("Desired").SetValue(stTrue, true);
+                tState.GetField("RawIdx").SetValue(stTrue, 42);
+                dict[e1] = stTrue;
+                fReg.Invoke(null, new object[] { e1, 42 });
+
+                // Peer A (no _Index collision): TryReadFastDesiredPark succeeds -> returns false (inside hysteresis, no update needed)
+                bool needPeerA = SwarmAlgorithmicOptManager.NeedsKinematicEligibilityUpdate(
+                    e1, rawIndex: 42, tileIdx: 5, tileFlags: 0, urgentOrDisabled: false, movableMarchFar: true);
+
+                // Peer B (different _Entities.Count causes e2 to collide at rawIndex=42 -> MultiOccupantSentinel)
+                dict[e2] = stTrue;
+                fReg.Invoke(null, new object[] { e2, 42 });
+                var arr = (IntPtr[])fArr.GetValue(null);
+                Assert.Equal(new IntPtr(-1), arr[42]);
+
+                // Peer B MUST return the exact same bool as Peer A (never diverge Phase-A vs Zone-0 routing!)
+                bool needPeerB = SwarmAlgorithmicOptManager.NeedsKinematicEligibilityUpdate(
+                    e1, rawIndex: 42, tileIdx: 5, tileFlags: 0, urgentOrDisabled: false, movableMarchFar: true);
+
+                Assert.False(needPeerA);
+                Assert.Equal(needPeerA, needPeerB);
+
+                // Staged entity becoming urgent MUST return true on colliding peer too
+                Assert.True(SwarmAlgorithmicOptManager.NeedsKinematicEligibilityUpdate(
+                    e1, rawIndex: 42, tileIdx: 5, tileFlags: 0x01, urgentOrDisabled: true, movableMarchFar: false));
+
+                // Unstaged entity at the colliding rawIndex MUST return false when shouldPark=false (urgent/near)
+                var e3 = (DXVision.DXEntity)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(DXVision.DXEntity));
+                e3.ID = 7000000000003UL;
+                bool needUnstagedUrgent = SwarmAlgorithmicOptManager.NeedsKinematicEligibilityUpdate(
+                    e3, rawIndex: 42, tileIdx: 5, tileFlags: 0x01, urgentOrDisabled: true, movableMarchFar: false);
+                Assert.False(needUnstagedUrgent);
+            }
+            finally
+            {
+                fKinInfo.SetValue(null, prevKinInfo);
+                fMask.SetValue(null, prevMask);
+                fEngaged.SetValue(null, prevEngaged);
+                SwarmAlgorithmicOptManager.Invalidate();
+            }
+        }
+
+        private static bool StubKinInfoReader(DXVision.DXEntity e, out PointF dest, out float speed, out uint mask, out bool hasWp)
+        {
+            dest = PointF.Empty;
+            speed = 1f;
+            mask = 0u;
+            hasWp = false;
+            return true;
+        }
+
+        [Fact]
+        public void ActiveUpdateEntityManager_OnEventOnUpdateSubscribed_DoesNotTriggerFullRebuild()
+        {
+            var tMgr = typeof(ActiveUpdateEntityManager);
+            var fUsing = tMgr.GetField("_usingActiveList", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+            var fRebuild = tMgr.GetField("_needsRebuildNextTick", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+            var fPendingCnt = tMgr.GetField("_pendingAddCount", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+
+            bool prevDet = LockstepClock.IsDeterministicModeActive;
+            bool prevLoad = LockstepClock.LoadingLevel;
+            try
+            {
+                ActiveUpdateEntityManager.Invalidate();
+                LockstepClock.EnableDeterministicSandbox(12345, 10000L);
+                fUsing.SetValue(null, true);
+                fRebuild.SetValue(null, false);
+
+                var ent = (DXVision.DXEntity)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(DXVision.DXEntity));
+                ent.ID = 7000000000099UL;
+
+                ActiveUpdateEntityManager.OnEntityEventOnUpdateSubscribed(ent);
+
+                Assert.False((bool)fRebuild.GetValue(null));
+                Assert.True((int)fPendingCnt.GetValue(null) >= 1);
+            }
+            finally
+            {
+                ActiveUpdateEntityManager.Invalidate();
+                LockstepClock.LoadingLevel = prevLoad;
+                if (!prevDet) LockstepClock.DisableDeterministicSandbox();
+            }
+        }
+
+        [Fact]
+        public void PreviewFreeBuildingEnergy_IgnoresHoverBoundaryAndUsesClean4NeighborBfs()
+        {
+            // Clean 4-neighbor BFS: connected orthogonal bridge passes, diagonal-only island fails
+            var grid = new ushort[16, 16];
+            grid[2, 2] = 1; // CC
+            grid[3, 2] = 1;
+            grid[4, 2] = 2; // Connected Tesla Tower (self + CC)
+            grid[5, 3] = 1; // Diagonal-only cell (not 4-connected to (4,2))
+
+            var ccs = new List<Point> { new Point(2, 2) };
+            Assert.True(TABCoopMod.Sync.CoopTechManager.HasCleanEnergyPathOnGrid(grid, 16, new Point(4, 2), ccs));
+            Assert.False(TABCoopMod.Sync.CoopTechManager.HasCleanEnergyPathOnGrid(grid, 16, new Point(5, 3), ccs));
+
+            // Active transferer at (4,2) with cleanVal=2 stays connected; cleanVal=1 disconnects (no self-power)
+            bool bfsCalled = false;
+            bool conn2 = TABCoopMod.Patches.Patch_Building_RefreshEnergy_PreviewFree.EvaluatePreviewFreeBuildingEnergy(
+                inScene: true, isCommandCenter: false, oldConnected: true, transferRadius: 8, isBeingBuilt: false,
+                cleanCellEnergy: 2u, forceCheck: true, isFrameMod180: false, mapChanges: 5u, buildingLastChanges: 4u,
+                hasCleanPathToCc: () => { bfsCalled = true; return true; },
+                out uint updChanges, out bool didUpdate);
+            Assert.True(conn2);
+            Assert.True(bfsCalled);
+            Assert.True(didUpdate);
+            Assert.Equal(5u, updChanges);
+
+            bool conn1 = TABCoopMod.Patches.Patch_Building_RefreshEnergy_PreviewFree.EvaluatePreviewFreeBuildingEnergy(
+                inScene: true, isCommandCenter: false, oldConnected: true, transferRadius: 8, isBeingBuilt: false,
+                cleanCellEnergy: 1u, forceCheck: true, isFrameMod180: false, mapChanges: 5u, buildingLastChanges: 4u,
+                hasCleanPathToCc: () => true,
+                out _, out _);
+            Assert.False(conn1);
+
+            // Regular building (transferRadius=0) at cleanVal=1 stays connected even if another peer hovers a preview
+            bool bldgConn = TABCoopMod.Patches.Patch_Building_RefreshEnergy_PreviewFree.EvaluatePreviewFreeBuildingEnergy(
+                inScene: true, isCommandCenter: false, oldConnected: true, transferRadius: 0, isBeingBuilt: false,
+                cleanCellEnergy: 1u, forceCheck: false, isFrameMod180: false, mapChanges: 5u, buildingLastChanges: 5u,
+                hasCleanPathToCc: () => false,
+                out _, out bool didUpdBldg);
+            Assert.True(bldgConn);
+            Assert.False(didUpdBldg);
+        }
+
+        [Fact]
+        public void CommandReplayVfxRewind_AlignsViewingAndNonViewingCallbackScopes()
+        {
+            bool prevDet = LockstepClock.IsDeterministicModeActive;
+            try
+            {
+                LockstepClock.EnableDeterministicSandbox(20270101, 10000L);
+
+                // Peer A (viewing cell): 4 VFX arg draws then rewind on entering VisualEffects.#=zyruJg$0=
+                LockstepClock.PushRngScope(90001UL, LockstepClock.RngDomainTag.CommandReplay);
+                try
+                {
+                    for (int i = 0; i < 4; i++)
+                        LockstepClock.TryNextScopedRandomUInt(out _);
+                    LockstepClock.RewindCommandReplayVfxArgDrawsIfAtStart();
+                    Assert.True(LockstepClock.TryCaptureCurrentRngScopeForCallback(out ulong cbScopePeerA));
+
+                    // Peer B (not viewing cell): 0 VFX arg draws
+                    LockstepClock.PushRngScope(90001UL, LockstepClock.RngDomainTag.CommandReplay);
+                    try
+                    {
+                        Assert.True(LockstepClock.TryCaptureCurrentRngScopeForCallback(out ulong cbScopePeerB));
+                        Assert.Equal(cbScopePeerA, cbScopePeerB);
+                    }
+                    finally { LockstepClock.PopRngScope(); }
+                }
+                finally { LockstepClock.PopRngScope(); }
+
+                // Non-CommandReplay domain MUST NOT be rewound
+                LockstepClock.PushRngScope(90001UL, LockstepClock.RngDomainTag.BehaviourRun);
+                try
+                {
+                    LockstepClock.TryNextScopedRandomUInt(out _);
+                    LockstepClock.RewindCommandReplayVfxArgDrawsIfAtStart();
+                    Assert.True(LockstepClock.TryCaptureCurrentRngScopeForCallback(out ulong cbAfterDraw));
+
+                    LockstepClock.PushRngScope(90001UL, LockstepClock.RngDomainTag.BehaviourRun);
+                    try
+                    {
+                        Assert.True(LockstepClock.TryCaptureCurrentRngScopeForCallback(out ulong cbFresh));
+                        Assert.NotEqual(cbFresh, cbAfterDraw);
+                    }
+                    finally { LockstepClock.PopRngScope(); }
+                }
+                finally { LockstepClock.PopRngScope(); }
+            }
+            finally
+            {
+                if (!prevDet) LockstepClock.DisableDeterministicSandbox();
+            }
+        }
+
+        [Fact]
+        public void SewerGateTeleport_ExitPointIsDeterministicAndWithinBounds()
+        {
+            bool prevDet = LockstepClock.IsDeterministicModeActive;
+            try
+            {
+                LockstepClock.EnableDeterministicSandbox(20270101, 10000L);
+                PointF dest = new PointF(120.5f, 88.5f);
+                PointF p1 = DeterministicSewerGateTeleportPatch.ComputeDeterministicExitPoint(dest, 555001UL);
+                PointF p2 = DeterministicSewerGateTeleportPatch.ComputeDeterministicExitPoint(dest, 555001UL);
+                Assert.Equal(p1, p2);
+                Assert.InRange(p1.X, dest.X - 0.301f, dest.X + 0.301f);
+                Assert.InRange(p1.Y, dest.Y - 0.301f, dest.Y + 0.301f);
+            }
+            finally
+            {
+                if (!prevDet) LockstepClock.DisableDeterministicSandbox();
+            }
+        }
+
+        [Fact]
+        public void CheckFastObjectVisibilityTranspiler_ReplacesOobCellClampAndSkipsInDeterministicMode()
+        {
+            var mOrig = HarmonyLib.AccessTools.DeclaredMethod(typeof(DXVision.DXEntity), "CheckFastObjectVisibility", Type.EmptyTypes);
+            Assert.NotNull(mOrig);
+            var origIns = HarmonyLib.PatchProcessor.GetOriginalInstructions(mOrig);
+            var outIns = new List<HarmonyLib.CodeInstruction>(
+                EntityCheckFastObjectVisibilityNoMutateTranspiler.Transpiler(origIns));
+
+            var mSetCell = HarmonyLib.AccessTools.PropertySetter(typeof(DXVision.DXEntity), nameof(DXVision.DXEntity.Cell));
+            var mSafe = HarmonyLib.AccessTools.Method(
+                typeof(EntityCheckFastObjectVisibilityNoMutateTranspiler),
+                nameof(EntityCheckFastObjectVisibilityNoMutateTranspiler.SafeSetOobCellInVisibilityCheck),
+                new[] { typeof(DXVision.DXEntity), typeof(Point) });
+
+            int remainingSetCell = 0;
+            int safeCalls = 0;
+            for (int i = 0; i < outIns.Count; i++)
+            {
+                if (Equals(outIns[i].operand, mSetCell)) remainingSetCell++;
+                if (Equals(outIns[i].operand, mSafe)) safeCalls++;
+            }
+            Assert.Equal(0, remainingSetCell);
+            Assert.Equal(1, safeCalls);
+
+            bool prevDet = LockstepClock.IsDeterministicModeActive;
+            try
+            {
+                LockstepClock.EnableDeterministicSandbox(20270101, 10000L);
+                var ent = (DXVision.DXEntity)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(DXVision.DXEntity));
+                var fCell = HarmonyLib.AccessTools.Field(typeof(DXVision.DXEntity), "_Cell");
+                fCell.SetValue(ent, new Point(-5, -5));
+                EntityCheckFastObjectVisibilityNoMutateTranspiler.SafeSetOobCellInVisibilityCheck(ent, new Point(0, 0));
+                Assert.Equal(new Point(-5, -5), (Point)fCell.GetValue(ent));
+            }
+            finally
+            {
+                if (!prevDet) LockstepClock.DisableDeterministicSandbox();
+            }
+        }
+
         private sealed class StubActiveTransport : TABCoopMod.Networking.INetworkTransport
         {
             private static readonly List<TABCoopMod.Networking.PeerInfo> EmptyPeers = new List<TABCoopMod.Networking.PeerInfo>(0);

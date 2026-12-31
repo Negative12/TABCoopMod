@@ -3593,6 +3593,38 @@ namespace TABCoopMod.Determinism
             }
         }
 
+        internal static string FormatKinematicDiagForTrace(DXEntity ent)
+        {
+            if (ent == null) return "null";
+            int rawIdx = _fastGetRawIndex != null ? _fastGetRawIndex(ent) : -1;
+            bool parked = IsKinematicBodyParked(ent);
+            bool hasDict = _kinematicByEntity.ContainsKey(ent);
+            bool fastOk = TryReadFastDesiredPark(ent, rawIdx, out bool fastDes);
+            bool stagedOk;
+            bool stagedDes = false;
+            lock (_kinematicStagingLock)
+            {
+                stagedOk = _stagedKinematicDesired.TryGetValue(ent, out var st);
+                if (stagedOk) stagedDes = st.Desired;
+            }
+            PointF dest = PointF.Empty;
+            float spd = 0f;
+            uint mask = 0u;
+            bool hasWp = false;
+            bool infoOk = _fastGetKinematicInfo != null && _fastGetKinematicInfo(ent, out dest, out spd, out mask, out hasWp);
+            return string.Format(
+                System.Globalization.CultureInfo.InvariantCulture,
+                "ri={0}|pk={1}/{2}|fd={3}:{4}|sd={5}:{6}|ki={7}|d=({8:F4},{9:F4})|sp={10:F4}|mk={11:X}|wp={12}",
+                rawIdx, parked ? 1 : 0, hasDict ? 1 : 0,
+                fastOk ? 1 : 0, fastDes ? 1 : 0,
+                stagedOk ? 1 : 0, stagedDes ? 1 : 0,
+                infoOk ? 1 : 0,
+                infoOk ? dest.X : 0f, infoOk ? dest.Y : 0f,
+                infoOk ? spd : 0f,
+                infoOk ? mask : 0u,
+                (infoOk && hasWp) ? 1 : 0);
+        }
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static bool NeedsKinematicEligibilityUpdate(
             DXEntity entity,
@@ -3605,7 +3637,15 @@ namespace TABCoopMod.Determinism
         {
             if (entity == null || (entity.ID & 0x8000000000000000UL) != 0UL) return false;
             if (!TryReadFastDesiredPark(entity, rawIndex, out bool curDesired))
-                return true;
+            {
+                // Collision fallback (MultiOccupantSentinel or OOB _Index): read exact staged state
+                // under lock so local DXGame._Entities.Count differences (e.g. ReducedCombatVfx,
+                // camera-gated VFX, GrassQuality) NEVER diverge needKin / Phase-A vs Zone-0 routing!
+                lock (_kinematicStagingLock)
+                {
+                    curDesired = _stagedKinematicDesired.TryGetValue(entity, out var st) && st.Desired;
+                }
+            }
 
             if (!IsFarKinematicEngaged || _fastGetKinematicInfo == null)
                 return curDesired;

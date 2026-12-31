@@ -125,6 +125,7 @@ namespace TABCoopMod.Determinism
                 TargetOccupancyGrid.RebuildForTick(game);
                 Physics1uGrid.EnsureSynced(game);
                 ActiveUpdateEntityManager.PrepareForTick(game);
+                DeterministicSewerGateTeleportPatch.TickPendingTeleports(game);
                 SwarmAlgorithmicOptManager.PumpDeferredMobilizations(game);
                 ZombieSimulationLodManager.RebuildForTick(game);
                 DeterministicPhysics.DeterministicPhysicsWorld.PrepareForParallelQueries();
@@ -1014,6 +1015,54 @@ namespace TABCoopMod.Determinism
 
             var mProjSpriteGetClip = AccessTools.DeclaredMethod(typeof(DXProjectObject_Sprite), "GetClip", Type.EmptyTypes);
             if (mProjSpriteGetClip != null) yield return mProjSpriteGetClip;
+
+            // M6: DXComponentClip.OnCreateSceneObject draws DXRandom.Global.Next(0, RandomStartingTime)
+            // for purely visual clip phase jitter; isolate to the render RNG stream.
+            var mCompClipCreateSceneObj = AccessTools.DeclaredMethod(typeof(DXComponentClip), "OnCreateSceneObject", new[] { typeof(DXObjectState) });
+            if (mCompClipCreateSceneObj != null) yield return mCompClipCreateSceneObj;
+
+            // M3: CResourceGenerator queues ZXComponentMessage floating resource text under
+            // IsPixelAreaVisible via InvokeOnStartFrame; isolate both instance and static entrypoints.
+            var msgCompType = GameBridge.GameAssembly?.GetType("ZX.Components.ZXComponentMessage")
+                ?? AccessTools.TypeByName("ZX.Components.ZXComponentMessage");
+            if (msgCompType != null)
+            {
+                foreach (var m in AccessTools.GetDeclaredMethods(msgCompType))
+                {
+                    if (m == null || m.IsAbstract || m.ContainsGenericParameters || m.IsSpecialName || m.ReturnType != typeof(void))
+                        continue;
+                    var ps = m.GetParameters();
+                    if (!m.IsStatic && ((ps.Length == 1 && ps[0].ParameterType == typeof(string))
+                        || (ps.Length == 2 && ps[0].ParameterType == typeof(string) && ps[1].ParameterType == typeof(float))))
+                    {
+                        yield return m;
+                    }
+                    else if (m.IsStatic && ps.Length == 3
+                        && ps[0].ParameterType == typeof(DXEntity)
+                        && ps[1].ParameterType == typeof(string)
+                        && ps[2].ParameterType == typeof(float))
+                    {
+                        yield return m;
+                    }
+                }
+            }
+
+            // M6: Campaign Tactical CSwitchableLight.#=zcvt19_w=(bool) draws DXRandom.Global.Next(BlinkingInterval)
+            // from both OnSceneAdded and EventOnUpdateSceneObject for non-synchronized light blink animations.
+            // Filter !IsSpecialName so auto-property setters (set_PowerON/set_Syncronized/set_ShowTrap) are excluded.
+            var swLightType = GameBridge.GameAssembly?.GetType("ZX.Components.CSwitchableLight")
+                ?? AccessTools.TypeByName("ZX.Components.CSwitchableLight");
+            if (swLightType != null)
+            {
+                foreach (var m in AccessTools.GetDeclaredMethods(swLightType))
+                {
+                    if (m == null || m.IsAbstract || m.ContainsGenericParameters || m.IsStatic || m.IsSpecialName || m.ReturnType != typeof(void))
+                        continue;
+                    var ps = m.GetParameters();
+                    if (ps.Length == 1 && ps[0].ParameterType == typeof(bool))
+                        yield return m;
+                }
+            }
         }
 
         [HarmonyPrefix]
@@ -1028,6 +1077,49 @@ namespace TABCoopMod.Determinism
         {
             if (__state)
                 LockstepClock.ExitVisualVfxContext();
+        }
+    }
+
+    /// <summary>
+    /// M1: ZXCommand.#=zEJihvZ1Lcs9a evaluates 4 DXRandom.Global VFX argument draws inside the active
+    /// CommandReplay RngScope (gated by local DXWorldGrid.VisibleCells) right before calling
+    /// VisualEffects.#=zyruJg$0=. Rewind CommandReplay.DrawCounter back to 0 at Priority.High (before
+    /// VisualVfxIsolationPatch enters InVisualVfxContext and before LocalPerfVisualEffectsPatch skips)
+    /// so subsequent projectile/callback scopes see identical DrawCounter=0 across all peers.
+    /// </summary>
+    [HarmonyPatch]
+    public static class CommandReplayVfxArgDrawRewindPatch
+    {
+        public static MethodBase TargetMethod()
+        {
+            var vfxType = GameBridge.GameAssembly?.GetType(ObfuscatedSymbols.Type_VisualEffects)
+                ?? AccessTools.TypeByName(ObfuscatedSymbols.Type_VisualEffects);
+            if (vfxType == null) return null;
+            foreach (var m in AccessTools.GetDeclaredMethods(vfxType))
+            {
+                if (m == null || !m.IsStatic || m.IsAbstract || m.ContainsGenericParameters || m.ReturnType != typeof(DXEntity))
+                    continue;
+                var ps = m.GetParameters();
+                if (ps.Length == 6
+                    && ps[0].ParameterType == typeof(DXEntityTemplate)
+                    && ps[1].ParameterType == typeof(PointF)
+                    && ps[2].ParameterType == typeof(SizeF)
+                    && ps[3].ParameterType == typeof(float)
+                    && ps[4].ParameterType == typeof(bool)
+                    && ps[5].ParameterType == typeof(int))
+                {
+                    return m;
+                }
+            }
+            return null;
+        }
+
+        [HarmonyPrefix]
+        [HarmonyPriority(Priority.High)]
+        public static void Prefix()
+        {
+            if (LockstepClock.IsDeterministicModeActive)
+                LockstepClock.RewindCommandReplayVfxArgDrawsIfAtStart();
         }
     }
 
@@ -4638,6 +4730,340 @@ namespace TABCoopMod.Determinism
             // multiple times during a single RemoveFromScene/SceneChanged(null) (such as Gate)
             // suppress every redundant clear without wiping a same-tick replacement structure.
             return !StaticEntityDisposeGridSyncPatch.IsPreCleared(__instance);
+        }
+    }
+
+    /// <summary>
+    /// M5: Prevents render-frame DXEntity.CheckFastObjectVisibility() from clamping an out-of-bounds
+    /// Entity.Cell (which mutates authoritative Entity.Position at render-FPS cadence) during
+    /// deterministic simulation. Uses a zero-overhead Transpiler replacing only the catch-block setter.
+    /// </summary>
+    [HarmonyPatch(typeof(DXEntity), "CheckFastObjectVisibility")]
+    public static class EntityCheckFastObjectVisibilityNoMutateTranspiler
+    {
+        public static void SafeSetOobCellInVisibilityCheck(DXEntity entity, Point clampedCell)
+        {
+            if (entity == null || LockstepClock.IsDeterministicModeActive)
+                return;
+            entity.Cell = clampedCell;
+        }
+
+        [HarmonyTranspiler]
+        public static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
+        {
+            var mSetCell = AccessTools.PropertySetter(typeof(DXEntity), nameof(DXEntity.Cell));
+            var mSafe = AccessTools.Method(typeof(EntityCheckFastObjectVisibilityNoMutateTranspiler), nameof(SafeSetOobCellInVisibilityCheck), new[] { typeof(DXEntity), typeof(Point) });
+            if (mSetCell == null || mSafe == null)
+                return instructions;
+
+            var list = new List<CodeInstruction>(instructions);
+            int replaced = 0;
+            for (int i = 0; i < list.Count; i++)
+            {
+                var ci = list[i];
+                if ((ci.opcode == OpCodes.Call || ci.opcode == OpCodes.Callvirt) && Equals(ci.operand, mSetCell))
+                {
+                    ci.opcode = OpCodes.Call;
+                    ci.operand = mSafe;
+                    replaced++;
+                }
+            }
+            if (replaced > 0)
+                ModLogger.Info($"[Determinism] Patched DXEntity.CheckFastObjectVisibility OOB Cell clamp (replaced={replaced}).");
+            return list;
+        }
+    }
+
+    /// <summary>
+    /// H3: Replaces ZX.Entities.SewerGate.#=zaqdze7w=(Unit) wall-clock 300ms DXAnimation.OnFinished
+    /// teleport &amp; physics-thread GetRandom(0.3f, 0.3f) with a deterministic 9-tick (300ms @ 30Hz)
+    /// simulation countdown and unit-ID-scoped RNG so Campaign Tactical / Custom Map sewer teleports
+    /// stay bit-exact across differing FPS / VSync / GameSpeed peers.
+    /// </summary>
+    [HarmonyPatch]
+    public static class DeterministicSewerGateTeleportPatch
+    {
+        internal const int TeleportDelayTicks = 9; // 9 ticks * 33.333ms = 300ms
+
+        private struct PendingSewerTeleport
+        {
+            public DXEntity Unit;
+            public DXEntity Destiny;
+            public int DueTick;
+        }
+
+        private static readonly List<PendingSewerTeleport> _pending = new List<PendingSewerTeleport>(8);
+        private static volatile int _pendingCount;
+        private static bool _metaInit;
+        private static PropertyInfo _pIdSewer;
+        private static MethodInfo _mGetBehaviour;
+        private static MethodInfo _mBehavSetReset;
+        private static MethodInfo _mGetMovable;
+        private static MethodInfo _mMovStop;
+
+        public static void Reset()
+        {
+            if (_pending.Count > 0)
+            {
+                for (int i = 0; i < _pending.Count; i++)
+                {
+                    var u = _pending[i].Unit;
+                    if (u == null || u.Disposed) continue;
+                    try
+                    {
+                        if (u.Body != null)
+                        {
+                            u.Body.CollisionMask = u.BodyCollisionMask;
+                            u.Body.CategoryMask = u.BodyCollisionMask;
+                        }
+                        var so = u.SceneObject;
+                        if (so != null) so.Opacity = 1f;
+                    }
+                    catch { }
+                }
+            }
+            _pending.Clear();
+            _pendingCount = 0;
+        }
+
+        private static void EnsureMeta()
+        {
+            if (_metaInit) return;
+            _metaInit = true;
+            try
+            {
+                var asm = GameBridge.GameAssembly;
+                if (asm == null) return;
+                Type tGate = asm.GetType("ZX.Entities.SewerGate");
+                if (tGate != null)
+                    _pIdSewer = AccessTools.Property(tGate, "IDSewer");
+
+                Type tZxEnt = GameBridge.TypeZXEntity ?? asm.GetType("ZX.Entities.ZXEntity");
+                if (tZxEnt != null)
+                {
+                    _mGetBehaviour = AccessTools.Method(tZxEnt, ObfuscatedSymbols.Method_ZXEntity_GetBehaviour, Type.EmptyTypes);
+                    _mGetMovable = AccessTools.Method(tZxEnt, ObfuscatedSymbols.Method_ZXEntity_GetMovable, Type.EmptyTypes);
+                }
+
+                Type tBehav = _mGetBehaviour?.ReturnType ?? asm.GetType("ZX.Components.CBehaviour");
+                if (tBehav != null)
+                    _mBehavSetReset = AccessTools.Method(tBehav, ObfuscatedSymbols.Method_CBehaviour_SetPerformFullReset, new[] { typeof(bool) });
+
+                Type tMov = GameBridge.TypeCMovable ?? _mGetMovable?.ReturnType ?? asm.GetType("ZX.Components.CMovable");
+                if (tMov != null)
+                {
+                    _mMovStop = AccessTools.Method(tMov, ObfuscatedSymbols.Method_CMovable_Stop, Type.EmptyTypes);
+                }
+            }
+            catch { }
+        }
+
+        public static MethodBase TargetMethod()
+        {
+            var asm = GameBridge.GameAssembly;
+            if (asm == null) return null;
+            Type tGate = asm.GetType("ZX.Entities.SewerGate");
+            Type tUnit = asm.GetType("ZX.Entities.Unit");
+            if (tGate == null || tUnit == null) return null;
+
+            foreach (var m in AccessTools.GetDeclaredMethods(tGate))
+            {
+                if (m == null || m.IsStatic || m.IsAbstract || m.ContainsGenericParameters || m.ReturnType != typeof(void))
+                    continue;
+                var ps = m.GetParameters();
+                if (ps.Length == 1 && ps[0].ParameterType == tUnit)
+                    return m;
+            }
+            return null;
+        }
+
+        private static DXEntity ResolveDeterministicDestiny(DXEntity sourceGate)
+        {
+            var game = DXGame.Current;
+            if (game == null || sourceGate == null) return null;
+            EnsureMeta();
+            string srcId = _pIdSewer != null ? (_pIdSewer.GetValue(sourceGate) as string) : null;
+            DXEntity best = null;
+            ulong bestId = ulong.MaxValue;
+            if (game.EntitiesOfType(sourceGate.GetType()) is IEnumerable<DXEntity> gates)
+            {
+                foreach (var g in gates)
+                {
+                    if (g == null || g.Disposed || ReferenceEquals(g, sourceGate)) continue;
+                    string gId = _pIdSewer != null ? (_pIdSewer.GetValue(g) as string) : null;
+                    if (!string.Equals(gId, srcId, StringComparison.Ordinal)) continue;
+                    if (best == null || g.ID < bestId)
+                    {
+                        best = g;
+                        bestId = g.ID;
+                    }
+                }
+            }
+            return best;
+        }
+
+        internal static PointF ComputeDeterministicExitPoint(PointF destinyPos, ulong unitId)
+        {
+            LockstepClock.PushRngScope(unitId, LockstepClock.RngDomainTag.SewerTeleport);
+            try
+            {
+                float r1 = LockstepClock.TryNextScopedRandomUInt(out uint u1)
+                    ? (u1 * (1.0f / 4294967296.0f))
+                    : DXRandom.Global.NextFloat();
+                float r2 = LockstepClock.TryNextScopedRandomUInt(out uint u2)
+                    ? (u2 * (1.0f / 4294967296.0f))
+                    : DXRandom.Global.NextFloat();
+                float ox = (r1 * 2f - 1f) * 0.3f;
+                float oy = (r2 * 2f - 1f) * 0.3f;
+                return new PointF(destinyPos.X + ox, destinyPos.Y + oy);
+            }
+            finally
+            {
+                LockstepClock.PopRngScope();
+            }
+        }
+
+        [HarmonyPrefix]
+        public static bool Prefix(DXEntity __instance, DXEntity __0)
+        {
+            if (!LockstepClock.IsDeterministicModeActive || LockstepClock.LoadingLevel)
+                return true;
+
+            var unit = __0;
+            if (unit == null || unit.Disposed || unit.SceneObject?.Scene == null || !GameBridge.IsEntityAlive(unit))
+                return false;
+
+            for (int i = 0; i < _pending.Count; i++)
+            {
+                if (ReferenceEquals(_pending[i].Unit, unit))
+                    return false;
+            }
+
+            var destiny = ResolveDeterministicDestiny(__instance);
+            if (destiny == null)
+                return false;
+
+            DXPhysicWorld.Invoke(() =>
+            {
+                if (unit.Body != null)
+                {
+                    unit.Body.CollisionMask = 0u;
+                    unit.Body.CategoryMask = 0u;
+                }
+            });
+
+            // Pure visual fade-out (never attaches gameplay callback to Animation.OnFinished)
+            LockstepClock.EnterVisualVfxContext();
+            try
+            {
+                DXGame.Current?.InvokeOnStartFrame(() =>
+                {
+                    var so = unit.SceneObject;
+                    if (so == null || unit.Disposed) return;
+                    so.Animation = new DXAnimation();
+                    so.Animation.FollowGameSpeed = true;
+                    so.Animation.NewClip().NewTransition(300).RangeOpacity = new DXRange<float?>(0f);
+                });
+            }
+            finally
+            {
+                LockstepClock.ExitVisualVfxContext();
+            }
+
+            int nowTick = DXGame.Current?.IAIterationInt ?? 0;
+            _pending.Add(new PendingSewerTeleport
+            {
+                Unit = unit,
+                Destiny = destiny,
+                DueTick = nowTick + TeleportDelayTicks
+            });
+            _pendingCount = _pending.Count;
+            return false;
+        }
+
+        internal static void TickPendingTeleports(DXGame game)
+        {
+            if (_pendingCount == 0 || game == null || LockstepClock.LoadingLevel)
+                return;
+
+            int nowTick = game.IAIterationInt;
+            List<PendingSewerTeleport> ready = null;
+            for (int i = _pending.Count - 1; i >= 0; i--)
+            {
+                var item = _pending[i];
+                if (item.Unit == null || item.Unit.Disposed || item.Destiny == null || item.Destiny.Disposed)
+                {
+                    _pending.RemoveAt(i);
+                    continue;
+                }
+                if (nowTick >= item.DueTick)
+                {
+                    (ready ?? (ready = new List<PendingSewerTeleport>(4))).Add(item);
+                    _pending.RemoveAt(i);
+                }
+            }
+            _pendingCount = _pending.Count;
+            if (ready == null || ready.Count == 0)
+                return;
+
+            if (ready.Count > 1)
+                ready.Sort((a, b) => a.Unit.ID.CompareTo(b.Unit.ID));
+
+            EnsureMeta();
+            for (int i = 0; i < ready.Count; i++)
+            {
+                var item = ready[i];
+                var unit = item.Unit;
+                var destiny = item.Destiny;
+                if (unit.Disposed || destiny.Disposed || !GameBridge.IsEntityAlive(unit)) continue;
+
+                PointF exitPos = ComputeDeterministicExitPoint(destiny.Position, unit.ID);
+                DXPhysicWorld.Invoke(() =>
+                {
+                    try
+                    {
+                        if (unit.Disposed || unit.Body == null || !GameBridge.IsEntityAlive(unit)) return;
+                        unit.Body.TeleportTo(exitPos);
+                        unit.Body.CollisionMask = unit.BodyCollisionMask;
+                        unit.Body.CategoryMask = unit.BodyCollisionMask;
+
+                        // Reset CBehaviour & CMovable AFTER TeleportTo so stuck-detection anchors snapshot
+                        // exitPos (not the old source SewerGate) and AI never runs in the source room.
+                        if (_mGetBehaviour != null && _mBehavSetReset != null)
+                        {
+                            object beh = _mGetBehaviour.Invoke(unit, null);
+                            if (beh != null) _mBehavSetReset.Invoke(beh, new object[] { true });
+                        }
+                        if (_mGetMovable != null)
+                        {
+                            object mov = _mGetMovable.Invoke(unit, null);
+                            if (mov != null)
+                            {
+                                if (_mMovStop != null) _mMovStop.Invoke(mov, null);
+                                else GameBridge.SetMovableTargetPosition(mov, null);
+                            }
+                        }
+
+                        LockstepClock.EnterVisualVfxContext();
+                        try
+                        {
+                            game.InvokeOnStartFrame(() =>
+                            {
+                                var so = unit.SceneObject;
+                                if (so == null || unit.Disposed) return;
+                                so.Animation = new DXAnimation();
+                                so.Animation.FollowGameSpeed = true;
+                                so.Animation.NewClip().NewTransition(300).RangeOpacity = new DXRange<float?>(1f);
+                            });
+                        }
+                        finally
+                        {
+                            LockstepClock.ExitVisualVfxContext();
+                        }
+                    }
+                    catch { }
+                });
+            }
         }
     }
 }

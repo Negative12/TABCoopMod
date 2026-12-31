@@ -23,12 +23,14 @@ namespace TABCoopMod.Testing
         private static readonly object _lock = new object();
         private static StreamWriter _summaryWriter;
         private static StreamWriter _unitsWriter;
+        private static StreamWriter _zombiesWriter;
         private static int _lastFlushedTick = -1;
         private static int _autoDetailStartTick = -1;
         private static int _autoDetailUntilTick = -1;
         private static bool _autoDetailFlushed;
         private static readonly List<string> _unitBuffer = new List<string>(8192);
         private static readonly List<DXEntity> _unitScratch = new List<DXEntity>(512);
+        private static readonly List<DXEntity> _zombieScratch = new List<DXEntity>(0);
 
         private static bool _metaInit;
         private static MethodInfo _mGetMov, _mGetSprite;
@@ -76,6 +78,7 @@ namespace TABCoopMod.Testing
                 _autoDetailUntilTick = -1;
                 _autoDetailFlushed = false;
                 _unitBuffer.Clear();
+                _zombieScratch.Clear();
             }
         }
 
@@ -118,6 +121,11 @@ namespace TABCoopMod.Testing
                 if (_summaryWriter == null) return;
 
                 _unitScratch.Clear();
+                bool writeZombies = _zombiesWriter != null
+                    && tick >= TestHarnessConfig.TraceDetailStart
+                    && tick <= TestHarnessConfig.TraceDetailEnd
+                    && (phase == "PostStep" || phase == "PostPhys");
+                if (writeZombies) _zombieScratch.Clear();
                 int unitCount = 0;
                 int structCount = 0;
                 int zombieCount = 0;
@@ -147,6 +155,7 @@ namespace TABCoopMod.Testing
                         {
                             zombieCount++;
                             zHash ^= MixEntityPos(e);
+                            if (writeZombies) _zombieScratch.Add(e);
                         }
                     }
                     else if (GameBridge.IsStructureType(t))
@@ -335,11 +344,30 @@ namespace TABCoopMod.Testing
                     _unitBuffer.Clear();
                 }
 
+                if (writeZombies)
+                {
+                    _zombieScratch.Sort((a, b) => a.ID.CompareTo(b.ID));
+                    _zombiesWriter.WriteLine($"# T={tick:D4} P={phase} z={_zombieScratch.Count} physN={DXPhysicWorld.NUpdates}");
+                    for (int i = 0; i < _zombieScratch.Count; i++)
+                    {
+                        var z = _zombieScratch[i];
+                        var c = z.Cell;
+                        _zombiesWriter.WriteLine(string.Format(
+                            CultureInfo.InvariantCulture,
+                            "{0}|{1}|({2:F5},{3:F5})|({4},{5})|{6}",
+                            z.ID, z.GetType().Name, z.Position.X, z.Position.Y, c.X, c.Y,
+                            SwarmAlgorithmicOptManager.FormatKinematicDiagForTrace(z)));
+                    }
+                    _zombieScratch.Clear();
+                    _zombiesWriter.Flush();
+                }
+
                 if (allowFlush && tick != _lastFlushedTick && (tick % 5 == 0 || tick >= TestHarnessConfig.TraceTickEnd - 2))
                 {
                     _lastFlushedTick = tick;
                     _summaryWriter?.Flush();
                     _unitsWriter?.Flush();
+                    _zombiesWriter?.Flush();
                 }
             }
         }
@@ -363,7 +391,10 @@ namespace TABCoopMod.Testing
                 _summaryWriter = new StreamWriter(new FileStream(sumPath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite), Encoding.UTF8, 65536);
 
                 if (TestHarnessConfig.TraceDetailEnd >= TestHarnessConfig.TraceDetailStart && TestHarnessConfig.TraceDetailStart > 0)
+                {
                     EnsureUnitsWriterOpened();
+                    EnsureZombiesWriterOpened();
+                }
 
                 ModLogger.Info($"[TickBisectionTracer] Tracing window={TestHarnessConfig.TraceTickStart}..{TestHarnessConfig.TraceTickEnd} detail={TestHarnessConfig.TraceDetailStart}..{TestHarnessConfig.TraceDetailEnd} -> {sumPath}");
             }
@@ -395,12 +426,35 @@ namespace TABCoopMod.Testing
             catch { }
         }
 
+        private static void EnsureZombiesWriterOpened()
+        {
+            if (_zombiesWriter != null) return;
+            try
+            {
+                string dir = TestHarnessConfig.OutputDirectory;
+                if (string.IsNullOrEmpty(dir))
+                    dir = GameBridge.GetSavesDirectory();
+                if (string.IsNullOrEmpty(dir))
+                    dir = AppDomain.CurrentDomain.BaseDirectory;
+
+                string role = !string.IsNullOrWhiteSpace(TestHarnessConfig.Role)
+                    ? TestHarnessConfig.Role.Trim()
+                    : (CoopSessionManager.Transport?.IsHost == true ? "host" : "client");
+
+                string zombiePath = Path.Combine(dir, $"coop_trace_zombies_{role}.txt");
+                _zombiesWriter = new StreamWriter(new FileStream(zombiePath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite), Encoding.UTF8, 65536);
+            }
+            catch { }
+        }
+
         private static void CloseWritersNoThrow()
         {
             try { _summaryWriter?.Flush(); _summaryWriter?.Dispose(); } catch { }
             try { _unitsWriter?.Flush(); _unitsWriter?.Dispose(); } catch { }
+            try { _zombiesWriter?.Flush(); _zombiesWriter?.Dispose(); } catch { }
             _summaryWriter = null;
             _unitsWriter = null;
+            _zombiesWriter = null;
         }
 
         private static ulong MixEntityPos(DXEntity e)

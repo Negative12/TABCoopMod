@@ -1275,6 +1275,11 @@ namespace TABCoopMod.Determinism
         private static readonly List<DXEntity> _activeEntities = new List<DXEntity>(32768);
         private static readonly Dictionary<DXEntity, int> _slotByEntity = new Dictionary<DXEntity, int>(32768);
         private static readonly List<DXEntity> _emptyCompletedList = new List<DXEntity>(0);
+        private static readonly object _pendingAddLock = new object();
+        private static readonly List<DXEntity> _pendingAddEntities = new List<DXEntity>(64);
+        private static readonly HashSet<DXEntity> _pendingAddSet = new HashSet<DXEntity>();
+        private static readonly List<DXEntity> _pendingAddDrainScratch = new List<DXEntity>(64);
+        private static volatile int _pendingAddCount;
         internal static ushort[] ParkedTilePlusOne = new ushort[65536];
         internal static byte[] DormantStreakBySlot = new byte[65536];
         internal static int[] SlotHashCode = new int[65536];
@@ -1478,6 +1483,13 @@ namespace TABCoopMod.Determinism
             _parkedTrackedSlots = 0;
             _activeEntities.Clear();
             _slotByEntity.Clear();
+            lock (_pendingAddLock)
+            {
+                _pendingAddEntities.Clear();
+                _pendingAddSet.Clear();
+                _pendingAddCount = 0;
+            }
+            _pendingAddDrainScratch.Clear();
             _tombstoneCount = 0;
             ZombieSimulationLodManager.ClearDormantBucketsOnReset(restoreLiveMasks: false);
         }
@@ -1518,6 +1530,13 @@ namespace TABCoopMod.Determinism
                 ClearAllParkedSlots();
                 _activeEntities.Clear();
                 _slotByEntity.Clear();
+                lock (_pendingAddLock)
+                {
+                    _pendingAddEntities.Clear();
+                    _pendingAddSet.Clear();
+                    _pendingAddCount = 0;
+                }
+                _pendingAddDrainScratch.Clear();
                 _tombstoneCount = 0;
                 int count = raw.Count;
                 for (int i = 0; i < count; i++)
@@ -1567,6 +1586,34 @@ namespace TABCoopMod.Determinism
                 }
                 _parkedTrackedSlots = write;
                 _tombstoneCount = 0;
+            }
+
+            if (_pendingAddCount > 0)
+            {
+                _pendingAddDrainScratch.Clear();
+                lock (_pendingAddLock)
+                {
+                    if (_pendingAddEntities.Count > 0)
+                    {
+                        _pendingAddDrainScratch.AddRange(_pendingAddEntities);
+                        _pendingAddEntities.Clear();
+                        _pendingAddSet.Clear();
+                    }
+                    _pendingAddCount = 0;
+                }
+                for (int i = 0; i < _pendingAddDrainScratch.Count; i++)
+                {
+                    DXEntity ent = _pendingAddDrainScratch[i];
+                    if (ent == null || (ent.Flags & (DXEntity.DXEntityFlags.Disposed | DXEntity.DXEntityFlags.FreeingToPool)) != 0)
+                        continue;
+                    if (_getRawIndex != null && _getRawIndex(ent) < 0)
+                        continue;
+                    if (ZombieSimulationLodManager.IsEntityInDormantBucket(ent))
+                        ZombieSimulationLodManager.WakeDormantEntity(ent);
+                    else
+                        OnEntityAdded(ent);
+                }
+                _pendingAddDrainScratch.Clear();
             }
 
             _pendingDirectPassThisTick = _usingActiveList;
@@ -1701,26 +1748,53 @@ namespace TABCoopMod.Determinism
         {
             if (!_usingActiveList || _needsRebuildNextTick || entity == null || !LockstepClock.IsDeterministicModeActive || LockstepClock.LoadingLevel)
                 return;
-            if (ZombieSimulationLodManager.IsEntityInDormantBucket(entity))
+            bool mainWhileAsync = DeterministicSandboxPatches.IsAsyncTickInFlight
+                && LockstepClock.MainThreadId != 0
+                && Thread.CurrentThread.ManagedThreadId == LockstepClock.MainThreadId;
+            if (!mainWhileAsync && ZombieSimulationLodManager.IsEntityInDormantBucket(entity))
             {
                 ZombieSimulationLodManager.WakeDormantEntity(entity);
                 return;
             }
-            if ((_getRawIndex == null || _getRawIndex(entity) >= 0) && !_slotByEntity.ContainsKey(entity))
-                _needsRebuildNextTick = true;
+            // Never set _needsRebuildNextTick here (which would flush ALL Stage 5A dormant buckets via
+            // ClearDormantBucketsOnReset): camera-gated VisualEffects.AddDeathBlood attaches CLinkedObject
+            // asymmetrically across peers. Enqueue only this entity to be appended at PrepareForTick.
+            if ((_getRawIndex == null || _getRawIndex(entity) >= 0) && (mainWhileAsync || !_slotByEntity.ContainsKey(entity)))
+            {
+                lock (_pendingAddLock)
+                {
+                    if (_pendingAddSet.Add(entity))
+                    {
+                        _pendingAddEntities.Add(entity);
+                        _pendingAddCount = _pendingAddEntities.Count;
+                    }
+                }
+            }
         }
 
         internal static void OnEntityMaskOrTeamRefreshed(DXEntity entity)
         {
             if (!_usingActiveList || _needsRebuildNextTick || entity == null || !LockstepClock.IsDeterministicModeActive || LockstepClock.LoadingLevel)
                 return;
-            if (ZombieSimulationLodManager.IsEntityInDormantBucket(entity))
+            bool mainWhileAsync = DeterministicSandboxPatches.IsAsyncTickInFlight
+                && LockstepClock.MainThreadId != 0
+                && Thread.CurrentThread.ManagedThreadId == LockstepClock.MainThreadId;
+            if (!mainWhileAsync && ZombieSimulationLodManager.IsEntityInDormantBucket(entity))
             {
                 ZombieSimulationLodManager.WakeDormantEntity(entity);
                 return;
             }
-            if ((_getRawIndex == null || _getRawIndex(entity) >= 0) && !_slotByEntity.ContainsKey(entity) && ShouldEntityBeUpdated(entity))
-                _needsRebuildNextTick = true;
+            if ((_getRawIndex == null || _getRawIndex(entity) >= 0) && (mainWhileAsync || !_slotByEntity.ContainsKey(entity)) && ShouldEntityBeUpdated(entity))
+            {
+                lock (_pendingAddLock)
+                {
+                    if (_pendingAddSet.Add(entity))
+                    {
+                        _pendingAddEntities.Add(entity);
+                        _pendingAddCount = _pendingAddEntities.Count;
+                    }
+                }
+            }
         }
     }
 

@@ -518,6 +518,13 @@ namespace TABCoopMod.Core
             catch { return false; }
         }
 
+        public static uint GetMapLayersNEnergyMapChanges(object mapLayers)
+        {
+            if (mapLayers == null || _propMapLayersNEnergyChanges == null) return 0u;
+            try { return Convert.ToUInt32(_propMapLayersNEnergyChanges.GetValue(mapLayers)); }
+            catch { return 0u; }
+        }
+
         public static void SetBuildingHasEnergyConnection(object building, bool value)
         {
             if (building == null || _fieldBuildingHasEnergyConn == null) return;

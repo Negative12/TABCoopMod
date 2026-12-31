@@ -97,10 +97,13 @@ namespace TABCoopMod.Patches
             GameBridge.SetMapLayersEnergyInitDone(__instance, false);
 
             // Clear grid & local build-cursor preview flag atomically before releasing non-reentrant DXSimpleLock.
+            // Also zero CoopTechManager's preview-free mirror so Steps 1-2 accumulate fresh non-preview stamps
+            // (zero stale double-counting, zero risk of baking a concurrent main-thread hover preview).
             energyLock?.Enter();
             try
             {
                 Array.Clear(energyGrid, 0, (int)energyGrid.LongLength);
+                CoopTechManager.ZeroCleanEnergyGrid(level.NCells);
                 GameBridge.ClearCursorEnergyPreviewFlagOnly();
             }
             finally
@@ -256,6 +259,7 @@ namespace TABCoopMod.Patches
 
                 GameBridge.SetMapLayersEnergyInitDone(__instance, true);
                 GameBridge.NotifyMapLayersEnergyChanged(__instance, false);
+                CoopTechManager.PruneCleanEnergyGridOrphans(terrain, loX, hiX, loY, hiY);
             }
             finally
             {
@@ -785,6 +789,147 @@ namespace TABCoopMod.Patches
             }
 
             return __exception;
+        }
+    }
+
+    /// <summary>
+    /// Replaces Building.#=zDGe0WvyHfDUGJ1AUiA==(bool) (RefreshEnergy / DetectIfHasEnergy) in
+    /// deterministic mode so building power state is evaluated strictly from CoopTechManager's
+    /// preview-free deterministic energy grid rather than vanilla MapLayers.EnergyGrid +
+    /// OCellAreaCursor.InBuildingModeExtraEnergyEnabled (which had an InRange <= vs ProcessCells <
+    /// boundary mismatch, render-vs-sim thread race, and valid->invalid hover transition leak).
+    /// </summary>
+    [HarmonyPatch]
+    public static class Patch_Building_RefreshEnergy_PreviewFree
+    {
+        private static bool _metaInit;
+        private static FieldInfo _fLastEnergyChanges;
+
+        private static void EnsureMeta()
+        {
+            if (_metaInit) return;
+            _metaInit = true;
+            try
+            {
+                Type tBldg = GameBridge.TypeBuilding ?? GameBridge.GameAssembly?.GetType("ZX.Entities.Building");
+                if (tBldg == null) return;
+                const BindingFlags F = BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly;
+                foreach (var fi in tBldg.GetFields(F))
+                {
+                    if (fi.FieldType == typeof(uint))
+                    {
+                        _fLastEnergyChanges = fi;
+                        break;
+                    }
+                }
+            }
+            catch { }
+        }
+
+        public static MethodBase TargetMethod()
+        {
+            Type tBldg = GameBridge.TypeBuilding ?? GameBridge.GameAssembly?.GetType("ZX.Entities.Building");
+            return tBldg != null
+                ? AccessTools.Method(tBldg, ObfuscatedSymbols.Method_Building_RefreshEnergy, new[] { typeof(bool) })
+                : null;
+        }
+
+        internal static bool EvaluatePreviewFreeBuildingEnergy(
+            bool inScene,
+            bool isCommandCenter,
+            bool oldConnected,
+            int transferRadius,
+            bool isBeingBuilt,
+            uint cleanCellEnergy,
+            bool forceCheck,
+            bool isFrameMod180,
+            uint mapChanges,
+            uint buildingLastChanges,
+            Func<bool> hasCleanPathToCc,
+            out uint updatedLastChanges,
+            out bool didUpdateLastChanges)
+        {
+            updatedLastChanges = buildingLastChanges;
+            didUpdateLastChanges = false;
+            if (!inScene)
+                return false;
+            if (isCommandCenter)
+                return true;
+
+            int required = 1;
+            if (oldConnected && transferRadius > 0 && !isBeingBuilt)
+                required++;
+
+            bool connected = cleanCellEnergy >= (uint)required;
+            if (connected && (forceCheck || isFrameMod180) && mapChanges > buildingLastChanges)
+            {
+                updatedLastChanges = mapChanges;
+                didUpdateLastChanges = true;
+                connected = hasCleanPathToCc != null && hasCleanPathToCc();
+            }
+            return connected;
+        }
+
+        [HarmonyPrefix]
+        public static bool Prefix(DXEntity __instance, bool __0)
+        {
+            if (!LockstepClock.IsDeterministicModeActive
+                || LockstepClock.LoadingLevel
+                || ModLoaderCompat.UsesRewrittenEnergySystem
+                || __instance == null)
+                return true;
+
+            bool oldConnected = GameBridge.GetBuildingHasEnergyConnection(__instance);
+            bool inScene = __instance.InScene;
+            bool isCc = inScene && GameBridge.IsCommandCenter(__instance);
+
+            uint cleanVal = 0u;
+            if (inScene && !isCc)
+            {
+                Point cell = __instance.Cell;
+                if (!CoopTechManager.TryGetCleanEnergyCount(cell.X, cell.Y, out cleanVal))
+                    return true; // Clean mirror not initialized yet -> fall back cleanly to vanilla
+            }
+
+            EnsureMeta();
+            object mapLayers = (inScene && !isCc) ? GameBridge.GetMapLayersInstance() : null;
+            uint mapChanges = mapLayers != null ? GameBridge.GetMapLayersNEnergyMapChanges(mapLayers) : 0u;
+            uint lastChanges = (_fLastEnergyChanges != null) ? (uint)_fLastEnergyChanges.GetValue(__instance) : 0u;
+            int transferRadius = GameBridge.GetEntityEnergyTransferRadius(__instance);
+            bool isBeingBuilt = inScene && !isCc && GameBridge.IsBuildingBeingBuilt(__instance);
+            bool isMod180 = inScene && !isCc && !__0 && __instance.IsIAFrameModule(180);
+
+            bool newConnected = EvaluatePreviewFreeBuildingEnergy(
+                inScene,
+                isCc,
+                oldConnected,
+                transferRadius,
+                isBeingBuilt,
+                cleanVal,
+                __0,
+                isMod180,
+                mapChanges,
+                lastChanges,
+                () => CoopTechManager.HasCleanEnergyPathToAnyCC(__instance.Cell),
+                out uint updatedLastChanges,
+                out bool didUpdateLastChanges);
+
+            if (didUpdateLastChanges && _fLastEnergyChanges != null)
+                _fLastEnergyChanges.SetValue(__instance, updatedLastChanges);
+
+            GameBridge.SetBuildingHasEnergyConnection(__instance, newConnected);
+
+            if (oldConnected != newConnected && transferRadius > 0)
+            {
+                Type tEt = GameBridge.TypeCEnergyTransferer;
+                if (tEt != null)
+                {
+                    object et = GameBridge.FindComponent(__instance, tEt);
+                    if (et != null)
+                        GameBridge.InvokeCEnergyTransfererUpdateGrid(et);
+                }
+            }
+            return false;
         }
     }
 }

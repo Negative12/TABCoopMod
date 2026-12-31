@@ -234,6 +234,25 @@ namespace TABCoopMod.Patches
                     }
                 }
 
+                // H2: Vanilla F10 triggers synchronous 4K/8K/16K colony panorama rendering that locally
+                // forces ZXGame.Current.Paused=true and freezes the main thread for 10-60s, oscillating
+                // pause state and starving co-op turn acks. Allow F10 only when already synced-paused.
+                if (__0 == DXKeys.F10
+                    && !DXModalScreen.IsInModal
+                    && CoopSessionManager.IsSessionActive
+                    && CoopSessionManager.IsInSyncedLevel
+                    && !LockstepClock.LoadingLevel
+                    && !LockstepClock.PausedBySession)
+                {
+                    string msg = Localization.Loc.IsChinese
+                        ? "请先同步暂停对局，再按 F10 拍摄全景截图"
+                        : "Pause the co-op match first before using F10 panorama capture";
+                    CommandExecutor.ShowBannerOutsideDet(msg, System.Drawing.Color.Gold, 3000);
+                    ModLogger.Info("[PauseAndSpeedInputPatch] Blocked unpaused local F10 panorama capture during active co-op match.");
+                    __result = true;
+                    return false;
+                }
+
                 // Vanilla OnKeyUp hardcodes +/- (no ZXKeyboardCommand entry exists for game speed).
                 double delta;
                 switch (__0)
@@ -261,6 +280,32 @@ namespace TABCoopMod.Patches
                 });
                 __result = true;
                 return false;
+            }
+        }
+
+        /// <summary>
+        /// M7: Blocks vanilla dev special key F11 (live Excel ZXDefaultParams reload + local Paused=true)
+        /// during deterministic co-op / replay sessions so loose .xlsx files can never desync peers.
+        /// </summary>
+        [HarmonyPatch]
+        public static class Patch_ZXGame_ProcessSpecialKeys_BlockF11
+        {
+            public static System.Reflection.MethodBase TargetMethod()
+            {
+                return GameBridge.TypeZXGame != null
+                    ? AccessTools.Method(GameBridge.TypeZXGame, "ProcessSpecialKeys_KeyUp", new[] { typeof(DXKeys) })
+                    : null;
+            }
+
+            [HarmonyPrefix]
+            public static bool Prefix(DXKeys __0, ref bool __result)
+            {
+                if (__0 == DXKeys.F11 && LockstepClock.IsDeterministicModeActive)
+                {
+                    __result = true;
+                    return false;
+                }
+                return true;
             }
         }
     }

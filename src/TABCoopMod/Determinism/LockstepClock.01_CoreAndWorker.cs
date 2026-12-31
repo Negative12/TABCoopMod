@@ -521,6 +521,7 @@ namespace TABCoopMod.Determinism
             FireOnUpdateDeterministicPatch.ResetFadeStates();
             SpriteDeathLiftIsolationPatch.Reset();
             StaticEntityDisposeGridSyncPatch.Reset();
+            DeterministicSewerGateTeleportPatch.Reset();
             DXHelperTaskExecuteOnlyAfterTimePatch.ResetCache();
             Core.GameBridge.ResetDeterministicEnhancerCache();
             ResetPhys2DiagCounters();
@@ -971,7 +972,8 @@ namespace TABCoopMod.Determinism
             PostCallback        = 7,
             CommandDamage       = 8,
             ZombieBehaviourRun  = 9,
-            NoiseActivityDetect = 10
+            NoiseActivityDetect = 10,
+            SewerTeleport       = 11
         }
 
         internal struct RngScopeFrame
@@ -1035,6 +1037,29 @@ namespace TABCoopMod.Determinism
             _rngScopeDepth = depth;
             if (depth < MaxRngScopeDepth && _rngScopeStack != null)
                 _rngScopeStack[depth] = default;
+        }
+
+        /// <summary>
+        /// M1: ZXCommand.#=zEJihvZ1Lcs9a evaluates 4 VisibleCells-gated VFX argument draws inside
+        /// the CommandReplay scope immediately before calling VisualEffects.#=zyruJg$0=. Resetting
+        /// DrawCounter from 1..4 back to 0 on entering #=zyruJg$0= keeps CommandReplay.DrawCounter
+        /// identical (0) between viewing and non-viewing peers for subsequent projectile/callback scopes.
+        /// </summary>
+        internal static void RewindCommandReplayVfxArgDrawsIfAtStart()
+        {
+            int depth = _rngScopeDepth;
+            if (depth <= 0 || InAudioContext || InVisualVfxContext || LoadingLevel)
+                return;
+            var stack = _rngScopeStack;
+            if (stack == null)
+                return;
+            int idx = depth <= MaxRngScopeDepth ? depth - 1 : MaxRngScopeDepth - 1;
+            if (stack[idx].Domain == RngDomainTag.CommandReplay
+                && stack[idx].DrawCounter > 0u
+                && stack[idx].DrawCounter <= 4u)
+            {
+                stack[idx].DrawCounter = 0u;
+            }
         }
 
         public static void EnterEntityBehaviourRngScope(ulong entityId)

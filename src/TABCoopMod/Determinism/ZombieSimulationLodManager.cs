@@ -2762,11 +2762,11 @@ namespace TABCoopMod.Determinism
                     && tileIdx >= 0
                     && (flags & (TileFlag_Zone0Inner | TileFlag_Zone0Special)) == 0)
                 {
-                    int kHash = (uint)j < (uint)hashArr.Length ? hashArr[j] : ent.HashCode;
+                    int kHash = ent.HashCode;
                     uint kPhase = unchecked((uint)(simTick + kHash));
                     if ((kPhase & 3u) != 0u && (kPhase % 15u) != 0u)
                     {
-                        int kRawIdx = (uint)j < (uint)rawIdxArr.Length ? rawIdxArr[j] : _fastGetRawIndex(ent);
+                        int kRawIdx = _fastGetRawIndex(ent);
                         if (SwarmAlgorithmicOptManager.IsFastEligibleForKinLogicSkip(ent, kRawIdx, tileIdx))
                         {
                             pre[j].Action = PreAct_ParallelDone;
@@ -3142,11 +3142,11 @@ namespace TABCoopMod.Determinism
                     && tileIdx >= 0
                     && (flags & (TileFlag_Zone0Inner | TileFlag_Zone0Special)) == 0)
                 {
-                    int kHash = (uint)j < (uint)hashArr.Length ? hashArr[j] : ent.HashCode;
+                    int kHash = ent.HashCode;
                     uint kPhase = unchecked((uint)(simTick + kHash));
                     if ((kPhase & 3u) != 0u && (kPhase % 15u) != 0u)
                     {
-                        int kRawIdx = (uint)j < (uint)rawIdxArr.Length ? rawIdxArr[j] : _fastGetRawIndex(ent);
+                        int kRawIdx = _fastGetRawIndex(ent);
                         if (SwarmAlgorithmicOptManager.IsFastEligibleForKinLogicSkip(ent, kRawIdx, tileIdx))
                         {
                             pre[j].Action = PreAct_KinFastSkip;

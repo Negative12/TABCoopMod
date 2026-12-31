@@ -205,6 +205,10 @@ namespace TABCoopMod.Sync
         private static ushort[,] _realEnergyGrid;
         private static int _realEnergyGridNCells;
         private static readonly object _energyGridLock = new object();
+        private static int[] _bfsVisitedEpoch = Array.Empty<int>();
+        private static int[] _bfsQueueX = Array.Empty<int>();
+        private static int[] _bfsQueueY = Array.Empty<int>();
+        private static int _bfsEpoch;
 
         static CoopTechManager()
         {
@@ -664,6 +668,79 @@ namespace TABCoopMod.Sync
         }
 
         /// <summary>
+        /// Zeroes _realEnergyGrid cleanly at Step 0 of EnergyGridMultiBasePatch so Steps 1-2 incremental
+        /// real-transferer stamps accumulate onto a fresh grid (never stale/double-counted and never
+        /// reading back a concurrently preview-polluted vanilla MapLayers.EnergyGrid).
+        /// </summary>
+        public static void ZeroCleanEnergyGrid(int nCells)
+        {
+            if (nCells <= 0) return;
+            lock (_energyGridLock)
+            {
+                if (_realEnergyGrid == null || _realEnergyGrid.GetLength(0) != nCells || _realEnergyGrid.GetLength(1) != nCells)
+                    _realEnergyGrid = new ushort[nCells, nCells];
+                else
+                    Array.Clear(_realEnergyGrid, 0, _realEnergyGrid.Length);
+                _realEnergyGridNCells = nCells;
+            }
+        }
+
+        /// <summary>
+        /// Prunes terrain-blocked and orphan (no 4-neighbor clean path to any CommandCenter) cells
+        /// directly inside _realEnergyGrid within [loX..hiX, loY..hiY]. Runs completely independently
+        /// of vanilla MapLayers.EnergyGrid so concurrent main-thread OCellAreaCursor hover previews
+        /// can never be baked into _realEnergyGrid.
+        /// </summary>
+        public static void PruneCleanEnergyGridOrphans(ZXTerrainResourceType[,] terrain, int loX, int hiX, int loY, int hiY)
+        {
+            if (terrain == null) return;
+            var ccCells = CollectEnergyAnchorCells();
+            lock (_energyGridLock)
+            {
+                var grid = _realEnergyGrid;
+                if (grid == null) return;
+                int nCells = Math.Min(grid.GetLength(0), grid.GetLength(1));
+                if (nCells <= 0) return;
+                int minX = Math.Max(0, loX);
+                int maxX = Math.Min(nCells - 1, hiX);
+                int minY = Math.Max(0, loY);
+                int maxY = Math.Min(nCells - 1, hiY);
+
+                Point lastValid = new Point(-10, -10);
+                for (int i = minX; i <= maxX; i++)
+                {
+                    for (int j = minY; j <= maxY; j++)
+                    {
+                        if (grid[i, j] == 0) continue;
+                        var terr = terrain[i, j];
+                        if (terr == ZXTerrainResourceType.Sea || terr == ZXTerrainResourceType.Mountain)
+                        {
+                            grid[i, j] = 0;
+                            continue;
+                        }
+                        Point pt = new Point(i, j);
+                        if (lastValid.DistanceManhattan(pt) <= 1)
+                        {
+                            lastValid = pt;
+                            continue;
+                        }
+                        if (lastValid.X >= 0 && HasCleanEnergyPathBetweenLocked(grid, nCells, pt, lastValid))
+                        {
+                            lastValid = pt;
+                            continue;
+                        }
+                        if (HasCleanEnergyPathToAnyTargetLocked(grid, nCells, pt, ccCells))
+                        {
+                            lastValid = pt;
+                            continue;
+                        }
+                        grid[i, j] = 0;
+                    }
+                }
+            }
+        }
+
+        /// <summary>
         /// Copies a clean (preview-free) engine energyGrid snapshot right after RebuildEnergyGrid /
         /// InitEnergyConnectivity completes.
         /// </summary>
@@ -823,6 +900,7 @@ namespace TABCoopMod.Sync
 
                 if (mapLayersInstance != null && GameBridge.GetMapLayersEnergyInitDone(mapLayersInstance) && delta > 0)
                 {
+                    var ccCells = CollectEnergyAnchorCells();
                     Point lastValid = new Point(-10, -10);
                     DXHelper_Circle.ProcessCells(center, effRadius, nCells, (int x, int y) =>
                     {
@@ -836,13 +914,13 @@ namespace TABCoopMod.Sync
                             return;
                         }
 
-                        if (lastValid.X >= 0 && GameBridge.InvokeMapLayersHasPathBetween(mapLayersInstance, pt, lastValid))
+                        if (lastValid.X >= 0 && HasCleanEnergyPathBetweenLocked(_realEnergyGrid, nCells, pt, lastValid))
                         {
                             lastValid = pt;
                             return;
                         }
 
-                        if (GameBridge.InvokeMapLayersHasPathToAnyCC(mapLayersInstance, pt))
+                        if (HasCleanEnergyPathToAnyTargetLocked(_realEnergyGrid, nCells, pt, ccCells))
                         {
                             lastValid = pt;
                             return;
@@ -851,6 +929,190 @@ namespace TABCoopMod.Sync
                         _realEnergyGrid[x, y] = 0;
                     });
                 }
+            }
+        }
+
+        private static List<Point> CollectEnergyAnchorCells()
+        {
+            var ccs = GameBridge.GetEnergyAnchorCommandCenters();
+            var list = new List<Point>(ccs != null ? ccs.Count : 0);
+            if (ccs != null)
+            {
+                for (int i = 0; i < ccs.Count; i++)
+                {
+                    var cc = ccs[i];
+                    if (cc != null && !cc.Disposed)
+                        list.Add(cc.Cell);
+                }
+            }
+            return list;
+        }
+
+        private static void EnsureBfsScratchLocked(int totalCells)
+        {
+            if (_bfsVisitedEpoch.Length < totalCells)
+            {
+                _bfsVisitedEpoch = new int[totalCells];
+                _bfsQueueX = new int[totalCells];
+                _bfsQueueY = new int[totalCells];
+                _bfsEpoch = 0;
+            }
+            _bfsEpoch++;
+            if (_bfsEpoch == int.MaxValue || _bfsEpoch <= 0)
+            {
+                Array.Clear(_bfsVisitedEpoch, 0, _bfsVisitedEpoch.Length);
+                _bfsEpoch = 1;
+            }
+        }
+
+        private static bool HasCleanEnergyPathBetweenLocked(ushort[,] grid, int nCells, Point start, Point goal)
+        {
+            if (grid == null || nCells <= 0) return false;
+            if ((uint)start.X >= (uint)nCells || (uint)start.Y >= (uint)nCells) return false;
+            if ((uint)goal.X >= (uint)nCells || (uint)goal.Y >= (uint)nCells) return false;
+            if (grid[start.X, start.Y] == 0 || grid[goal.X, goal.Y] == 0) return false;
+            if (start == goal) return true;
+
+            int total = nCells * nCells;
+            EnsureBfsScratchLocked(total);
+            int epoch = _bfsEpoch;
+            int[] vis = _bfsVisitedEpoch;
+            int[] qx = _bfsQueueX;
+            int[] qy = _bfsQueueY;
+
+            int head = 0, tail = 0;
+            vis[start.Y * nCells + start.X] = epoch;
+            qx[tail] = start.X;
+            qy[tail] = start.Y;
+            tail++;
+
+            while (head < tail)
+            {
+                int cx = qx[head];
+                int cy = qy[head];
+                head++;
+
+                for (int dir = 0; dir < 4; dir++)
+                {
+                    int nx = cx + (dir == 0 ? 1 : dir == 1 ? -1 : 0);
+                    int ny = cy + (dir == 2 ? 1 : dir == 3 ? -1 : 0);
+                    if ((uint)nx >= (uint)nCells || (uint)ny >= (uint)nCells) continue;
+                    if (grid[nx, ny] == 0) continue;
+                    int idx = ny * nCells + nx;
+                    if (vis[idx] == epoch) continue;
+                    if (nx == goal.X && ny == goal.Y) return true;
+                    vis[idx] = epoch;
+                    qx[tail] = nx;
+                    qy[tail] = ny;
+                    tail++;
+                }
+            }
+            return false;
+        }
+
+        internal static bool HasCleanEnergyPathToAnyTargetLocked(ushort[,] grid, int nCells, Point start, IList<Point> targets)
+        {
+            if (grid == null || nCells <= 0 || targets == null || targets.Count == 0) return false;
+            if ((uint)start.X >= (uint)nCells || (uint)start.Y >= (uint)nCells) return false;
+            if (grid[start.X, start.Y] == 0) return false;
+
+            for (int i = 0; i < targets.Count; i++)
+            {
+                if (start == targets[i]) return true;
+            }
+
+            int total = nCells * nCells;
+            EnsureBfsScratchLocked(total);
+            int epoch = _bfsEpoch;
+            int[] vis = _bfsVisitedEpoch;
+            int[] qx = _bfsQueueX;
+            int[] qy = _bfsQueueY;
+
+            int head = 0, tail = 0;
+            vis[start.Y * nCells + start.X] = epoch;
+            qx[tail] = start.X;
+            qy[tail] = start.Y;
+            tail++;
+
+            int tCount = targets.Count;
+            while (head < tail)
+            {
+                int cx = qx[head];
+                int cy = qy[head];
+                head++;
+
+                for (int dir = 0; dir < 4; dir++)
+                {
+                    int nx = cx + (dir == 0 ? 1 : dir == 1 ? -1 : 0);
+                    int ny = cy + (dir == 2 ? 1 : dir == 3 ? -1 : 0);
+                    if ((uint)nx >= (uint)nCells || (uint)ny >= (uint)nCells) continue;
+                    if (grid[nx, ny] == 0) continue;
+                    int idx = ny * nCells + nx;
+                    if (vis[idx] == epoch) continue;
+                    for (int t = 0; t < tCount; t++)
+                    {
+                        Point tp = targets[t];
+                        if (nx == tp.X && ny == tp.Y) return true;
+                    }
+                    vis[idx] = epoch;
+                    qx[tail] = nx;
+                    qy[tail] = ny;
+                    tail++;
+                }
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Lock-free O(1) preview-free energy count query on _realEnergyGrid for Building.RefreshEnergy.
+        /// Returns false if _realEnergyGrid is not initialized yet.
+        /// </summary>
+        public static bool TryGetCleanEnergyCount(int cellX, int cellY, out uint count)
+        {
+            var grid = _realEnergyGrid;
+            if (grid == null)
+            {
+                count = 0u;
+                return false;
+            }
+            int w = grid.GetLength(0);
+            int h = grid.GetLength(1);
+            if (w <= 0 || h <= 0)
+            {
+                count = 0u;
+                return false;
+            }
+            if ((uint)cellX >= (uint)w || (uint)cellY >= (uint)h)
+            {
+                count = 0u;
+                return true;
+            }
+            count = grid[cellX, cellY];
+            return true;
+        }
+
+        /// <summary>
+        /// Pure preview-free 4-neighbor connectivity check from startCell to any alive CommandCenter
+        /// over _realEnergyGrid (immune to OCellAreaCursor hover previews on vanilla MapLayers.EnergyGrid).
+        /// </summary>
+        public static bool HasCleanEnergyPathToAnyCC(Point startCell)
+        {
+            var ccCells = CollectEnergyAnchorCells();
+            if (ccCells.Count == 0) return false;
+            lock (_energyGridLock)
+            {
+                return HasCleanEnergyPathToAnyTargetLocked(_realEnergyGrid, _realEnergyGridNCells, startCell, ccCells);
+            }
+        }
+
+        /// <summary>
+        /// Pure static helper exposed for L1 unit testing of preview-free energy BFS.
+        /// </summary>
+        internal static bool HasCleanEnergyPathOnGrid(ushort[,] grid, int nCells, Point startCell, IList<Point> ccCells)
+        {
+            lock (_energyGridLock)
+            {
+                return HasCleanEnergyPathToAnyTargetLocked(grid, nCells, startCell, ccCells);
             }
         }
 
