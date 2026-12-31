@@ -20,8 +20,8 @@ namespace TABCoopMod.Core
         private static volatile DXKeys _towerUngarrisonKey = DXKeys.V;
         private static float _towerGarrisonRadius = 40f;
         private static volatile int _languagePref; // 0 = Auto (follow game), 1 = Zh, 2 = En
-        private static volatile bool _experimentalPhysicsOverride; // Default off; host lobby preference synced to clients via LobbyRoster/SessionStart
-        private static volatile bool _experimentalParallelLogic; // Default off; host lobby preference synced to clients via LobbyRoster/SessionStart
+        private static volatile bool _experimentalPhysicsOverride = true; // Enabled by default; host preference synced to clients via LobbyRoster/SessionStart
+        private static volatile bool _experimentalParallelLogic = true; // Enabled by default; host preference synced to clients via LobbyRoster/SessionStart
         private static volatile DXKeys _adjutantPanelToggleKey = DXKeys.F8;
         private static volatile bool _adjutantPermanentReleaseOnRightClick; // Default false: right-click suspends 6s then auto-resumes
 
@@ -102,8 +102,9 @@ namespace TABCoopMod.Core
         }
 
         /// <summary>
-        /// Persistent Host default preference for the experimental fixed-point physics override toggle
-        /// in the co-op lobby (default false). Synchronized to all peers via LobbyRosterSync &amp; SessionStart.
+        /// Persistent Host default preference for the fixed-point deterministic physics engine
+        /// (default true). Can be disabled via TABCoopMod_Prefs.txt (deterministic_physics_engine=0)
+        /// or TABCOOP_DET_PHYSICS=0 for legacy Chipmunk2D fallback. Synchronized via LobbyRosterSync &amp; SessionStart.
         /// </summary>
         public static bool ExperimentalPhysicsOverride
         {
@@ -115,8 +116,9 @@ namespace TABCoopMod.Core
         }
 
         /// <summary>
-        /// Persistent Host default preference for the experimental two-phase parallel logic executor toggle
-        /// in the co-op lobby (default false). Synchronized to all peers via LobbyRosterSync &amp; SessionStart.
+        /// Persistent Host default preference for the two-phase parallel logic executor
+        /// (default true). Can be disabled via TABCoopMod_Prefs.txt (parallel_logic_engine=0)
+        /// or TABCOOP_EXP_PAR_LOGIC=0 for legacy sequential fallback. Synchronized via LobbyRosterSync &amp; SessionStart.
         /// </summary>
         public static bool ExperimentalParallelLogic
         {
@@ -151,7 +153,6 @@ namespace TABCoopMod.Core
             lock (_ioLock)
             {
                 if (_loaded) return;
-                _loaded = true;
                 try
                 {
                     string path = GetFilePath();
@@ -199,20 +200,23 @@ namespace TABCoopMod.Core
                             else
                                 _languagePref = (int)ModLanguagePref.Auto;
                         }
-                        else if (key.Equals("experimental_physics_override", StringComparison.OrdinalIgnoreCase))
+                        else if (key.Equals("deterministic_physics_engine", StringComparison.OrdinalIgnoreCase))
                         {
                             if (value == "1" || value.Equals("true", StringComparison.OrdinalIgnoreCase))
                                 _experimentalPhysicsOverride = true;
                             else if (value == "0" || value.Equals("false", StringComparison.OrdinalIgnoreCase))
                                 _experimentalPhysicsOverride = false;
                         }
-                        else if (key.Equals("experimental_parallel_logic", StringComparison.OrdinalIgnoreCase))
+                        else if (key.Equals("parallel_logic_engine", StringComparison.OrdinalIgnoreCase))
                         {
                             if (value == "1" || value.Equals("true", StringComparison.OrdinalIgnoreCase))
                                 _experimentalParallelLogic = true;
                             else if (value == "0" || value.Equals("false", StringComparison.OrdinalIgnoreCase))
                                 _experimentalParallelLogic = false;
                         }
+                        // Legacy experimental_physics_override / experimental_parallel_logic keys are intentionally
+                        // ignored on upgrade because pre-graduation versions persisted =0 automatically whenever
+                        // any unrelated preference was saved.
                         else if (key.Equals("adjutant_panel_key", StringComparison.OrdinalIgnoreCase))
                         {
                             if (Enum.TryParse<DXKeys>(value, true, out var parsedAdjKey))
@@ -230,6 +234,10 @@ namespace TABCoopMod.Core
                 catch (Exception ex)
                 {
                     ModLogger.Warn($"[LocalPreferencesStore] Load failed: {ex.Message}");
+                }
+                finally
+                {
+                    _loaded = true;
                 }
             }
         }
@@ -300,12 +308,12 @@ namespace TABCoopMod.Core
             return next;
         }
 
-        public static void SetExperimentalPhysicsOverride(bool enabled)
+        public static void SetExperimentalPhysicsOverride(bool enabled, bool persist = true)
         {
             EnsureLoaded();
             if (_experimentalPhysicsOverride == enabled) return;
             _experimentalPhysicsOverride = enabled;
-            Save();
+            if (persist) Save();
             ModLogger.Info($"[LocalPreferencesStore] ExperimentalPhysicsOverride set to {enabled}.");
         }
 
@@ -316,12 +324,12 @@ namespace TABCoopMod.Core
             return next;
         }
 
-        public static void SetExperimentalParallelLogic(bool enabled)
+        public static void SetExperimentalParallelLogic(bool enabled, bool persist = true)
         {
             EnsureLoaded();
             if (_experimentalParallelLogic == enabled) return;
             _experimentalParallelLogic = enabled;
-            Save();
+            if (persist) Save();
             ModLogger.Info($"[LocalPreferencesStore] ExperimentalParallelLogic set to {enabled}.");
         }
 
@@ -330,6 +338,40 @@ namespace TABCoopMod.Core
             bool next = !ExperimentalParallelLogic;
             SetExperimentalParallelLogic(next);
             return next;
+        }
+
+        /// <summary>
+        /// Pure parser helper for engine compatibility fallback preferences (used by unit tests
+        /// to verify legacy key migration and explicit opt-out keys without touching user disk files).
+        /// </summary>
+        internal static (bool DetPhysics, bool ParLogic) ParseEngineFallbackPrefs(System.Collections.Generic.IEnumerable<string> lines)
+        {
+            bool detPhys = true;
+            bool parLogic = true;
+            if (lines == null) return (detPhys, parLogic);
+
+            foreach (string raw in lines)
+            {
+                string line = (raw ?? string.Empty).Trim();
+                if (line.Length == 0 || line.StartsWith("#", StringComparison.Ordinal))
+                    continue;
+                int eq = line.IndexOf('=');
+                if (eq <= 0) continue;
+
+                string key = line.Substring(0, eq).Trim();
+                string value = line.Substring(eq + 1).Trim();
+                if (key.Equals("deterministic_physics_engine", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (value == "1" || value.Equals("true", StringComparison.OrdinalIgnoreCase)) detPhys = true;
+                    else if (value == "0" || value.Equals("false", StringComparison.OrdinalIgnoreCase)) detPhys = false;
+                }
+                else if (key.Equals("parallel_logic_engine", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (value == "1" || value.Equals("true", StringComparison.OrdinalIgnoreCase)) parLogic = true;
+                    else if (value == "0" || value.Equals("false", StringComparison.OrdinalIgnoreCase)) parLogic = false;
+                }
+            }
+            return (detPhys, parLogic);
         }
 
         public static void SetAdjutantPermanentReleaseOnRightClick(bool permanentRelease, bool persist = true)
@@ -387,10 +429,9 @@ namespace TABCoopMod.Core
                         : (_languagePref == (int)ModLanguagePref.En ? "en" : "auto");
                     sb.AppendLine("# Mod UI language: auto (follow game), zh, en");
                     sb.AppendLine("language=" + langStr);
-                    sb.AppendLine("# Experimental: fixed-point deterministic collision physics override (0 = vanilla Chipmunk2D, 1 = deterministic)");
-                    sb.AppendLine("experimental_physics_override=" + (_experimentalPhysicsOverride ? "1" : "0"));
-                    sb.AppendLine("# Experimental: two-phase parallel logic executor for non-Zone0 safe zombies (0 = off, 1 = on)");
-                    sb.AppendLine("experimental_parallel_logic=" + (_experimentalParallelLogic ? "1" : "0"));
+                    sb.AppendLine("# Sync engine compatibility fallback (default 1 = enabled; set 0 only if a rare custom map/mod hits an engine issue)");
+                    sb.AppendLine("deterministic_physics_engine=" + (_experimentalPhysicsOverride ? "1" : "0"));
+                    sb.AppendLine("parallel_logic_engine=" + (_experimentalParallelLogic ? "1" : "0"));
                     sb.AppendLine("# Tactical Adjutant unit micro-assist HUDhotkey (e.g. F8, None) & right-click release mode (0 = 6s temp suspend, 1 = permanent)");
                     sb.AppendLine("adjutant_panel_key=" + _adjutantPanelToggleKey);
                     sb.AppendLine("adjutant_perm_release_right_click=" + (_adjutantPermanentReleaseOnRightClick ? "1" : "0"));

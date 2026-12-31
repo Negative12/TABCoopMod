@@ -121,16 +121,19 @@ namespace TABCoopMod.Determinism
         {
             if (LockstepClock.InAudioContext || LockstepClock.InVisualVfxContext)
                 return false;
-            int main = LockstepClock.MainThreadId;
-            bool onMain = main != 0 && Thread.CurrentThread.ManagedThreadId == main;
+            // Parallel sub-workers outside a causal RngScope must never increment the shared _seedCounter
+            // in non-deterministic OS arrival order; scoped workers route through TryNextScopedRandomUInt.
+            if (LockstepClock.IsParallelLogicSubWorker || LockstepClock.IsParallelPhysicsSubWorker)
+                return LockstepClock.HasActiveRngScope;
             if (LockstepClock.InDeterministicContext
-                || (LockstepClock.LogicTickActive && !onMain)
-                || (LockstepClock.InPhysicsStep && !onMain)
-                || (LockstepClock.InPhysicsStep && LockstepClock.PhysicsThreadId == Thread.CurrentThread.ManagedThreadId))
+                || LockstepClock.IsLogicWorkerActive()
+                || LockstepClock.IsPhysicsThreadActive())
                 return true;
 
             // Save deserialization runs on a pool thread while LoadingLevel is set; keep it synced so
             // load-time state that survives (e.g. DXLevel.Random) is identical across processes.
+            int main = LockstepClock.MainThreadId;
+            bool onMain = main != 0 && Thread.CurrentThread.ManagedThreadId == main;
             return LockstepClock.LoadingLevel && !onMain;
         }
 

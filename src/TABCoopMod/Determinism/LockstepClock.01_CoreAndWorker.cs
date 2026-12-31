@@ -109,12 +109,16 @@ namespace TABCoopMod.Determinism
         /// <summary>Deterministic count of dynamic bodies modified/quantized in the last physics step.</summary>
         public static int SyncedModifiedBodyCount;
 
+        /// <summary>True on parallel physics sub-worker threads (e.g. M2 StartUpdatePhysics).</summary>
+        [ThreadStatic]
+        internal static bool IsParallelPhysicsSubWorker;
+
         internal static bool IsPhysicsThreadActive()
         {
             if (!InPhysicsContext) return false;
+            if (IsParallelPhysicsSubWorker) return true;
             int pt = PhysicsThreadId;
-            int cur = Thread.CurrentThread.ManagedThreadId;
-            return pt == 0 || cur == pt || (pt != MainThreadId && cur != MainThreadId);
+            return pt != 0 && Thread.CurrentThread.ManagedThreadId == pt;
         }
 
         /// <summary>
@@ -1972,9 +1976,21 @@ namespace TABCoopMod.Determinism
                 }
             });
 
+            // Materialize any deferred DXEntity.CreateBody() calls queued during paused load/spawn
+            // so CaptureDynamicPhysicsEntities never drops dynamic entities due to e.Body == null.
+            GameBridge.FlushPhysicsPostMethods();
+
             CaptureDynamicPhysicsEntities(game, payload.DynamicPhysicsEntities);
             DeterministicPathfindingPatch.ExportFlowStateForSave(out payload.FlowCacheSeeds, out payload.PendingFlowQueryKeys);
             SwarmAlgorithmicOptManager.ExportDeferredMobilizationsForSave(payload.DeferredRoamerMobilizations);
+            if (GameBridge.TryCaptureChaseCoarseGrid(out int chaseDim, out int chaseCol, out uint[] chaseMasks))
+            {
+                payload.HasChaseGrid = true;
+                payload.ChaseGridDim = chaseDim;
+                payload.ChaseGridCol = chaseCol;
+                payload.ChaseGridMasks = chaseMasks;
+            }
+            FireOnUpdateDeterministicPatch.ExportFadeStatesForSave(game, payload.FireFadeStates);
 
             return payload;
         }
@@ -2036,6 +2052,7 @@ namespace TABCoopMod.Determinism
                 PointF vel = hasBody ? b.Velocity : PointF.Empty;
                 PointF pForce = hasBody ? b.PhysicForce : PointF.Empty;
                 float pMass = hasBody ? b.PhysicMass : 0f;
+                float pAngle = hasBody ? b.PhysicAngle : 0f;
                 bool hasShape = hasBody && b.Shape != DXPhysicalShape.None && DeterministicPhysics.DeterministicPhysicsWorld.HasCollisionShape(b);
                 uint colMask = hasShape ? b.CollisionMask : uint.MaxValue;
                 float idleTime = hasBody && !DeterministicPhysics.DeterministicPhysicsWorld.IsSyntheticBodyHandle(b.Handle)
@@ -2045,6 +2062,7 @@ namespace TABCoopMod.Determinism
                 {
                     EntityId = e.ID,
                     EntityAngle = e.Angle,
+                    PhysAngle = pAngle,
                     PosX = pos.X,
                     PosY = pos.Y,
                     PhysPosX = pPos.X,
@@ -2385,6 +2403,8 @@ namespace TABCoopMod.Determinism
                         body.PhysicVelocity = new PointF(rec.PhysVelX, rec.PhysVelY);
                         body.Velocity = new PointF(rec.VelX, rec.VelY);
                         body.PhysicForce = new PointF(rec.PhysForceX, rec.PhysForceY);
+                        if (rec.HasPhysAngle && IsFinite(rec.PhysAngle) && FloatBits(body.PhysicAngle) != FloatBits(rec.PhysAngle))
+                            body.PhysicAngle = rec.PhysAngle;
                         if (rec.PhysMass > 0f && IsFinite(rec.PhysMass) && FloatBits(body.PhysicMass) != FloatBits(rec.PhysMass))
                             body.PhysicMass = rec.PhysMass;
                         if (rec.CollisionMask != uint.MaxValue
@@ -2573,6 +2593,19 @@ namespace TABCoopMod.Determinism
                 SwarmAlgorithmicOptManager.ImportDeferredMobilizationsFromSave(payload.DeferredRoamerMobilizations);
                 ModLogger.Info($"[LockstepClock] StageC restored M5-B deferred roamer mobilizations: count={payload.DeferredRoamerMobilizations.Count}.");
             }
+
+            if (restoreEntitiesAndPhysics && payload.HasChaseGrid && payload.ChaseGridMasks != null)
+            {
+                if (GameBridge.TryRestoreChaseCoarseGrid(payload.ChaseGridDim, payload.ChaseGridCol, payload.ChaseGridMasks))
+                    ModLogger.Info($"[LockstepClock] StageC restored ZXSystemGameLevel Chase coarse grid: dim={payload.ChaseGridDim}, col={payload.ChaseGridCol}.");
+            }
+
+            if (restoreEntitiesAndPhysics && payload.FireFadeStates != null && payload.FireFadeStates.Count > 0 && game != null)
+            {
+                int restoredFires = FireOnUpdateDeterministicPatch.ImportFadeStatesFromSave(game, payload.FireFadeStates);
+                if (restoredFires > 0)
+                    ModLogger.Info($"[LockstepClock] StageC restored Fire fade countdowns: count={restoredFires}.");
+            }
         }
 
         public static void SaveDeterministicStateToLevelScriptVariables()
@@ -2657,6 +2690,10 @@ namespace TABCoopMod.Determinism
 
             try
             {
+                // Prewarm DXMath._AtanCache on the main thread before any parallel logic/Zone-0 workers
+                // invoke AngleToLookAt concurrently (DXMath.AtanCache publishes the array before filling it).
+                _ = DXMath.Atan2(0f, 1f);
+
                 int seed = HasPendingPostLoadCalibration ? PendingLoadSeed : _syncedRandomSeed;
                 long snapshotCounter = PendingSnapshotEntityIdCounter;
                 HasPendingPostLoadCalibration = false;
@@ -2687,6 +2724,9 @@ namespace TABCoopMod.Determinism
                                 Sync.OneSixTwoZeroZeroCoreInterop.RestoreBurstStatesFromScriptVariables();
                                 Sync.OneSixTwoZeroZeroManager.RestoreMultiHeroStatesFromScriptVariables();
                             }
+                            // Flush deferred DXEntity.CreateBody() calls queued during async InitLevel BEFORE
+                            // ApplySavePayload and subsequent snapshot export so e.Body is non-null (fixes bodies=0).
+                            GameBridge.FlushPhysicsPostMethods();
                             if (hasSavedPayload)
                             {
                                 ApplySavePayload(
@@ -2936,7 +2976,7 @@ namespace TABCoopMod.Determinism
             int modified = 0;
 
             int dynTotal = 0;
-            int heteroUlp = Testing.TestHarnessConfig.HeteroPhysUlp;
+            int heteroUlp = DeterministicPhysics.DeterministicPhysicsWorld.IsActive ? 0 : Testing.TestHarnessConfig.HeteroPhysUlp;
             int heteroTick = DXGame.Current?.IAIterationInt ?? 0;
             int midpointMode = ZombieMidpointCanceller.BeginPhysicsStep(posScaleInt, velScaleInt, 1);
 
@@ -4337,8 +4377,14 @@ namespace TABCoopMod.Determinism
     public sealed class DeterministicSavePayload
     {
         public const int Magic = 0x54444554; // "TDET"
-        public const int CurrentVersion = 8;
+        public const int CurrentVersion = 9;
         public const string ScriptVarKey = "TABCoop_DetState";
+
+        public sealed class FireFadeStateEntry
+        {
+            public ulong EntityId;
+            public int RemainingTicks;
+        }
 
         public sealed class DeferredRoamerState
         {
@@ -4373,6 +4419,8 @@ namespace TABCoopMod.Determinism
         {
             public ulong EntityId;
             public float EntityAngle;
+            public bool HasPhysAngle;
+            public float PhysAngle;
             public float PosX;
             public float PosY;
             public float PhysPosX;
@@ -4546,6 +4594,11 @@ namespace TABCoopMod.Determinism
         public List<FlowCacheSeedState> FlowCacheSeeds = new List<FlowCacheSeedState>();
         public List<PendingFlowQueryKey> PendingFlowQueryKeys = new List<PendingFlowQueryKey>();
         public List<DeferredRoamerState> DeferredRoamerMobilizations = new List<DeferredRoamerState>();
+        public bool HasChaseGrid;
+        public int ChaseGridDim;
+        public int ChaseGridCol;
+        public uint[] ChaseGridMasks;
+        public List<FireFadeStateEntry> FireFadeStates = new List<FireFadeStateEntry>();
 
         public byte[] SerializeToBytes()
         {
@@ -4652,6 +4705,7 @@ namespace TABCoopMod.Determinism
                 if (d.HasProjectile) flags |= 16384u;
                 if (d.MovPendingPath != null && d.MovPendingPath.Count > 0) flags |= 32768u;
                 if (d.RallyPath != null && d.RallyPath.Count > 0) flags |= 65536u;
+                if (d.PhysAngle != 0f) flags |= 131072u;
                 w.Write(flags);
                 w.Write(d.EntityAngle);
                 w.Write(d.PosX);
@@ -4743,6 +4797,10 @@ namespace TABCoopMod.Determinism
                         w.Write(d.RallyPath[k].Y);
                     }
                 }
+                if ((flags & 131072) != 0)
+                {
+                    w.Write(d.PhysAngle);
+                }
             }
 
             int fsCnt = FlowCacheSeeds?.Count ?? 0;
@@ -4780,6 +4838,24 @@ namespace TABCoopMod.Determinism
                 w.Write(dm.DueTick);
                 w.Write(dm.HardDeadlineTick);
                 w.Write(dm.EntityId);
+            }
+
+            w.Write(HasChaseGrid && ChaseGridMasks != null && ChaseGridDim > 0 && ChaseGridMasks.Length == ChaseGridDim * ChaseGridDim);
+            if (HasChaseGrid && ChaseGridMasks != null && ChaseGridDim > 0 && ChaseGridMasks.Length == ChaseGridDim * ChaseGridDim)
+            {
+                w.Write(ChaseGridDim);
+                w.Write(ChaseGridCol);
+                for (int i = 0; i < ChaseGridMasks.Length; i++)
+                    w.Write(ChaseGridMasks[i]);
+            }
+
+            int ffCnt = FireFadeStates?.Count ?? 0;
+            w.Write(ffCnt);
+            for (int i = 0; i < ffCnt; i++)
+            {
+                var ff = FireFadeStates[i];
+                w.Write(ff.EntityId);
+                w.Write(ff.RemainingTicks);
             }
         }
 
@@ -5148,6 +5224,11 @@ namespace TABCoopMod.Determinism
                                 d.RallyPath.Add(new PointF(r.ReadSingle(), r.ReadSingle()));
                         }
                     }
+                    if ((flags & 131072) != 0)
+                    {
+                        d.HasPhysAngle = true;
+                        d.PhysAngle = r.ReadSingle();
+                    }
                     p.DynamicPhysicsEntities.Add(d);
                 }
             }
@@ -5206,6 +5287,40 @@ namespace TABCoopMod.Determinism
                             DueTick = r.ReadInt32(),
                             HardDeadlineTick = r.ReadInt32(),
                             EntityId = r.ReadUInt64()
+                        });
+                    }
+                }
+            }
+
+            if (ver >= 9)
+            {
+                bool hasChase = r.ReadBoolean();
+                if (hasChase)
+                {
+                    int cDim = r.ReadInt32();
+                    int cCol = r.ReadInt32();
+                    if (cDim <= 0 || cDim > 128) return null;
+                    int total = cDim * cDim;
+                    var masks = new uint[total];
+                    for (int i = 0; i < total; i++)
+                        masks[i] = r.ReadUInt32();
+                    p.HasChaseGrid = true;
+                    p.ChaseGridDim = cDim;
+                    p.ChaseGridCol = cCol;
+                    p.ChaseGridMasks = masks;
+                }
+
+                int ffCnt = r.ReadInt32();
+                if (ffCnt < 0 || ffCnt > 65536) return null;
+                if (ffCnt > 0)
+                {
+                    p.FireFadeStates = new List<FireFadeStateEntry>(ffCnt);
+                    for (int i = 0; i < ffCnt; i++)
+                    {
+                        p.FireFadeStates.Add(new FireFadeStateEntry
+                        {
+                            EntityId = r.ReadUInt64(),
+                            RemainingTicks = r.ReadInt32()
                         });
                     }
                 }

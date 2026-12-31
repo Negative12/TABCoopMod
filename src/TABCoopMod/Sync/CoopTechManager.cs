@@ -692,6 +692,88 @@ namespace TABCoopMod.Sync
         }
 
         /// <summary>
+        /// Rebuilds the preview-free _realEnergyGrid directly from completed CommandCenter and active
+        /// CEnergyTransferer entities when TABModLoader triggers RebuildEnergyMap from DedicatedSimWorker
+        /// while the player's local UI hover cursor has an active energy preview on the shared grid.
+        /// </summary>
+        public static void RebuildCleanEnergyGridFromScene()
+        {
+            var game = DXGame.Current;
+            var level = DXLevel.Current;
+            int nCells = level?.NCells ?? DXWorldGrid.NCells;
+            var terrain = GameBridge.GetTerrainResourceCells();
+            if (game == null || nCells <= 0 || terrain == null)
+                return;
+
+            var clean = new ushort[nCells, nCells];
+            var ccs = GameBridge.GetEnergyAnchorCommandCenters();
+            for (int i = 0; i < ccs.Count; i++)
+            {
+                var cc = ccs[i];
+                if (cc == null || cc.Disposed) continue;
+                int r = GameBridge.GetEntityEnergyTransferRadius(cc);
+                if (r > 0)
+                    StampCleanEnergyCircle(clean, terrain, nCells, cc.Cell, r, isCc: true);
+            }
+
+            Type tEt = GameBridge.TypeCEnergyTransferer;
+            if (tEt != null)
+            {
+                foreach (var comp in game.ComponentsOfType(tEt))
+                {
+                    var ent = comp?.Entity;
+                    if (ent == null || ent.Disposed) continue;
+                    if (GameBridge.IsCommandCenter(ent)) continue;
+                    if (!GameBridge.IsEntityEnabled(ent) || GameBridge.IsBuildingBeingBuilt(ent) || GameBridge.IsBuildingInfected(ent))
+                        continue;
+                    int r = GameBridge.GetEntityEnergyTransferRadius(ent);
+                    if (r > 0)
+                        StampCleanEnergyCircle(clean, terrain, nCells, ent.Cell, r, isCc: false);
+                }
+            }
+
+            lock (_energyGridLock)
+            {
+                _realEnergyGrid = clean;
+                _realEnergyGridNCells = nCells;
+            }
+        }
+
+        private static void StampCleanEnergyCircle(
+            ushort[,] grid,
+            ZXTerrainResourceType[,] terrain,
+            int nCells,
+            Point center,
+            int radius,
+            bool isCc)
+        {
+            int effRadius = radius + 1;
+            int minX = Math.Max(0, center.X - effRadius);
+            int maxX = Math.Min(nCells - 1, center.X + effRadius);
+            int minY = Math.Max(0, center.Y - effRadius);
+            int maxY = Math.Min(nCells - 1, center.Y + effRadius);
+            long r2 = (long)effRadius * effRadius;
+            for (int x = minX; x <= maxX; x++)
+            {
+                long dx = x - center.X;
+                long dx2 = dx * dx;
+                for (int y = minY; y <= maxY; y++)
+                {
+                    long dy = y - center.Y;
+                    if (dx2 + dy * dy >= r2) continue;
+                    if (!isCc)
+                    {
+                        var t = terrain[x, y];
+                        if (t == ZXTerrainResourceType.Mountain || t == ZXTerrainResourceType.Sea)
+                            continue;
+                    }
+                    if (grid[x, y] < ushort.MaxValue)
+                        grid[x, y]++;
+                }
+            }
+        }
+
+        /// <summary>
         /// Applies an incremental non-preview (isPreview == false) energy update matching engine
         /// ZXSystemMapLayers.#=zMxZdonzH58cOsMui6Q== semantics, completely ignoring local cursor previews.
         /// </summary>
@@ -984,7 +1066,7 @@ namespace TABCoopMod.Sync
                 var activeShock = new List<KeyValuePair<ulong, int>>(_shockSlowExpireTicks.Count);
                 foreach (var kv in _shockSlowExpireTicks)
                 {
-                    if (kv.Value > curTick)
+                    if (kv.Value >= curTick)
                         activeShock.Add(kv);
                 }
                 activeShock.Sort((a, b) => a.Key.CompareTo(b.Key));
@@ -1061,36 +1143,19 @@ namespace TABCoopMod.Sync
         }
 
         /// <summary>
-        /// Order-independent 64-bit hash folded into StateHasher so any divergence in custom tech
-        /// unlocks, permanent Wonder flags, or active ShockingTower slow-attack debuffs is caught immediately.
+        /// Order-independent 64-bit hash folded into StateHasher HardHash covering permanent custom tech
+        /// unlocks and Wonder flags. Transient per-entity _shockSlowExpireTicks are intentionally excluded
+        /// so a 1-tick ShockingTower hit timing diff never triggers Multi-Faction economy overwrites or L2 reloads.
         /// </summary>
         public static ulong ComputeHash()
         {
             if (!IsFeatureEnabled) return 0UL;
 
-            int curTick = DXGame.Current?.IAIterationInt ?? 0;
             ulong h = 0x7F4A7C159E3779B9UL;
             h = Mix(h, (ulong)((AcademyEverCompleted ? 1 : 0) | (SpireEverCompleted ? 2 : 0) | (ForceFullGridMobilityBonus ? 4 : 0)));
             h = Mix(h, _unlockedMask[1]);
             h = Mix(h, _unlockedMask[2]);
             h = Mix(h, _unlockedMask[3]);
-
-            ulong sum = 0UL;
-            ulong xor = 0UL;
-            int activeCount = 0;
-            foreach (var kv in _shockSlowExpireTicks)
-            {
-                if (kv.Value <= curTick) continue;
-                activeCount++;
-                ulong entry = (kv.Key * 0x9E3779B97F4A7C15UL) ^ ((ulong)(uint)kv.Value * 0xBF58476D1CE4E5B9UL);
-                entry ^= entry >> 30;
-                entry *= 0xBF58476D1CE4E5B9UL;
-                sum = unchecked(sum + entry);
-                xor ^= entry;
-            }
-            h = Mix(h, (uint)activeCount);
-            h = Mix(h, sum);
-            h = Mix(h, xor);
             return h;
         }
 

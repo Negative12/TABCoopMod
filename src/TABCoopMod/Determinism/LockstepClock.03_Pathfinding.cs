@@ -1547,12 +1547,16 @@ namespace TABCoopMod.Determinism
             foreach (var kv in flowKeyCounts)
             {
                 bool alreadyCached = false;
+                int prevCount = 0;
                 lock (_flowCacheLock)
                 {
-                    if (_cachedFlowVersion == curVer && _flowCache.ContainsKey(kv.Key))
-                        alreadyCached = true;
+                    if (_cachedFlowVersion == curVer)
+                    {
+                        alreadyCached = _flowCache.ContainsKey(kv.Key);
+                        _targetQueryCounts.TryGetValue(kv.Key, out prevCount);
+                    }
                 }
-                if (kv.Value >= 3 || alreadyCached)
+                if (prevCount + kv.Value >= 3 || alreadyCached)
                     flowKeysList.Add(kv.Key);
             }
 
@@ -1638,27 +1642,14 @@ namespace TABCoopMod.Determinism
                 if (_cachedFlowVersion != curVer)
                     return;
 
-                foreach (var kv in _targetQueryCounts)
+                // 1. Export active cached FlowFields FIRST in exact _flowCacheOrder FIFO eviction order
+                //    (oldest -> newest) so reloaded peers evict the exact same FlowFields at MaxFlowCacheEntries.
+                var emittedCached = new HashSet<FlowKey>();
+                foreach (var fk in _flowCacheOrder)
                 {
-                    bool hasFlow = _flowCache.ContainsKey(kv.Key);
-                    if (kv.Value <= 0 && !hasFlow) continue;
-                    flowSeeds.Add(new DeterministicSavePayload.FlowCacheSeedState
-                    {
-                        CellSize = kv.Key.CellSize,
-                        TargetX = kv.Key.TargetX,
-                        TargetY = kv.Key.TargetY,
-                        Mask = kv.Key.Mask,
-                        NearPath = kv.Key.NearPath,
-                        QueryCount = kv.Value,
-                        HasFlow = hasFlow
-                    });
-                    if (!hasFlow && kv.Value > 0 && kv.Value < 3)
-                        pendingTargets.Add(kv.Key);
-                }
-
-                foreach (var fk in _flowCache.Keys)
-                {
-                    if (_targetQueryCounts.ContainsKey(fk)) continue;
+                    if (!_flowCache.ContainsKey(fk) || !emittedCached.Add(fk))
+                        continue;
+                    int qCount = _targetQueryCounts.TryGetValue(fk, out int qc) && qc > 0 ? qc : 3;
                     flowSeeds.Add(new DeterministicSavePayload.FlowCacheSeedState
                     {
                         CellSize = fk.CellSize,
@@ -1666,10 +1657,59 @@ namespace TABCoopMod.Determinism
                         TargetY = fk.TargetY,
                         Mask = fk.Mask,
                         NearPath = fk.NearPath,
-                        QueryCount = 3,
+                        QueryCount = qCount,
                         HasFlow = true
                     });
                 }
+
+                // 2. Append any cached entries not present in _flowCacheOrder (defensive) + non-cached pending counts sorted canonically.
+                var tailSeeds = new List<DeterministicSavePayload.FlowCacheSeedState>();
+                foreach (var fk in _flowCache.Keys)
+                {
+                    if (!emittedCached.Add(fk)) continue;
+                    int qCount = _targetQueryCounts.TryGetValue(fk, out int qc) && qc > 0 ? qc : 3;
+                    tailSeeds.Add(new DeterministicSavePayload.FlowCacheSeedState
+                    {
+                        CellSize = fk.CellSize,
+                        TargetX = fk.TargetX,
+                        TargetY = fk.TargetY,
+                        Mask = fk.Mask,
+                        NearPath = fk.NearPath,
+                        QueryCount = qCount,
+                        HasFlow = true
+                    });
+                }
+
+                foreach (var kv in _targetQueryCounts)
+                {
+                    if (emittedCached.Contains(kv.Key) || kv.Value <= 0) continue;
+                    tailSeeds.Add(new DeterministicSavePayload.FlowCacheSeedState
+                    {
+                        CellSize = kv.Key.CellSize,
+                        TargetX = kv.Key.TargetX,
+                        TargetY = kv.Key.TargetY,
+                        Mask = kv.Key.Mask,
+                        NearPath = kv.Key.NearPath,
+                        QueryCount = kv.Value,
+                        HasFlow = false
+                    });
+                    if (kv.Value > 0 && kv.Value < 3)
+                        pendingTargets.Add(kv.Key);
+                }
+
+                tailSeeds.Sort((a, b) =>
+                {
+                    int c = a.CellSize.CompareTo(b.CellSize);
+                    if (c != 0) return c;
+                    c = a.TargetX.CompareTo(b.TargetX);
+                    if (c != 0) return c;
+                    c = a.TargetY.CompareTo(b.TargetY);
+                    if (c != 0) return c;
+                    c = a.Mask.CompareTo(b.Mask);
+                    if (c != 0) return c;
+                    return a.NearPath.CompareTo(b.NearPath);
+                });
+                flowSeeds.AddRange(tailSeeds);
             }
 
             if (_cachedGridVersion == curVer && pendingTargets.Count > 0)
@@ -1699,18 +1739,6 @@ namespace TABCoopMod.Determinism
                 }
             }
 
-            flowSeeds.Sort((a, b) =>
-            {
-                int c = a.CellSize.CompareTo(b.CellSize);
-                if (c != 0) return c;
-                c = a.TargetX.CompareTo(b.TargetX);
-                if (c != 0) return c;
-                c = a.TargetY.CompareTo(b.TargetY);
-                if (c != 0) return c;
-                c = a.Mask.CompareTo(b.Mask);
-                if (c != 0) return c;
-                return a.NearPath.CompareTo(b.NearPath);
-            });
             pendingKeys.Sort((a, b) =>
             {
                 int c = a.CellSize.CompareTo(b.CellSize);

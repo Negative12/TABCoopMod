@@ -781,7 +781,9 @@ namespace TABCoopMod.Patches
                             cellY + 0.5f,
                             alignMoveTarget: true,
                             onlyIfLocalIdle: true);
-                        PollAndScheduleHostBossIntents(0);
+                        int liveTick = DXGame.Current?.IAIterationInt ?? 0;
+                        if (liveTick > 0)
+                            PollAndScheduleHostBossIntents(liveTick);
                     }
                     break;
                 }
@@ -790,9 +792,9 @@ namespace TABCoopMod.Patches
                 {
                     if (GameBridge.IsCommandCenter(ent) || GameBridge.IsBuildingInfected(ent))
                         break;
-                    // Only accept client-initiated infection if a live zombie is actually adjacent (<= 2.6 cells) on Host
+                    // Only accept client-initiated infection if a live zombie is actually nearby on Host
                     Rectangle probe = ent.CellArea;
-                    probe.Inflate(3, 3);
+                    probe.Inflate(5, 5);
                     var near = DXWorldGrid.EntitiesAtCellArea(probe, uint.MaxValue);
                     bool zombieAdjacent = false;
                     if (near != null)

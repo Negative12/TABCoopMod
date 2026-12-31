@@ -1647,6 +1647,147 @@ namespace TABCoopMod.Tests
             }
         }
 
+        [Fact]
+        public void PureLockstepL3Reload_EscalatesUnhealableCombatEconAndIdDriftOnlyWhenAsyncAlignDisabled()
+        {
+            // When async alignment is still active, pure-lockstep L3 escalation stays off.
+            Assert.False(CoopSessionManager.EvaluatePureLockstepL3Reload(false, 10, 10, 10, out string r0));
+            Assert.Null(r0);
+
+            // Below thresholds in pure-lockstep mode -> no premature reload.
+            Assert.False(CoopSessionManager.EvaluatePureLockstepL3Reload(true, 2, 1, 2, out string r1));
+            Assert.Null(r1);
+
+            // Persistent combat divergence (3 epochs = ~6s) -> L3 lockstepCombat.
+            Assert.True(CoopSessionManager.EvaluatePureLockstepL3Reload(true, 3, 0, 0, out string r2));
+            Assert.Equal("L3:lockstepCombat x3", r2);
+
+            // Persistent economy divergence (2 epochs = ~4s) -> L3 lockstepEcon (highest priority).
+            Assert.True(CoopSessionManager.EvaluatePureLockstepL3Reload(true, 5, 2, 5, out string r3));
+            Assert.Equal("L3:lockstepEcon x2", r3);
+
+            // Persistent ID-counter divergence (3 epochs = ~6s) -> L3 lockstepIdDrift.
+            Assert.True(CoopSessionManager.EvaluatePureLockstepL3Reload(true, 1, 0, 3, out string r4));
+            Assert.Equal("L3:lockstepIdDrift x3", r4);
+
+            // Persistent pure coarse-grid position divergence (4 epochs = ~8s) -> L3 lockstepCoarsePos.
+            Assert.False(CoopSessionManager.EvaluatePureLockstepL3Reload(true, 0, 0, 0, out string r5a, consecutiveCoarsePosMismatch: 3));
+            Assert.Null(r5a);
+            Assert.True(CoopSessionManager.EvaluatePureLockstepL3Reload(true, 0, 0, 0, out string r5b, consecutiveCoarsePosMismatch: 4));
+            Assert.Equal("L3:lockstepCoarsePos x4", r5b);
+        }
+
+        [Fact]
+        public void RoomSyncRiskEvaluator_ClassifiesOptimalVanillaCrossPlatformTierBAndTierCAccurately()
+        {
+            var peers = new List<Networking.PeerInfo>
+            {
+                new Networking.PeerInfo { PlayerId = 1, PlayerName = "Host" },
+                new Networking.PeerInfo { PlayerId = 2, PlayerName = "Client" }
+            };
+            var winFp = new RuntimeEnvFingerprint
+            {
+                PlatformKind = SyncPlatformKind.WindowsX64,
+                Flags = RuntimeEnvFlags.Fma3Enabled,
+                CoreMathHash = 0x1111UL,
+                TransMathHash = 0x2222UL
+            };
+            var winNoFma = new RuntimeEnvFingerprint
+            {
+                PlatformKind = SyncPlatformKind.WindowsX64,
+                Flags = RuntimeEnvFlags.None,
+                CoreMathHash = 0x1111UL,
+                TransMathHash = 0x3333UL
+            };
+            var protonFp = new RuntimeEnvFingerprint
+            {
+                PlatformKind = SyncPlatformKind.WineOrProton,
+                Flags = RuntimeEnvFlags.Fma3Enabled,
+                CoreMathHash = 0x1111UL,
+                TransMathHash = 0x2222UL
+            };
+            var coreDiffFp = new RuntimeEnvFingerprint
+            {
+                PlatformKind = SyncPlatformKind.WindowsX64,
+                Flags = RuntimeEnvFlags.Fma3Enabled,
+                CoreMathHash = 0x9999UL,
+                TransMathHash = 0x2222UL
+            };
+
+            // 1. Native Win x64 + DetPhys ON + matching core math (even with mixed FMA3) -> Low
+            var rLow = RuntimeSyncEnvProbe.EvaluateRoomRisk(
+                peers,
+                new Dictionary<byte, RuntimeEnvFingerprint> { [1] = winFp, [2] = winNoFma },
+                experimentalPhysicsOverride: true,
+                experimentalParallelLogic: true,
+                hasVersionMismatch: false,
+                versionMismatchSummary: "",
+                hasUnconfirmedMods: false,
+                hasConfirmedMods: false,
+                localAudits: Array.Empty<SubModAuditRecord>());
+            Assert.Equal(RoomSyncRiskLevel.Low, rLow.Level);
+            Assert.False(rLow.HasCrossPlatform);
+            Assert.False(rLow.HasCoreMathMismatch);
+            Assert.True(rLow.HasTransMathMismatch);
+            Assert.Equal(string.Empty, rLow.BannerNotice);
+
+            // 2. Native Win x64 + DetPhys OFF -> Info (advises Fixed-Point Physics)
+            var rInfo = RuntimeSyncEnvProbe.EvaluateRoomRisk(
+                peers,
+                new Dictionary<byte, RuntimeEnvFingerprint> { [1] = winFp, [2] = winFp },
+                experimentalPhysicsOverride: false,
+                experimentalParallelLogic: false,
+                hasVersionMismatch: false,
+                versionMismatchSummary: "",
+                hasUnconfirmedMods: false,
+                hasConfirmedMods: false,
+                localAudits: Array.Empty<SubModAuditRecord>());
+            Assert.Equal(RoomSyncRiskLevel.Info, rInfo.Level);
+
+            // 3. Cross-platform Proton/Wine peer -> Elevated + non-empty BannerNotice naming peer
+            var rProton = RuntimeSyncEnvProbe.EvaluateRoomRisk(
+                peers,
+                new Dictionary<byte, RuntimeEnvFingerprint> { [1] = winFp, [2] = protonFp },
+                experimentalPhysicsOverride: true,
+                experimentalParallelLogic: true,
+                hasVersionMismatch: false,
+                versionMismatchSummary: "",
+                hasUnconfirmedMods: false,
+                hasConfirmedMods: false,
+                localAudits: Array.Empty<SubModAuditRecord>());
+            Assert.Equal(RoomSyncRiskLevel.Elevated, rProton.Level);
+            Assert.True(rProton.HasCrossPlatform);
+            Assert.Contains("P2", rProton.CompactSummary);
+            Assert.False(string.IsNullOrEmpty(rProton.BannerNotice));
+
+            // 4. Tier B script mod -> Elevated; Tier C script mod -> High
+            var tierBAudit = new[] { new SubModAuditRecord { Id = "ModB", Name = "ModB", Version = "1.0", Safety = SubModSyncSafety.SyncAffecting, RiskTier = SubModSyncRiskTier.TierB_LogicDll, Reason = "Hook CLife.AddDamage" } };
+            var rTierB = RuntimeSyncEnvProbe.EvaluateRoomRisk(
+                peers,
+                new Dictionary<byte, RuntimeEnvFingerprint> { [1] = winFp, [2] = winFp },
+                true, true, false, "", true, false, tierBAudit);
+            Assert.Equal(RoomSyncRiskLevel.Elevated, rTierB.Level);
+            Assert.True(rTierB.HasTierBMod);
+            Assert.False(rTierB.HasTierCMod);
+
+            var tierCAudit = new[] { new SubModAuditRecord { Id = "ModC", Name = "ModC", Version = "1.0", Safety = SubModSyncSafety.SyncAffecting, RiskTier = SubModSyncRiskTier.TierC_HighRiskDll, Reason = "Random..ctor" } };
+            var rTierC = RuntimeSyncEnvProbe.EvaluateRoomRisk(
+                peers,
+                new Dictionary<byte, RuntimeEnvFingerprint> { [1] = winFp, [2] = winFp },
+                true, true, false, "", true, false, tierCAudit);
+            Assert.Equal(RoomSyncRiskLevel.High, rTierC.Level);
+            Assert.True(rTierC.HasTierCMod);
+
+            // 5. Core Math/LUT probe mismatch -> High
+            var rCoreDiff = RuntimeSyncEnvProbe.EvaluateRoomRisk(
+                peers,
+                new Dictionary<byte, RuntimeEnvFingerprint> { [1] = winFp, [2] = coreDiffFp },
+                true, true, false, "", false, false, Array.Empty<SubModAuditRecord>());
+            Assert.Equal(RoomSyncRiskLevel.High, rCoreDiff.Level);
+            Assert.True(rCoreDiff.HasCoreMathMismatch);
+            Assert.False(string.IsNullOrEmpty(rCoreDiff.FullDetailText));
+        }
+
         private static void SetEntityIdAndCell(DXEntity entity, ulong id, int cellX, int cellY)
         {
             var fId = AccessTools.Field(typeof(DXEntity), "_ID") ?? AccessTools.Field(typeof(DXEntity), "ID");

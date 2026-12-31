@@ -124,7 +124,9 @@ namespace TABCoopMod.Determinism
         internal static bool CanUseOffMapDynamicPark
         {
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            get => OffMapDynamicParkEnabled && LockstepClock.NativePhysicsDirectAccessor.IsEnabled;
+            get => OffMapDynamicParkEnabled
+                && (DeterministicPhysics.DeterministicPhysicsWorld.IsActive
+                    || LockstepClock.NativePhysicsDirectAccessor.IsEnabled);
         }
 
         // =====================================================================
@@ -1775,17 +1777,81 @@ namespace TABCoopMod.Determinism
                 {
                     if (stepSpeed < 0f)
                     {
-                        PointF checkVel;
                         if (detPhys)
-                            DeterministicPhysics.DeterministicPhysicsWorld.TryReadVelFast(h, out checkVel);
-                        else
-                            checkVel = LockstepClock.NativePhysicsDirectAccessor.ReadVel(h);
-                        if (checkVel.LengthSquared() >= 0.01f)
                         {
-                            fb.Add(i);
-                            continue;
+                            if (DeterministicPhysics.DeterministicPhysicsWorld.TryReadVelQ16(h, out int checkVx, out int checkVy))
+                            {
+                                ulong vSq = (ulong)((long)checkVx * checkVx) + (ulong)((long)checkVy * checkVy);
+                                if (vSq >= 42949673UL) // 0.01 * 2^32
+                                {
+                                    fb.Add(i);
+                                    continue;
+                                }
+                            }
+                        }
+                        else
+                        {
+                            PointF checkVel = LockstepClock.NativePhysicsDirectAccessor.ReadVel(h);
+                            if (checkVel.LengthSquared() >= 0.01f)
+                            {
+                                fb.Add(i);
+                                continue;
+                            }
                         }
                     }
+                    fastCount++;
+                    continue;
+                }
+
+                if (detPhys && TestHarnessConfig.HeteroLogicUlp == 0 && !TestHarnessConfig.ProbeUlpCross)
+                {
+                    if (!DeterministicPhysics.DeterministicPhysicsWorld.TryReadStateForPhys1Q16(
+                            h, out int vxQ16, out int vyQ16, out int massQ8, out long curFxQ16, out long curFyQ16))
+                    {
+                        fb.Add(i);
+                        continue;
+                    }
+
+                    if (spriteToSync != null)
+                        _fastSetSpriteProg(spriteToSync, syncedProg);
+
+                    // Pure-integer Q16 steering force: eliminates cross-CPU float Normalize()/FMA/FTZ
+                    // rounding differences and FloatToForceQ16 boundary crossings across awake hordes.
+                    PointF entPos = _fastGetRawPos(ent);
+                    long dxQ16 = (long)DeterministicPhysics.FixedMath.FloatToQ16(targetDest.X) - DeterministicPhysics.FixedMath.FloatToQ16(entPos.X);
+                    long dyQ16 = (long)DeterministicPhysics.FixedMath.FloatToQ16(targetDest.Y) - DeterministicPhysics.FixedMath.FloatToQ16(entPos.Y);
+                    long speedQ16 = DeterministicPhysics.FixedMath.FloatToQ16(stepSpeed);
+                    ulong distSqQ32 = (ulong)(dxQ16 * dxQ16) + (ulong)(dyQ16 * dyQ16);
+                    ulong speedSqQ32 = (ulong)(speedQ16 * speedQ16);
+
+                    long desiredVxQ16, desiredVyQ16;
+                    bool popNext = distSqQ32 <= (speedSqQ32 / 144UL);
+                    if (popNext)
+                    {
+                        _fastSetMovPopFlag(ent, true);
+                        desiredVxQ16 = dxQ16;
+                        desiredVyQ16 = dyQ16;
+                    }
+                    else
+                    {
+                        long distQ16 = DeterministicPhysics.FixedMath.ISqrt64(distSqQ32);
+                        if (distQ16 > 0L)
+                        {
+                            desiredVxQ16 = (dxQ16 * speedQ16) / distQ16;
+                            desiredVyQ16 = (dyQ16 * speedQ16) / distQ16;
+                        }
+                        else
+                        {
+                            desiredVxQ16 = 0L;
+                            desiredVyQ16 = 0L;
+                        }
+                    }
+
+                    long numX = (desiredVxQ16 - vxQ16) * (long)massQ8 * 12L;
+                    long numY = (desiredVyQ16 - vyQ16) * (long)massQ8 * 12L;
+                    long dfxQ16 = numX >= 0L ? ((numX + 128L) >> 8) : -(((-numX) + 128L) >> 8);
+                    long dfyQ16 = numY >= 0L ? ((numY + 128L) >> 8) : -(((-numY) + 128L) >> 8);
+                    DeterministicPhysics.DeterministicPhysicsWorld.WriteForceDirectQ16(h, curFxQ16 + dfxQ16, curFyQ16 + dfyQ16);
                     fastCount++;
                     continue;
                 }
@@ -1816,12 +1882,12 @@ namespace TABCoopMod.Determinism
                 if (spriteToSync != null)
                     _fastSetSpriteProg(spriteToSync, syncedProg);
 
-                PointF entPos = _fastGetRawPos(ent);
-                PointF diff = targetDest.Minus(entPos);
+                PointF entPosFallback = _fastGetRawPos(ent);
+                PointF diff = targetDest.Minus(entPosFallback);
 
-                bool popNext = (double)diff.LengthSquared() <= (double)(stepSpeed * stepSpeed) / 144.0;
+                bool popNextFallback = (double)diff.LengthSquared() <= (double)(stepSpeed * stepSpeed) / 144.0;
                 PointF newForce;
-                if (popNext)
+                if (popNextFallback)
                 {
                     _fastSetMovPopFlag(ent, true);
                     newForce = diff.Minus(vel).Multiply(mass / (1f / 12f)).Add(curForce);
@@ -2730,8 +2796,12 @@ namespace TABCoopMod.Determinism
             if (_fastGetCompEntity != null)
             {
                 DXEntity wOwner = _fastGetCompEntity(watcher);
-                if (wOwner != null && (_tZombie == null || !_tZombie.IsInstanceOfType(wOwner)))
+                if (wOwner != null
+                    && (wOwner.ID & 0x8000000000000000UL) == 0UL
+                    && (_tZombie == null || !_tZombie.IsInstanceOfType(wOwner)))
+                {
                     _playerWatchCallsThisTick++;
+                }
             }
 
             if (!_playerWatchWindowActive)
@@ -3255,8 +3325,9 @@ namespace TABCoopMod.Determinism
         /// <summary>
         /// Stateless, order-independent deterministic off-map coordinate for parked dynamic bodies
         /// (M6 kinematic and Stage 5A dormant). Spreads bodies across a 1024x1024 grid (1,048,576 cells,
-        /// 2.0-cell spacing) at [-4096..-6142], eliminating O(K^2) Chipmunk2D BBTree overlap checks
-        /// without ever calling Body_SetType(Static) or mutating staticShapes.
+        /// 2.0-cell spacing) at [-3070..-1024], safely inside FixedMath.MaxSafeCoordQ16 (+-4096) and
+        /// outside DeterministicPhysicsEngine's near off-map window (-64..576), eliminating both
+        /// Chipmunk2D O(K^2) BBTree overlap and DetPhys O(N) _onMapUngriddedDynSlots scans.
         /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static PointF ComputeDeterministicOffMapParkPos(ulong entityId)
@@ -3267,8 +3338,8 @@ namespace TABCoopMod.Determinism
             h ^= h >> 13;
             h *= 0xC2B2AE35u;
             h ^= h >> 16;
-            float x = -4096f - (h & 1023u) * 2.0f;
-            float y = -4096f - ((h >> 10) & 1023u) * 2.0f;
+            float x = -1024f - (h & 1023u) * 2.0f;
+            float y = -1024f - ((h >> 10) & 1023u) * 2.0f;
             return new PointF(x, y);
         }
 
@@ -3289,16 +3360,18 @@ namespace TABCoopMod.Determinism
             public DXEntity Ent;
             public DXPhysicBody Body;
             public PointF CurPos;
+            public long CurXQ16;
+            public long CurYQ16;
             public Point CurCell;
-            public float Dx;
-            public float Dy;
-            public float StepDist;
-            public float CandX;
-            public float CandY;
+            public long DxQ16;
+            public long DyQ16;
+            public long StepDistQ16;
+            public long CandXQ16;
+            public long CandYQ16;
             public int NextCellX;
             public int NextCellY;
             public uint PathMask;
-            public float LaneShift;
+            public long LaneShiftQ16;
             public bool WantPopWaypoint;
         }
 
@@ -4299,6 +4372,67 @@ namespace TABCoopMod.Determinism
             return 4;
         }
 
+        internal static int GetFlankCandidatesQ16(
+            int curX,
+            int curY,
+            int nextX,
+            int nextY,
+            long dxQ16,
+            long dyQ16,
+            bool preferPosPerp,
+            int[] outX,
+            int[] outY)
+        {
+            if (outX == null || outY == null || outX.Length < 4 || outY.Length < 4)
+                return 0;
+
+            int px = nextX > curX ? 1 : (nextX < curX ? -1 : 0);
+            int py = nextY > curY ? 1 : (nextY < curY ? -1 : 0);
+            if (px == 0 && py == 0)
+            {
+                long absDx = dxQ16 >= 0L ? dxQ16 : -dxQ16;
+                long absDy = dyQ16 >= 0L ? dyQ16 : -dyQ16;
+                if (absDx >= absDy)
+                    px = dxQ16 >= 0L ? 1 : -1;
+                else
+                    py = dyQ16 >= 0L ? 1 : -1;
+            }
+
+            int pSign = preferPosPerp ? 1 : -1;
+            if (py == 0)
+            {
+                outX[0] = curX + px; outY[0] = curY + pSign;
+                outX[1] = curX;      outY[1] = curY + pSign;
+                outX[2] = curX + px; outY[2] = curY - pSign;
+                outX[3] = curX;      outY[3] = curY - pSign;
+                return 4;
+            }
+            if (px == 0)
+            {
+                outX[0] = curX + pSign; outY[0] = curY + py;
+                outX[1] = curX + pSign; outY[1] = curY;
+                outX[2] = curX - pSign; outY[2] = curY + py;
+                outX[3] = curX - pSign; outY[3] = curY;
+                return 4;
+            }
+
+            if (preferPosPerp)
+            {
+                outX[0] = curX + px; outY[0] = curY;
+                outX[1] = curX;      outY[1] = curY + py;
+                outX[2] = curX + px; outY[2] = curY - py;
+                outX[3] = curX - px; outY[3] = curY + py;
+            }
+            else
+            {
+                outX[0] = curX;      outY[0] = curY + py;
+                outX[1] = curX + px; outY[1] = curY;
+                outX[2] = curX - px; outY[2] = curY + py;
+                outX[3] = curX + px; outY[3] = curY - py;
+            }
+            return 4;
+        }
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static bool CanStepBetweenCellsCore(
             int curX,
@@ -4316,34 +4450,88 @@ namespace TABCoopMod.Determinism
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static void QuantizeAndClampKinematicCoord(
-            float rawX,
-            float rawY,
+        private static void QuantizeAndClampKinematicCoordQ16(
+            long rawXQ16,
+            long rawYQ16,
             int nCells,
-            double scale,
-            double invScale,
-            float maxCoord,
+            int posScaleInt,
+            out long qxQ16,
+            out long qyQ16,
             out float qx,
             out float qy,
             out int cellX,
             out int cellY)
         {
-            qx = (float)(Math.Round(rawX * scale) * invScale);
-            qy = (float)(Math.Round(rawY * scale) * invScale);
-            if (qx < 0f) qx = 0f; else if (qx >= nCells) qx = maxCoord;
-            if (qy < 0f) qy = 0f; else if (qy >= nCells) qy = maxCoord;
-            cellX = (int)qx;
-            cellY = (int)qy;
+            const long One = DeterministicPhysics.FixedMath.One;
+            int safeScale = posScaleInt > 0 ? posScaleInt : 1024;
+            if (safeScale <= 65536 && (65536 % safeScale) == 0)
+            {
+                long stepQ16 = One / safeScale;
+                long halfStepQ16 = stepQ16 >> 1;
+                long maxQ16 = ((long)nCells << DeterministicPhysics.FixedMath.Shift) - stepQ16;
+
+                qxQ16 = rawXQ16 <= 0L ? 0L : (((rawXQ16 + halfStepQ16) / stepQ16) * stepQ16);
+                qyQ16 = rawYQ16 <= 0L ? 0L : (((rawYQ16 + halfStepQ16) / stepQ16) * stepQ16);
+                if (qxQ16 > maxQ16) qxQ16 = maxQ16;
+                if (qyQ16 > maxQ16) qyQ16 = maxQ16;
+
+                cellX = (int)(qxQ16 >> DeterministicPhysics.FixedMath.Shift);
+                cellY = (int)(qyQ16 >> DeterministicPhysics.FixedMath.Shift);
+                qx = qxQ16 * DeterministicPhysics.FixedMath.InvOne;
+                qy = qyQ16 * DeterministicPhysics.FixedMath.InvOne;
+                return;
+            }
+
+            long maxSteps = (long)nCells * safeScale - 1L;
+            long qStepsX = rawXQ16 <= 0L ? 0L : ((rawXQ16 * safeScale + (One >> 1)) >> DeterministicPhysics.FixedMath.Shift);
+            long qStepsY = rawYQ16 <= 0L ? 0L : ((rawYQ16 * safeScale + (One >> 1)) >> DeterministicPhysics.FixedMath.Shift);
+            if (qStepsX > maxSteps) qStepsX = maxSteps;
+            if (qStepsY > maxSteps) qStepsY = maxSteps;
+
+            qxQ16 = (qStepsX << DeterministicPhysics.FixedMath.Shift) / safeScale;
+            qyQ16 = (qStepsY << DeterministicPhysics.FixedMath.Shift) / safeScale;
+            cellX = (int)(qStepsX / safeScale);
+            cellY = (int)(qStepsY / safeScale);
+            qx = qxQ16 * DeterministicPhysics.FixedMath.InvOne;
+            qy = qyQ16 * DeterministicPhysics.FixedMath.InvOne;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static bool TryStepTowardTargetQ16(
+            long curXQ16,
+            long curYQ16,
+            long targetXQ16,
+            long targetYQ16,
+            long stepDistQ16,
+            out long outXQ16,
+            out long outYQ16)
+        {
+            long ddx = targetXQ16 - curXQ16;
+            long ddy = targetYQ16 - curYQ16;
+            ulong lenSq = (ulong)(ddx * ddx) + (ulong)(ddy * ddy);
+            if (lenSq <= 49UL) // <= ~1e-4 cells
+            {
+                outXQ16 = curXQ16;
+                outYQ16 = curYQ16;
+                return false;
+            }
+            long lenQ16 = DeterministicPhysics.FixedMath.ISqrt64(lenSq);
+            if (lenQ16 <= stepDistQ16)
+            {
+                outXQ16 = targetXQ16;
+                outYQ16 = targetYQ16;
+                return true;
+            }
+            outXQ16 = curXQ16 + (ddx * stepDistQ16) / lenQ16;
+            outYQ16 = curYQ16 + (ddy * stepDistQ16) / lenQ16;
+            return true;
         }
 
         /// <summary>
         /// Stateless deterministic cross-cell step &amp; flank resolver for M6 kinematic crowds.
-        /// Validates the actual quantized landing cell inside the flank loop (preventing diagonal-first
-        /// steps from accidentally crossing into the saturated cardinal primary cell and stalling forever),
-        /// prefers direct cross-cell exits (Tier 1), and falls back to monotonic same-cell positioning
-        /// toward an open cardinal or shared diagonal corner (Tier 2). Signals
-        /// <paramref name="outAllDirectionsTerrainBlocked"/> when primary and all 4 non-retreating flanks
-        /// are terrain-blocked (concave U-pocket) so the caller can unpark cleanly to vanilla physics.
+        /// Uses pure 64-bit integer Q16.16 arithmetic (FixedMath.ISqrt64, zero libm Math.Sqrt/Round
+        /// and zero float FMA/FTZ rounding) so cross-CPU peers never diverge on crowd-density
+        /// cell boundaries.
         /// </summary>
         internal static bool TryResolveKinematicCrossCellStep(
             PointF curPos,
@@ -4375,6 +4563,70 @@ namespace TABCoopMod.Determinism
             out bool outAllDirectionsTerrainBlocked,
             Func<int, int, bool> isCellAvailableOverride = null)
         {
+            int posScaleInt = scale > 0.5 ? (int)Math.Round(scale) : 1024;
+            return TryResolveKinematicCrossCellStepQ16(
+                curPos,
+                DeterministicPhysics.FixedMath.FloatToQ16(curPos.X),
+                DeterministicPhysics.FixedMath.FloatToQ16(curPos.Y),
+                curCell,
+                DeterministicPhysics.FixedMath.FloatToQ16(candX),
+                DeterministicPhysics.FixedMath.FloatToQ16(candY),
+                nextCellX,
+                nextCellY,
+                DeterministicPhysics.FixedMath.FloatToQ16(dx),
+                DeterministicPhysics.FixedMath.FloatToQ16(dy),
+                DeterministicPhysics.FixedMath.FloatToQ16(stepDist),
+                DeterministicPhysics.FixedMath.FloatToQ16(laneShift),
+                preferPosPerp,
+                crowd,
+                g0,
+                g1,
+                nCells,
+                posScaleInt,
+                pathMask,
+                flankX,
+                flankY,
+                out outQx,
+                out outQy,
+                out outFinalCx,
+                out outFinalCy,
+                out outFlanked,
+                out outAllDirectionsTerrainBlocked,
+                isCellAvailableOverride);
+        }
+
+        internal static bool TryResolveKinematicCrossCellStepQ16(
+            PointF curPos,
+            long curXQ16,
+            long curYQ16,
+            Point curCell,
+            long candXQ16,
+            long candYQ16,
+            int nextCellX,
+            int nextCellY,
+            long dxQ16,
+            long dyQ16,
+            long stepDistQ16,
+            long laneShiftQ16,
+            bool preferPosPerp,
+            byte[] crowd,
+            int g0,
+            int g1,
+            int nCells,
+            int posScaleInt,
+            uint pathMask,
+            int[] flankX,
+            int[] flankY,
+            out float outQx,
+            out float outQy,
+            out int outFinalCx,
+            out int outFinalCy,
+            out bool outFlanked,
+            out bool outAllDirectionsTerrainBlocked,
+            Func<int, int, bool> isCellAvailableOverride = null)
+        {
+            const long One = DeterministicPhysics.FixedMath.One;
+            const long HalfCell = DeterministicPhysics.FixedMath.HalfCellQ16;
             outQx = curPos.X;
             outQy = curPos.Y;
             outFinalCx = curCell.X;
@@ -4386,8 +4638,8 @@ namespace TABCoopMod.Determinism
             bool primaryTerrainPassable = false;
             if (nextCellX == curCell.X && nextCellY == curCell.Y)
             {
-                QuantizeAndClampKinematicCoord(candX, candY, nCells, scale, invScale, maxCoord,
-                    out _, out _, out nextCellX, out nextCellY);
+                QuantizeAndClampKinematicCoordQ16(candXQ16, candYQ16, nCells, posScaleInt,
+                    out _, out _, out _, out _, out nextCellX, out nextCellY);
             }
             if ((uint)nextCellX < (uint)g0 && (uint)nextCellY < (uint)g1)
             {
@@ -4396,8 +4648,8 @@ namespace TABCoopMod.Determinism
                     || CanStepBetweenCellsCore(curCell.X, curCell.Y, nextCellX, nextCellY, g0, g1, pathMask, isCellAvailableOverride);
                 if (primaryTerrainPassable && (sameCellPrimary || crowd[nextCellY * g0 + nextCellX] < MaxCellCrowdDensity))
                 {
-                    QuantizeAndClampKinematicCoord(candX, candY, nCells, scale, invScale, maxCoord,
-                        out float pqx, out float pqy, out int pfCx, out int pfCy);
+                    QuantizeAndClampKinematicCoordQ16(candXQ16, candYQ16, nCells, posScaleInt,
+                        out _, out _, out float pqx, out float pqy, out int pfCx, out int pfCy);
                     bool landingOk = (pfCx == curCell.X && pfCy == curCell.Y)
                         || ((uint)pfCx < (uint)g0 && (uint)pfCy < (uint)g1
                             && CanStepBetweenCellsCore(curCell.X, curCell.Y, pfCx, pfCy, g0, g1, pathMask, isCellAvailableOverride)
@@ -4415,17 +4667,17 @@ namespace TABCoopMod.Determinism
             }
 
             // 2. Deterministic 4-way forward/perpendicular flank search.
-            // Tier 1: Accept the first open flank whose quantized step immediately exits curCell into a valid open cell.
-            // Simultaneously record the first open cardinal and first open diagonal (independent of curPos) for Tier 2.
             bool anyTerrainPassable = primaryTerrainPassable;
             bool hasOpenCardinal = false;
             int openCardX = 0, openCardY = 0;
             bool hasOpenDiagonal = false;
             int openDiagX = 0, openDiagY = 0;
 
-            int flankCount = GetFlankCandidates(
+            int flankCount = GetFlankCandidatesQ16(
                 curCell.X, curCell.Y, nextCellX, nextCellY,
-                dx, dy, preferPosPerp, flankX, flankY);
+                dxQ16, dyQ16, preferPosPerp, flankX, flankY);
+
+            long halfLaneShiftQ16 = laneShiftQ16 >> 1;
 
             for (int attempt = 0; attempt < flankCount; attempt++)
             {
@@ -4457,18 +4709,12 @@ namespace TABCoopMod.Determinism
                     openDiagY = fy;
                 }
 
-                float fTargetX = fx + 0.5f + laneShift * 0.5f;
-                float fTargetY = fy + 0.5f - laneShift * 0.5f;
-                float fdx = fTargetX - curPos.X;
-                float fdy = fTargetY - curPos.Y;
-                float fLen = (float)Math.Sqrt(fdx * fdx + fdy * fdy);
-                if (fLen > 1e-4f)
+                long fTargetXQ16 = ((long)fx << DeterministicPhysics.FixedMath.Shift) + HalfCell + halfLaneShiftQ16;
+                long fTargetYQ16 = ((long)fy << DeterministicPhysics.FixedMath.Shift) + HalfCell - halfLaneShiftQ16;
+                if (TryStepTowardTargetQ16(curXQ16, curYQ16, fTargetXQ16, fTargetYQ16, stepDistQ16, out long fCandXQ16, out long fCandYQ16))
                 {
-                    float s = Math.Min(stepDist, fLen) / fLen;
-                    float fCandX = curPos.X + fdx * s;
-                    float fCandY = curPos.Y + fdy * s;
-                    QuantizeAndClampKinematicCoord(fCandX, fCandY, nCells, scale, invScale, maxCoord,
-                        out float fqx, out float fqy, out int ffCx, out int ffCy);
+                    QuantizeAndClampKinematicCoordQ16(fCandXQ16, fCandYQ16, nCells, posScaleInt,
+                        out _, out _, out float fqx, out float fqy, out int ffCx, out int ffCy);
                     if ((ffCx != curCell.X || ffCy != curCell.Y)
                         && (uint)ffCx < (uint)g0 && (uint)ffCy < (uint)g1
                         && CanStepBetweenCellsCore(curCell.X, curCell.Y, ffCx, ffCy, g0, g1, pathMask, isCellAvailableOverride)
@@ -4485,22 +4731,14 @@ namespace TABCoopMod.Determinism
             }
 
             // 3. Tier 2A: Monotonic same-cell advance toward the highest-priority open cardinal flank.
-            // Because openCard depends only on crowd/terrain/preferPosPerp (not curPos), repeated steps
-            // always converge straight across the shared cell edge with zero oscillation.
             if (hasOpenCardinal)
             {
-                float cTargetX = openCardX + 0.5f + laneShift * 0.5f;
-                float cTargetY = openCardY + 0.5f - laneShift * 0.5f;
-                float cdx = cTargetX - curPos.X;
-                float cdy = cTargetY - curPos.Y;
-                float cLen = (float)Math.Sqrt(cdx * cdx + cdy * cdy);
-                if (cLen > 1e-4f)
+                long cTargetXQ16 = ((long)openCardX << DeterministicPhysics.FixedMath.Shift) + HalfCell + halfLaneShiftQ16;
+                long cTargetYQ16 = ((long)openCardY << DeterministicPhysics.FixedMath.Shift) + HalfCell - halfLaneShiftQ16;
+                if (TryStepTowardTargetQ16(curXQ16, curYQ16, cTargetXQ16, cTargetYQ16, stepDistQ16, out long cCandXQ16, out long cCandYQ16))
                 {
-                    float s = Math.Min(stepDist, cLen) / cLen;
-                    float cCandX = curPos.X + cdx * s;
-                    float cCandY = curPos.Y + cdy * s;
-                    QuantizeAndClampKinematicCoord(cCandX, cCandY, nCells, scale, invScale, maxCoord,
-                        out float cqx, out float cqy, out int cfCx, out int cfCy);
+                    QuantizeAndClampKinematicCoordQ16(cCandXQ16, cCandYQ16, nCells, posScaleInt,
+                        out _, out _, out float cqx, out float cqy, out int cfCx, out int cfCy);
                     bool validSameOrOpen = (cfCx == curCell.X && cfCy == curCell.Y && (cqx != curPos.X || cqy != curPos.Y))
                         || ((cfCx != curCell.X || cfCy != curCell.Y)
                             && (uint)cfCx < (uint)g0 && (uint)cfCy < (uint)g1
@@ -4519,46 +4757,46 @@ namespace TABCoopMod.Determinism
             }
 
             // 4. Tier 2B: All cardinal flanks are saturated/blocked, but a forward diagonal flank is open.
-            // Slide inside curCell toward the shared corner, then cross diagonally at 45 degrees directly
-            // into (openDiagX, openDiagY) without ever touching the saturated cardinal neighbors.
             if (hasOpenDiagonal)
             {
-                float cornerMargin = (float)Math.Max(invScale * 2.0, 0.002);
-                if (cornerMargin > 0.02f) cornerMargin = 0.02f;
-                float cornerX = curCell.X + (openDiagX > curCell.X ? (1f - cornerMargin) : cornerMargin);
-                float cornerY = curCell.Y + (openDiagY > curCell.Y ? (1f - cornerMargin) : cornerMargin);
-                float cdx = cornerX - curPos.X;
-                float cdy = cornerY - curPos.Y;
-                float cLen = (float)Math.Sqrt(cdx * cdx + cdy * cdy);
-                if (cLen > cornerMargin * 2f)
+                int safeScale = posScaleInt > 0 ? posScaleInt : 1024;
+                long quantStepQ16 = Math.Max(1L, One / safeScale);
+                long cornerMarginQ16 = Math.Max(quantStepQ16 * 2L, 131L); // max(2/scale, ~0.002)
+                if (cornerMarginQ16 > 1311L) cornerMarginQ16 = 1311L;     // <= 0.02 cells
+
+                long cornerXQ16 = ((long)curCell.X << DeterministicPhysics.FixedMath.Shift)
+                    + (openDiagX > curCell.X ? (One - cornerMarginQ16) : cornerMarginQ16);
+                long cornerYQ16 = ((long)curCell.Y << DeterministicPhysics.FixedMath.Shift)
+                    + (openDiagY > curCell.Y ? (One - cornerMarginQ16) : cornerMarginQ16);
+                long cdx = cornerXQ16 - curXQ16;
+                long cdy = cornerYQ16 - curYQ16;
+                ulong cLenSq = (ulong)(cdx * cdx) + (ulong)(cdy * cdy);
+                long cornerThresh = cornerMarginQ16 * 2L;
+                if (cLenSq > (ulong)(cornerThresh * cornerThresh))
                 {
-                    float s = Math.Min(stepDist, cLen) / cLen;
-                    float sCandX = curPos.X + cdx * s;
-                    float sCandY = curPos.Y + cdy * s;
-                    QuantizeAndClampKinematicCoord(sCandX, sCandY, nCells, scale, invScale, maxCoord,
-                        out float sqx, out float sqy, out int sfCx, out int sfCy);
-                    if (sfCx == curCell.X && sfCy == curCell.Y && (sqx != curPos.X || sqy != curPos.Y))
+                    if (TryStepTowardTargetQ16(curXQ16, curYQ16, cornerXQ16, cornerYQ16, stepDistQ16, out long sCandXQ16, out long sCandYQ16))
                     {
-                        outQx = sqx;
-                        outQy = sqy;
-                        outFinalCx = sfCx;
-                        outFinalCy = sfCy;
-                        outFlanked = true;
-                        return true;
+                        QuantizeAndClampKinematicCoordQ16(sCandXQ16, sCandYQ16, nCells, posScaleInt,
+                            out _, out _, out float sqx, out float sqy, out int sfCx, out int sfCy);
+                        if (sfCx == curCell.X && sfCy == curCell.Y && (sqx != curPos.X || sqy != curPos.Y))
+                        {
+                            outQx = sqx;
+                            outQy = sqy;
+                            outFinalCx = sfCx;
+                            outFinalCy = sfCy;
+                            outFlanked = true;
+                            return true;
+                        }
                     }
                 }
 
                 // Already at or within 2*cornerMargin of the shared corner: cross directly toward diagonal center.
-                float ddx = (openDiagX + 0.5f) - curPos.X;
-                float ddy = (openDiagY + 0.5f) - curPos.Y;
-                float dLen = (float)Math.Sqrt(ddx * ddx + ddy * ddy);
-                if (dLen > 1e-4f)
+                long dTargetXQ16 = ((long)openDiagX << DeterministicPhysics.FixedMath.Shift) + HalfCell;
+                long dTargetYQ16 = ((long)openDiagY << DeterministicPhysics.FixedMath.Shift) + HalfCell;
+                if (TryStepTowardTargetQ16(curXQ16, curYQ16, dTargetXQ16, dTargetYQ16, stepDistQ16, out long dCandXQ16, out long dCandYQ16))
                 {
-                    float s = Math.Min(stepDist, dLen) / dLen;
-                    float dCandX = curPos.X + ddx * s;
-                    float dCandY = curPos.Y + ddy * s;
-                    QuantizeAndClampKinematicCoord(dCandX, dCandY, nCells, scale, invScale, maxCoord,
-                        out float dqx, out float dqy, out int dfCx, out int dfCy);
+                    QuantizeAndClampKinematicCoordQ16(dCandXQ16, dCandYQ16, nCells, posScaleInt,
+                        out _, out _, out float dqx, out float dqy, out int dfCx, out int dfCy);
                     if (dfCx == openDiagX && dfCy == openDiagY)
                     {
                         outQx = dqx;
@@ -4614,9 +4852,7 @@ namespace TABCoopMod.Determinism
             }
 
             int posScaleInt = LockstepClock.EffectivePhysicsPosQuantScale;
-            double scale = posScaleInt > 0 ? posScaleInt : 1024.0;
-            double invScale = 1.0 / scale;
-            float maxCoord = nCells - (float)invScale;
+            if (posScaleInt <= 0) posScaleInt = 1024;
 
             // Stateless deterministic 6Hz dual-cohort parity derived from synced LastGameTimeUpdatePhysics:
             // advances half of parked far-field zombies per 12Hz physics step at 2x step length (<=0.80 cell),
@@ -4630,7 +4866,7 @@ namespace TABCoopMod.Determinism
             // Phase A: Evaluate steering & handle same-cell moves in parallel (zero DXWorldGrid contention).
             if (workers <= 1)
             {
-                AdvanceKinematicPhaseA(0, 0, count, g0, g1, nCells, scale, invScale, maxCoord, stepParity);
+                AdvanceKinematicPhaseA(0, 0, count, g0, g1, nCells, posScaleInt, stepParity);
             }
             else
             {
@@ -4638,7 +4874,7 @@ namespace TABCoopMod.Determinism
                 {
                     int wStart = (int)(((long)count * w) / workers);
                     int wEnd = (int)(((long)count * (w + 1)) / workers);
-                    AdvanceKinematicPhaseA(w, wStart, wEnd, g0, g1, nCells, scale, invScale, maxCoord, stepParity);
+                    AdvanceKinematicPhaseA(w, wStart, wEnd, g0, g1, nCells, posScaleInt, stepParity);
                 });
             }
 
@@ -4665,25 +4901,25 @@ namespace TABCoopMod.Determinism
                     Point curCell = item.CurCell;
                     bool preferPosPerp = (ent.HashCode & 1) == 0;
 
-                    bool accepted = TryResolveKinematicCrossCellStep(
+                    bool accepted = TryResolveKinematicCrossCellStepQ16(
                         curPos,
+                        item.CurXQ16,
+                        item.CurYQ16,
                         curCell,
-                        item.CandX,
-                        item.CandY,
+                        item.CandXQ16,
+                        item.CandYQ16,
                         item.NextCellX,
                         item.NextCellY,
-                        item.Dx,
-                        item.Dy,
-                        item.StepDist,
-                        item.LaneShift,
+                        item.DxQ16,
+                        item.DyQ16,
+                        item.StepDistQ16,
+                        item.LaneShiftQ16,
                         preferPosPerp,
                         crowd,
                         g0,
                         g1,
                         nCells,
-                        scale,
-                        invScale,
-                        maxCoord,
+                        posScaleInt,
                         item.PathMask,
                         flankX,
                         flankY,
@@ -4794,9 +5030,7 @@ namespace TABCoopMod.Determinism
             int g0,
             int g1,
             int nCells,
-            double scale,
-            double invScale,
-            float maxCoord,
+            int posScaleInt,
             int stepParity)
         {
             var cq = _kinWorkerCrossQueues[workerIdx];
@@ -4827,14 +5061,26 @@ namespace TABCoopMod.Determinism
 
                 PointF curPos = _fastGetRawPos(ent);
                 Point curCell = _fastGetRawCell(ent);
-                float dx = dest.X - curPos.X;
-                float dy = dest.Y - curPos.Y;
-                float distSq = dx * dx + dy * dy;
-                float stepDist = Math.Min(0.80f, Math.Max(0.02f, speed * (1f / 6f)));
 
-                bool wantPop = hasWaypoints && distSq <= stepDist * stepDist * 1.25f;
+                // Pure-integer Q16.16 kinematic step: eliminates cross-CPU float Math.Sqrt / FMA / FTZ
+                // rounding differences that otherwise cascade through MaxCellCrowdDensity cell boundaries.
+                long curXQ16 = DeterministicPhysics.FixedMath.FloatToQ16(curPos.X);
+                long curYQ16 = DeterministicPhysics.FixedMath.FloatToQ16(curPos.Y);
+                long destXQ16 = DeterministicPhysics.FixedMath.FloatToQ16(dest.X);
+                long destYQ16 = DeterministicPhysics.FixedMath.FloatToQ16(dest.Y);
+                long dxQ16 = destXQ16 - curXQ16;
+                long dyQ16 = destYQ16 - curYQ16;
+                ulong distSqQ32 = (ulong)(dxQ16 * dxQ16) + (ulong)(dyQ16 * dyQ16);
 
-                if (distSq <= 1e-6f)
+                long speedQ16 = DeterministicPhysics.FixedMath.FloatToQ16(speed);
+                long stepDistQ16 = (speedQ16 + 3L) / 6L;
+                if (stepDistQ16 < 1311L) stepDistQ16 = 1311L;       // 0.02 cells
+                else if (stepDistQ16 > 52429L) stepDistQ16 = 52429L; // 0.80 cells
+
+                ulong popThreshQ32 = (ulong)((stepDistQ16 * stepDistQ16 * 5L) >> 2);
+                bool wantPop = hasWaypoints && distSqQ32 <= popThreshQ32;
+
+                if (distSqQ32 <= 4295UL) // <= 1e-6 cells^2
                 {
                     if (wantPop)
                         _fastSetMovPopFlag(ent, true);
@@ -4844,30 +5090,35 @@ namespace TABCoopMod.Determinism
                     continue;
                 }
 
-                float dist = (float)Math.Sqrt(distSq);
-                float invDist = 1f / dist;
-                float dirX = dx * invDist;
-                float dirY = dy * invDist;
+                long distQ16 = DeterministicPhysics.FixedMath.ISqrt64(distSqQ32);
 
-                // Speed-invariant deterministic lane bias (-0.32, -0.10, +0.10, +0.32) perpendicular to march direction
+                // Speed-invariant deterministic lane bias (-0.32, -0.10, +0.10, +0.32) in Q16.16
                 int lane = (ent.HashCode & 3);
-                float laneShift = lane == 0 ? -0.32f : (lane == 1 ? -0.10f : (lane == 2 ? 0.10f : 0.32f));
-                float lateralStep = stepDist * laneShift * 0.6f;
-                float candX = dist <= stepDist ? dest.X : (curPos.X + dirX * stepDist - dirY * lateralStep);
-                float candY = dist <= stepDist ? dest.Y : (curPos.Y + dirY * stepDist + dirX * lateralStep);
+                long laneShiftQ16 = lane == 0 ? -20972L : (lane == 1 ? -6554L : (lane == 2 ? 6554L : 20972L));
+                long lateralStepQ16 = (stepDistQ16 * ((laneShiftQ16 * 3L) / 5L)) >> DeterministicPhysics.FixedMath.Shift;
 
-                int nextCellX = (int)candX;
-                int nextCellY = (int)candY;
+                long candXQ16, candYQ16;
+                if (distQ16 <= stepDistQ16)
+                {
+                    candXQ16 = destXQ16;
+                    candYQ16 = destYQ16;
+                }
+                else
+                {
+                    long dirXQ16 = (dxQ16 << DeterministicPhysics.FixedMath.Shift) / distQ16;
+                    long dirYQ16 = (dyQ16 << DeterministicPhysics.FixedMath.Shift) / distQ16;
+                    candXQ16 = curXQ16 + ((dirXQ16 * stepDistQ16 - dirYQ16 * lateralStepQ16) >> DeterministicPhysics.FixedMath.Shift);
+                    candYQ16 = curYQ16 + ((dirYQ16 * stepDistQ16 + dirXQ16 * lateralStepQ16) >> DeterministicPhysics.FixedMath.Shift);
+                }
+
+                int nextCellX = candXQ16 >= 0L ? (int)(candXQ16 >> DeterministicPhysics.FixedMath.Shift) : -1;
+                int nextCellY = candYQ16 >= 0L ? (int)(candYQ16 >> DeterministicPhysics.FixedMath.Shift) : -1;
 
                 if ((uint)nextCellX < (uint)g0 && (uint)nextCellY < (uint)g1
                     && nextCellX == curCell.X && nextCellY == curCell.Y)
                 {
-                    float qx = (float)(Math.Round(candX * scale) * invScale);
-                    float qy = (float)(Math.Round(candY * scale) * invScale);
-                    if (qx < 0f) qx = 0f; else if (qx >= nCells) qx = maxCoord;
-                    if (qy < 0f) qy = 0f; else if (qy >= nCells) qy = maxCoord;
-                    int finalCx = (int)qx;
-                    int finalCy = (int)qy;
+                    QuantizeAndClampKinematicCoordQ16(candXQ16, candYQ16, nCells, posScaleInt,
+                        out _, out _, out float qx, out float qy, out int finalCx, out int finalCy);
                     if (finalCx == curCell.X && finalCy == curCell.Y)
                     {
                         if (wantPop)
@@ -4888,16 +5139,18 @@ namespace TABCoopMod.Determinism
                     Ent = ent,
                     Body = parked.Body,
                     CurPos = curPos,
+                    CurXQ16 = curXQ16,
+                    CurYQ16 = curYQ16,
                     CurCell = curCell,
-                    Dx = dx,
-                    Dy = dy,
-                    StepDist = stepDist,
-                    CandX = candX,
-                    CandY = candY,
+                    DxQ16 = dxQ16,
+                    DyQ16 = dyQ16,
+                    StepDistQ16 = stepDistQ16,
+                    CandXQ16 = candXQ16,
+                    CandYQ16 = candYQ16,
                     NextCellX = nextCellX,
                     NextCellY = nextCellY,
                     PathMask = pathMask,
-                    LaneShift = laneShift,
+                    LaneShiftQ16 = laneShiftQ16,
                     WantPopWaypoint = wantPop
                 });
             }

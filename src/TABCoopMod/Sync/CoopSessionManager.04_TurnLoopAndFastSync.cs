@@ -349,11 +349,8 @@ namespace TABCoopMod.Sync
                 }
             }
 
-            // 4. Initial StateHash baseline on session entry (per-tick epoch steps are driven
-            //    sequentially by OnSimulationTickCompleted so multi-tick catchup never skips a tick).
-            int entryTick = DXGame.Current?.IAIterationInt ?? 0;
-            if (entryTick > 0 && _lastCheckedSimTick < 0)
-                RunEpochHashAndChecksum(entryTick);
+            // 4. Epoch hashing is driven exclusively by OnSimulationTickCompleted so Host and Client
+            //    always hash symmetric post-tick state (never pre-step render-frame state).
         }
 
         public static void NotifyHostLevelEnded(bool won)

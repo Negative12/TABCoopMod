@@ -175,7 +175,7 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
         [HarmonyPrefix]
         public static bool Prefix(int iterations)
         {
-            if (!DeterministicPhysicsWorld.ShouldUseForNewWorld())
+            if (DeterministicPhysicsWorld.IsForcingNativeInit || !DeterministicPhysicsWorld.ShouldUseForNewWorld())
                 return true;
             DeterministicPhysicsWorld.InitWorld(iterations);
             return false;
@@ -598,7 +598,9 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
             IntPtr h = __instance.Handle;
             if (!DeterministicPhysicsWorld.IsSyntheticBodyHandle(h)) return true;
             DeterministicPhysicsWorld.Engine.SetUserData(h, value);
-            return false;
+            // Allow the managed auto-property backing field to stay in sync so migrating
+            // back to native Chipmunk2D never observes a null DXPhysicBody.UserData.
+            return true;
         }
     }
 

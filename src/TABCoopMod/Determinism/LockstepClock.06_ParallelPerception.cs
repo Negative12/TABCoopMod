@@ -137,7 +137,6 @@ namespace TABCoopMod.Determinism
                     var pWasAtk = tWatcher?.GetProperty("WasAttacked", F);
                     var mGetWasAtk = pWasAtk?.GetGetMethod(true);
                     var mSetWasAtk = pWasAtk?.GetSetMethod(true);
-                    var mBlocker = tWatcher?.GetMethod(Core.ObfuscatedSymbols.Method_CEntityWatcher_GetWallInRoute, F, null, new[] { typeof(PointF), typeof(int) }, null);
 
                     var mGetLife = _tZXEntity != null ? AccessTools.Method(_tZXEntity, Core.ObfuscatedSymbols.Method_ZXEntity_GetLife, Type.EmptyTypes) : null;
                     var tLife = mGetLife?.ReturnType;
@@ -173,7 +172,7 @@ namespace TABCoopMod.Determinism
 
                     if (_tZXEntity == null || _tZombie == null || _tWall == null || tWatcher == null || tCmd == null || tMov == null ||
                         fRawCell == null || mCompEnt == null || mGetWatcher == null || fMask == null || fTargetEnt == null ||
-                        mGetWasAtk == null || mSetWasAtk == null || mBlocker == null || mGetLife == null || mIsAlive == null ||
+                        mGetWasAtk == null || mSetWasAtk == null || mGetLife == null || mIsAlive == null ||
                         mGetParams == null || mWatchRange == null || mCanJump == null || mCanAvoid == null || mPriority == null ||
                         mAtkCmd == null || mRangeBonus == null || mCmdParams == null || mActRange == null || mMinDist == null ||
                         mThruWalls == null || mAtkCC == null || mGetBehComp == null || mGetBeh == null || mGetData == null ||
@@ -517,19 +516,10 @@ namespace TABCoopMod.Determinism
                         il.Emit(OpCodes.Ret);
                         _getAtkCmdParams = (GetAtkCmdParamsDel)dm.CreateDelegate(typeof(GetAtkCmdParamsDel));
                     }
-                    // 11. CallGetBlockerWall
-                    {
-                        var dm = new DynamicMethod("TABCoop_Perc_Blocker", typeof(DXEntity),
-                            new[] { typeof(object), typeof(PointF), typeof(int) }, typeof(PrecomputedPerceptionManager).Module, true);
-                        var il = dm.GetILGenerator();
-                        il.Emit(OpCodes.Ldarg_0);
-                        il.Emit(OpCodes.Castclass, tWatcher);
-                        il.Emit(OpCodes.Ldarg_1);
-                        il.Emit(OpCodes.Ldarg_2);
-                        il.Emit(OpCodes.Callvirt, mBlocker);
-                        il.Emit(OpCodes.Ret);
-                        _callGetBlockerWall = (Func<object, PointF, int, DXEntity>)dm.CreateDelegate(typeof(Func<object, PointF, int, DXEntity>));
-                    }
+                    // 11. CallGetBlockerWall — route through deterministic ID tie-broken replacement instead of
+                    // unpatched CEntityWatcher.GetWallInRoute so precomputed perception matches live UpdateWatch bit-for-bit.
+                    _callGetBlockerWall = (w, pt, radius) =>
+                        CEntityWatcherDeterministicSortPatch.FindDefensiveStructureDeterministic(w as DXComponent, pt, radius);
                     // 12. HasZombieWallCheckCond
                     {
                         var dm = new DynamicMethod("TABCoop_Perc_ZWallCond", typeof(bool), new[] { typeof(DXEntity) }, typeof(PrecomputedPerceptionManager).Module, true);
@@ -662,8 +652,13 @@ namespace TABCoopMod.Determinism
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal static void RecordNonSkippedWatchCall()
+        internal static void RecordNonSkippedWatchCall(object watcher)
         {
+            // Exclude camera-culled local cosmetic entities (0x8000... Colonists/Ravens) so the demand gate
+            // never diverges across peers with different camera viewports.
+            DXEntity ent = (watcher as DXComponent)?.Entity;
+            if (ent == null || (ent.ID & 0x8000000000000000UL) != 0UL)
+                return;
             Interlocked.Increment(ref _curTickNonSkippedWatchCalls);
         }
 
@@ -1100,7 +1095,7 @@ namespace TABCoopMod.Determinism
         {
             bool detActive = LockstepClock.IsDeterministicModeActive && !LockstepClock.LoadingLevel;
             if (detActive)
-                PrecomputedPerceptionManager.RecordNonSkippedWatchCall();
+                PrecomputedPerceptionManager.RecordNonSkippedWatchCall(__instance);
 
             bool samplePerf = detActive && DeterministicSandboxPatches.DiagPerfSamplingActive;
             __state = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;

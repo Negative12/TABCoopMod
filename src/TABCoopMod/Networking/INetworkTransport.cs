@@ -78,7 +78,8 @@ namespace TABCoopMod.Networking
         RttPing = 0x42,
         RttPong = 0x43,
         PathProbePing = 0x44,
-        PathProbePong = 0x45
+        PathProbePong = 0x45,
+        PeerRuntimeEnvReport = 0x46
     }
 
     public struct PeerConnectionDiag

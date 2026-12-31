@@ -130,7 +130,13 @@ $probeDefs = @{
     }
     "H2b_PhysUlp2" = @{
         "TABCOOP_PARALLEL_WORKERS" = "4"
+        "TABCOOP_DET_PHYSICS" = "0"
         "TABCOOP_HETERO_PHYS_ULP" = "2"
+    }
+    "H2c_DetPhysLogicUlp2" = @{
+        "TABCOOP_PARALLEL_WORKERS" = "4"
+        "TABCOOP_DET_PHYSICS" = "1"
+        "TABCOOP_HETERO_LOGIC_ULP" = "2"
     }
 }
 

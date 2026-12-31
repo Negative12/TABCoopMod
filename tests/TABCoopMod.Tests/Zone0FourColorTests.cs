@@ -197,6 +197,7 @@ namespace TABCoopMod.Tests
             TestRuntimeBootstrap.EnsureVanillaGameBridgeInitialized();
             Assert.NotNull(Zone0DeferredCommandExecutePatch.TargetMethod());
             Assert.NotNull(Zone0DeferredCommandPerformEffectPatch.TargetMethod());
+            Assert.NotNull(Zone0DeferredAddExpectedDamagePatch.TargetMethod());
 
             // P0-2 guard: ShockSlowAtkConsume.Postfix MUST declare bool __runOriginal so deferred Zone-0 calls never double-fire
             var postfix = typeof(Patches.Patch_ZXCommand_PerformEffect_ShockSlowAtkConsume).GetMethod("Postfix");
@@ -220,6 +221,140 @@ namespace TABCoopMod.Tests
             Assert.NotEqual(dBase, dZone0);
             Assert.NotEqual(dBase, dM4Pre);
             Assert.NotEqual(dZone0, dM4Pre);
+        }
+
+        [Fact]
+        public void ExecuteFourColorWaves_DeferredFallbackSlots_RunSeriallyInCanonicalOrderAcrossWorkers()
+        {
+            const int N = 400;
+            var xs = new int[N];
+            var ys = new int[N];
+            for (int i = 0; i < N; i++)
+            {
+                xs[i] = (i * 17) % 192;
+                ys[i] = (i * 29) % 192;
+            }
+
+            List<int> Run(int workers)
+            {
+                Zone0FourColorParallelExecutor.Reset();
+                Zone0FourColorParallelExecutor.BeginTickBatch();
+                for (int i = 0; i < N; i++)
+                    Zone0FourColorParallelExecutor.EnqueueSlot(i, xs[i], ys[i]);
+
+                var fallbackOrder = new List<int>();
+                Zone0FourColorParallelExecutor.ExecuteFourColorWaves(
+                    workers,
+                    N,
+                    perfActive: false,
+                    simTick: 500,
+                    slotIdx =>
+                    {
+                        Assert.True(Zone0FourColorParallelExecutor.IsInZone0Worker);
+                        if ((slotIdx % 5) == 0)
+                            Zone0FourColorParallelExecutor.RecordDeferredFallbackSlot(slotIdx);
+                    },
+                    null,
+                    fbSlot =>
+                    {
+                        // Deferred fallback MUST execute strictly on serial commit thread, never inside worker!
+                        Assert.False(Zone0FourColorParallelExecutor.IsInZone0Worker);
+                        Assert.False(LockstepClock.IsParallelLogicSubWorker);
+                        fallbackOrder.Add(fbSlot);
+                    });
+                Zone0FourColorParallelExecutor.Reset();
+                return fallbackOrder;
+            }
+
+            var seq = Run(1);
+            Assert.Equal(N / 5, seq.Count);
+            Assert.Equal(seq, Run(2));
+            Assert.Equal(seq, Run(4));
+            Assert.Equal(seq, Run(8));
+        }
+
+        [Fact]
+        public void LockstepClock_IsPhysicsThreadActive_RejectsUnrelatedBackgroundThreads()
+        {
+            bool prevCtx = LockstepClock.InPhysicsContext;
+            int prevPt = LockstepClock.PhysicsThreadId;
+            try
+            {
+                LockstepClock.CaptureMainThread();
+                LockstepClock.PhysicsThreadId = 999998; // Distinct from both MainThreadId and background thread
+                LockstepClock.InPhysicsContext = true;
+
+                bool bgSawActive = true;
+                var t = new System.Threading.Thread(() => { bgSawActive = LockstepClock.IsPhysicsThreadActive(); });
+                t.Start();
+                t.Join();
+                Assert.False(bgSawActive);
+
+                // Matching PhysicsThreadId returns true.
+                LockstepClock.PhysicsThreadId = System.Threading.Thread.CurrentThread.ManagedThreadId;
+                Assert.True(LockstepClock.IsPhysicsThreadActive());
+            }
+            finally
+            {
+                LockstepClock.InPhysicsContext = prevCtx;
+                LockstepClock.PhysicsThreadId = prevPt;
+            }
+        }
+
+        [Fact]
+        public void DeterministicSavePayload_V9_RoundTripsChaseGridFireFadeAndPhysAngle()
+        {
+            var src = new DeterministicSavePayload
+            {
+                IAIteration = 1234,
+                IAIterationInt = 1234,
+                HasChaseGrid = true,
+                ChaseGridDim = 4,
+                ChaseGridCol = 3,
+                ChaseGridMasks = new uint[]
+                {
+                    0u, 1024u, 0u, 2097152u,
+                    2098176u, 0u, 1024u, 0u,
+                    0u, 0u, 2097152u, 0u,
+                    1024u, 2098176u, 0u, 0u
+                }
+            };
+            src.DynamicPhysicsEntities.Add(new DeterministicSavePayload.DynamicPhysicsEntityState
+            {
+                EntityId = 777UL,
+                PosX = 12.5f,
+                PosY = 34.25f,
+                PhysPosX = 12.5f,
+                PhysPosY = 34.25f,
+                LastPosX = 12.5f,
+                LastPosY = 34.25f,
+                PosCompX = 12.5f,
+                PosCompY = 34.25f,
+                LastPosCompX = 12.5f,
+                LastPosCompY = 34.25f,
+                PhysMass = 1000f,
+                CollisionMask = 15u,
+                PhysAngle = 45.25f
+            });
+            src.FireFadeStates.Add(new DeterministicSavePayload.FireFadeStateEntry
+            {
+                EntityId = 9001UL,
+                RemainingTicks = 17
+            });
+
+            byte[] bytes = src.SerializeToBytes();
+            Assert.True(DeterministicSavePayload.TryDeserialize(bytes, out var dst));
+            Assert.NotNull(dst);
+            Assert.True(dst.HasChaseGrid);
+            Assert.Equal(4, dst.ChaseGridDim);
+            Assert.Equal(3, dst.ChaseGridCol);
+            Assert.Equal(src.ChaseGridMasks, dst.ChaseGridMasks);
+            Assert.Single(dst.DynamicPhysicsEntities);
+            Assert.True(dst.DynamicPhysicsEntities[0].HasPhysAngle);
+            Assert.Equal(45.25f, dst.DynamicPhysicsEntities[0].PhysAngle);
+            Assert.Single(dst.FireFadeStates);
+            Assert.Equal(9001UL, dst.FireFadeStates[0].EntityId);
+            Assert.Equal(17, dst.FireFadeStates[0].RemainingTicks);
         }
     }
 }

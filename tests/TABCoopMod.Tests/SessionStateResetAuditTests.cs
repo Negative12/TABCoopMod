@@ -38,6 +38,9 @@ namespace TABCoopMod.Tests
             var rttMap = (IDictionary)typeof(CoopSessionManager).GetField("_peerSmoothedRttMs", StaticAll).GetValue(null);
             rttMap[(byte)2] = 88.5;
 
+            var envMap = (IDictionary)typeof(CoopSessionManager).GetField("_peerEnvProfiles", StaticAll).GetValue(null);
+            envMap[(byte)2] = new RuntimeEnvFingerprint { PlatformKind = SyncPlatformKind.WineOrProton, CoreMathHash = 0x1234UL };
+
             var incomingChunks = (IDictionary)typeof(CoopSessionManager).GetField("_incomingChunks", StaticAll).GetValue(null);
             incomingChunks[0] = new byte[] { 1, 2, 3 };
             typeof(CoopSessionManager).GetField("_hostSnapshotTokenSeq", StaticAll).SetValue(null, 7);
@@ -98,6 +101,7 @@ namespace TABCoopMod.Tests
             Assert.Empty(versionKeys);
             Assert.Empty(ackPeers);
             Assert.Empty(rttMap);
+            Assert.Empty(envMap);
             Assert.Empty(incomingChunks);
             Assert.Equal(0, (int)typeof(CoopSessionManager).GetField("_hostSnapshotTokenSeq", StaticAll).GetValue(null));
             Assert.Equal(0, (int)typeof(CoopSessionManager).GetField("_activeSnapshotToken", StaticAll).GetValue(null));

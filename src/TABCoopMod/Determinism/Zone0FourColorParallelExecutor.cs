@@ -32,7 +32,10 @@ namespace TABCoopMod.Determinism
         {
             ExecuteCommand = 1,
             PerformEffect = 2,
-            FindPathConcurrent = 3
+            FindPathConcurrent = 3,
+            AddExpectedDamage = 4,
+            PostMethodInvoke = 5,
+            FallbackSlot = 6
         }
 
         internal struct DeferredZone0Op
@@ -51,6 +54,12 @@ namespace TABCoopMod.Determinism
             public DXWorldGrid.PathFindingRequest.OnPathFoundDelegate OnPathFound;
             public object UserData;
             public int? MaxNodes;
+
+            public int Damage;
+            public bool ApplyArmor;
+            public DXPostMethodManager PostManager;
+            public Action PostAction;
+            public int FallbackSlotIdx;
         }
 
         [ThreadStatic]
@@ -76,12 +85,16 @@ namespace TABCoopMod.Determinism
         // Per-tile swarm presence stamping (merged deterministically after 4-color execution)
         private static readonly List<int>[] _tileSwarmTiles = CreateTileSlotArrays();
 
-        // Compiled fast invokers for ZXCommand.Execute / PerformEffect (avoids MethodAccessException on internal ZXCommand)
+        // Compiled fast invokers for ZXCommand.Execute / PerformEffect & CLife.AddExpectedDamage
+        // (avoids MethodAccessException on internal types).
         private static bool _cmdInvokersInit;
         private static Action<object, object, object> _fastInvokeExecute;
         private static Action<object, object, object> _fastInvokePerformEffect;
+        private static Func<object, int, bool, bool> _fastInvokeAddExpectedDamage;
+        private static Func<object, bool> _fastLifeIsAlive;
         private static MethodInfo _mCmdExecute;
         private static MethodInfo _mCmdPerformEffect;
+        private static MethodInfo _mLifeAddExpectedDamage;
 
         // T2-A fine-grained telemetry
         internal static double DiagZone0FourColorMs;
@@ -135,6 +148,40 @@ namespace TABCoopMod.Determinism
                     _fastInvokeExecute = CompileCommandInvoker("TABCoop_Zone0_ExecCmd", tCmd, tEnt, tTgt, _mCmdExecute);
                 if (_mCmdPerformEffect != null)
                     _fastInvokePerformEffect = CompileCommandInvoker("TABCoop_Zone0_PerformEffect", tCmd, tEnt, tTgt, _mCmdPerformEffect);
+
+                Type tLife = GameBridge.GameAssembly?.GetType(ObfuscatedSymbols.Type_CLife);
+                if (tLife != null)
+                {
+                    _mLifeAddExpectedDamage = AccessTools.Method(tLife, ObfuscatedSymbols.Method_CLife_ApplyDamage2Arg, new[] { typeof(int), typeof(bool) });
+                    if (_mLifeAddExpectedDamage != null)
+                    {
+                        var dmDmg = new DynamicMethod("TABCoop_Zone0_AddExpDmg", typeof(bool),
+                            new[] { typeof(object), typeof(int), typeof(bool) },
+                            typeof(Zone0FourColorParallelExecutor).Module, skipVisibility: true);
+                        var ilD = dmDmg.GetILGenerator();
+                        ilD.Emit(OpCodes.Ldarg_0);
+                        ilD.Emit(OpCodes.Castclass, tLife);
+                        ilD.Emit(OpCodes.Ldarg_1);
+                        ilD.Emit(OpCodes.Ldarg_2);
+                        ilD.Emit(_mLifeAddExpectedDamage.IsVirtual ? OpCodes.Callvirt : OpCodes.Call, _mLifeAddExpectedDamage);
+                        ilD.Emit(OpCodes.Ret);
+                        _fastInvokeAddExpectedDamage = (Func<object, int, bool, bool>)dmDmg.CreateDelegate(typeof(Func<object, int, bool, bool>));
+                    }
+
+                    var mIsAlive = tLife.GetProperty("IsAlive", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)?.GetGetMethod(true);
+                    if (mIsAlive != null)
+                    {
+                        var dmAlive = new DynamicMethod("TABCoop_Zone0_LifeIsAlive", typeof(bool),
+                            new[] { typeof(object) },
+                            typeof(Zone0FourColorParallelExecutor).Module, skipVisibility: true);
+                        var ilA = dmAlive.GetILGenerator();
+                        ilA.Emit(OpCodes.Ldarg_0);
+                        ilA.Emit(OpCodes.Castclass, tLife);
+                        ilA.Emit(OpCodes.Callvirt, mIsAlive);
+                        ilA.Emit(OpCodes.Ret);
+                        _fastLifeIsAlive = (Func<object, bool>)dmAlive.CreateDelegate(typeof(Func<object, bool>));
+                    }
+                }
             }
             catch (Exception ex)
             {
@@ -278,6 +325,51 @@ namespace TABCoopMod.Determinism
             });
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static bool TryDeferAddExpectedDamage(object targetLife, int damage, bool applyArmor)
+        {
+            if (targetLife == null || damage == 0 || (!applyArmor && damage <= 0))
+                return false;
+            if (_fastLifeIsAlive != null && !_fastLifeIsAlive(targetLife))
+                return false;
+            int tid = ActiveTileId;
+            if ((uint)tid >= TotalTiles) return false;
+            _tileOps[tid].Add(new DeferredZone0Op
+            {
+                Kind = DeferredOpKind.AddExpectedDamage,
+                Command = targetLife,
+                Damage = damage,
+                ApplyArmor = applyArmor
+            });
+            return true;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void RecordDeferredPostMethod(DXPostMethodManager manager, Action wrappedAction)
+        {
+            if (manager == null || wrappedAction == null) return;
+            int tid = ActiveTileId;
+            if ((uint)tid >= TotalTiles) return;
+            _tileOps[tid].Add(new DeferredZone0Op
+            {
+                Kind = DeferredOpKind.PostMethodInvoke,
+                PostManager = manager,
+                PostAction = wrappedAction
+            });
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void RecordDeferredFallbackSlot(int slotIdx)
+        {
+            int tid = ActiveTileId;
+            if ((uint)tid >= TotalTiles) return;
+            _tileOps[tid].Add(new DeferredZone0Op
+            {
+                Kind = DeferredOpKind.FallbackSlot,
+                FallbackSlotIdx = slotIdx
+            });
+        }
+
         /// <summary>
         /// Executes all enqueued Zone-0 Super-Tiles in 4 deterministic color waves:
         /// within each color, tiles run via LPT dynamic work-stealing across SimWorkerPool.Shared,
@@ -290,7 +382,8 @@ namespace TABCoopMod.Determinism
             bool perfActive,
             int simTick,
             Action<int> executeSlotCallback,
-            Action<int> mergeSwarmTileCallback)
+            Action<int> mergeSwarmTileCallback,
+            Action<int> fallbackSlotCallback = null)
         {
             if (totalEnqueuedCount <= 0 || _touchedTileCount <= 0)
             {
@@ -483,6 +576,27 @@ namespace TABCoopMod.Determinism
                                     op.UserData,
                                     op.MaxNodes);
                             }
+                            else if (op.Kind == DeferredOpKind.AddExpectedDamage)
+                            {
+                                anyCommittedThisColor = true;
+                                if (op.Command != null)
+                                {
+                                    if (_fastInvokeAddExpectedDamage != null)
+                                        _fastInvokeAddExpectedDamage(op.Command, op.Damage, op.ApplyArmor);
+                                    else
+                                        _mLifeAddExpectedDamage?.Invoke(op.Command, new object[] { op.Damage, op.ApplyArmor });
+                                }
+                            }
+                            else if (op.Kind == DeferredOpKind.PostMethodInvoke)
+                            {
+                                anyCommittedThisColor = true;
+                                PostMethodInvokeContextPatch.EnqueueWrappedOnSimThread(op.PostManager, op.PostAction);
+                            }
+                            else if (op.Kind == DeferredOpKind.FallbackSlot)
+                            {
+                                anyCommittedThisColor = true;
+                                fallbackSlotCallback?.Invoke(op.FallbackSlotIdx);
+                            }
                         }
                         ops.Clear();
                     }
@@ -576,6 +690,32 @@ namespace TABCoopMod.Determinism
                 __instance,
                 __0,
                 __1);
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Captures CLife.AddExpectedDamage (#=zi4nTn5pLODUq(int, bool)) during Zone-0 4-Color parallel
+    /// waves so target overkill/regen timers never mutate concurrently before the color barrier commit.
+    /// </summary>
+    [HarmonyPatch]
+    public static class Zone0DeferredAddExpectedDamagePatch
+    {
+        public static MethodBase TargetMethod()
+        {
+            Type tLife = GameBridge.GameAssembly?.GetType(ObfuscatedSymbols.Type_CLife);
+            if (tLife == null) return null;
+            return AccessTools.Method(tLife, ObfuscatedSymbols.Method_CLife_ApplyDamage2Arg, new[] { typeof(int), typeof(bool) });
+        }
+
+        [HarmonyPrefix]
+        [HarmonyPriority(Priority.First)]
+        public static bool Prefix(object __instance, int __0, bool __1, ref bool __result)
+        {
+            if (!Zone0FourColorParallelExecutor.IsInZone0Worker)
+                return true;
+
+            __result = Zone0FourColorParallelExecutor.TryDeferAddExpectedDamage(__instance, __0, __1);
             return false;
         }
     }

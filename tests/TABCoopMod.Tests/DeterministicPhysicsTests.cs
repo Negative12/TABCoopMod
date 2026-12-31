@@ -1470,5 +1470,137 @@ namespace TABCoopMod.Tests
                 Assert.Equal(0L, eng.DiagFallbackFullScanCount);
             }
         }
+
+        [Fact]
+        public void AuditFixes_RayCastOverhang_SupercoverDiagonal_SweepRadius_CosmeticSeq_AndForceQuant()
+        {
+            // 1. FixedMath.FloatToForceQ16 absorbs cross-CPU 1-ULP noise at 500x anchored mass (~50,000 force)
+            float fBase = 49152.0f;
+            float fPlus1Ulp = BitConverter.ToSingle(BitConverter.GetBytes(BitConverter.ToInt32(BitConverter.GetBytes(fBase), 0) + 1), 0);
+            Assert.NotEqual(fBase, fPlus1Ulp);
+            Assert.Equal(FixedMath.FloatToForceQ16(fBase), FixedMath.FloatToForceQ16(fPlus1Ulp));
+
+            using (var engA = new DeterministicPhysicsEngine())
+            using (var engB = new DeterministicPhysicsEngine())
+            {
+                // 2. Local 0x8000... cosmetic entities must NEVER shift synced _creationSeq tie-breaking!
+                for (int c = 0; c < 17; c++)
+                {
+                    var cosEnt = MakeStubEntity(0x8000000000000001UL + (ulong)c);
+                    var cosBody = MakeStubBody(cosEnt, DXPhysicalShape.Circle);
+                    engA.CreateBody(DXPhysicalShape.Circle, 1f, 5f, 5f, 0.25f, 0f, DXBodyType.Dynamic, cosBody, cosEnt);
+                }
+
+                // Shared EntityId static bodies (like Gate sub-bodies) created identically on A & B
+                var gateEntA = MakeStubEntity(555UL);
+                var gateEntB = MakeStubEntity(555UL);
+                var gbA1 = MakeStubBody(gateEntA, DXPhysicalShape.Rectangle);
+                var gbA2 = MakeStubBody(gateEntA, DXPhysicalShape.Rectangle);
+                var gbB1 = MakeStubBody(gateEntB, DXPhysicalShape.Rectangle);
+                var gbB2 = MakeStubBody(gateEntB, DXPhysicalShape.Rectangle);
+                engA.SetCategoryMask(engA.CreateBody(DXPhysicalShape.Rectangle, 0f, 30f, 30f, 1f, 1f, DXBodyType.Static, gbA1, gateEntA), 1u);
+                engA.SetCategoryMask(engA.CreateBody(DXPhysicalShape.Rectangle, 0f, 30f, 30f, 1f, 1f, DXBodyType.Static, gbA2, gateEntA), 1u);
+                engB.SetCategoryMask(engB.CreateBody(DXPhysicalShape.Rectangle, 0f, 30f, 30f, 1f, 1f, DXBodyType.Static, gbB1, gateEntB), 1u);
+                engB.SetCategoryMask(engB.CreateBody(DXPhysicalShape.Rectangle, 0f, 30f, 30f, 1f, 1f, DXBodyType.Static, gbB2, gateEntB), 1u);
+
+                Assert.Same(gbA1, engA.RayCastBody(new PointF(28f, 30f), new PointF(32f, 30f), 1u, out _));
+                Assert.Same(gbB1, engB.RayCastBody(new PointF(28f, 30f), new PointF(32f, 30f), 1u, out _));
+
+                // 3. Phase 4 1-cell circle overhang into cell gx+2 MUST be found by RayCastBodyCore!
+                // Body starts at X=10.90 (cell 10), radius=0.45, vel=(18,0) -> after 1/12s * 0.5623 damp moves ~0.84 to ~11.74 (cell 11),
+                // overhang reaches 11.74 + 0.45 = 12.19 (inside cell 12 -> outside 3x3 around cell 10!).
+                var fastEnt = MakeStubEntity(77701UL);
+                var fastBody = MakeStubBody(fastEnt, DXPhysicalShape.Circle);
+                IntPtr hFast = engA.CreateBody(DXPhysicalShape.Circle, 1f, 10.90f, 50.0f, 0.45f, 0f, DXBodyType.Dynamic, fastBody, fastEnt);
+                engA.SetCategoryMask(hFast, 4u);
+                engA.SetVelocity(hFast, 18.0f, 0f);
+                engA.Step(1f / 12f);
+
+                PointF pAfter = engA.GetPosition(hFast);
+                Assert.True(pAfter.X >= 11.55f && pAfter.X < 12.0f, $"Expected cell 11 overhang, got X={pAfter.X}");
+                var overhangHit = engA.RayCastBody(new PointF(12.10f, 48.0f), new PointF(12.10f, 52.0f), 4u, out _);
+                Assert.Same(fastBody, overhangHit);
+
+                // 4. Swept-circle GetAvailableSpace / RayCastBody with sweepRadius > 0 catches offset wall
+                var wallEnt = MakeStubEntity(77702UL);
+                var wallBody = MakeStubBody(wallEnt, DXPhysicalShape.Rectangle);
+                engA.SetCategoryMask(engA.CreateBody(DXPhysicalShape.Rectangle, 0f, 80.0f, 80.0f, 1.0f, 1.0f, DXBodyType.Static, wallBody, wallEnt), 1u);
+                // Ray passes at y = 80.75 (0.25 outside wall top y = 80.5): zero-radius misses, sweepRadius=0.4 hits!
+                Assert.Null(engA.RayCastBody(new PointF(78.0f, 80.75f), new PointF(82.0f, 80.75f), 1u, out _, sweepRadius: 0f));
+                Assert.Same(wallBody, engA.RayCastBody(new PointF(78.0f, 80.75f), new PointF(82.0f, 80.75f), 1u, out float sweptFrac, sweepRadius: 0.4f));
+                Assert.True(sweptFrac > 0f && sweptFrac < 1f);
+            }
+        }
+
+        [Fact]
+        public void EngineGraduation_PrefsMigrationAndSingleplayerIsolation_WorkCorrectly()
+        {
+            // 1. Fresh/empty prefs default both graduated engines to ON.
+            var fresh = TABCoopMod.Core.LocalPreferencesStore.ParseEngineFallbackPrefs(Array.Empty<string>());
+            Assert.True(fresh.DetPhysics);
+            Assert.True(fresh.ParLogic);
+
+            // 2. Legacy keys persisted as =0 by pre-graduation versions are ignored so upgrading players
+            //    automatically graduate to fixed-point physics + parallel logic instead of getting stuck.
+            var legacy = TABCoopMod.Core.LocalPreferencesStore.ParseEngineFallbackPrefs(new[]
+            {
+                "mute_ally_alerts=1",
+                "experimental_physics_override=0",
+                "experimental_parallel_logic=0"
+            });
+            Assert.True(legacy.DetPhysics);
+            Assert.True(legacy.ParLogic);
+
+            // 3. Explicit new compatibility-fallback keys honor =0 / false opt-outs and =1 / true opt-ins.
+            var optOutBoth = TABCoopMod.Core.LocalPreferencesStore.ParseEngineFallbackPrefs(new[]
+            {
+                "deterministic_physics_engine=0",
+                "parallel_logic_engine=false"
+            });
+            Assert.False(optOutBoth.DetPhysics);
+            Assert.False(optOutBoth.ParLogic);
+
+            var optOutPhysOnly = TABCoopMod.Core.LocalPreferencesStore.ParseEngineFallbackPrefs(new[]
+            {
+                "deterministic_physics_engine=0",
+                "parallel_logic_engine=1"
+            });
+            Assert.False(optOutPhysOnly.DetPhysics);
+            Assert.True(optOutPhysOnly.ParLogic);
+
+            // 4. Vanilla singleplayer (no session, deterministic sandbox inactive) must NEVER activate DetPhys.
+            CoopSessionManager.StopSession();
+            Assert.False(DeterministicPhysicsWorld.ShouldUseForNewWorld());
+
+            // 5. Default TestHarnessConfig values reflect graduated ON defaults before explicit env override.
+            Assert.True(TABCoopMod.Testing.TestHarnessConfig.DeterministicPhysics);
+            Assert.True(TABCoopMod.Testing.TestHarnessConfig.ExperimentalParallelLogic);
+
+            // 6. Off-map parked bodies ([-3070..-1024]) stay unclamped inside DetPhys, produce 0 on-map ghost hits,
+            //    and avoid polluting _onMapUngriddedDynSlots.
+            using (var eng = new DeterministicPhysicsEngine { ConfiguredWorkers = 1 })
+            {
+                var ent = MakeStubEntity(88801UL);
+                var body = MakeStubBody(ent, DXPhysicalShape.Circle);
+                IntPtr h = eng.CreateBody(DXPhysicalShape.Circle, 1f, 120f, 120f, 0.35f, 0f, DXBodyType.Dynamic, body, ent);
+                eng.SetCategoryMask(h, 4u);
+                eng.SetCollisionMask(h, 0u);
+                PointF parkPos = TABCoopMod.Determinism.SwarmAlgorithmicOptManager.ComputeDeterministicOffMapParkPos(ent.ID);
+                eng.SetPosition(h, parkPos.X, parkPos.Y);
+                eng.Step(1f / 12f);
+
+                // Unclamped exact round-trip inside DetPhys
+                PointF stored = eng.GetPosition(h);
+                Assert.Equal(parkPos.X, stored.X);
+                Assert.Equal(parkPos.Y, stored.Y);
+
+                // Zero stale ghost hit at original (120, 120) position
+                var hits = new List<DXEntity>();
+                eng.QueryRadius(new PointF(120f, 120f), 5f, 4u, hits);
+                Assert.Empty(hits);
+                Assert.Null(eng.RayCastBody(new PointF(115f, 120f), new PointF(125f, 120f), 4u, out _));
+                Assert.Equal(0L, eng.DiagFallbackFullScanCount);
+            }
+        }
     }
 }

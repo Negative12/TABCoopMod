@@ -1731,6 +1731,8 @@ namespace TABCoopMod.Core
             }
         }
 
+        private static PropertyInfo _pCmdResetMemModes;
+
         public static void NotifyUnitCommandExecuted(object executorObj, object cmdObj)
         {
             if (IsWeaponSubCommand(cmdObj)) return;
@@ -1744,12 +1746,30 @@ namespace TABCoopMod.Core
                 try { cbehav = _mGetEntityBehaviour.Invoke(ent, null); } catch { cbehav = null; }
             }
 
+            string cmdName = cmdObj?.GetType().Name;
+            bool isTargetPriorityCmd = cmdName != null && cmdName.StartsWith("SetTargetPriority", StringComparison.Ordinal);
+            bool shouldResetMem = true;
+            if (cmdObj != null)
+            {
+                try
+                {
+                    if (_pCmdResetMemModes == null)
+                    {
+                        Type baseCmdType = GameAssembly?.GetType("ZX.Commands.ZXCommand") ?? cmdObj.GetType();
+                        _pCmdResetMemModes = baseCmdType.GetProperty("ResetMemModesAfterSelectingTarget", BindingFlags.Public | BindingFlags.Instance);
+                    }
+                    if (_pCmdResetMemModes != null && _pCmdResetMemModes.GetValue(cmdObj, null) is bool rm)
+                        shouldResetMem = rm;
+                }
+                catch { }
+            }
+
             if (cbehav != null)
             {
                 try
                 {
-                    _mBehavSetResetMem?.Invoke(cbehav, new object[] { true });
-                    string cmdName = cmdObj?.GetType().Name;
+                    if (shouldResetMem)
+                        _mBehavSetResetMem?.Invoke(cbehav, new object[] { true });
                     if (string.Equals(cmdName, "Interact", StringComparison.Ordinal)
                         || string.Equals(cmdName, "Travel", StringComparison.Ordinal))
                     {
@@ -1761,7 +1781,9 @@ namespace TABCoopMod.Core
 
             // Wake odd-parity units on the exact command tick so an entire squad reacts together
             // without waiting up to 33-100ms staggered across IsIAFrameModule(4) parity boundaries.
-            if (Determinism.LockstepClock.IsDeterministicModeActive
+            // Skip for SetTargetPriority* commands which only toggle a targeting enum and should not advance unit AI ticks.
+            if (!isTargetPriorityCmd
+                && Determinism.LockstepClock.IsDeterministicModeActive
                 && !Determinism.LockstepClock.PausedBySession
                 && !ent.IsIAFrameModule(4))
             {

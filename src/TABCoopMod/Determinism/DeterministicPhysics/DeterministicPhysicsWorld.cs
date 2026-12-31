@@ -28,6 +28,9 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
         private const int NativeBodyIdleTimeOffset = 0xB0;
 
         private static readonly DeterministicPhysicsEngine _engine = new DeterministicPhysicsEngine();
+        private static volatile bool _forcingNativeInit;
+
+        internal static bool IsForcingNativeInit => _forcingNativeInit;
 
         private static PropertyInfo _propWorldInitialized;
         private static MethodInfo _mFinishPhysics;
@@ -79,8 +82,12 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                     : CoopSessionManager.SyncedDeterministicPhysics;
             }
 
-            return (LockstepClock.IsDeterministicModeActive || TestHarnessConfig.SoloDeterministicMode)
-                && TestHarnessConfig.DeterministicPhysics;
+            if (!LockstepClock.IsDeterministicModeActive && !TestHarnessConfig.SoloDeterministicMode)
+                return false;
+
+            return TestHarnessConfig.HasDeterministicPhysicsEnv
+                ? TestHarnessConfig.DeterministicPhysics
+                : Core.LocalPreferencesStore.ExperimentalPhysicsOverride;
         }
 
         /// <summary>
@@ -211,15 +218,33 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static bool TryReadVelQ16(IntPtr handle, out int vxQ16, out int vyQ16)
+        {
+            return _engine.TryReadVelQ16(handle, out vxQ16, out vyQ16);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static bool TryReadStateForPhys1(IntPtr handle, out PointF vel, out float mass, out PointF force)
         {
             return _engine.TryReadStateForPhys1(handle, out vel, out mass, out force);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static bool TryReadStateForPhys1Q16(IntPtr handle, out int vxQ16, out int vyQ16, out int massQ8, out long fxQ16, out long fyQ16)
+        {
+            return _engine.TryReadStateForPhys1Q16(handle, out vxQ16, out vyQ16, out massQ8, out fxQ16, out fyQ16);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static bool WriteForceDirect(IntPtr handle, PointF force)
         {
             return _engine.WriteForceDirect(handle, force);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static bool WriteForceDirectQ16(IntPtr handle, long fxQ16, long fyQ16)
+        {
+            return _engine.WriteForceDirectQ16(handle, fxQ16, fyQ16);
         }
 
         public static DXEntity RayCastEntity(PointF a, PointF b, uint mask)
@@ -235,7 +260,7 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
 
         public static float GetAvailableSpace(PointF a, PointF b, float radius, uint mask)
         {
-            var body = _engine.RayCastBody(a, b, mask, out float frac);
+            var body = _engine.RayCastBody(a, b, mask, out float frac, radius > 0f ? radius : 0f);
             if (body == null) return 1f;
             return frac;
         }
@@ -259,9 +284,36 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
             }
         }
 
+        public static void RestoreNativeSpaceAfterClear()
+        {
+            EnsureMeta();
+            lock (DXPhysicWorld.Sync)
+            {
+                if (!DXPhysicWorld.Initialized || !IsSyntheticSpaceHandle(DXPhysicWorld.Handle))
+                    return;
+                _mFinishPhysics?.Invoke(null, null);
+                ResetOnClear();
+                DXPhysicWorld.Handle = IntPtr.Zero;
+                _forcingNativeInit = true;
+                try
+                {
+                    DXPhysicWorld.Init(10);
+                }
+                finally
+                {
+                    _forcingNativeInit = false;
+                }
+                Physics1uGrid.Invalidate();
+                ModLogger.Info($"[DetPhysics] Restored native Chipmunk2D space after clear (newSpace=0x{DXPhysicWorld.Handle.ToInt64():X}).");
+            }
+        }
+
         public static void MigrateNativeWorldToDeterministic()
         {
             EnsureMeta();
+            // Unpark any off-map kinematic/dormant bodies before migrating so bodies start at real on-map positions.
+            SwarmAlgorithmicOptManager.FlushAllKinematicBodiesToPhysics();
+            ZombieSimulationLodManager.FlushAllDormantBucketsAndRestoreMasks();
             lock (DXPhysicWorld.Sync)
             {
                 if (IsActive) return;
@@ -275,12 +327,32 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                 int shapelessMigrated = 0;
                 if (bodies != null)
                 {
+                    // Migrate in canonical order (EntityId, Position, Shape) so shared-ID bodies (e.g. Gates,
+                    // terrain rects) receive identical CreationSeq regardless of native Chipmunk creation order.
+                    var sortedBodies = new List<DXPhysicBody>(bodies.Count);
                     for (int i = 0; i < bodies.Count; i++)
                     {
-                        var body = bodies[i];
-                        if (body == null) continue;
+                        var b = bodies[i];
+                        if (b != null && b.Handle != IntPtr.Zero && !IsSyntheticBodyHandle(b.Handle))
+                            sortedBodies.Add(b);
+                    }
+                    sortedBodies.Sort((a, b) =>
+                    {
+                        ulong idA = a.GameEntity != null ? a.GameEntity.ID : ((a.UserData as DXEntity)?.ID ?? 0UL);
+                        ulong idB = b.GameEntity != null ? b.GameEntity.ID : ((b.UserData as DXEntity)?.ID ?? 0UL);
+                        int c = idA.CompareTo(idB);
+                        if (c != 0) return c;
+                        c = a.PositionComputed.X.CompareTo(b.PositionComputed.X);
+                        if (c != 0) return c;
+                        c = a.PositionComputed.Y.CompareTo(b.PositionComputed.Y);
+                        if (c != 0) return c;
+                        return ((int)a.Shape).CompareTo((int)b.Shape);
+                    });
+
+                    for (int i = 0; i < sortedBodies.Count; i++)
+                    {
+                        var body = sortedBodies[i];
                         IntPtr oldH = body.Handle;
-                        if (oldH == IntPtr.Zero || IsSyntheticBodyHandle(oldH)) continue;
 
                         bool hasShape = Marshal.ReadIntPtr(oldH, NativeBodyShapeListOffset) != IntPtr.Zero;
                         PointF pos = body.PhysicPosition;
@@ -345,6 +417,9 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
         public static void MigrateDeterministicWorldToNative()
         {
             EnsureMeta();
+            // Flush parked M6/dormant bodies back to real on-map positions and restore masks before migrating.
+            SwarmAlgorithmicOptManager.FlushAllKinematicBodiesToPhysics();
+            ZombieSimulationLodManager.FlushAllDormantBucketsAndRestoreMasks();
             lock (DXPhysicWorld.Sync)
             {
                 if (!IsActive) return;
@@ -352,8 +427,16 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
 
                 // Re-initialize a fresh native Chipmunk space while preserving existing DXPhysicBody wrappers
                 var existingBodies = DXPhysicWorld.Bodies != null ? new List<DXPhysicBody>(DXPhysicWorld.Bodies) : new List<DXPhysicBody>();
-                DXPhysicWorld.Handle = IntPtr.Zero; // forces DXPhysicWorld.Init to take native path
-                DXPhysicWorld.Init(10);
+                DXPhysicWorld.Handle = IntPtr.Zero;
+                _forcingNativeInit = true;
+                try
+                {
+                    DXPhysicWorld.Init(10);
+                }
+                finally
+                {
+                    _forcingNativeInit = false;
+                }
                 IntPtr nativeSpace = DXPhysicWorld.Handle;
 
                 int migrated = 0;
@@ -369,6 +452,7 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                         if (!IsSyntheticBodyHandle(oldH)) continue;
 
                         bool hasShape = _engine.HasShape(oldH);
+                        object userData = _engine.GetUserData(oldH) ?? body.GameEntity;
                         PointF pos = _engine.GetPosition(oldH);
                         PointF vel = _engine.GetVelocity(oldH);
                         PointF force = _engine.GetForce(oldH);
@@ -388,6 +472,7 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                             newH = (IntPtr)_mBodyCreateCircleNative.Invoke(null, new object[] { nativeSpace, mass, pos.X, pos.Y, Math.Abs(size.Width) * 0.5f });
 
                         body.Handle = newH;
+                        body.UserData = userData;
                         GCHandle gch = GCHandle.Alloc(body);
                         _mBodySetUserDataNative?.Invoke(null, new object[] { newH, GCHandle.ToIntPtr(gch) });
                         body.BodyType = bType;

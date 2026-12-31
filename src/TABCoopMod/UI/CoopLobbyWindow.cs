@@ -141,13 +141,6 @@ namespace TABCoopMod.UI
         private static DXTextComboBox _cmbBalancePreset;
         private static DXTextComboBox _cmbSpawnMode;
         private static DXTextComboBox _cmbDefeatRule;
-        private static DXObject _roomSettingsExpDivider;
-        private static DXTextObject _lblExpPhysics;
-        private static DXTextObject _lblExpPhysicsDesc;
-        private static NativeUiToolkit.NativeActionButton _btnExpPhysicsToggle;
-        private static DXTextObject _lblExpParLogic;
-        private static DXTextObject _lblExpParLogicDesc;
-        private static NativeUiToolkit.NativeActionButton _btnExpParLogicToggle;
         private static bool _suppressComboEvents;
         private static bool _comboThemeApplied;
         private static System.Reflection.FieldInfo _comboTextField;
@@ -179,6 +172,13 @@ namespace TABCoopMod.UI
         private static NativeUiToolkit.NativeActionButton _btnCopyLanAddr;
         private static string _lanPrimaryCopyEndpoint = string.Empty;
         private static double _lanCopiedHintUntilTicks = -1.0;
+
+        // Room sync risk assessment card (shown in Steam P2P left-column bottom slot; zero overlap with LAN/Chaos panels)
+        private static DXObject _syncRiskPanel;
+        private static DXObject _syncRiskPanelBg;
+        private static DXTextObject _syncRiskTitleLabel;
+        private static DXTextObject _syncRiskBodyLabel;
+        private static NativeUiToolkit.NativeActionButton _btnSyncRiskDetails;
 
         public static bool IsOpen => _window != null && !_isClosing;
 
@@ -251,12 +251,16 @@ namespace TABCoopMod.UI
                     CoopSessionManager.ToggleDefeatRule();
                     RefreshUI();
                     return true;
-                case "toggle_spawn_mode":
-                    CoopSessionManager.ToggleSpawnMode();
-                    RefreshUI();
-                    return true;
+                case "toggle_exp_physics":
                 case "toggle_physics_override":
                     CoopSessionManager.ToggleExperimentalPhysicsOverride();
+                    RefreshUI();
+                    return true;
+                case "show_risk_details":
+                    ShowRoomSyncRiskDetailClicked();
+                    return true;
+                case "toggle_spawn_mode":
+                    CoopSessionManager.ToggleSpawnMode();
                     RefreshUI();
                     return true;
                 case "toggle_parallel_logic":
@@ -903,6 +907,7 @@ namespace TABCoopMod.UI
             float bottomPanelY = bannerY + bannerH + 6f * u;
             BuildLocalChaosPanel(leftW, bottomPanelY, bodyH, u);
             BuildLanTipPanel(leftW, bottomPanelY, bodyH, u);
+            BuildSyncRiskPanel(leftW, bottomPanelY, bodyH, u);
 
             // Right column: Host & Client actions using native ZXButtonSteam (3 compact rows) + dynamic settings panel
             _comboThemeApplied = false;
@@ -970,12 +975,9 @@ namespace TABCoopMod.UI
             float row1CmbY = row1LblY + lblH + 2f * u;
             float row2LblY = row1CmbY + cmbH + 4f * u;
             float row2CmbY = row2LblY + lblH + 2f * u;
-            float expLblH = 14f * u;
-            float expBtnH = 23f * u;
-            float expDescH = 24f * u;
 
             _roomSettingsPanelBg = NativeUiToolkit.CreateCrystalBackdrop(
-                rightX, settingsTop, rightW, 130f * u, -10, areaInPixels: false,
+                rightX, settingsTop, rightW, 96f * u, -10, areaInPixels: false,
                 tint: NativeUiToolkit.CrystalPanelTint, borderColor: NativeUiToolkit.GoldBorder, borderPx: 1);
             _roomView.AddObject(_roomSettingsPanelBg);
 
@@ -1048,63 +1050,6 @@ namespace TABCoopMod.UI
             _cmbDefeatRule.Z = 10;
             _roomView.AddObject(_cmbDefeatRule);
 
-            // Row 3: Experimental Features (2-column grid matching Rows 1-2: Physics Override | Parallel Logic)
-            _roomSettingsExpDivider = CreateSolidBox(
-                col1X, settingsTop, rightW - settingsPadX * 2f, Math.Max(1f, 1f * u),
-                NativeUiToolkit.DimBrassBorder, Color.Transparent, 0f);
-            _roomSettingsExpDivider.Z = 4;
-            _roomView.AddObject(_roomSettingsExpDivider);
-
-            _lblExpPhysics = CreateTextBox(
-                col1X, settingsTop, colW, expLblH,
-                Math.Max(7.8f, 8.5f * u), FontStyle.Bold, Color.FromArgb(255, 240, 198, 116),
-                ContentAlignment.MiddleLeft, Color.Transparent, Color.Transparent, 0f);
-            _lblExpPhysics.Text = Loc.T("lobby.lbl_exp_physics");
-            _lblExpPhysics.Z = 5;
-            _roomView.AddObject(_lblExpPhysics);
-
-            _btnExpPhysicsToggle = NativeUiToolkit.CreateButton(
-                NativeButtonStyle.BarSmall, col1X, settingsTop, colW, expBtnH,
-                Math.Max(8f, 8.6f * u), Loc.T("lobby.exp_btn_off"), Color.Silver, () =>
-                {
-                    CoopSessionManager.ToggleExperimentalPhysicsOverride();
-                    RefreshUI();
-                }, z: 6, areaInPixels: false);
-            _roomView.AddObject(_btnExpPhysicsToggle);
-
-            _lblExpPhysicsDesc = CreateTextBox(
-                col1X, settingsTop, colW, expDescH,
-                Math.Max(7.2f, 7.5f * u), FontStyle.Regular, Color.LightSteelBlue,
-                ContentAlignment.TopLeft, Color.Transparent, Color.Transparent, 0f);
-            _lblExpPhysicsDesc.Text = Loc.T("lobby.exp_physics_desc");
-            _lblExpPhysicsDesc.Z = 5;
-            _roomView.AddObject(_lblExpPhysicsDesc);
-
-            _lblExpParLogic = CreateTextBox(
-                col2X, settingsTop, colW, expLblH,
-                Math.Max(7.8f, 8.5f * u), FontStyle.Bold, Color.FromArgb(255, 240, 198, 116),
-                ContentAlignment.MiddleLeft, Color.Transparent, Color.Transparent, 0f);
-            _lblExpParLogic.Text = Loc.T("lobby.lbl_exp_par_logic");
-            _lblExpParLogic.Z = 5;
-            _roomView.AddObject(_lblExpParLogic);
-
-            _btnExpParLogicToggle = NativeUiToolkit.CreateButton(
-                NativeButtonStyle.BarSmall, col2X, settingsTop, colW, expBtnH,
-                Math.Max(8f, 8.6f * u), Loc.T("lobby.exp_btn_off"), Color.Silver, () =>
-                {
-                    CoopSessionManager.ToggleExperimentalParallelLogic();
-                    RefreshUI();
-                }, z: 6, areaInPixels: false);
-            _roomView.AddObject(_btnExpParLogicToggle);
-
-            _lblExpParLogicDesc = CreateTextBox(
-                col2X, settingsTop, colW, expDescH,
-                Math.Max(7.2f, 7.5f * u), FontStyle.Regular, Color.LightSteelBlue,
-                ContentAlignment.TopLeft, Color.Transparent, Color.Transparent, 0f);
-            _lblExpParLogicDesc.Text = Loc.T("lobby.exp_par_logic_desc");
-            _lblExpParLogicDesc.Z = 5;
-            _roomView.AddObject(_lblExpParLogicDesc);
-
             LayoutRoomSettingsPanel(CoopSessionManager.GameMode == CoopGameMode.MultiFaction);
 
             // Client controls share the right column when !IsHost
@@ -1140,34 +1085,12 @@ namespace TABCoopMod.UI
             float row2CmbY = row2LblY + lblH + 2f * u;
 
             float upperBottom = isMultiFaction ? (row2CmbY + cmbH) : (row1CmbY + cmbH);
-            float expDivY = upperBottom + (isMultiFaction ? 6f * u : 7f * u);
-            float expLblH = 14f * u;
-            float expLblY = expDivY + (isMultiFaction ? 4f * u : 5f * u);
-            float expBtnH = 23f * u;
-            float expBtnY = expLblY + expLblH + 2f * u;
-            float expDescH = 24f * u;
-            float expDescY = expBtnY + expBtnH + 3f * u;
-            float desiredBottom = expDescY + expDescH + 5f * u;
+            float desiredBottom = upperBottom + 10f * u;
             float maxBottom = _roomBodyH - 8f * u;
-            if (maxBottom > top + 96f * u && desiredBottom > maxBottom)
-            {
-                float excess = desiredBottom - maxBottom;
-                float shift = Math.Min(excess, 14f * u);
-                expDivY -= shift * 0.3f;
-                expLblY -= shift * 0.5f;
-                expBtnY -= shift * 0.75f;
-                expDescY -= shift;
+            if (maxBottom > top + 48f * u && desiredBottom > maxBottom)
                 desiredBottom = maxBottom;
-            }
 
-            _roomSettingsPanelBg.Height = Math.Max(96f * u, desiredBottom - top);
-            if (_roomSettingsExpDivider != null) _roomSettingsExpDivider.Y = expDivY;
-            if (_lblExpPhysics != null) _lblExpPhysics.Y = expLblY;
-            if (_btnExpPhysicsToggle != null) _btnExpPhysicsToggle.Y = expBtnY;
-            if (_lblExpPhysicsDesc != null) _lblExpPhysicsDesc.Y = expDescY;
-            if (_lblExpParLogic != null) _lblExpParLogic.Y = expLblY;
-            if (_btnExpParLogicToggle != null) _btnExpParLogicToggle.Y = expBtnY;
-            if (_lblExpParLogicDesc != null) _lblExpParLogicDesc.Y = expDescY;
+            _roomSettingsPanelBg.Height = Math.Max(48f * u, desiredBottom - top);
         }
 
         private static void BuildLocalChaosPanel(float leftW, float panelY, float bodyH, float u)
@@ -1297,6 +1220,53 @@ namespace TABCoopMod.UI
                 Math.Max(8f, 8.8f * u), Loc.T("lobby.lan_btn_copy"), NativeUiToolkit.IvoryText,
                 CopyHostLanAddressClicked, z: 4, areaInPixels: false);
             _lanTipPanel.AddObject(_btnCopyLanAddr);
+        }
+
+        private static void BuildSyncRiskPanel(float leftW, float panelY, float bodyH, float u)
+        {
+            float riskH = Math.Min(108f * u, Math.Max(96f * u, bodyH - panelY - 12f * u));
+            _syncRiskPanel = new DXObject
+            {
+                X = 0f,
+                Y = panelY,
+                Width = leftW,
+                Height = riskH,
+                Visible = false
+            };
+            _roomView.AddObject(_syncRiskPanel);
+
+            _syncRiskPanelBg = NativeUiToolkit.CreateCrystalBackdrop(
+                0f, 0f, leftW, riskH, 0, areaInPixels: false,
+                tint: NativeUiToolkit.CrystalPanelTint, borderColor: NativeUiToolkit.DimBrassBorder, borderPx: 1);
+            _syncRiskPanel.AddObject(_syncRiskPanelBg);
+
+            float padX = 11f * u;
+            float btnW = 64f * u;
+            float titleW = leftW - padX * 2f - btnW - 6f * u;
+
+            _syncRiskTitleLabel = NativeUiToolkit.CreateTransparentLabel(
+                padX, 6f * u, titleW, 22f * u, 9.2f * u, FontStyle.Bold, NativeUiToolkit.MintText,
+                ContentAlignment.MiddleLeft, 2, areaInPixels: false);
+            _syncRiskPanel.AddObject(_syncRiskTitleLabel);
+
+            _btnSyncRiskDetails = NativeUiToolkit.CreateButton(
+                NativeButtonStyle.BarSmall,
+                leftW - padX - btnW, 6f * u, btnW, 22f * u,
+                Math.Max(8f, 8.5f * u), Loc.T("lobby.risk_btn_details"), NativeUiToolkit.IvoryText,
+                ShowRoomSyncRiskDetailClicked, z: 4, areaInPixels: false);
+            _syncRiskPanel.AddObject(_btnSyncRiskDetails);
+
+            _syncRiskBodyLabel = NativeUiToolkit.CreateTransparentLabel(
+                padX, 30f * u, leftW - padX * 2f, Math.Max(48f * u, riskH - 36f * u),
+                8.5f * u, FontStyle.Regular, Color.LightSteelBlue, ContentAlignment.TopLeft,
+                2, areaInPixels: false);
+            _syncRiskPanel.AddObject(_syncRiskBodyLabel);
+        }
+
+        private static void ShowRoomSyncRiskDetailClicked()
+        {
+            var report = CoopSessionManager.GetRoomSyncRiskReport();
+            GameBridge.ShowAlertMessageBox(Loc.T("lobby.risk_dlg_title"), report.FullDetailText);
         }
 
         private static void AddChaosStepRow(
@@ -1584,16 +1554,6 @@ namespace TABCoopMod.UI
             SetDynamicText(_lblBalancePreset, Loc.T("lobby.lbl_balance_preset"));
             SetDynamicText(_lblSpawnMode, Loc.T("lobby.lbl_spawn_mode"));
             SetDynamicText(_lblDefeatRule, Loc.T("lobby.lbl_defeat_rule"));
-            SetDynamicText(_lblExpPhysics, Loc.T("lobby.lbl_exp_physics"));
-            SetDynamicText(_lblExpPhysicsDesc,
-                CoopSessionManager.IsExperimentalPhysicsLockedByEnv
-                    ? Loc.T("lobby.exp_physics_desc_env")
-                    : Loc.T("lobby.exp_physics_desc"));
-            SetDynamicText(_lblExpParLogic, Loc.T("lobby.lbl_exp_par_logic"));
-            SetDynamicText(_lblExpParLogicDesc,
-                CoopSessionManager.IsExperimentalParallelLogicLockedByEnv
-                    ? Loc.T("lobby.exp_par_logic_desc_env")
-                    : Loc.T("lobby.exp_par_logic_desc"));
             GameBridge.SetZXButtonSteamText(_btnHostLoadSave, Loc.T("lobby.btn_load_save"));
             GameBridge.SetZXButtonSteamText(_btnHostNewSurvival, Loc.T("lobby.btn_new_survival"));
             if (_btnHostNewCampaign != null) GameBridge.SetZXButtonSteamText(_btnHostNewCampaign, Loc.T("lobby.btn_new_campaign"));
@@ -1719,13 +1679,6 @@ namespace TABCoopMod.UI
             if (_cmbSpawnMode != null) _cmbSpawnMode.Visible = isHost && isMultiFaction;
             if (_lblDefeatRule != null) _lblDefeatRule.Visible = isHost && isMultiFaction;
             if (_cmbDefeatRule != null) _cmbDefeatRule.Visible = isHost && isMultiFaction;
-            if (_roomSettingsExpDivider != null) _roomSettingsExpDivider.Visible = isHost;
-            if (_lblExpPhysics != null) _lblExpPhysics.Visible = isHost;
-            if (_lblExpPhysicsDesc != null) _lblExpPhysicsDesc.Visible = isHost;
-            if (_btnExpPhysicsToggle != null) _btnExpPhysicsToggle.Visible = isHost;
-            if (_lblExpParLogic != null) _lblExpParLogic.Visible = isHost;
-            if (_lblExpParLogicDesc != null) _lblExpParLogicDesc.Visible = isHost;
-            if (_btnExpParLogicToggle != null) _btnExpParLogicToggle.Visible = isHost;
             if (isHost) LayoutRoomSettingsPanel(isMultiFaction);
             if (!isHost || !isMultiFaction || settingsLocked)
             {
@@ -1773,50 +1726,6 @@ namespace TABCoopMod.UI
                 if (_cmbBalancePreset != null) _cmbBalancePreset.Enabled = !settingsLocked;
                 if (_cmbSpawnMode != null) _cmbSpawnMode.Enabled = !settingsLocked;
                 if (_cmbDefeatRule != null) _cmbDefeatRule.Enabled = !settingsLocked;
-                if (_btnExpPhysicsToggle != null)
-                {
-                    bool expOn = CoopSessionManager.ExperimentalPhysicsOverride;
-                    bool expLocked = settingsLocked || CoopSessionManager.IsExperimentalPhysicsLockedByEnv;
-                    _btnExpPhysicsToggle.Enabled = !expLocked;
-                    if (expOn)
-                    {
-                        _btnExpPhysicsToggle.UpdateState(
-                            Loc.T("lobby.exp_btn_on"),
-                            expLocked ? Color.FromArgb(255, 165, 200, 175) : NativeUiToolkit.MintText,
-                            hueRotation: -30f,
-                            colorHue: expLocked ? Color.FromArgb(255, 175, 185, 175) : Color.White);
-                    }
-                    else
-                    {
-                        _btnExpPhysicsToggle.UpdateState(
-                            Loc.T("lobby.exp_btn_off"),
-                            Color.Silver,
-                            hueRotation: 0f,
-                            colorHue: Color.FromArgb(255, 148, 152, 145));
-                    }
-                }
-                if (_btnExpParLogicToggle != null)
-                {
-                    bool parOn = CoopSessionManager.ExperimentalParallelLogic;
-                    bool parLocked = settingsLocked || CoopSessionManager.IsExperimentalParallelLogicLockedByEnv;
-                    _btnExpParLogicToggle.Enabled = !parLocked;
-                    if (parOn)
-                    {
-                        _btnExpParLogicToggle.UpdateState(
-                            Loc.T("lobby.exp_btn_on"),
-                            parLocked ? Color.FromArgb(255, 165, 200, 175) : NativeUiToolkit.MintText,
-                            hueRotation: -30f,
-                            colorHue: parLocked ? Color.FromArgb(255, 175, 185, 175) : Color.White);
-                    }
-                    else
-                    {
-                        _btnExpParLogicToggle.UpdateState(
-                            Loc.T("lobby.exp_btn_off"),
-                            Color.Silver,
-                            hueRotation: 0f,
-                            colorHue: Color.FromArgb(255, 148, 152, 145));
-                    }
-                }
 
                 GameBridge.SetZXButtonSteamHue(_btnHostLoadSave, (canStart && hasSaves) ? -30 : 0);
                 GameBridge.SetZXButtonSteamHue(_btnHostNewSurvival, canStart ? -30 : 0);
@@ -1889,7 +1798,11 @@ namespace TABCoopMod.UI
                         ? Loc.T("lobby.client_btn_unready")
                         : (blockedByMismatch
                             ? Loc.T("lobby.client_btn_ver_mismatch")
-                            : (needsModConfirm ? Loc.T("lobby.client_btn_confirm_mods") : Loc.T("lobby.client_btn_ready"))));
+                            : (needsModConfirm
+                                ? (CoopSessionManager.HasHighRiskLocalExternalMods
+                                    ? Loc.T("lobby.client_btn_confirm_mods_c")
+                                    : Loc.T("lobby.client_btn_confirm_mods"))
+                                : Loc.T("lobby.client_btn_ready"))));
                 GameBridge.SetZXButtonSteamText(_btnClientReady, readyBtnLabel);
                 GameBridge.SetZXButtonSteamHue(_btnClientReady, (ready || blockedByMismatch || needsModConfirm) ? 0 : -30);
 
@@ -1908,17 +1821,73 @@ namespace TABCoopMod.UI
                     : (CoopSessionManager.RoomPhase == LobbyRoomPhase.InGame
                         ? Loc.T("lobby.client_hint_ingame")
                         : Loc.T("lobby.client_hint_lobby"));
-                string physHint = CoopSessionManager.ExperimentalPhysicsOverride
-                    ? Loc.T("lobby.client_hint_physics_on")
-                    : Loc.T("lobby.client_hint_physics_off");
-                string parLogicHint = CoopSessionManager.ExperimentalParallelLogic
-                    ? Loc.T("lobby.client_hint_par_logic_on")
-                    : Loc.T("lobby.client_hint_par_logic_off");
-                SetDynamicText(_clientHintText, topHint + Loc.F("lobby.client_hint_preset", modeDesc, presetDesc) + physHint + parLogicHint);
+                string engineHint;
+                if (CoopSessionManager.ExperimentalPhysicsOverride && CoopSessionManager.ExperimentalParallelLogic)
+                {
+                    engineHint = Loc.T("lobby.client_hint_engine_default");
+                }
+                else
+                {
+                    string compatItems = !CoopSessionManager.ExperimentalPhysicsOverride && !CoopSessionManager.ExperimentalParallelLogic
+                        ? Loc.T("lobby.client_hint_compat_phys") + " + " + Loc.T("lobby.client_hint_compat_par")
+                        : (!CoopSessionManager.ExperimentalPhysicsOverride
+                            ? Loc.T("lobby.client_hint_compat_phys")
+                            : Loc.T("lobby.client_hint_compat_par"));
+                    engineHint = Loc.F("lobby.client_hint_engine_compat", compatItems);
+                }
+                SetDynamicText(_clientHintText, topHint + Loc.F("lobby.client_hint_preset", modeDesc, presetDesc) + engineHint);
             }
 
             RefreshLocalChaosPanel(isHost);
             RefreshLanTipPanel(isHost);
+            RefreshSyncRiskPanel();
+        }
+
+        private static void RefreshSyncRiskPanel()
+        {
+            if (_syncRiskPanel == null) return;
+            bool showCard = !CoopSessionManager.IsLanSession && !CoopSessionManager.IsLocalLoopbackSession;
+            _syncRiskPanel.Visible = showCard;
+            if (!showCard) return;
+
+            var report = CoopSessionManager.GetRoomSyncRiskReport();
+            Color borderColor;
+            Color titleColor;
+            Color bodyColor;
+            switch (report.Level)
+            {
+                case RoomSyncRiskLevel.High:
+                    borderColor = Color.OrangeRed;
+                    titleColor = Color.OrangeRed;
+                    bodyColor = Color.FromArgb(255, 255, 198, 178);
+                    break;
+                case RoomSyncRiskLevel.Elevated:
+                    borderColor = Color.Orange;
+                    titleColor = Color.Orange;
+                    bodyColor = Color.FromArgb(255, 255, 224, 168);
+                    break;
+                case RoomSyncRiskLevel.Info:
+                    borderColor = NativeUiToolkit.GoldBorder;
+                    titleColor = NativeUiToolkit.GoldText;
+                    bodyColor = Color.LightSteelBlue;
+                    break;
+                default:
+                    borderColor = Color.SpringGreen;
+                    titleColor = NativeUiToolkit.MintText;
+                    bodyColor = Color.FromArgb(255, 196, 236, 214);
+                    break;
+            }
+
+            SetBorder(_syncRiskPanelBg, borderColor, report.Level >= RoomSyncRiskLevel.Elevated ? 2 : 1);
+            SetDynamicText(_syncRiskTitleLabel,
+                Loc.F("lobby.risk_panel_title", report.LevelBadge, report.Headline),
+                textColor: titleColor);
+            SetDynamicText(_syncRiskBodyLabel, report.CompactSummary, textColor: bodyColor);
+            _btnSyncRiskDetails?.UpdateState(
+                Loc.T("lobby.risk_btn_details"),
+                report.Level >= RoomSyncRiskLevel.Elevated ? titleColor : NativeUiToolkit.IvoryText,
+                hueRotation: 0f,
+                colorHue: Color.White);
         }
 
         private static void RefreshLanTipPanel(bool isHost)
@@ -2116,10 +2085,13 @@ namespace TABCoopMod.UI
 
             if (CoopSessionManager.HasUnconfirmedSyncAffectingMods)
             {
-                SetBorder(_roomStatusBannerBg, Color.Orange, 2);
+                bool isHighRisk = CoopSessionManager.HasHighRiskLocalExternalMods;
+                Color modCol = isHighRisk ? Color.OrangeRed : Color.Orange;
+                string bannerKey = isHighRisk ? "lobby.banner_ext_mods_c" : "lobby.banner_ext_mods";
+                SetBorder(_roomStatusBannerBg, modCol, 2);
                 SetDynamicText(_roomStatusBanner,
-                    Loc.F("lobby.banner_ext_mods", CoopSessionManager.LocalExternalModsSummary),
-                    textColor: Color.Orange);
+                    Loc.F(bannerKey, CoopSessionManager.LocalExternalModsSummary),
+                    textColor: modCol);
                 return;
             }
 
@@ -2135,11 +2107,16 @@ namespace TABCoopMod.UI
                 return;
             }
 
+            var riskReport = CoopSessionManager.GetRoomSyncRiskReport();
             string safeModsSuffix = string.IsNullOrEmpty(CoopSessionManager.LocalClientSafeModsSummary)
                 ? string.Empty
                 : $"\n{CoopSessionManager.LocalClientSafeModsSummary}";
             if (CoopSessionManager.HasConfirmedSyncAffectingMods && !string.IsNullOrEmpty(CoopSessionManager.LocalExternalModsConfirmedSummary))
                 safeModsSuffix += $"\n{CoopSessionManager.LocalExternalModsConfirmedSummary}";
+            else if (!string.IsNullOrEmpty(riskReport.BannerNotice))
+                safeModsSuffix += $"\n{riskReport.BannerNotice}";
+            bool elevateBannerRisk = riskReport.Level >= RoomSyncRiskLevel.Elevated
+                && (riskReport.HasCrossPlatform || riskReport.HasCoreMathMismatch || riskReport.HasTierCMod);
 
             if (isHost)
             {
@@ -2180,12 +2157,18 @@ namespace TABCoopMod.UI
                 else
                 {
                     string presetLabel = CoopBalanceManager.DescribePreset(CoopSessionManager.BalancePreset);
-                    SetBorder(_roomStatusBannerBg, Color.SpringGreen, 2);
+                    Color readyBorder = elevateBannerRisk
+                        ? (riskReport.Level == RoomSyncRiskLevel.High ? Color.OrangeRed : Color.Orange)
+                        : Color.SpringGreen;
+                    Color readyText = elevateBannerRisk
+                        ? (riskReport.Level == RoomSyncRiskLevel.High ? Color.OrangeRed : Color.Orange)
+                        : NativeUiToolkit.MintText;
+                    SetBorder(_roomStatusBannerBg, readyBorder, 2);
                     SetDynamicText(_roomStatusBanner,
-                        (!string.IsNullOrEmpty(CoopSessionManager.LocalClientSafeModsSummary)
+                        (!string.IsNullOrEmpty(safeModsSuffix)
                             ? Loc.F("lobby.banner_all_ready_mods", presetLabel) + safeModsSuffix
                             : Loc.F("lobby.banner_all_ready", presetLabel)),
-                        textColor: NativeUiToolkit.MintText);
+                        textColor: readyText);
                 }
                 return;
             }

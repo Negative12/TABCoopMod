@@ -101,10 +101,10 @@ namespace TABCoopMod.Testing
         public static bool AdaptivePhysicsIterations { get; private set; } = true;
 
         /// <summary>
-        /// Experimental opt-in deterministic fixed-point 2D collision backend replacing Chipmunk2D
-        /// (TABCOOP_DET_PHYSICS=1, default off). Host setting propagates to Clients via SessionStart.
+        /// Deterministic fixed-point 2D collision backend replacing Chipmunk2D in synced/deterministic sessions
+        /// (default on; set TABCOOP_DET_PHYSICS=0 for legacy Chipmunk2D fallback). Host setting propagates via SessionStart.
         /// </summary>
-        public static bool DeterministicPhysics { get; private set; }
+        public static bool DeterministicPhysics { get; private set; } = true;
 
         /// <summary>True when TABCOOP_DET_PHYSICS env var was explicitly set (takes precedence over lobby UI preference).</summary>
         public static bool HasDeterministicPhysicsEnv { get; private set; }
@@ -157,8 +157,8 @@ namespace TABCoopMod.Testing
         /// <summary>Global lossless engine fix: static zero-alloc cache for DXNode.NodesWithHigherPriority.Where(IsFixed) inside DXBehaviour&lt;BData&gt;.Run (TABCOOP_OPT_BEH_FIXED_CACHE, default true).</summary>
         public static bool OptBehFixedCache { get; private set; } = true;
 
-        /// <summary>Opt-in experimental two-phase parallel logic executor for non-Zone0 safe zombies (TABCOOP_EXP_PAR_LOGIC=1, default false).</summary>
-        public static bool ExperimentalParallelLogic { get; private set; }
+        /// <summary>Two-phase parallel logic executor for non-Zone0 safe zombies &amp; Zone-0 4-color tiles (default on; TABCOOP_EXP_PAR_LOGIC=0 disables).</summary>
+        public static bool ExperimentalParallelLogic { get; private set; } = true;
 
         /// <summary>Tier-2A: 4-Color 24x24 Super-Tile Zone-0 parallel execution inside ExperimentalParallelLogic (TABCOOP_EXP_ZONE0_4COLOR, default true).</summary>
         public static bool ExpZone0FourColor { get; private set; } = true;
@@ -178,6 +178,21 @@ namespace TABCoopMod.Testing
         /// (TABCOOP_HETERO_PHYS_ULP=1..16, default 0). Simulates Intel vs AMD UCRT/rsqrtss mantissa variance.
         /// </summary>
         public static int HeteroPhysUlp { get; private set; }
+
+        /// <summary>
+        /// Optional heterogeneous CPU logic-input probe (TABCOOP_HETERO_LOGIC_ULP=1..16, default 0):
+        /// perturbs incoming game-logic float forces/velocities/impulses fed into DeterministicPhysicsEngine
+        /// by deterministic +-1..N ULPs before fixed-point conversion to test cross-CPU float immunity
+        /// under DetPhys with async alignment disabled. Zero overhead when 0.
+        /// </summary>
+        public static int HeteroLogicUlp { get; private set; }
+
+        /// <summary>
+        /// Optional read-only empirical ULP quantization-boundary crossing profiler (TABCOOP_PROBE_ULP_CROSS=1, default false):
+        /// measures exact non-zero call counts and empirical +-1 ULP rounding-boundary crossing rates across
+        /// SetVelocity / SetForce / AddForce / ApplyImpulse / WriteForceDirect during real gameplay. Zero overhead when false.
+        /// </summary>
+        public static bool ProbeUlpCross { get; private set; }
 
         /// <summary>
         /// Optional heterogeneous FPU/SSE probe: enables Flush-To-Zero / Denormals-Are-Zero (_DN_FLUSH)
@@ -369,16 +384,18 @@ namespace TABCoopMod.Testing
             OptBehFixedCache = ParseOptBool(Env("TABCOOP_OPT_BEH_FIXED_CACHE"), true);
             string expParLogicEnv = Env("TABCOOP_EXP_PAR_LOGIC");
             HasExperimentalParallelLogicEnv = !string.IsNullOrWhiteSpace(expParLogicEnv);
-            ExperimentalParallelLogic = ParseOptBool(expParLogicEnv, false);
+            ExperimentalParallelLogic = ParseOptBool(expParLogicEnv, true);
             ExpZone0FourColor = ParseOptBool(Env("TABCOOP_EXP_ZONE0_4COLOR"), true);
             string detPhysEnv = Env("TABCOOP_DET_PHYSICS");
             HasDeterministicPhysicsEnv = !string.IsNullOrWhiteSpace(detPhysEnv);
-            DeterministicPhysics = ParseOptBool(detPhysEnv, false);
+            DeterministicPhysics = ParseOptBool(detPhysEnv, true);
             DeterministicPhysicsIterations = Math.Max(1, Math.Min(32, ParseInt(Env("TABCOOP_DET_PHYSICS_ITERS"), 8)));
             DeterministicPhysicsWorkers = Math.Max(0, Math.Min(8, ParseInt(Env("TABCOOP_DET_PHYSICS_WORKERS"), 0)));
             WaveActiveCap = Math.Max(4000, Math.Min(100000, ParseInt(Env("TABCOOP_WAVE_ACTIVE_CAP"), defWaveCap)));
             FarKinematicMinActive = Math.Max(0, Math.Min(100000, ParseInt(Env("TABCOOP_FAR_KIN_MIN_BODIES"), defFarKinMin)));
             HeteroPhysUlp = Math.Max(0, Math.Min(4096, ParseInt(Env("TABCOOP_HETERO_PHYS_ULP"), 0)));
+            HeteroLogicUlp = Math.Max(0, Math.Min(16, ParseInt(Env("TABCOOP_HETERO_LOGIC_ULP"), 0)));
+            ProbeUlpCross = ParseOptBool(Env("TABCOOP_PROBE_ULP_CROSS"), false);
             string mxcsrSpec = Env("TABCOOP_HETERO_MXCSR");
             HeteroMxcsrFtz = !string.IsNullOrEmpty(mxcsrSpec)
                 && (string.Equals(mxcsrSpec, "1", StringComparison.OrdinalIgnoreCase)

@@ -136,18 +136,10 @@ namespace TABCoopMod.Localization
             Add("lobby.opt_defeat_all", "流亡交接 (全灭败)", "Exile Handover (All Lost)");
             Add("lobby.opt_defeat_any", "一损俱损 (单灭败)", "Any Base Lost");
 
-            Add("lobby.lbl_exp_physics", "实验 · 物理层覆写", "Exp. · Physics Override");
-            Add("lobby.exp_physics_desc", "定点碰撞引擎，大幅降低尸潮不同步", "Fixed-point collision to cut swarm desync");
-            Add("lobby.exp_physics_desc_env", "由 TABCOOP_DET_PHYSICS 锁定", "Locked by TABCOOP_DET_PHYSICS");
-            Add("lobby.lbl_exp_par_logic", "实验 · 逻辑层并行", "Exp. · Parallel Logic");
-            Add("lobby.exp_par_logic_desc", "非交火僵尸多核并行更新（无损）", "Multi-core non-combat zombie update (lossless)");
-            Add("lobby.exp_par_logic_desc_env", "由 TABCOOP_EXP_PAR_LOGIC 锁定", "Locked by TABCOOP_EXP_PAR_LOGIC");
-            Add("lobby.exp_btn_on", "已开启", "ON");
-            Add("lobby.exp_btn_off", "已关闭", "OFF");
-            Add("lobby.client_hint_physics_on", "\n  实验 · 物理层覆写: 已开启（定点碰撞）", "\n  Exp. Physics Override: ON (Fixed-Point)");
-            Add("lobby.client_hint_physics_off", "\n  实验 · 物理层覆写: 关闭（原版物理）", "\n  Exp. Physics Override: OFF (Vanilla)");
-            Add("lobby.client_hint_par_logic_on", "\n  实验 · 逻辑层并行: 已开启（多核分流）", "\n  Exp. Parallel Logic: ON (Multi-Core)");
-            Add("lobby.client_hint_par_logic_off", "\n  实验 · 逻辑层并行: 关闭（单核保序）", "\n  Exp. Parallel Logic: OFF (Sequential)");
+            Add("lobby.client_hint_engine_default", "\n  同步引擎: 定点物理纯锁步 + 多核并行", "\n  Sync Engine: Fixed-Point Lockstep + Multi-Core");
+            Add("lobby.client_hint_engine_compat", "\n  同步引擎: 兼容回退模式（{0}）", "\n  Sync Engine: Legacy Compat ({0})");
+            Add("lobby.client_hint_compat_phys", "原版物理", "Vanilla Physics");
+            Add("lobby.client_hint_compat_par", "单核逻辑", "Serial Logic");
 
             Add("lobby.client_btn_connecting", "正在连接房主...", "Connecting...");
             Add("lobby.client_btn_unready", "取消准备", "Cancel Ready");
@@ -168,7 +160,12 @@ namespace TABCoopMod.Localization
 
             // Room Status Banners
             Add("lobby.banner_ext_mods", "{0}\n双方一致后点准备/开局确认放行，或于【模组】禁用。", "{0}\nMatched peers: click Ready/Start to confirm, or disable in [Mods].");
+            Add("lobby.banner_ext_mods_c", "{0}\n高危脚本交战极易反复重载！建议于【模组】禁用，或双端一致后强行确认。", "{0}\nHigh-risk mod frequently triggers resyncs! Disable in [Mods] or confirm to proceed.");
             Add("lobby.client_btn_confirm_mods", "确认风险并准备", "Confirm & Ready");
+            Add("lobby.client_btn_confirm_mods_c", "高危确认并准备", "High-Risk Ready");
+            Add("lobby.risk_panel_title", "同步体检 [{0}]：{1}", "Sync Health [{0}]: {1}");
+            Add("lobby.risk_btn_details", "详情", "Details");
+            Add("lobby.risk_dlg_title", "房间同步风险详细报告", "Room Sync Risk Report");
             Add("lobby.banner_ver_mismatch", "{0}\n请双方统一 Mod 版本与运行环境（禁用影响同步的子模组）后重连房间", "{0}\nAll players must match TABCoopMod version & runtime (and disable incompatible sub-mods).");
             Add("lobby.banner_steam_err_host", "请点击右侧 [大厅创建失败] 查看排查建议，或解散房间重试", "Click [Lobby Failed] on the right for troubleshooting steps, or disband and retry.");
             Add("lobby.banner_steam_err_client", "请确认 Steam 在线状态与网络连接正常，或退出后重新接受邀请", "Verify Steam is online and connected, or leave and accept the invite again.");

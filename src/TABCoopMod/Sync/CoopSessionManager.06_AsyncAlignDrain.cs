@@ -512,7 +512,7 @@ namespace TABCoopMod.Sync
                                         {
                                             float safeX = LockstepClock.QuantizeCoord(Math.Max(0.5f, Math.Min(maxCoord, curPos.X)));
                                             float safeY = LockstepClock.QuantizeCoord(Math.Max(0.5f, Math.Min(maxCoord, curPos.Y)));
-                                            _lastEntityPosCorrectedTick[e.ID] = item.Tick;
+                                            _lastEntityPosCorrectedTick[e.ID] = liveSimTick;
                                             if (favorKeepFarFixes == null)
                                                 favorKeepFarFixes = new List<ZombieFavorKeepFarFix>(16);
                                             if (favorKeepFarFixes.Count < MaxFavorKeepFarPerEpoch)
@@ -521,7 +521,7 @@ namespace TABCoopMod.Sync
                                         }
                                         else if (!isBoss)
                                         {
-                                            _lastEntityPosCorrectedTick[e.ID] = item.Tick;
+                                            _lastEntityPosCorrectedTick[e.ID] = liveSimTick;
                                             MarkZombieKilledRemotely(e.ID);
                                             if (GameBridge.TryCorrectLife(e, 0, forceKill: true))
                                                 defenseZoneKillsApplied++;
@@ -560,7 +560,7 @@ namespace TABCoopMod.Sync
                                             {
                                                 float safeX = LockstepClock.QuantizeCoord(Math.Max(0.5f, Math.Min(maxCoord, curPos.X)));
                                                 float safeY = LockstepClock.QuantizeCoord(Math.Max(0.5f, Math.Min(maxCoord, curPos.Y)));
-                                                _lastEntityPosCorrectedTick[e.ID] = item.Tick;
+                                                _lastEntityPosCorrectedTick[e.ID] = liveSimTick;
                                                 if (favorKeepFarFixes == null)
                                                     favorKeepFarFixes = new List<ZombieFavorKeepFarFix>(16);
                                                 if (favorKeepFarFixes.Count < MaxFavorKeepFarPerEpoch)
@@ -569,7 +569,7 @@ namespace TABCoopMod.Sync
                                             }
                                             else if (!isBoss && item.ApplyCorrection)
                                             {
-                                                _lastEntityPosCorrectedTick[e.ID] = item.Tick;
+                                                _lastEntityPosCorrectedTick[e.ID] = liveSimTick;
                                                 MarkZombieKilledRemotely(e.ID);
                                                 if (GameBridge.TryCorrectLife(e, 0, forceKill: true))
                                                     defenseZoneKillsApplied++;
@@ -592,7 +592,7 @@ namespace TABCoopMod.Sync
                                         {
                                             float safeX = LockstepClock.QuantizeCoord(Math.Max(0.5f, Math.Min(maxCoord, curPos.X)));
                                             float safeY = LockstepClock.QuantizeCoord(Math.Max(0.5f, Math.Min(maxCoord, curPos.Y)));
-                                            _lastEntityPosCorrectedTick[e.ID] = item.Tick;
+                                            _lastEntityPosCorrectedTick[e.ID] = liveSimTick;
                                             if (favorKeepFarFixes == null)
                                                 favorKeepFarFixes = new List<ZombieFavorKeepFarFix>(16);
                                             if (favorKeepFarFixes.Count < MaxFavorKeepFarPerEpoch)
@@ -672,7 +672,7 @@ namespace TABCoopMod.Sync
                                     {
                                         float safeX = LockstepClock.QuantizeCoord(Math.Max(0.5f, Math.Min(maxCoord, curPos.X)));
                                         float safeY = LockstepClock.QuantizeCoord(Math.Max(0.5f, Math.Min(maxCoord, curPos.Y)));
-                                        _lastEntityPosCorrectedTick[e.ID] = item.Tick;
+                                        _lastEntityPosCorrectedTick[e.ID] = liveSimTick;
                                         if (favorKeepFarFixes == null)
                                             favorKeepFarFixes = new List<ZombieFavorKeepFarFix>(16);
                                         if (favorKeepFarFixes.Count < MaxFavorKeepFarPerEpoch)
@@ -722,7 +722,7 @@ namespace TABCoopMod.Sync
                         }
                         if (!isZombie)
                             GameBridge.ResetMovablePathAfterAsyncTeleport(e, zeroVelocity: dist >= 1.5f, snapDx: actualDx, snapDy: actualDy);
-                        else
+                        else if (dist >= 1.5f || clearZombiePath)
                             GameBridge.ResetZombieJumpAndVelocityAfterTeleport(e, clearPath: clearZombiePath);
                         if (isZombie && (dist > MaxAsyncNudgeCells
                             || e.Cell != prevCell
@@ -776,12 +776,8 @@ namespace TABCoopMod.Sync
                             continue;
                         if (item.CollidedIds != null && (item.CollidedIds.Contains(kv.Key) || (!macroZombieOnly && item.CollidedIds.Contains(kv.Value.TargetEntityId))))
                             continue;
-                        if (_lastEntityPosCorrectedTick.TryGetValue(kv.Key, out int prevCorrTick))
-                        {
-                            int elapsedTicks = item.Tick - prevCorrTick;
-                            if (elapsedTicks >= 0 && elapsedTicks < EntityPosRealignCooldownTicks)
-                                continue;
-                        }
+                        if (IsEntityWithinPosRealignCooldown(kv.Key, liveSimTick, EntityPosRealignCooldownTicks))
+                            continue;
 
                         bool posDrifted = item.DriftedPosIds15 != null && item.DriftedPosIds15.Contains(kv.Key);
                         DXEntity e = game.GetEntityByID(kv.Key);
@@ -891,7 +887,8 @@ namespace TABCoopMod.Sync
 
                 DXEntity maxEnt = item.MaxDeltaEntityId != 0 ? game?.GetEntityByID(item.MaxDeltaEntityId) : null;
                 string maxType = maxEnt != null ? maxEnt.GetType().Name : "None";
-                if (!_driftOnsetLogged && item.MaxDelta >= 0.05f && maxEnt != null)
+                float onsetThreshold = (ModLogger.IsVerbose && !item.ApplyCorrection) ? 0.0001f : 0.05f;
+                if (!_driftOnsetLogged && item.MaxDelta >= onsetThreshold && maxEnt != null)
                 {
                     _driftOnsetLogged = true;
                     ModLogger.Info($"[DriftOnset] First observed pos drift at Tick={item.Tick}: EntityId={item.MaxDeltaEntityId}, Type={maxType}, Pos=({maxEnt.Position.X:F3},{maxEnt.Position.Y:F3}), MaxDelta={item.MaxDelta:F4}, Drifted001={item.Drifted001}, Rms={item.RmsDelta:F4}");
@@ -1259,7 +1256,20 @@ namespace TABCoopMod.Sync
                 int curLife = GameBridge.GetLifeValue(e);
                 if (hasEntityHist && curLife > 0 && histEntry.Life > 0 && histEntry.Life != b.Life)
                 {
-                    GameBridge.TryCorrectLife(e, b.Life - histEntry.Life, forceKill: false);
+                    int lifeDelta = b.Life - histEntry.Life;
+                    if (GameBridge.TryCorrectLife(e, lifeDelta, forceKill: false))
+                    {
+                        // Propagate applied HP delta into recorded Boss snapshots >= pkt.Tick so subsequent
+                        // 15-tick BossFastSync packets cannot double/triple-apply the same damage delta.
+                        foreach (var hkv in _bossPosHistory)
+                        {
+                            if (hkv.Key >= pkt.Tick && hkv.Value != null && hkv.Value.TryGetValue(b.Id, out var he))
+                            {
+                                he.Life = Math.Max(0, he.Life + lifeDelta);
+                                hkv.Value[b.Id] = he;
+                            }
+                        }
+                    }
                 }
 
                 float refX, refY;
@@ -1374,6 +1384,16 @@ namespace TABCoopMod.Sync
                 if (dist > MaxAsyncNudgeCells || e.Cell != prevCell)
                     GameBridge.RefreshEntityFogVisibility(e);
                 _lastEntityPosCorrectedTick[e.ID] = curTick;
+                // Propagate applied displacement into recorded Boss snapshots >= pkt.Tick so consecutive
+                // 15-tick BossFastSync packets cannot re-apply the same position delta.
+                foreach (var hkv in _bossPosHistory)
+                {
+                    if (hkv.Key >= pkt.Tick && hkv.Value != null && hkv.Value.TryGetValue(b.Id, out var he))
+                    {
+                        he.Pos = new PointF(he.Pos.X + actualDx, he.Pos.Y + actualDy);
+                        hkv.Value[b.Id] = he;
+                    }
+                }
                 if (dist <= Patches.WorldSpawnScheduler.MaxBossSmoothVisualGlideCells)
                     RenderVisualInterpolationPatch.RecordVisualSnapOffset(e.ID, -actualDx, -actualDy, Patches.WorldSpawnScheduler.MaxBossSmoothVisualGlideCells);
             }

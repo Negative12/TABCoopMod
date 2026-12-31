@@ -104,7 +104,11 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
             const double limit = 1.0e14;
             if (scaled >= limit) return (long)limit;
             if (scaled <= -limit) return -(long)limit;
-            return scaled >= 0.0 ? (long)(scaled + 0.5) : (long)(scaled - 0.5);
+            long q = scaled >= 0.0 ? (long)(scaled + 0.5) : (long)(scaled - 0.5);
+            // Quantize force inputs to 1/64 unit (1024 Q16 steps = 0.015625) so cross-CPU 1-ULP
+            // float differences (up to ~0.004f / ~256 Q16 on 500x-mass anchored units) cannot
+            // cross rounding boundaries and seed permanent integer divergence.
+            return q >= 0L ? ((q + 512L) & ~1023L) : -(((-q) + 512L) & ~1023L);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]

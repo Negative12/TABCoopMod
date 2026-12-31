@@ -366,10 +366,13 @@ namespace TABCoopMod.Sync
         public static bool HasVersionMismatch { get; private set; }
         public static string VersionMismatchSummary { get; private set; } = string.Empty;
         public static bool HasLocalExternalModsConflict { get; private set; }
+        public static SubModSyncRiskTier HighestLocalExternalModRiskTier { get; private set; }
         public static string LocalExternalModsSummary { get; private set; } = string.Empty;
         public static string LocalExternalModsConfirmedSummary { get; private set; } = string.Empty;
         public static string LocalExternalModsWarningDetail { get; private set; } = string.Empty;
         public static string LocalClientSafeModsSummary { get; private set; } = string.Empty;
+        private static readonly Dictionary<byte, RuntimeEnvFingerprint> _peerEnvProfiles =
+            new Dictionary<byte, RuntimeEnvFingerprint>();
         private static string _localSyncModsSignature = string.Empty;
         private static string _confirmedSyncModsSignature = string.Empty;
         public static bool HasUnconfirmedSyncAffectingMods =>
@@ -380,6 +383,8 @@ namespace TABCoopMod.Sync
             HasLocalExternalModsConflict
             && !string.IsNullOrEmpty(_localSyncModsSignature)
             && string.Equals(_confirmedSyncModsSignature, _localSyncModsSignature, StringComparison.Ordinal);
+        public static bool HasHighRiskLocalExternalMods =>
+            HasLocalExternalModsConflict && HighestLocalExternalModRiskTier == SubModSyncRiskTier.TierC_HighRiskDll;
         private static readonly HashSet<string> _versionMismatchAlertedKeys = new HashSet<string>();
         private static string _pendingVersionMismatchAlert;
         private static bool _externalModsBannerLogged;
@@ -408,6 +413,13 @@ namespace TABCoopMod.Sync
         private const int WidePosReloadStreak = 6;           // ~12s un-diluted near-player drift after corrections (L2 soft)
         private const int SevereNearPosL3Streak = 4;         // >=100 near-player entities >2.0 cells x4 -> L3 hard reload (normal play)
         private const int HeavySwarmSevereNearPosL3Streak = 6; // ~12s sustained during heavy active swarm
+        // Pure-lockstep fallback policy when async alignment is disabled (DeterministicPhysicsWorld active
+        // without async_align_force). With zero async HP/pos/econ patches in flight, persistent combat,
+        // economy, or ID-counter mismatches cannot self-heal and must escalate to an L3 reload cleanly.
+        private const int PureLockstepCombatReloadStreak = 3;    // ~6s unbroken combat/HP/entity/aggro divergence
+        private const int PureLockstepEconReloadStreak = 2;      // ~4s unbroken resource/reservation/production divergence
+        private const int PureLockstepIdDriftReloadStreak = 3;   // ~6s unbroken SyncedIdCounter drift
+        private const int PureLockstepCoarsePosReloadStreak = 4; // ~8s unbroken coarse-grid cell divergence
         private const int HeavySwarmAwakeDynamicThreshold = 12000;
         private const int HeavySwarmAggroThreshold = 2500;
         private const double HardResyncSafetyFloorMs = 20000.0;
@@ -513,6 +525,8 @@ namespace TABCoopMod.Sync
             public int ConsecutiveInfectionCascade;
             public int ConsecutiveSevereInfectionCascade;
             public int ConsecutiveSevereNearPosDrift;
+            public int ConsecutivePureLockstepCombatMismatch;
+            public int ConsecutivePureLockstepCoarsePosMismatch;
             public int LastClientMissingOnClient;
             public int LastClientMissingOnHost;
             public double DivergedSinceTicks = -1.0;
@@ -533,6 +547,8 @@ namespace TABCoopMod.Sync
                 ConsecutiveIdCounterDrift = 0;
                 ConsecutiveSubCoarsePosDrift = 0;
                 ConsecutiveResDiffEpochs = 0;
+                ConsecutivePureLockstepCombatMismatch = 0;
+                ConsecutivePureLockstepCoarsePosMismatch = 0;
                 DivergedSinceTicks = -1.0;
             }
 
@@ -559,6 +575,8 @@ namespace TABCoopMod.Sync
                 ConsecutiveInfectionCascade = 0;
                 ConsecutiveSevereInfectionCascade = 0;
                 ConsecutiveSevereNearPosDrift = 0;
+                ConsecutivePureLockstepCombatMismatch = 0;
+                ConsecutivePureLockstepCoarsePosMismatch = 0;
                 LastClientMissingOnClient = 0;
                 LastClientMissingOnHost = 0;
                 DivergedSinceTicks = -1.0;
@@ -630,7 +648,58 @@ namespace TABCoopMod.Sync
         private static string EffectiveResyncMode =>
             string.IsNullOrEmpty(TestHarnessConfig.ResyncMode) ? "async_align" : TestHarnessConfig.ResyncMode.ToLowerInvariant();
         internal static bool IsStrictMode => EffectiveResyncMode == "strict";
-        internal static bool EnableAsyncPosAlign => EffectiveResyncMode == "async_align";
+        /// <summary>
+        /// Enables legacy render-frame soft-alignment / fast-sync systems (AsyncPosAlign, HostBossFastSync,
+        /// FactionUnitPosSync, ClientZombieKill, WorldSpawnScheduler, MidpointCanceller, PreLogicCushion).
+        /// Automatically disabled while DeterministicPhysicsWorld is active (unless explicitly forced via
+        /// TABCOOP_RESYNC_MODE=async_align_force) so asynchronous render-frame velocity/path wipes cannot
+        /// inject secondary divergence into the bit-exact fixed-point simulation.
+        /// </summary>
+        internal static bool EnableAsyncPosAlign =>
+            string.Equals(EffectiveResyncMode, "async_align_force", StringComparison.Ordinal)
+            || (string.Equals(EffectiveResyncMode, "async_align", StringComparison.Ordinal)
+                && !Determinism.DeterministicPhysics.DeterministicPhysicsWorld.IsActive);
+
+        /// <summary>
+        /// Evaluates whether persistent divergence under pure-lockstep mode (async alignment disabled,
+        /// non-strict) has become unhealable and must escalate directly to an L3 snapshot reload.
+        /// </summary>
+        internal static bool EvaluatePureLockstepL3Reload(
+            bool pureLockstepNoAsync,
+            int consecutiveCombatMismatch,
+            int consecutiveAsyncEconMismatch,
+            int consecutiveIdCounterDrift,
+            out string reason,
+            int consecutiveCoarsePosMismatch = 0)
+        {
+            if (!pureLockstepNoAsync)
+            {
+                reason = null;
+                return false;
+            }
+            if (consecutiveAsyncEconMismatch >= PureLockstepEconReloadStreak)
+            {
+                reason = $"L3:lockstepEcon x{consecutiveAsyncEconMismatch}";
+                return true;
+            }
+            if (consecutiveIdCounterDrift >= PureLockstepIdDriftReloadStreak)
+            {
+                reason = $"L3:lockstepIdDrift x{consecutiveIdCounterDrift}";
+                return true;
+            }
+            if (consecutiveCombatMismatch >= PureLockstepCombatReloadStreak)
+            {
+                reason = $"L3:lockstepCombat x{consecutiveCombatMismatch}";
+                return true;
+            }
+            if (consecutiveCoarsePosMismatch >= PureLockstepCoarsePosReloadStreak)
+            {
+                reason = $"L3:lockstepCoarsePos x{consecutiveCoarsePosMismatch}";
+                return true;
+            }
+            reason = null;
+            return false;
+        }
         private static double AutoResyncCooldownMs =>
             TestHarnessConfig.ResyncCooldownMs > 0
                 ? TestHarnessConfig.ResyncCooldownMs

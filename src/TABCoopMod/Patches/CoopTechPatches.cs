@@ -523,11 +523,17 @@ namespace TABCoopMod.Patches
             uint[,] grid = GameBridge.GetMapLayersEnergyGrid(__instance);
             if (grid == null) return;
 
-            // Ensure any local build-cursor energy preview is temporarily stripped while snapshotting
+            // Ensure any local build-cursor energy preview is temporarily stripped while snapshotting.
+            // On TABModLoader, RebuildEnergyMap can execute on DedicatedSimWorker where SuspendLocalBuildCursorEnergyPreview
+            // safely skips UI mutation; if a local build cursor preview is currently active on the grid, rebuild the
+            // mirror directly from completed scene transferers so hovered previews never pollute GridMobility.
             object savedCursor = GameBridge.SuspendLocalBuildCursorEnergyPreview();
             try
             {
-                CoopTechManager.SnapshotCleanEnergyGridFrom(grid);
+                if (savedCursor == null && ModLoaderCompat.IsModLoaderRuntime && GameBridge.HasActiveLocalBuildCursorEnergyPreview())
+                    CoopTechManager.RebuildCleanEnergyGridFromScene();
+                else
+                    CoopTechManager.SnapshotCleanEnergyGridFrom(grid);
             }
             finally
             {

@@ -1072,6 +1072,16 @@ namespace TABCoopMod.Patches
                 && !LockstepClock.LoadingLevel
                 && !GameBridge.IsLoadingSaveLevel())
             {
+                // Keep Client CC HP symmetric with Host while awaiting the lockstep SyncCommandCenterState
+                // packet under AllBasesLost so Client zombies do not stop attacking a Life<=0 CC early.
+                if (CoopSessionManager.IsMultiFactionActive
+                    && CoopSessionManager.DefeatRule == MultiFactionDefeatRule.AllBasesLost
+                    && CountOtherUninfectedCommandCenters(cc) > 0)
+                {
+                    int syncedLife = GameBridge.ComputeRepairableCommandCenterInfectedLife(cc);
+                    if (GameBridge.GetLifeValue(cc) <= 0 && syncedLife > 0)
+                        GameBridge.TrySetEntityLifeExact(cc, syncedLife);
+                }
                 DXEntity targetCc = cc;
                 DXGame.Current?.PostMethods_OnStartFrame?.Invoke(() =>
                 {

@@ -947,6 +947,24 @@ namespace TABCoopMod.Core
                 $"[GameBridge] {phase} failed: {root.GetType().Name}: {root.Message}");
         }
 
+        public static bool HasActiveLocalBuildCursorEnergyPreview()
+        {
+            if (_fieldLevelSysBuildAreaCursor == null || _fieldCursorLastEnergyCell == null)
+                return false;
+            try
+            {
+                object levelSys = LevelSystemInstance;
+                if (levelSys == null) return false;
+                object cursor = _fieldLevelSysBuildAreaCursor.GetValue(levelSys);
+                if (cursor == null) return false;
+                return _fieldCursorLastEnergyCell.GetValue(cursor) != null;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         public static object SuspendLocalBuildCursorEnergyPreview()
         {
             if (_fieldLevelSysBuildAreaCursor == null || _fieldCursorLastEnergyCell == null || _methodCursorClearEnergyPreview == null)

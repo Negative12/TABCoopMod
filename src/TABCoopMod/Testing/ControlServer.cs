@@ -289,8 +289,11 @@ namespace TABCoopMod.Testing
             {
                 pending.NextStage = null;
                 pending.DeferFrames = 0;
-                ModLogger.Warn($"[ControlServer] tool '{tool}' failed: {ex.Message}");
-                return ErrorResponse(id, ex.Message);
+                Exception root = ex is System.Reflection.TargetInvocationException tie && tie.InnerException != null
+                    ? tie.InnerException
+                    : ex;
+                ModLogger.Warn($"[ControlServer] tool '{tool}' failed: {root.GetType().Name}: {root.Message}\n{root.StackTrace}");
+                return ErrorResponse(id, $"{root.GetType().Name}: {root.Message}");
             }
         }
 
@@ -438,6 +441,8 @@ namespace TABCoopMod.Testing
                     return TestStallTurnsTool(args);
                 case "test_spawn_units":
                     return TestSpawnUnitsTool(args);
+                case "test_prepare_mf_fortress":
+                    return TestPrepareMfFortressTool(args);
                 case "economy_state":
                     return EconomyStateTool();
                 case "map_layout_probe":
@@ -1160,12 +1165,17 @@ namespace TABCoopMod.Testing
                 ["hasConfirmedSyncMods"] = Sync.CoopSessionManager.HasConfirmedSyncAffectingMods,
                 ["externalModsSummary"] = Sync.CoopSessionManager.LocalExternalModsSummary ?? "",
                 ["externalModsWarningDetail"] = Sync.CoopSessionManager.LocalExternalModsWarningDetail ?? "",
+                ["highestExternalModRiskTier"] = Sync.CoopSessionManager.HighestLocalExternalModRiskTier.ToString(),
+                ["roomRisk"] = BuildRoomRiskDto(),
                 ["balancePreset"] = Sync.CoopSessionManager.BalancePreset.ToString(),
                 ["effectiveBalancePreset"] = Patches.MultiWaveSwarmContext.ResolveEffectiveBalancePreset().ToString(),
                 ["isModCreatedLevel"] = Sync.FactionOwnershipTracker.IsModCreatedLevel,
                 ["coopGameMode"] = Sync.CoopSessionManager.GameMode.ToString(),
                 ["defeatRule"] = Sync.CoopSessionManager.DefeatRule.ToString(),
                 ["spawnMode"] = Sync.CoopSessionManager.SpawnMode.ToString(),
+                ["experimentalPhysicsOverride"] = Sync.CoopSessionManager.ExperimentalPhysicsOverride,
+                ["experimentalParallelLogic"] = Sync.CoopSessionManager.ExperimentalParallelLogic,
+                ["detPhysicsActive"] = Determinism.DeterministicPhysics.DeterministicPhysicsWorld.IsActive,
                 ["sessionSeed"] = Sync.CoopSessionManager.CurrentSessionSeed,
                 ["survivalGenBusy"] = GameBridge.SurvivalGenInProgress,
                 ["survivalGenOk"] = GameBridge.SurvivalGenLastOk,
@@ -1180,6 +1190,43 @@ namespace TABCoopMod.Testing
                 ["inputDelayTicks"] = Sync.CoopSessionManager.InputDelayTicks,
                 ["peerLinks"] = peerLinks,
                 ["peers"] = peers
+            };
+        }
+
+        private static Dictionary<string, object> BuildRoomRiskDto()
+        {
+            var r = Sync.CoopSessionManager.GetRoomSyncRiskReport();
+            var envs = Sync.CoopSessionManager.GetPeerEnvProfilesSnapshot();
+            var peerEnvList = new List<Dictionary<string, object>>();
+            foreach (var kv in envs)
+            {
+                peerEnvList.Add(new Dictionary<string, object>
+                {
+                    ["playerId"] = kv.Key,
+                    ["platform"] = kv.Value.PlatformKind.ToString(),
+                    ["fma3"] = kv.Value.Fma3Enabled,
+                    ["modLoader"] = kv.Value.IsModLoader,
+                    ["hasTierB"] = kv.Value.HasTierBMod,
+                    ["hasTierC"] = kv.Value.HasTierCMod,
+                    ["coreMathHash"] = $"0x{kv.Value.CoreMathHash:X16}",
+                    ["transMathHash"] = $"0x{kv.Value.TransMathHash:X16}",
+                    ["tag"] = kv.Value.FormatShortTag()
+                });
+            }
+            return new Dictionary<string, object>
+            {
+                ["level"] = r.Level.ToString(),
+                ["badge"] = r.LevelBadge ?? "",
+                ["headline"] = r.Headline ?? "",
+                ["summary"] = r.CompactSummary ?? "",
+                ["bannerNotice"] = r.BannerNotice ?? "",
+                ["fullDetail"] = r.FullDetailText ?? "",
+                ["hasCrossPlatform"] = r.HasCrossPlatform,
+                ["hasCoreMathMismatch"] = r.HasCoreMathMismatch,
+                ["hasTransMathMismatch"] = r.HasTransMathMismatch,
+                ["hasTierBMod"] = r.HasTierBMod,
+                ["hasTierCMod"] = r.HasTierCMod,
+                ["peerEnvs"] = peerEnvList
             };
         }
 
@@ -1208,6 +1255,24 @@ namespace TABCoopMod.Testing
                         ["ok"] = true,
                         ["confirmed"] = Sync.CoopSessionManager.HasConfirmedSyncAffectingMods,
                         ["hasUnconfirmed"] = Sync.CoopSessionManager.HasUnconfirmedSyncAffectingMods
+                    };
+                case "show_risk_details":
+                    return new Dictionary<string, object>
+                    {
+                        ["ok"] = UI.CoopLobbyWindow.InvokeTestAction("show_risk_details")
+                    };
+                case "toggle_exp_physics":
+                case "toggle_physics_override":
+                    return new Dictionary<string, object>
+                    {
+                        ["ok"] = UI.CoopLobbyWindow.InvokeTestAction("toggle_physics_override"),
+                        ["experimentalPhysicsOverride"] = Sync.CoopSessionManager.ExperimentalPhysicsOverride
+                    };
+                case "toggle_parallel_logic":
+                    return new Dictionary<string, object>
+                    {
+                        ["ok"] = UI.CoopLobbyWindow.InvokeTestAction("toggle_parallel_logic"),
+                        ["experimentalParallelLogic"] = Sync.CoopSessionManager.ExperimentalParallelLogic
                     };
                 case "disconnect_pause":
                     Sync.CoopSessionManager.TogglePauseForDisconnectWait();
@@ -4257,6 +4322,253 @@ namespace TABCoopMod.Testing
             };
         }
 
+        private static object TestPrepareMfFortressTool(Dictionary<string, object> args)
+        {
+            var game = DXGame.Current;
+            if (game == null || game.Entities == null)
+                throw new InvalidOperationException("No active level");
+
+            float clearRadius = GetFloat(args, "clearRadius", 50f);
+            int titanCount = Math.Max(0, Math.Min(200, GetInt(args, "titans", 20)));
+            int sniperCount = Math.Max(0, Math.Min(1000, GetInt(args, "snipers", 400)));
+
+            var ccs = GameBridge.GetAllCommandCenters(aliveOnly: true);
+            if (ccs == null || ccs.Count == 0)
+                throw new InvalidOperationException("No alive CommandCenter found");
+
+            // Map each alive CC to its owner playerId (sorted deterministically by slot)
+            var bases = new List<(byte PlayerId, DXEntity Cc)>();
+            for (int i = 0; i < ccs.Count; i++)
+            {
+                var cc = ccs[i];
+                if (cc == null || cc.Disposed) continue;
+                byte owner = Sync.CoopSessionManager.IsMultiFactionActive
+                    ? Sync.FactionOwnershipTracker.GetOwner(cc.ID)
+                    : (byte)1;
+                if (owner == 0) owner = (byte)(i + 1);
+                bases.Add((owner, cc));
+            }
+            bases.Sort((a, b) => a.PlayerId.CompareTo(b.PlayerId));
+
+            int clearedZombies = 0;
+            var perBaseStats = new List<Dictionary<string, object>>();
+
+            Determinism.LockstepClock.RunInDeterministicContext(() =>
+            {
+                Determinism.SwarmAlgorithmicOptManager.FlushAllKinematicBodiesToPhysics();
+                Determinism.ZombieSimulationLodManager.FlushAllDormantBucketsAndRestoreMasks();
+
+                // 1. Delete ALL zombies within clearRadius of any player base
+                float r2 = clearRadius * clearRadius;
+                var toDispose = new List<DXEntity>(2048);
+                foreach (DXEntity e in game.Entities)
+                {
+                    if (e == null || e.Disposed || !GameBridge.IsZombieType(e.GetType())) continue;
+                    var pos = e.Position;
+                    for (int b = 0; b < bases.Count; b++)
+                    {
+                        var cp = bases[b].Cc.Position;
+                        float dx = pos.X - cp.X;
+                        float dy = pos.Y - cp.Y;
+                        if (dx * dx + dy * dy <= r2)
+                        {
+                            toDispose.Add(e);
+                            break;
+                        }
+                    }
+                }
+                for (int i = 0; i < toDispose.Count; i++)
+                {
+                    var e = toDispose[i];
+                    if (e == null || e.Disposed) continue;
+                    try { if (e.InScene) e.RemoveFromScene(); } catch { }
+                    try { if (!e.Disposed) { e.Dispose(); clearedZombies++; } } catch { }
+                }
+                GameBridge.FlushStartFramePostMethods();
+                GameBridge.FlushPhysicsPostMethods();
+                Determinism.ActiveUpdateEntityManager.Invalidate();
+                Determinism.ZombieWatcherCoarseGrid.Invalidate();
+
+                // 2. For each base, grant ample resources/workers/food/energy headroom, construct a dense
+                //    defensive & economic fortress, and spawn Titans + Snipers around the CC.
+                var buildPlan = new (string TypeName, int TargetCount, int MinR, int MaxR, int Step)[]
+                {
+                    ("ZX.Entities.EnergyWoodTower",    10,  7, 17, 4),
+                    ("ZX.Entities.PowerPlant",          5,  7, 17, 4),
+                    ("ZX.Entities.EnergyWoodTower",    14, 17, 29, 5),
+                    ("ZX.Entities.EnergyWoodTower",    14, 29, 39, 5),
+                    ("ZX.Entities.MillIron",            6,  8, 22, 4),
+                    ("ZX.Entities.AdvancedFarm",        6,  8, 26, 4),
+                    ("ZX.Entities.StoneHouse",         24,  7, 24, 3),
+                    ("ZX.Entities.CottageHouse",       16,  8, 26, 3),
+                    ("ZX.Entities.SoldiersCenter",      3, 10, 24, 4),
+                    ("ZX.Entities.AdvancedUnitCenter",  2, 10, 24, 4),
+                    ("ZX.Entities.Foundry",             2, 10, 24, 4),
+                    ("ZX.Entities.WareHouse",           2, 12, 26, 4),
+                    ("ZX.Entities.Bank",                1,  9, 20, 4),
+                    ("ZX.Entities.Market",              1,  9, 20, 4),
+                    ("ZX.Entities.RadarTower",          2, 14, 28, 5),
+                    ("ZX.Entities.Executor",           16, 18, 38, 4),
+                    ("ZX.Entities.ShockingTower",      14, 18, 38, 4),
+                    ("ZX.Entities.Ballista",           12, 16, 38, 4),
+                    ("ZX.Entities.WatchTowerStone",    10, 16, 36, 4),
+                    ("ZX.Entities.WallStone",          80, 24, 40, 2)
+                };
+
+                foreach (var bInfo in bases)
+                {
+                    byte pid = bInfo.PlayerId;
+                    DXEntity cc = bInfo.Cc;
+                    float cx = cc.Position.X;
+                    float cy = cc.Position.Y;
+
+                    if (Sync.CoopSessionManager.IsMultiFactionActive && Sync.FactionContextManager.IsInitialized)
+                    {
+                        Sync.FactionContextManager.AdjustResourcesForTesting(
+                            pid, 250000, 2000, 2000, 2000, 2000, 5000, 2500, 0, 2500, 2500);
+                    }
+
+                    int bldPlaced = 0;
+                    var byType = new Dictionary<string, int>();
+                    byte prevOwner = Patches.FactionSpawnContext.ActiveSpawningOwner;
+                    if (Sync.CoopSessionManager.IsMultiFactionActive)
+                        Patches.FactionSpawnContext.ActiveSpawningOwner = pid;
+                    try
+                    {
+                        bool swapped = Sync.CoopSessionManager.IsMultiFactionActive;
+                        if (swapped) Sync.FactionContextManager.PushContext(pid);
+                        try
+                        {
+                            for (int pi = 0; pi < buildPlan.Length; pi++)
+                            {
+                                var spec = buildPlan[pi];
+                                Type bt = GameBridge.GameAssembly?.GetType(spec.TypeName);
+                                if (bt == null) continue;
+                                DXEntityTemplate tpl = GameBridge.GetEntityTemplateByType(bt);
+                                DXEntity tmpl = tpl?.Entity;
+                                if (tmpl == null)
+                                {
+                                    ModLogger.Warn($"[Fortress] Skipping {spec.TypeName}: no template in current level.");
+                                    continue;
+                                }
+                                float w = tmpl.CellSize.Width > 0 ? tmpl.CellSize.Width : 2f;
+                                float h = tmpl.CellSize.Height > 0 ? tmpl.CellSize.Height : 2f;
+                                int placedThisType = 0;
+                                int minR = spec.MinR, maxR = spec.MaxR, step = Math.Max(1, spec.Step);
+                                bool loggedErr = false;
+
+                                // Spiral ring scan around CC for deterministic, non-overlapping placement
+                                for (int r = minR; r <= maxR && placedThisType < spec.TargetCount; r += step)
+                                {
+                                    int circum = Math.Max(8, (int)(2.0 * Math.PI * r / Math.Max(2, step)));
+                                    for (int a = 0; a < circum && placedThisType < spec.TargetCount; a++)
+                                    {
+                                        double ang = (2.0 * Math.PI * a) / circum + (pi * 0.31);
+                                        int gx = (int)Math.Round(cx + Math.Cos(ang) * r);
+                                        int gy = (int)Math.Round(cy + Math.Sin(ang) * r);
+                                        if (gx < 8 || gy < 8 || gx > DXWorldGrid.NCells - 10 || gy > DXWorldGrid.NCells - 10)
+                                            continue;
+                                        var pt = new PointF(gx + (w * 0.5f), gy + (h * 0.5f));
+                                        var sz = new SizeF(w, h);
+                                        if (!GameBridge.CanPlaceBuildingAtTarget(bt, pt, sz, pt, pid, checkWholeBuildingRules: false))
+                                            continue;
+
+                                        object target = CommandExecutor.BuildCommandTarget(new NetCommand
+                                        {
+                                            TargetPosition = pt,
+                                            TargetSize = sz,
+                                            TargetOrigin = pt
+                                        });
+
+                                        try
+                                        {
+                                            object placed = GameBridge.PlaceBuilding(cc, target, bt, isBonus: false, instant: true, template: null);
+                                            if (placed is DXEntity placedEnt && !placedEnt.Disposed)
+                                            {
+                                                if (Sync.CoopSessionManager.IsMultiFactionActive)
+                                                    Sync.FactionOwnershipTracker.SetOwner(placedEnt.ID, pid);
+                                                placedThisType++;
+                                                bldPlaced++;
+                                            }
+                                        }
+                                        catch (Exception pex)
+                                        {
+                                            if (!loggedErr)
+                                            {
+                                                loggedErr = true;
+                                                Exception inner = pex is System.Reflection.TargetInvocationException tie && tie.InnerException != null ? tie.InnerException : pex;
+                                                ModLogger.Warn($"[Fortress] PlaceBuilding({spec.TypeName}) failed at ({gx},{gy}): {inner.GetType().Name}: {inner.Message}");
+                                            }
+                                        }
+                                    }
+                                }
+                                GameBridge.FlushStartFramePostMethods();
+                                if (spec.TypeName == "ZX.Entities.EnergyWoodTower")
+                                    GameBridge.RebuildEnergyGridNow();
+
+                                string shortName = spec.TypeName.Replace("ZX.Entities.", "");
+                                byType.TryGetValue(shortName, out int curCnt);
+                                byType[shortName] = curCnt + placedThisType;
+                            }
+                        }
+                        finally
+                        {
+                            if (swapped) Sync.FactionContextManager.PopContext();
+                        }
+                    }
+                    finally
+                    {
+                        Patches.FactionSpawnContext.ActiveSpawningOwner = prevOwner;
+                    }
+
+                    int spawnedTitans = titanCount > 0
+                        ? GameBridge.SpawnUnitsDeterministic("ZX.Entities.Titan", titanCount, cx, cy, 5, 44, pid)
+                        : 0;
+                    int spawnedSnipers = sniperCount > 0
+                        ? GameBridge.SpawnUnitsDeterministic("ZX.Entities.Sniper", sniperCount, cx, cy, 5, 46, pid)
+                        : 0;
+                    GameBridge.FlushStartFramePostMethods();
+                    GameBridge.FlushPhysicsPostMethods();
+
+                    perBaseStats.Add(new Dictionary<string, object>
+                    {
+                        ["playerId"] = pid,
+                        ["ccX"] = Math.Round(cx, 1),
+                        ["ccY"] = Math.Round(cy, 1),
+                        ["buildingsPlaced"] = bldPlaced,
+                        ["buildingsByType"] = byType,
+                        ["titansSpawned"] = spawnedTitans,
+                        ["snipersSpawned"] = spawnedSnipers
+                    });
+                }
+
+                GameBridge.RebuildEnergyGridNow();
+                if (Sync.CoopSessionManager.IsMultiFactionActive)
+                    Sync.FactionContextManager.RecalculateAllFactions();
+                Determinism.ActiveUpdateEntityManager.Invalidate();
+                Determinism.ZombieWatcherCoarseGrid.Invalidate();
+            });
+
+            int totalZombies = 0;
+            int totalEntities = 0;
+            foreach (DXEntity e in game.Entities)
+            {
+                if (e == null || e.Disposed) continue;
+                totalEntities++;
+                if (GameBridge.IsZombieType(e.GetType())) totalZombies++;
+            }
+
+            return new Dictionary<string, object>
+            {
+                ["ok"] = true,
+                ["baseCount"] = bases.Count,
+                ["clearedZombies"] = clearedZombies,
+                ["remainingZombies"] = totalZombies,
+                ["totalEntities"] = totalEntities,
+                ["bases"] = perBaseStats
+            };
+        }
+
         private static object EconomyStateTool()
         {
             if (!GameBridge.ReadRawLevelEconomyState(out var eco))
@@ -4719,6 +5031,7 @@ namespace TABCoopMod.Testing
             int gameMs = game.GameTimeInt;
             object survivalParams = GameBridge.GetGameStateProperty("SurvivalModeParams");
             int daysToWin = 100;
+            string themeStr = string.Empty;
             if (survivalParams != null)
             {
                 try
@@ -4727,7 +5040,16 @@ namespace TABCoopMod.Testing
                     if (dv != null) daysToWin = Math.Max(20, Convert.ToInt32(dv));
                 }
                 catch { }
+                try
+                {
+                    themeStr = HarmonyLib.AccessTools.Property(survivalParams.GetType(), "ThemeType")?.GetValue(survivalParams)?.ToString() ?? string.Empty;
+                }
+                catch { }
             }
+            float themeNoiseMul = string.Equals(themeStr, "AL", StringComparison.OrdinalIgnoreCase)
+                ? 0.5f
+                : (string.Equals(themeStr, "DS", StringComparison.OrdinalIgnoreCase) ? 1.3f : 1.0f);
+            float themeWatchMul = string.Equals(themeStr, "DS", StringComparison.OrdinalIgnoreCase) ? 1.1f : 1.0f;
 
             GameBridge.ReadRawLevelEconomyState(out var eco);
             Determinism.DeterministicSandboxPatches.GetPerfMetrics(out double perfMspt, out double perfTps);
@@ -4824,6 +5146,25 @@ namespace TABCoopMod.Testing
             int trainQueueCount = 0;
             DXEntity primaryCc = null;
 
+            // Narrow blurred perimeter/acoustic intuition halo (for Micro & Placement ONLY; zero pinpoint fog sniping,
+            // zero Macro map-hack): tracks vulnerable buildings, combat units, and narrow-band unwatched/unexplored threats.
+            var vulnBldgIds = new List<string>(128);
+            var vulnBldgX = new List<float>(128);
+            var vulnBldgY = new List<float>(128);
+            float colMinX = 1e9f, colMaxX = -1e9f, colMinY = 1e9f, colMaxY = -1e9f;
+            var combatUnitIds = new List<string>(64);
+            var combatUnitX = new List<float>(64);
+            var combatUnitY = new List<float>(64);
+            var combatUnitShotAct = new List<float>(64);
+            var combatUnitAmbAct = new List<int>(64);
+            var veteranUnitIds = new List<string>(32);
+            float unitMinX = 1e9f, unitMaxX = -1e9f, unitMinY = 1e9f, unitMaxY = -1e9f;
+            var haloUnexpX = new List<float>(256);
+            var haloUnexpY = new List<float>(256);
+            var haloUnexpZt = new List<int>(256);
+            var haloUnexpAsleep = new List<bool>(256);
+            var bldgApproachMinSq = new Dictionary<int, float>(16);
+
             Type typeStructure = GameBridge.TypeStructure ?? GameBridge.GameAssembly?.GetType("ZX.Entities.Structure");
             Type typeUnit = GameBridge.GameAssembly?.GetType("ZX.Entities.Unit");
             Type typeZombie = GameBridge.GameAssembly?.GetType("ZX.Entities.Zombie");
@@ -4856,13 +5197,43 @@ namespace TABCoopMod.Testing
                 return pct;
             }
 
-            void CollectPlayerEntity(DXEntity e)
+            void CollectPlayerEntity(DXEntity e, bool isStructure)
             {
                 string tn = GetCachedAiObsTypeName(e.GetType());
                 bool enabled = GameBridge.IsEntityEnabled(e);
                 int hp = GameBridge.GetLifeValue(e);
                 if (primaryCc == null && string.Equals(tn, "CommandCenter", StringComparison.Ordinal))
                     primaryCc = e;
+
+                float px = e.Position.X;
+                float py = e.Position.Y;
+                string idStr = e.ID.ToString(CultureInfo.InvariantCulture);
+                if (isStructure)
+                {
+                    if (px < colMinX) colMinX = px;
+                    if (px > colMaxX) colMaxX = px;
+                    if (py < colMinY) colMinY = py;
+                    if (py > colMaxY) colMaxY = py;
+                    bool isNonVuln = tn == "WallWood" || tn == "WallStone" || tn == "GateWood" || tn == "GateStone"
+                        || tn == "TrapStakes" || tn == "TrapBlades"
+                        || tn == "RadarTower" || tn == "LookoutTower" || tn == "WatchTowerWood" || tn == "WatchTowerStone";
+                    if (!isNonVuln)
+                    {
+                        vulnBldgIds.Add(idStr);
+                        vulnBldgX.Add(px);
+                        vulnBldgY.Add(py);
+                    }
+                }
+                else
+                {
+                    if (px < unitMinX) unitMinX = px;
+                    if (px > unitMaxX) unitMaxX = px;
+                    if (py < unitMinY) unitMinY = py;
+                    if (py > unitMaxY) unitMaxY = py;
+                    combatUnitIds.Add(idStr);
+                    combatUnitX.Add(px);
+                    combatUnitY.Add(py);
+                }
 
                 int unitAct = 0;
                 if (activityGrid != null && actW > 0 && actH > 0)
@@ -4883,12 +5254,26 @@ namespace TABCoopMod.Testing
                     }
                 }
 
+                if (!isStructure)
+                {
+                    float sAct = 1f;
+                    if (tn == "SoldierRegular") sAct = 30f;
+                    else if (tn == "Sniper") sAct = 25f;
+                    else if (tn == "Thanatos") sAct = 500f;
+                    else if (tn == "Titan") sAct = 20f;
+                    else if (tn == "Lucifer") sAct = 10f;
+                    combatUnitShotAct.Add(sAct);
+                    combatUnitAmbAct.Add(unitAct);
+                    if (GameBridge.GetHumanIsVeteran(e))
+                        veteranUnitIds.Add(idStr);
+                }
+
                 playerEnts.Add(new object[]
                 {
-                    e.ID.ToString(CultureInfo.InvariantCulture),
+                    idStr,
                     tn,
-                    Math.Round(e.Position.X, 1),
-                    Math.Round(e.Position.Y, 1),
+                    Math.Round(px, 1),
+                    Math.Round(py, 1),
                     hp,
                     enabled ? 1 : 0,
                     unitAct
@@ -4954,71 +5339,262 @@ namespace TABCoopMod.Testing
                     if (e == null || e.Disposed || (e.ID & 0x8000000000000000UL) != 0) continue;
                     if (GameBridge.IsPlayerEntity(e))
                     {
-                        CollectPlayerEntity(e);
+                        CollectPlayerEntity(e, isStructure: true);
                         continue;
                     }
                     int ex = Math.Max(0, Math.Min(nCells - 1, e.CellX));
                     int ey = Math.Max(0, Math.Min(nCells - 1, e.CellY));
                     int eCellIdx = ey * nCells + ex;
                     bool isExplored = fullRevealObs || (exploredArr != null && eCellIdx >= 0 && eCellIdx < exploredArr.Length && exploredArr[eCellIdx] != -16777216);
-                    if (!isExplored) continue;
                     if (typeNest != null && e.Components != null && e.Components.Exists(c => c != null && typeNest.IsInstanceOfType(c)))
                     {
                         int nHp = GameBridge.GetLifeValue(e);
                         if (nHp <= 0) continue;
-                        bool isWatched = fullRevealObs || (visibleArr != null && eCellIdx >= 0 && eCellIdx < visibleArr.Length && visibleArr[eCellIdx] != ShadowUnwatchedArgb);
-                        visibleEnemies.Add(new object[]
+                        if (isExplored)
                         {
-                            8,
-                            Math.Round(e.Position.X, 2),
-                            Math.Round(e.Position.Y, 2),
-                            isWatched ? 1 : 0,
-                            ReadEntityHpPct(e, nHp),
-                            e.ID.ToString(CultureInfo.InvariantCulture),
-                            "0"
-                        });
+                            bool isWatched = fullRevealObs || (visibleArr != null && eCellIdx >= 0 && eCellIdx < visibleArr.Length && visibleArr[eCellIdx] != ShadowUnwatchedArgb);
+                            visibleEnemies.Add(new object[]
+                            {
+                                8,
+                                Math.Round(e.Position.X, 2),
+                                Math.Round(e.Position.Y, 2),
+                                isWatched ? 1 : 0,
+                                ReadEntityHpPct(e, nHp),
+                                e.ID.ToString(CultureInfo.InvariantCulture),
+                                "0"
+                            });
+                        }
+                        else if (vulnBldgIds.Count > 0
+                            && e.Position.X >= colMinX - 30f && e.Position.X <= colMaxX + 30f
+                            && e.Position.Y >= colMinY - 30f && e.Position.Y <= colMaxY + 30f)
+                        {
+                            haloUnexpX.Add(e.Position.X);
+                            haloUnexpY.Add(e.Position.Y);
+                            haloUnexpZt.Add(8);
+                            haloUnexpAsleep.Add(true);
+                        }
                     }
                 }
             }
 
             if (typeUnit != null && game.EntitiesOfType(typeUnit) is IEnumerable<DXEntity> unitsObs)
             {
+                // First pass collects player combat units so unit AABB is exact before narrow-halo zombie check
+                var allZombieEnts = new List<DXEntity>(256);
                 foreach (var e in unitsObs)
                 {
                     if (e == null || e.Disposed || (e.ID & 0x8000000000000000UL) != 0) continue;
                     if (typeZombie != null && typeZombie.IsInstanceOfType(e))
                     {
-                        // Fast O(1) integer fog gate skips >95% of unexplored zombies before any reflection/HP read!
-                        int ex = Math.Max(0, Math.Min(nCells - 1, e.CellX));
-                        int ey = Math.Max(0, Math.Min(nCells - 1, e.CellY));
-                        int eCellIdx = ey * nCells + ex;
-                        bool isExplored = fullRevealObs || (exploredArr != null && eCellIdx >= 0 && eCellIdx < exploredArr.Length && exploredArr[eCellIdx] != -16777216);
-                        if (!isExplored) continue;
-                        int zHp = GameBridge.GetLifeValue(e);
-                        if (zHp <= 0) continue;
-                        bool isWatched = fullRevealObs || (visibleArr != null && eCellIdx >= 0 && eCellIdx < visibleArr.Length && visibleArr[eCellIdx] != ShadowUnwatchedArgb);
-                        int zt = GetCachedAiObsZombieKind(e.GetType());
-                        ulong zTargetId = 0UL;
+                        allZombieEnts.Add(e);
+                    }
+                    else if (GameBridge.IsPlayerEntity(e))
+                    {
+                        CollectPlayerEntity(e, isStructure: false);
+                    }
+                }
+
+                float haloMinX = Math.Min(colMinX - 16f, unitMinX - 27f);
+                float haloMaxX = Math.Max(colMaxX + 16f, unitMaxX + 27f);
+                float haloMinY = Math.Min(colMinY - 16f, unitMinY - 27f);
+                float haloMaxY = Math.Max(colMaxY + 16f, unitMaxY + 27f);
+                bool hasColAabb = vulnBldgIds.Count > 0;
+                bool hasHaloAabb = hasColAabb || combatUnitIds.Count > 0;
+
+                for (int zi = 0; zi < allZombieEnts.Count; zi++)
+                {
+                    var e = allZombieEnts[zi];
+                    int ex = Math.Max(0, Math.Min(nCells - 1, e.CellX));
+                    int ey = Math.Max(0, Math.Min(nCells - 1, e.CellY));
+                    int eCellIdx = ey * nCells + ex;
+                    bool isExplored = fullRevealObs || (exploredArr != null && eCellIdx >= 0 && eCellIdx < exploredArr.Length && exploredArr[eCellIdx] != -16777216);
+                    float zx = e.Position.X;
+                    float zy = e.Position.Y;
+                    bool inHaloAabb = hasHaloAabb && zx >= haloMinX && zx <= haloMaxX && zy >= haloMinY && zy <= haloMaxY;
+                    if (!isExplored && !inHaloAabb) continue;
+
+                    int zHp = GameBridge.GetLifeValue(e);
+                    if (zHp <= 0) continue;
+                    bool isWatched = isExplored && (fullRevealObs || (visibleArr != null && eCellIdx >= 0 && eCellIdx < visibleArr.Length && visibleArr[eCellIdx] != ShadowUnwatchedArgb));
+                    int zt = GetCachedAiObsZombieKind(e.GetType());
+                    ulong zTargetId = 0UL;
+                    float zMoveX = float.NaN, zMoveY = float.NaN;
+                    bool targetFetched = false;
+                    if (isExplored)
+                    {
                         if (isWatched)
                         {
-                            GameBridge.GetEntityCombatAndMoveTargets(e, out zTargetId, out _, out _);
+                            GameBridge.GetEntityCombatAndMoveTargets(e, out zTargetId, out zMoveX, out zMoveY);
+                            targetFetched = true;
                         }
                         visibleEnemies.Add(new object[]
                         {
                             zt,
-                            Math.Round(e.Position.X, 2),
-                            Math.Round(e.Position.Y, 2),
+                            Math.Round(zx, 2),
+                            Math.Round(zy, 2),
                             isWatched ? 1 : 0,
                             ReadEntityHpPct(e, zHp),
                             e.ID.ToString(CultureInfo.InvariantCulture),
                             zTargetId.ToString(CultureInfo.InvariantCulture)
                         });
                     }
-                    else if (GameBridge.IsPlayerEntity(e))
+                    else if (inHaloAabb)
                     {
-                        CollectPlayerEntity(e);
+                        GameBridge.GetEntityCombatAndMoveTargets(e, out zTargetId, out zMoveX, out zMoveY);
+                        targetFetched = true;
+                        bool zMoving = !float.IsNaN(zMoveX) && !float.IsNaN(zMoveY)
+                            && ((zMoveX - zx) * (zMoveX - zx) + (zMoveY - zy) * (zMoveY - zy)) > 0.0625f;
+                        haloUnexpX.Add(zx);
+                        haloUnexpY.Add(zy);
+                        haloUnexpZt.Add(zt);
+                        haloUnexpAsleep.Add(zTargetId == 0UL && !zMoving);
+                    }
+
+                    // Narrow 4..8.5c approaching-threat perimeter warning for unwatched mobile zombies ONLY (zero sleeper alarms!)
+                    if (!isWatched && hasColAabb
+                        && zx >= colMinX - 8.6f && zx <= colMaxX + 8.6f
+                        && zy >= colMinY - 8.6f && zy <= colMaxY + 8.6f)
+                    {
+                        int nearBi = -1;
+                        float nearDSq = 72.25f; // 8.5^2
+                        for (int bi = 0; bi < vulnBldgIds.Count; bi++)
+                        {
+                            float dx = vulnBldgX[bi] - zx;
+                            float dy = vulnBldgY[bi] - zy;
+                            float dsq = dx * dx + dy * dy;
+                            if (dsq < nearDSq)
+                            {
+                                nearDSq = dsq;
+                                nearBi = bi;
+                            }
+                        }
+                        if (nearBi >= 0)
+                        {
+                            if (!targetFetched)
+                                GameBridge.GetEntityCombatAndMoveTargets(e, out zTargetId, out zMoveX, out zMoveY);
+                            bool approaching = zTargetId > 0UL;
+                            if (!approaching && !float.IsNaN(zMoveX) && !float.IsNaN(zMoveY))
+                            {
+                                float mvDx = zMoveX - zx;
+                                float mvDy = zMoveY - zy;
+                                if ((mvDx * mvDx + mvDy * mvDy) > 0.0625f)
+                                {
+                                    float bDx = vulnBldgX[nearBi] - zx;
+                                    float bDy = vulnBldgY[nearBi] - zy;
+                                    approaching = (mvDx * bDx + mvDy * bDy) > 0f;
+                                }
+                            }
+                            if (approaching)
+                            {
+                                if (!bldgApproachMinSq.TryGetValue(nearBi, out float prevSq) || nearDSq < prevSq)
+                                    bldgApproachMinSq[nearBi] = nearDSq;
+                            }
+                        }
                     }
                 }
+            }
+
+            // Build narrow blurred senseHalo (aggregated scalars & 4x4 coarse buckets only — zero pinpoint coords!)
+            var bldgApproachOut = new Dictionary<string, double>(bldgApproachMinSq.Count);
+            foreach (var kv in bldgApproachMinSq)
+                bldgApproachOut[vulnBldgIds[kv.Key]] = Math.Round(Math.Sqrt(kv.Value), 2);
+
+            var unitAcousticOut = new Dictionary<string, double[]>(combatUnitIds.Count);
+            var unitAcousticWakesOut = new Dictionary<string, double[]>(combatUnitIds.Count);
+            var outerHeatBuckets = new Dictionary<int, float>(32);
+            if (haloUnexpX.Count > 0)
+            {
+                // Exact vanilla ZXRules hearing table by zt (0=Weak,1=Med/Wkr,2=Dressed,3=Strong,4=Venom,5=Harpy,6=Mutant,7=Giant[deaf],8=Nest)
+                // WatchRange*4*themeWatchMul capped at approved narrow-blurred 26c boundary; DoomBuilding ActAware = 5.0 (vanilla).
+                float[] hearRLut = { 20f, 24f, 24f, 20f, 26f, 26f, 26f, 0f, 26f };
+                float[] alphaLut = { 2.0f, 3.0f, 3.0f, 3.0f, 4.0f, 8.0f, 10.0f, 0.0f, 5.0f };
+                float[] riskWLut = { 1.0f, 1.5f, 1.5f, 1.5f, 1.5f, 1.5f, 5.0f, 0.0f, 5.0f };
+                // Unified BTK weights matching `map_schema.py` (`ZOMBIE_BTK_WEIGHTS` + Mutant 65 / Giant 150 / Nest 45)
+                float[] btkWLut = { 1.0f, 1.6f, 1.8f, 6.0f, 3.0f, 3.0f, 65.0f, 150.0f, 45.0f };
+
+                for (int ui = 0; ui < combatUnitIds.Count; ui++)
+                {
+                    float ux = combatUnitX[ui];
+                    float uy = combatUnitY[ui];
+                    double laCur = (double)combatUnitAmbAct[ui];
+                    double laNext = laCur + (double)combatUnitShotAct[ui];
+                    double normC = 0.0;
+                    double nestC = 0.0;
+                    double normWakes = 0.0;
+                    double nestWakes = 0.0;
+                    for (int hi = 0; hi < haloUnexpX.Count; hi++)
+                    {
+                        if (!haloUnexpAsleep[hi]) continue;
+                        int zt = haloUnexpZt[hi];
+                        if (zt < 0 || zt > 8) zt = 0;
+                        float al = alphaLut[zt];
+                        if (al <= 0f) continue;
+                        float dx = haloUnexpX[hi] - ux;
+                        float dy = haloUnexpY[hi] - uy;
+                        float d2 = dx * dx + dy * dy;
+                        float hr = Math.Min(26f, hearRLut[zt] * themeWatchMul);
+                        if (d2 > hr * hr) continue;
+                        double d2Safe = Math.Max(1.0, (double)d2);
+                        double baseK = (20.0 * al) / (100.0 * d2Safe);
+                        double term = riskWLut[zt] * baseK;
+                        double effK = baseK * (zt == 8 ? 1.0 : (double)themeNoiseMul);
+                        double pCur = Math.Min(1.0, laCur * effK);
+                        double pNext = Math.Min(1.0, laNext * effK);
+                        double dpWake = Math.Max(0.0, pNext - pCur) * riskWLut[zt];
+                        if (zt == 8)
+                        {
+                            nestC += term;
+                            nestWakes += dpWake;
+                        }
+                        else
+                        {
+                            normC += term;
+                            normWakes += dpWake;
+                        }
+                    }
+                    if (normC > 1e-5 || nestC > 1e-5)
+                        unitAcousticOut[combatUnitIds[ui]] = new[] { Math.Round(normC, 5), Math.Round(nestC, 5) };
+                    if (normWakes > 1e-5 || nestWakes > 1e-5)
+                        unitAcousticWakesOut[combatUnitIds[ui]] = new[] { Math.Round(normWakes, 5), Math.Round(nestWakes, 5) };
+                }
+
+                // Blurred 4x4 outer danger buckets strictly within 14.5c of any colony structure (for Placement z_heat halo)
+                if (vulnBldgIds.Count > 0)
+                {
+                    for (int hi = 0; hi < haloUnexpX.Count; hi++)
+                    {
+                        float hx = haloUnexpX[hi];
+                        float hy = haloUnexpY[hi];
+                        if (hx < colMinX - 14.6f || hx > colMaxX + 14.6f || hy < colMinY - 14.6f || hy > colMaxY + 14.6f)
+                            continue;
+                        bool nearB = false;
+                        for (int bi = 0; bi < vulnBldgIds.Count; bi++)
+                        {
+                            float dx = vulnBldgX[bi] - hx;
+                            float dy = vulnBldgY[bi] - hy;
+                            if (dx * dx + dy * dy <= 210.25f) // 14.5^2
+                            {
+                                nearB = true;
+                                break;
+                            }
+                        }
+                        if (!nearB) continue;
+                        int zt = haloUnexpZt[hi];
+                        if (zt < 0 || zt > 8) zt = 0;
+                        int bx4 = Math.Max(0, Math.Min((nCells - 1) >> 2, ((int)hx) >> 2));
+                        int by4 = Math.Max(0, Math.Min((nCells - 1) >> 2, ((int)hy) >> 2));
+                        int key = (by4 << 10) | bx4;
+                        outerHeatBuckets.TryGetValue(key, out float prevH);
+                        outerHeatBuckets[key] = prevH + btkWLut[zt];
+                    }
+                }
+            }
+            var colonyOuterHeatOut = new List<double[]>(outerHeatBuckets.Count);
+            foreach (var kv in outerHeatBuckets)
+            {
+                int bx4 = kv.Key & 1023;
+                int by4 = kv.Key >> 10;
+                colonyOuterHeatOut.Add(new[] { (double)(bx4 * 4 + 2), (double)(by4 * 4 + 2), Math.Round(kv.Value, 2) });
             }
 
             if (typePickable != null && game.EntitiesOfType(typePickable) is IEnumerable<DXEntity> picksObs)
@@ -5101,6 +5677,7 @@ namespace TABCoopMod.Testing
                 ["colonyHour"] = colHourObs,
                 ["colonyHours"] = Math.Round(colHoursExact, 2),
                 ["survivalDaysToWin"] = daysToWin,
+                ["theme"] = themeStr,
                 ["nCells"] = nCells,
                 ["paused"] = game.Paused,
                 ["gameSpeed"] = game.GameSpeed,
@@ -5140,7 +5717,15 @@ namespace TABCoopMod.Testing
                 ["energy32"] = energy32,
                 ["noise32"] = noise32,
                 ["playerEntities"] = playerEnts,
+                ["veteranUnitIds"] = veteranUnitIds,
                 ["visibleEnemies"] = visibleEnemies,
+                ["senseHalo"] = new Dictionary<string, object>
+                {
+                    ["bldgApproach"] = bldgApproachOut,
+                    ["unitAcousticCoeff"] = unitAcousticOut,
+                    ["unitAcousticExpectedWakes"] = unitAcousticWakesOut,
+                    ["colonyOuterHeat"] = colonyOuterHeatOut
+                },
                 ["pickups"] = visiblePickups,
                 ["trainQueueCount"] = trainQueueCount,
                 ["buildCmdsReady"] = buildCmdsReady,
@@ -5513,6 +6098,7 @@ namespace TABCoopMod.Testing
                 "MaxInstances", "MinColonistsRequisite", "ScorePoints",
                 "Life", "Armor", "DeffensesLife", "LifeRegenFactor", "WalkSpeed", "RunSpeed", "ActivityAwarenessFactor",
                 "MinRoamingDistance", "MaxRoamingDistance", "EntityWatchInterval", "Level",
+                "Power", "ExperienceNeededToVeteran", "NHumansInside", "CanAvoidOverkill", "TerrainSpeedPercentage", "ExtraUnitsWhenInfected",
                 "VenomDamageFactor", "FireDamageFactor",
                 "DisableWithoutEnergy", "BuildingMargin", "SameBuildingMargin", "IgnoreBuildingsMargin",
                 "InfectionNestSize", "InfectionNestMaxUnits",
@@ -5523,8 +6109,8 @@ namespace TABCoopMod.Testing
             {
                 "GoldCost", "WoodCost", "StoneCost", "IronCost", "OilCost",
                 "BuildingTimeFactor", "BuildingTime", "BuildingRequisite", "CommandRequisite",
-                "OnlyOneExecution", "Order", "Damage", "ActionRange", "EffectRadius",
-                "MinFactorDamageInArea", "DamageType", "Activity",
+                "OnlyOneExecution", "Order", "Damage", "ActionRange", "MinTargetDistance", "EffectRadius",
+                "MinFactorDamageInArea", "DamageType", "Activity", "ProyectileSpeed",
                 "TimeLoad", "TimeAction", "TimeUnload", "TimePreAction", "TimePostAction", "TimeFactorAction"
             };
 
@@ -5534,6 +6120,12 @@ namespace TABCoopMod.Testing
                 Type t = asm.GetType(fullName);
                 if (t == null) continue;
                 var row = new Dictionary<string, object>();
+                try
+                {
+                    if (game.GetEntityFromType(t) is DXEntity tmplEnt && tmplEnt.CellSize.Width > 0 && tmplEnt.CellSize.Height > 0)
+                        row["cellSize"] = new[] { tmplEnt.CellSize.Width, tmplEnt.CellSize.Height };
+                }
+                catch { }
                 if (GameBridge.TryGetEntityResourcesCost(t, out int g, out int w, out int s, out int ir, out int o, out int f, out int wk, out int e))
                 {
                     row["cost"] = new Dictionary<string, object>
@@ -5581,7 +6173,7 @@ namespace TABCoopMod.Testing
                 "ZX.Commands.TechBank", "ZX.Commands.TechStoneWall", "ZX.Commands.TechShockingTower", "ZX.Commands.TechRadarTower",
                 "ZX.Commands.TechFoundry", "ZX.Commands.TechOilPlatform", "ZX.Commands.TechAdvancedUnitCenter",
                 "ZX.Commands.TechAdvancedFarm", "ZX.Commands.TechAdvancedQuarry", "ZX.Commands.TechIronMill",
-                "ZX.Commands.TechLucifer", "ZX.Commands.TechThanatos", "ZX.Commands.TechTitan",
+                "ZX.Commands.TechThanatos", "ZX.Commands.TechTitan",
                 "ZX.Commands.TechExecutor", "ZX.Commands.TechMachineGun", "ZX.Commands.TechTrapStakes", "ZX.Commands.TechTrapBlades",
                 "ZX.Commands.TechWatchTowerWood", "ZX.Commands.TechWatchTowerStone", "ZX.Commands.TechTheInn",
                 "ZX.Commands.TechTheGreatTelescope", "ZX.Commands.TechTheSoldierAcademy", "ZX.Commands.TechTheElectricSpire",
@@ -5600,12 +6192,25 @@ namespace TABCoopMod.Testing
                     if (cmd == null && mCmdGetByName != null)
                         cmd = mCmdGetByName.Invoke(null, new object[] { tt.Name });
                     object dp = cmd != null ? mCmdGetParams.Invoke(cmd, null) : null;
-                    if (dp != null) techs[tt.Name] = DumpObjectProps(dp, cmdProps, bf);
+                    if (dp != null)
+                    {
+                        var trow = (Dictionary<string, object>)DumpObjectProps(dp, cmdProps, bf);
+                        // Exact vanilla `ZX.Commands.Technology.#=zzwd2afLmAtDw` override: round(1.4 * BuildingTimeFactor * 50) seconds!
+                        if (trow.TryGetValue("BuildingTimeFactor", out object btfObj) && btfObj != null)
+                        {
+                            float btf = Convert.ToSingle(btfObj, CultureInfo.InvariantCulture);
+                            int techSec = (int)Math.Round(1.4f * btf * 50f);
+                            trow["BuildingTime"] = techSec;
+                            trow["ResearchTimeSeconds"] = techSec;
+                            trow["ResearchTimeHours"] = Math.Round(techSec / 3.5, 4);
+                        }
+                        techs[tt.Name] = trow;
+                    }
                 }
                 catch { }
             }
 
-            // Dump all 4-tier ZXMayor entries
+            // Dump all 4-tier ZXMayor entries (including Gender for exact 1-Male + 1-Female vanilla draw!)
             var mayors = new List<object>();
             try
             {
@@ -5613,7 +6218,7 @@ namespace TABCoopMod.Testing
                 var reg = mayorType?.GetField(ObfuscatedSymbols.Field_ZXMayor_Registry, sf)?.GetValue(null) as IDictionary;
                 if (reg != null)
                 {
-                    string[] mProps = new[] { "ID", "Level", "Active", "Custom", "ExtraGold", "ExtraWood", "ExtraStone", "ExtraIron", "ExtraOil", "IDBonusTechnologies", "IDBonusEntities" };
+                    string[] mProps = new[] { "ID", "Level", "Gender", "Active", "Custom", "ExtraGold", "ExtraWood", "ExtraStone", "ExtraIron", "ExtraOil", "IDBonusTechnologies", "IDBonusEntities" };
                     foreach (DictionaryEntry de in reg)
                     {
                         object mv = de.Value;
@@ -5685,6 +6290,7 @@ namespace TABCoopMod.Testing
                 ["ok"] = true,
                 ["generation_interval_ms"] = 28000,
                 ["building_time_formula"] = "round(1.4 * BuildingTimeFactor * 20) seconds",
+                ["tech_time_formula"] = "round(1.4 * BuildingTimeFactor * 50) seconds",
                 ["entities"] = entities,
                 ["techs"] = techs,
                 ["upgrades"] = upgrades,
@@ -5761,7 +6367,9 @@ namespace TABCoopMod.Testing
 
             int nCells = Math.Max(64, level.NCells);
             bool fullRevealGrid = GameBridge.IsFullMapRevealed();
+            const int ShadowUnwatchedArgb = -1610612736; // Color.FromArgb(160, Color.Black).ToArgb()
             int[] expArr = null;
+            int[] visArr = null;
             uint[,] energyGrid = null;
             object ml = GameBridge.GetMapLayersInstance();
             if (ml != null)
@@ -5772,6 +6380,12 @@ namespace TABCoopMod.Testing
                     {
                         var fExp = HarmonyLib.AccessTools.Field(ml.GetType(), ObfuscatedSymbols.Field_MapLayers_ExploredCells);
                         expArr = fExp?.GetValue(ml) as int[];
+                    }
+                    catch { }
+                    try
+                    {
+                        var fVis = HarmonyLib.AccessTools.Field(ml.GetType(), ObfuscatedSymbols.Field_MapLayers_VisibleCells);
+                        visArr = fVis?.GetValue(ml) as int[];
                     }
                     catch { }
                 }
@@ -5827,11 +6441,14 @@ namespace TABCoopMod.Testing
                         {
                             double ang = Math.Atan2(ddy, ddx);
                             int sec = ((int)Math.Floor((ang + Math.PI / 8.0) / (Math.PI / 4.0))) & 7;
-                            double wt = 1.4;
-                            if (tn.IndexOf("Giant", StringComparison.OrdinalIgnoreCase) >= 0) wt = 180.0;
-                            else if (tn.IndexOf("Mutant", StringComparison.OrdinalIgnoreCase) >= 0) wt = 90.0;
+                            // Unified BTK weights matching `map_schema.py` (`ZOMBIE_BTK_WEIGHTS` + Mutant 65 / Giant 150)
+                            double wt = 1.6;
+                            if (tn.IndexOf("Giant", StringComparison.OrdinalIgnoreCase) >= 0) wt = 150.0;
+                            else if (tn.IndexOf("Mutant", StringComparison.OrdinalIgnoreCase) >= 0) wt = 65.0;
                             else if (tn.StartsWith("ZombieStrong", StringComparison.Ordinal) || tn.IndexOf("Chubby", StringComparison.OrdinalIgnoreCase) >= 0) wt = 6.0;
                             else if (tn.IndexOf("Venom", StringComparison.OrdinalIgnoreCase) >= 0 || tn.IndexOf("Harpy", StringComparison.OrdinalIgnoreCase) >= 0) wt = 3.0;
+                            else if (tn.StartsWith("ZombieDressed", StringComparison.Ordinal)) wt = 1.8;
+                            else if (tn.StartsWith("ZombieWeak", StringComparison.Ordinal)) wt = 1.0;
                             outerDir[sec] += wt;
                         }
                     }
@@ -5854,23 +6471,37 @@ namespace TABCoopMod.Testing
                     if (wx < 0 || wx >= gN || wx >= nCells) continue;
                     int eIdx = expRow + wx;
                     bool cellExp = fullRevealGrid || (expArr != null && eIdx >= 0 && eIdx < expArr.Length && expArr[eIdx] != -16777216);
-                    if (!cellExp) continue;
 
-                    int oIdx = rowOff + lx;
-                    int tv = (int)layerTerrain[wx, wy];
-                    terrain[oIdx] = tv < 0 ? (byte)255 : (byte)tv;
-                    objects[oIdx] = (byte)(int)layerObj[wx, wy];
-
-                    bool cellPlay = level.IsCellInPlayableArea(new Point(wx, wy));
-                    bool cellEng = energyGrid != null && wx < engW && wy < engH && energyGrid[wx, wy] > 0u;
-                    byte fl = 1;
-                    if (cellPlay) fl |= 2;
-                    if (cellEng) fl |= 4;
-
-                    // For 1x1 structures (Wall/Trap), ResolveBuildCellArea truncates (wx - 0.5, wy - 0.5) -> (wx - 1, wy - 1),
-                    // so checking IsCellAvailable/energy at (wx, wy) wrongly rejected wall tiles NW of cliff/forest anchors!
+                    // For 1x1 structures (Wall/Trap/Hunter/Fisherman/Tesla/Towers), ResolveBuildCellArea truncates
+                    // (wx - 0.5, wy - 0.5) -> (wx - 1, wy - 1). Decouple chkExp from cellExp so legal 1x1 cells on
+                    // the SE fog edge are still probed while keeping unexplored terrain strictly fog-honest (255)!
                     int chkX = (w == 1) ? (wx - 1) : wx;
                     int chkY = (h == 1) ? (wy - 1) : wy;
+                    bool chkExp = (chkX == wx && chkY == wy)
+                        ? cellExp
+                        : (chkX >= 0 && chkY >= 0 && chkX < nCells && chkY < nCells
+                           && (fullRevealGrid || (expArr != null && (chkY * nCells + chkX) < expArr.Length && expArr[chkY * nCells + chkX] != -16777216)));
+                    if (!cellExp && !chkExp) continue;
+
+                    int oIdx = rowOff + lx;
+                    byte fl = 0;
+                    bool cellPlay = false;
+                    bool cellEng = false;
+                    if (cellExp)
+                    {
+                        int tv = (int)layerTerrain[wx, wy];
+                        terrain[oIdx] = tv < 0 ? (byte)255 : (byte)tv;
+                        objects[oIdx] = (byte)(int)layerObj[wx, wy];
+
+                        cellPlay = level.IsCellInPlayableArea(new Point(wx, wy));
+                        cellEng = energyGrid != null && wx < engW && wy < engH && energyGrid[wx, wy] > 0u;
+                        bool cellWat = fullRevealGrid || (visArr != null && eIdx >= 0 && eIdx < visArr.Length && visArr[eIdx] != ShadowUnwatchedArgb);
+                        fl = 1;
+                        if (cellPlay) fl |= 2;
+                        if (cellEng) fl |= 4;
+                        if (cellWat) fl |= 16;
+                    }
+
                     bool chkPlay = (chkX == wx && chkY == wy)
                         ? cellPlay
                         : (chkX >= 0 && chkY >= 0 && chkX < gN && chkY < gN && level.IsCellInPlayableArea(new Point(chkX, chkY)));
@@ -5878,7 +6509,7 @@ namespace TABCoopMod.Testing
                         ? cellEng
                         : (energyGrid != null && chkX >= 0 && chkY >= 0 && chkX < engW && chkY < engH && energyGrid[chkX, chkY] > 0u);
 
-                    bool availOk = DXWorldGrid.ExistCell(chkX, chkY) && (
+                    bool availOk = chkExp && DXWorldGrid.ExistCell(chkX, chkY) && (
                         isOilGrid
                             ? DXWorldGrid.IsCellAvailable(chkX, chkY, 14336u)
                             : (isTrapGrid

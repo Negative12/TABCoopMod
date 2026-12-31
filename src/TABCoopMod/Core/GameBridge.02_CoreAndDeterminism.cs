@@ -2016,6 +2016,128 @@ namespace TABCoopMod.Core
             return ((int)a.Shape).CompareTo((int)b.Shape);
         }
 
+        private static bool _chaseGridMetaInit;
+        private static FieldInfo _fLevelSysChaseGrid;
+        private static FieldInfo _fLevelSysChaseGridCol;
+        private static Type _tZXBodyMask;
+
+        /// <summary>
+        /// Flushes pending DXPhysicWorld.PostMethods (deferred DXEntity.CreateBody calls) on demand.
+        /// Required before Stage C ApplySavePayload on Host initial load and before CaptureDynamicPhysicsEntities
+        /// during snapshot export so dynamic bodies are materialized and never dropped (bodies=0).
+        /// </summary>
+        public static void FlushPhysicsPostMethods()
+        {
+            if (_methodFinishPhysics == null)
+                _methodFinishPhysics = AccessTools.Method(typeof(DXPhysicWorld), "FinishPhysics", Type.EmptyTypes);
+            _methodFinishPhysics?.Invoke(null, null);
+        }
+
+        private static void EnsureChaseGridMeta()
+        {
+            if (_chaseGridMetaInit) return;
+            _chaseGridMetaInit = true;
+            try
+            {
+                Type tLvl = TypeZXSystemGameLevel ?? GameAssembly?.GetType(ObfuscatedSymbols.Type_ZXSystemGameLevel);
+                if (tLvl == null) return;
+                const BindingFlags F = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly;
+                FieldInfo[] fields = tLvl.GetFields(F);
+                int gridIdx = -1;
+                for (int i = 0; i < fields.Length; i++)
+                {
+                    Type ft = fields[i].FieldType;
+                    if (ft.IsArray && ft.GetArrayRank() == 2 && ft.GetElementType()?.Name == "ZXBodyMask")
+                    {
+                        _fLevelSysChaseGrid = fields[i];
+                        _tZXBodyMask = ft.GetElementType();
+                        gridIdx = i;
+                        break;
+                    }
+                }
+                if (gridIdx >= 0 && gridIdx + 1 < fields.Length && fields[gridIdx + 1].FieldType == typeof(int))
+                {
+                    // The rolling 8x8 Chase grid column index is declared immediately after the unique
+                    // ZXBodyMask[,] field in both Vanilla and TABModLoader builds.
+                    _fLevelSysChaseGridCol = fields[gridIdx + 1];
+                }
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[GameBridge] EnsureChaseGridMeta failed: {ex.Message}");
+            }
+        }
+
+        public static bool TryCaptureChaseCoarseGrid(out int dim, out int colIdx, out uint[] masks)
+        {
+            dim = 0;
+            colIdx = 0;
+            masks = null;
+            EnsureChaseGridMeta();
+            if (_fLevelSysChaseGrid == null || _fLevelSysChaseGridCol == null || _mLevelSysCurrent == null)
+                return false;
+            try
+            {
+                object lvlSys = _mLevelSysCurrent.Invoke(null, null);
+                if (lvlSys == null) return false;
+                if (!(_fLevelSysChaseGrid.GetValue(lvlSys) is Array arr) || arr.Rank != 2)
+                    return false;
+                int d0 = arr.GetLength(0);
+                int d1 = arr.GetLength(1);
+                if (d0 <= 0 || d0 != d1 || d0 > 128)
+                    return false;
+                int col = (int)_fLevelSysChaseGridCol.GetValue(lvlSys);
+                var flat = new uint[d0 * d0];
+                int idx = 0;
+                for (int x = 0; x < d0; x++)
+                {
+                    for (int y = 0; y < d0; y++)
+                        flat[idx++] = Convert.ToUInt32(arr.GetValue(x, y));
+                }
+                dim = d0;
+                colIdx = col;
+                masks = flat;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static bool TryRestoreChaseCoarseGrid(int dim, int colIdx, uint[] masks)
+        {
+            if (dim <= 0 || dim > 128 || masks == null || masks.Length != dim * dim)
+                return false;
+            EnsureChaseGridMeta();
+            if (_fLevelSysChaseGrid == null || _fLevelSysChaseGridCol == null || _tZXBodyMask == null || _mLevelSysCurrent == null)
+                return false;
+            try
+            {
+                object lvlSys = _mLevelSysCurrent.Invoke(null, null);
+                if (lvlSys == null) return false;
+                Array arr = _fLevelSysChaseGrid.GetValue(lvlSys) as Array;
+                if (arr == null || arr.Rank != 2 || arr.GetLength(0) != dim || arr.GetLength(1) != dim)
+                {
+                    arr = Array.CreateInstance(_tZXBodyMask, dim, dim);
+                    _fLevelSysChaseGrid.SetValue(lvlSys, arr);
+                }
+                int idx = 0;
+                for (int x = 0; x < dim; x++)
+                {
+                    for (int y = 0; y < dim; y++)
+                        arr.SetValue(Enum.ToObject(_tZXBodyMask, masks[idx++]), x, y);
+                }
+                int clampedCol = ((colIdx % dim) + dim) % dim;
+                _fLevelSysChaseGridCol.SetValue(lvlSys, clampedCol);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         public static void SortEntitiesById(bool rebuildDynamicBodies = false)
         {
             try

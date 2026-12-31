@@ -364,6 +364,7 @@ namespace TABCoopMod.Determinism
                 {
                     if (game != null && !game.Disposing && _fastRunLogicLambda != null)
                     {
+                        LockstepClock.CaptureLogicThread();
                         long launchTs = _asyncLaunchTs;
                         long workerStartTs = System.Diagnostics.Stopwatch.GetTimestamp();
                         try

@@ -157,6 +157,7 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
         private int[] _freeSlots = new int[4096];
         private int _freeCount;
         private ulong _creationSeq;
+        private ulong _cosmeticCreationSeq;
         private int _aliveCount;
 
         // Immutable read-only snapshot published by RebuildDynamicTopologyInternal so lock-free
@@ -356,6 +357,7 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
             _nextSlot = 1;
             _freeCount = 0;
             _creationSeq = 0;
+            _cosmeticCreationSeq = 0;
             _aliveCount = 0;
             _dynCount = 0;
             _cosmeticCount = 0;
@@ -487,8 +489,13 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
             s.CategoryMask = uint.MaxValue;
             s.CollisionMask = uint.MaxValue;
             s.EntityId = entId;
-            s.CreationSeq = ++_creationSeq;
-            s.IsLocalCosmetic = (entId & 0x8000000000000000UL) != 0UL;
+            bool isCosmetic = (entId & 0x8000000000000000UL) != 0UL;
+            s.IsLocalCosmetic = isCosmetic;
+            // Isolate local camera-throttled 0x8000... cosmetic bodies from synced _creationSeq
+            // so shared-ID tie-breaking (e.g. Gate sub-bodies, terrain rects) never diverges across viewports.
+            s.CreationSeq = isCosmetic
+                ? (0x8000000000000000UL | (++_cosmeticCreationSeq))
+                : (++_creationSeq);
             s.HasCollisionCallback = ent != null && ent.BodyCollisionCallbackActive;
             s.GridCell = -1;
             s.ManagedBody = managedBody;
@@ -579,10 +586,141 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
             return new PointF(FixedMath.Q16ToFloat(s.Vx), FixedMath.Q16ToFloat(s.Vy));
         }
 
+        // Read-only empirical ULP crossing profiler (active only when TABCOOP_PROBE_ULP_CROSS=1).
+        private int _ulpProbeStepCounter;
+        private long _ulpVelCalls, _ulpVelNz, _ulpVelCrossQ16, _ulpVelCross256;
+        private long _ulpSetForceCalls, _ulpAddForceCalls, _ulpImpulseCalls, _ulpWfdCalls;
+        private readonly long[] _ulpForceBucketNz = new long[5];
+        private readonly long[] _ulpForceBucketCross = new long[5]; // counts +1 ULP and -1 ULP crossings (divide by 2*Nz for 1-ULP prob)
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static float StepFloatUlp(float val, int delta)
+        {
+            int bits = *(int*)&val;
+            int exp = (bits >> 23) & 0xFF;
+            if (exp == 0 || exp == 0xFF) return val;
+            int nextBits = bits + delta;
+            int nextExp = (nextBits >> 23) & 0xFF;
+            if (nextExp == 0 || nextExp == 0xFF) return val;
+            return *(float*)&nextBits;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static int QuantizeVel256(float value)
+        {
+            int q = FixedMath.FloatToVelocityQ16(value);
+            return q >= 0 ? ((q + 128) & ~255) : -(((-q) + 128) & ~255);
+        }
+
+        private void RecordUlpVelProbe(float vx, float vy)
+        {
+            Interlocked.Increment(ref _ulpVelCalls);
+            ProbeVelScalar(vx);
+            ProbeVelScalar(vy);
+        }
+
+        private void ProbeVelScalar(float v)
+        {
+            if (v == 0f || float.IsNaN(v) || float.IsInfinity(v)) return;
+            Interlocked.Increment(ref _ulpVelNz);
+            int q0 = FixedMath.FloatToVelocityQ16(v);
+            float vp = StepFloatUlp(v, 1);
+            float vm = StepFloatUlp(v, -1);
+            int c16 = (FixedMath.FloatToVelocityQ16(vp) != q0 ? 1 : 0) + (FixedMath.FloatToVelocityQ16(vm) != q0 ? 1 : 0);
+            if (c16 != 0) Interlocked.Add(ref _ulpVelCrossQ16, c16);
+            int q256 = QuantizeVel256(v);
+            int c256 = (QuantizeVel256(vp) != q256 ? 1 : 0) + (QuantizeVel256(vm) != q256 ? 1 : 0);
+            if (c256 != 0) Interlocked.Add(ref _ulpVelCross256, c256);
+        }
+
+        private void RecordUlpForceProbe(int kind, float fx, float fy)
+        {
+            switch (kind)
+            {
+                case 0: Interlocked.Increment(ref _ulpSetForceCalls); break;
+                case 1: Interlocked.Increment(ref _ulpAddForceCalls); break;
+                case 2: Interlocked.Increment(ref _ulpImpulseCalls); break;
+                default: Interlocked.Increment(ref _ulpWfdCalls); break;
+            }
+            ProbeForceScalar(fx);
+            ProbeForceScalar(fy);
+        }
+
+        private void ProbeForceScalar(float v)
+        {
+            if (v == 0f || float.IsNaN(v) || float.IsInfinity(v)) return;
+            float av = Math.Abs(v);
+            int b = av < 16f ? 0 : (av < 128f ? 1 : (av < 1024f ? 2 : (av < 4096f ? 3 : 4)));
+            Interlocked.Increment(ref _ulpForceBucketNz[b]);
+            long q0 = FixedMath.FloatToForceQ16(v);
+            int c = (FixedMath.FloatToForceQ16(StepFloatUlp(v, 1)) != q0 ? 1 : 0)
+                  + (FixedMath.FloatToForceQ16(StepFloatUlp(v, -1)) != q0 ? 1 : 0);
+            if (c != 0) Interlocked.Add(ref _ulpForceBucketCross[b], c);
+        }
+
+        private void MaybeLogUlpCrossProbe()
+        {
+            if (!Testing.TestHarnessConfig.ProbeUlpCross) return;
+            if ((++_ulpProbeStepCounter % 60) != 0) return;
+            long fNz = 0, fCross = 0;
+            for (int b = 0; b < 5; b++)
+            {
+                fNz += Volatile.Read(ref _ulpForceBucketNz[b]);
+                fCross += Volatile.Read(ref _ulpForceBucketCross[b]);
+            }
+            long vCalls = Volatile.Read(ref _ulpVelCalls);
+            long vNz = Volatile.Read(ref _ulpVelNz);
+            long vC16 = Volatile.Read(ref _ulpVelCrossQ16);
+            long vC256 = Volatile.Read(ref _ulpVelCross256);
+            double fRate = fNz > 0 ? (100.0 * fCross / (2.0 * fNz)) : 0.0;
+            double v16Rate = vNz > 0 ? (100.0 * vC16 / (2.0 * vNz)) : 0.0;
+            double v256Rate = vNz > 0 ? (100.0 * vC256 / (2.0 * vNz)) : 0.0;
+            string[] bn = { "<16", "16..128", "128..1k", "1k..4k", ">=4k" };
+            var sb = new System.Text.StringBuilder(256);
+            for (int b = 0; b < 5; b++)
+            {
+                long bnNz = Volatile.Read(ref _ulpForceBucketNz[b]);
+                long bnC = Volatile.Read(ref _ulpForceBucketCross[b]);
+                double bp = bnNz > 0 ? (100.0 * bnC / (2.0 * bnNz)) : 0.0;
+                if (b > 0) sb.Append(' ');
+                sb.Append(bn[b]).Append('=').Append(bnNz).Append('/').Append(bnC).Append('(').Append(bp.ToString("F4")).Append("%)");
+            }
+            Core.ModLogger.Info($"[UlpCrossProbe] step={_ulpProbeStepCounter} velCalls={vCalls}(nz={vNz}, q16Cross={vC16}[{v16Rate:F4}%], q256Cross={vC256}[{v256Rate:F4}%]) | forceCalls(set={Volatile.Read(ref _ulpSetForceCalls)},add={Volatile.Read(ref _ulpAddForceCalls)},imp={Volatile.Read(ref _ulpImpulseCalls)},wfd={Volatile.Read(ref _ulpWfdCalls)}) nz={fNz} cross2x={fCross}({fRate:F5}%) | buckets: {sb}");
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static float ApplyHeteroLogicUlpProbe(float val, ulong entityId, uint salt)
+        {
+            int maxUlp = Testing.TestHarnessConfig.HeteroLogicUlp;
+            if (maxUlp <= 0 || val == 0f || float.IsNaN(val) || float.IsInfinity(val))
+                return val;
+            int tick = DXGame.Current != null ? DXGame.Current.IAIterationInt : 0;
+            ulong h = (entityId * 0x9E3779B97F4A7C15UL) ^ ((ulong)(uint)tick * 0xBF58476D1CE4E5B9UL) ^ (salt * 0x94D049BB133111EBUL);
+            h ^= h >> 30;
+            h *= 0xBF58476D1CE4E5B9UL;
+            h ^= h >> 27;
+            int mag = 1 + (int)((uint)h % (uint)maxUlp);
+            int delta = ((h & 0x100UL) != 0UL) ? mag : -mag;
+            int bits = *(int*)&val;
+            int exp = (bits >> 23) & 0xFF;
+            if (exp == 0 || exp == 0xFF) return val;
+            int nextBits = bits + delta;
+            int nextExp = (nextBits >> 23) & 0xFF;
+            if (nextExp == 0 || nextExp == 0xFF) return val;
+            return *(float*)&nextBits;
+        }
+
         public void SetVelocity(IntPtr handle, float vx, float vy)
         {
             if (!TryResolveSlot(handle, out int idx)) return;
             ref BodySlot s = ref _slots[idx];
+            if (Testing.TestHarnessConfig.ProbeUlpCross && !s.IsLocalCosmetic)
+                RecordUlpVelProbe(vx, vy);
+            if (Testing.TestHarnessConfig.HeteroLogicUlp > 0)
+            {
+                vx = ApplyHeteroLogicUlpProbe(vx, s.EntityId, 0x11u);
+                vy = ApplyHeteroLogicUlpProbe(vy, s.EntityId, 0x12u);
+            }
             s.Vx = FixedMath.FloatToVelocityQ16(vx);
             s.Vy = FixedMath.FloatToVelocityQ16(vy);
         }
@@ -612,6 +750,13 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
         {
             if (!TryResolveSlot(handle, out int idx)) return;
             ref BodySlot s = ref _slots[idx];
+            if (Testing.TestHarnessConfig.ProbeUlpCross && !s.IsLocalCosmetic)
+                RecordUlpForceProbe(0, fx, fy);
+            if (Testing.TestHarnessConfig.HeteroLogicUlp > 0)
+            {
+                fx = ApplyHeteroLogicUlpProbe(fx, s.EntityId, 0x21u);
+                fy = ApplyHeteroLogicUlpProbe(fy, s.EntityId, 0x22u);
+            }
             s.Fx = FixedMath.FloatToForceQ16(fx);
             s.Fy = FixedMath.FloatToForceQ16(fy);
         }
@@ -620,6 +765,13 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
         {
             if (!TryResolveSlot(handle, out int idx)) return;
             ref BodySlot s = ref _slots[idx];
+            if (Testing.TestHarnessConfig.ProbeUlpCross && !s.IsLocalCosmetic)
+                RecordUlpForceProbe(1, fx, fy);
+            if (Testing.TestHarnessConfig.HeteroLogicUlp > 0)
+            {
+                fx = ApplyHeteroLogicUlpProbe(fx, s.EntityId, 0x31u);
+                fy = ApplyHeteroLogicUlpProbe(fy, s.EntityId, 0x32u);
+            }
             s.Fx += FixedMath.FloatToForceQ16(fx);
             s.Fy += FixedMath.FloatToForceQ16(fy);
         }
@@ -629,6 +781,13 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
             if (!TryResolveSlot(handle, out int idx)) return;
             ref BodySlot s = ref _slots[idx];
             if (s.BodyType != DXBodyType.Dynamic) return;
+            if (Testing.TestHarnessConfig.ProbeUlpCross && !s.IsLocalCosmetic)
+                RecordUlpForceProbe(2, ix, iy);
+            if (Testing.TestHarnessConfig.HeteroLogicUlp > 0)
+            {
+                ix = ApplyHeteroLogicUlpProbe(ix, s.EntityId, 0x41u);
+                iy = ApplyHeteroLogicUlpProbe(iy, s.EntityId, 0x42u);
+            }
             long qix = FixedMath.FloatToForceQ16(ix);
             long qiy = FixedMath.FloatToForceQ16(iy);
             long dvx = (qix << 8) / s.MassQ8;
@@ -662,6 +821,21 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool TryReadVelQ16(IntPtr handle, out int vxQ16, out int vyQ16)
+        {
+            if (!TryResolveSlot(handle, out int idx))
+            {
+                vxQ16 = 0;
+                vyQ16 = 0;
+                return false;
+            }
+            ref BodySlot s = ref _slots[idx];
+            vxQ16 = s.Vx;
+            vyQ16 = s.Vy;
+            return true;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public bool TryReadStateForPhys1(IntPtr handle, out PointF vel, out float mass, out PointF force)
         {
             if (!TryResolveSlot(handle, out int idx))
@@ -679,12 +853,54 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool TryReadStateForPhys1Q16(IntPtr handle, out int vxQ16, out int vyQ16, out int massQ8, out long fxQ16, out long fyQ16)
+        {
+            if (!TryResolveSlot(handle, out int idx))
+            {
+                vxQ16 = 0;
+                vyQ16 = 0;
+                massQ8 = 256;
+                fxQ16 = 0L;
+                fyQ16 = 0L;
+                return false;
+            }
+            ref BodySlot s = ref _slots[idx];
+            vxQ16 = s.Vx;
+            vyQ16 = s.Vy;
+            massQ8 = s.MassQ8;
+            fxQ16 = s.Fx;
+            fyQ16 = s.Fy;
+            return true;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public bool WriteForceDirect(IntPtr handle, PointF force)
         {
             if (!TryResolveSlot(handle, out int idx)) return false;
             ref BodySlot s = ref _slots[idx];
-            s.Fx = FixedMath.FloatToForceQ16(force.X);
-            s.Fy = FixedMath.FloatToForceQ16(force.Y);
+            float fx = force.X, fy = force.Y;
+            if (Testing.TestHarnessConfig.ProbeUlpCross && !s.IsLocalCosmetic)
+                RecordUlpForceProbe(3, fx, fy);
+            if (Testing.TestHarnessConfig.HeteroLogicUlp > 0)
+            {
+                fx = ApplyHeteroLogicUlpProbe(fx, s.EntityId, 0x51u);
+                fy = ApplyHeteroLogicUlpProbe(fy, s.EntityId, 0x52u);
+            }
+            s.Fx = FixedMath.FloatToForceQ16(fx);
+            s.Fy = FixedMath.FloatToForceQ16(fy);
+            return true;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool WriteForceDirectQ16(IntPtr handle, long fxQ16, long fyQ16)
+        {
+            if (!TryResolveSlot(handle, out int idx)) return false;
+            const long limit = 100000000000000L;
+            if (fxQ16 > limit) fxQ16 = limit; else if (fxQ16 < -limit) fxQ16 = -limit;
+            if (fyQ16 > limit) fyQ16 = limit; else if (fyQ16 < -limit) fyQ16 = -limit;
+            ref BodySlot s = ref _slots[idx];
+            s.Fx = fxQ16;
+            s.Fy = fyQ16;
             return true;
         }
 
@@ -1704,10 +1920,18 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                             {
                                 int gx = gCid & 511;
                                 int gy = gCid >> 9;
-                                int ncx = s.Px >> FixedMath.Shift;
-                                int ncy = s.Py >> FixedMath.Shift;
-                                if (Math.Abs(ncx - gx) > 1 || Math.Abs(ncy - gy) > 1 || ncx < 0 || ncx >= GridW || ncy < 0 || ncy >= GridH)
+                                int rad = s.RadiusQ16;
+                                int minCx = (s.Px - rad) >> FixedMath.Shift;
+                                int maxCx = (s.Px + rad) >> FixedMath.Shift;
+                                int minCy = (s.Py - rad) >> FixedMath.Shift;
+                                int maxCy = (s.Py + rad) >> FixedMath.Shift;
+                                // Mark into delta overlay whenever the shifted circle's AABB reaches outside
+                                // the 3x3 window around its indexed cell (prevents RayCastBodyCore 3x3 misses).
+                                if (minCx < gx - 1 || maxCx > gx + 1 || minCy < gy - 1 || maxCy > gy + 1
+                                    || minCx < 0 || maxCx >= GridW || minCy < 0 || maxCy >= GridH)
+                                {
                                     MarkDynamicOutsideStep(slotIdx);
+                                }
                             }
                         }
                     }
@@ -1775,6 +1999,8 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
             }
 
             _pool.Park();
+            if (Testing.TestHarnessConfig.ProbeUlpCross)
+                MaybeLogUlpCrossProbe();
 
             long tEnd = Stopwatch.GetTimestamp();
             LastSolveMs = (tEnd - tg1) * 1000.0 / Stopwatch.Frequency;
@@ -2535,13 +2761,13 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
             return true;
         }
 
-        private static bool SegmentIntersectsStatic(long ax, long ay, long bx, long by, in StaticGeom g, out long hitTQ20)
+        private static bool SegmentIntersectsStatic(long ax, long ay, long bx, long by, in StaticGeom g, long sweepQ16, out long hitTQ20)
         {
             if (g.Shape == DXPhysicalShape.Circle)
-                return SegmentIntersectsCircle(ax, ay, bx, by, g.Px, g.Py, g.RadiusQ16, out hitTQ20);
+                return SegmentIntersectsCircle(ax, ay, bx, by, g.Px, g.Py, g.RadiusQ16 + sweepQ16, out hitTQ20);
 
             if (g.AngleDegQ16 == 0)
-                return SegmentIntersectsAabb(ax, ay, bx, by, g.MinX, g.MinY, g.MaxX, g.MaxY, out hitTQ20);
+                return SegmentIntersectsAabb(ax, ay, bx, by, g.MinX - sweepQ16, g.MinY - sweepQ16, g.MaxX + sweepQ16, g.MaxY + sweepQ16, out hitTQ20);
 
             // Transform segment endpoints into OBB local frame
             long dax = ax - g.Px, day = ay - g.Py;
@@ -2550,14 +2776,14 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
             long lay = (-dax * g.SinQ16 + day * g.CosQ16) >> FixedMath.Shift;
             long lbx = (dbx * g.CosQ16 + dby * g.SinQ16) >> FixedMath.Shift;
             long lby = (-dbx * g.SinQ16 + dby * g.CosQ16) >> FixedMath.Shift;
-            return SegmentIntersectsAabb(lax, lay, lbx, lby, -g.HalfW, -g.HalfH, g.HalfW, g.HalfH, out hitTQ20);
+            return SegmentIntersectsAabb(lax, lay, lbx, lby, -g.HalfW - sweepQ16, -g.HalfH - sweepQ16, g.HalfW + sweepQ16, g.HalfH + sweepQ16, out hitTQ20);
         }
 
         /// <summary>
         /// Deterministic segment raycast returning the closest hit DXPhysicBody matching (CategoryMask &amp; mask) != 0,
         /// breaking exact distance ties by ascending EntityId / CreationSeq.
         /// </summary>
-        public DXPhysicBody RayCastBody(PointF a, PointF b, uint mask, out float hitFraction)
+        public DXPhysicBody RayCastBody(PointF a, PointF b, uint mask, out float hitFraction, float sweepRadius = 0f)
         {
             hitFraction = 1f;
             if (mask == 0u) return null;
@@ -2565,7 +2791,7 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
             long qt0 = samplePerf ? Stopwatch.GetTimestamp() : 0L;
             try
             {
-                return RayCastBodyCore(a, b, mask, out hitFraction);
+                return RayCastBodyCore(a, b, mask, sweepRadius, out hitFraction);
             }
             finally
             {
@@ -2577,18 +2803,19 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
             }
         }
 
-        private DXPhysicBody RayCastBodyCore(PointF a, PointF b, uint mask, out float hitFraction)
+        private DXPhysicBody RayCastBodyCore(PointF a, PointF b, uint mask, float sweepRadius, out float hitFraction)
         {
             hitFraction = 1f;
             RebuildStaticGridIfNeeded();
 
             long ax = FixedMath.FloatToQ16(a.X), ay = FixedMath.FloatToQ16(a.Y);
             long bx = FixedMath.FloatToQ16(b.X), by = FixedMath.FloatToQ16(b.Y);
+            long sweepQ16 = sweepRadius > 0f ? FixedMath.FloatToQ16(sweepRadius) : 0L;
 
-            long minX = ax < bx ? ax : bx;
-            long maxX = ax > bx ? ax : bx;
-            long minY = ay < by ? ay : by;
-            long maxY = ay > by ? ay : by;
+            long minX = (ax < bx ? ax : bx) - sweepQ16;
+            long maxX = (ax > bx ? ax : bx) + sweepQ16;
+            long minY = (ay < by ? ay : by) - sweepQ16;
+            long maxY = (ay > by ? ay : by) + sweepQ16;
 
             long bestT = (1L << 20) + 1L;
             ulong bestId = ulong.MaxValue;
@@ -2608,30 +2835,22 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                 }
             }
 
-            // Walk cells along segment using deterministic supercover integer DDA
+            // Walk cells along segment using deterministic supercover integer DDA (visits corner-clipped cells on diagonals)
             int x0 = (int)(ax >> FixedMath.Shift), y0 = (int)(ay >> FixedMath.Shift);
             int x1 = (int)(bx >> FixedMath.Shift), y1 = (int)(by >> FixedMath.Shift);
-            int minCx = Math.Max(0, Math.Min(x0, x1) - 1);
-            int maxCx = Math.Min(GridW - 1, Math.Max(x0, x1) + 1);
-            int minCy = Math.Max(0, Math.Min(y0, y1) - 1);
-            int maxCy = Math.Min(GridH - 1, Math.Max(y0, y1) + 1);
 
-            // Fast path: scan traversed cells via step DDA (avoids scanning huge bounding box for diagonal rays)
             int steps = Math.Max(Math.Abs(x1 - x0), Math.Abs(y1 - y0));
             if (steps <= 0) steps = 1;
-            int prevCid = -1;
+            int sweepPadCells = sweepQ16 > 0L ? (int)((sweepQ16 + FixedMath.One - 1L) >> FixedMath.Shift) : 0;
+            int dynNeighborPad = 1 + sweepPadCells;
 
             bool useDynGrid = (mask & ~1u) != 0u && _dynQueryGridValid;
 
-            for (int st = 0; st <= steps; st++)
+            void VisitCell(int cx, int cy)
             {
-                int cx = x0 + (int)(((long)(x1 - x0) * st) / steps);
-                int cy = y0 + (int)(((long)(y1 - y0) * st) / steps);
                 if (cx < 0) cx = 0; else if (cx >= GridW) cx = GridW - 1;
                 if (cy < 0) cy = 0; else if (cy >= GridH) cy = GridH - 1;
                 int cid = (cy << 9) | cx;
-                if (cid == prevCid) continue;
-                prevCid = cid;
 
                 // 1. Statics in this cell (already padded by 2 cells!)
                 int s0 = _statStart[cid], s1 = _statStart[cid + 1];
@@ -2640,15 +2859,17 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                     ref StaticGeom g = ref _statics[_statIndices[k]];
                     if ((g.CategoryMask & mask) == 0u) continue;
                     if (g.MaxX < minX || g.MinX > maxX || g.MaxY < minY || g.MinY > maxY) continue;
-                    if (SegmentIntersectsStatic(ax, ay, bx, by, in g, out long tQ20))
+                    if (SegmentIntersectsStatic(ax, ay, bx, by, in g, sweepQ16, out long tQ20))
                         ConsiderHit(g.Slot, tQ20);
                 }
 
-                // 2. Dynamic bodies in 3x3 neighborhood when dynamic query grid is valid
+                // 2. Dynamic bodies in (1 + sweepPad) neighborhood when dynamic query grid is valid
                 if (useDynGrid && _regularCount > 0)
                 {
-                    int nx0 = cx > 0 ? cx - 1 : 0, nx1 = cx < GridW - 1 ? cx + 1 : GridW - 1;
-                    int ny0 = cy > 0 ? cy - 1 : 0, ny1 = cy < GridH - 1 ? cy + 1 : GridH - 1;
+                    int nx0 = cx > dynNeighborPad ? cx - dynNeighborPad : 0;
+                    int nx1 = cx + dynNeighborPad < GridW ? cx + dynNeighborPad : GridW - 1;
+                    int ny0 = cy > dynNeighborPad ? cy - dynNeighborPad : 0;
+                    int ny1 = cy + dynNeighborPad < GridH ? cy + dynNeighborPad : GridH - 1;
                     for (int ny = ny0; ny <= ny1; ny++)
                     {
                         int rb = ny << 9;
@@ -2664,12 +2885,30 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                                 ref BodySlot ds = ref _slots[slotIdx];
                                 if (!ds.Alive || ds.Shape == DXPhysicalShape.None || (ds.CategoryMask & mask) == 0u) continue;
                                 if ((ds.BodyType != DXBodyType.Dynamic && ds.BodyType != DXBodyType.Kinematic) || ds.IsLocalCosmetic || ds.Shape == DXPhysicalShape.Rectangle) continue;
-                                if (SegmentIntersectsCircle(ax, ay, bx, by, ds.Px, ds.Py, ds.RadiusQ16, out long tQ20))
+                                if (SegmentIntersectsCircle(ax, ay, bx, by, ds.Px, ds.Py, ds.RadiusQ16 + sweepQ16, out long tQ20))
                                     ConsiderHit(slotIdx, tQ20);
                             }
                         }
                     }
                 }
+            }
+
+            int prevCx = int.MinValue;
+            int prevCy = int.MinValue;
+            for (int st = 0; st <= steps; st++)
+            {
+                int cx = x0 + (int)(((long)(x1 - x0) * st) / steps);
+                int cy = y0 + (int)(((long)(y1 - y0) * st) / steps);
+                if (cx == prevCx && cy == prevCy) continue;
+                if (prevCx != int.MinValue && cx != prevCx && cy != prevCy)
+                {
+                    // Supercover diagonal corner cells so rays clipping cell corners never skip obstacles.
+                    VisitCell(prevCx, cy);
+                    VisitCell(cx, prevCy);
+                }
+                VisitCell(cx, cy);
+                prevCx = cx;
+                prevCy = cy;
             }
 
             // Check remaining dynamic bodies (large, ungridded/delta outside Step, full-scan fallback before first Step, & dynamic rects)
@@ -2683,7 +2922,7 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                         ref BodySlot ds = ref _slots[slotIdx];
                         if (!ds.Alive || ds.Shape == DXPhysicalShape.None || (ds.CategoryMask & mask) == 0u) continue;
                         if ((ds.BodyType != DXBodyType.Dynamic && ds.BodyType != DXBodyType.Kinematic) || ds.IsLocalCosmetic || ds.Shape == DXPhysicalShape.Rectangle) continue;
-                        if (SegmentIntersectsCircle(ax, ay, bx, by, ds.Px, ds.Py, ds.RadiusQ16, out long tQ20))
+                        if (SegmentIntersectsCircle(ax, ay, bx, by, ds.Px, ds.Py, ds.RadiusQ16 + sweepQ16, out long tQ20))
                             ConsiderHit(slotIdx, tQ20);
                     }
                     for (int ui = 0; ui < _onMapUngriddedDynCount; ui++)
@@ -2693,7 +2932,7 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                         if (!ds.Alive || ds.Shape == DXPhysicalShape.None || (ds.CategoryMask & mask) == 0u) continue;
                         if ((ds.BodyType != DXBodyType.Dynamic && ds.BodyType != DXBodyType.Kinematic) || ds.IsLocalCosmetic || ds.Shape == DXPhysicalShape.Rectangle) continue;
                         if (ds.Px + ds.RadiusQ16 < minX || ds.Px - ds.RadiusQ16 > maxX || ds.Py + ds.RadiusQ16 < minY || ds.Py - ds.RadiusQ16 > maxY) continue;
-                        if (SegmentIntersectsCircle(ax, ay, bx, by, ds.Px, ds.Py, ds.RadiusQ16, out long tQ20))
+                        if (SegmentIntersectsCircle(ax, ay, bx, by, ds.Px, ds.Py, ds.RadiusQ16 + sweepQ16, out long tQ20))
                             ConsiderHit(slotIdx, tQ20);
                     }
                     int deltaCnt = Volatile.Read(ref _outsideDeltaCount);
@@ -2708,12 +2947,12 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                         {
                             StaticGeom obb = BuildTempRectGeom(slotIdx, in ds);
                             if (obb.MaxX < minX || obb.MinX > maxX || obb.MaxY < minY || obb.MinY > maxY) continue;
-                            if (SegmentIntersectsStatic(ax, ay, bx, by, in obb, out long tRectQ20))
+                            if (SegmentIntersectsStatic(ax, ay, bx, by, in obb, sweepQ16, out long tRectQ20))
                                 ConsiderHit(slotIdx, tRectQ20);
                             continue;
                         }
                         if (ds.Px + ds.RadiusQ16 < minX || ds.Px - ds.RadiusQ16 > maxX || ds.Py + ds.RadiusQ16 < minY || ds.Py - ds.RadiusQ16 > maxY) continue;
-                        if (SegmentIntersectsCircle(ax, ay, bx, by, ds.Px, ds.Py, ds.RadiusQ16, out long tQ20))
+                        if (SegmentIntersectsCircle(ax, ay, bx, by, ds.Px, ds.Py, ds.RadiusQ16 + sweepQ16, out long tQ20))
                             ConsiderHit(slotIdx, tQ20);
                     }
                 }
@@ -2730,7 +2969,7 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                         ref BodySlot ds = ref _slots[slotIdx];
                         if (!ds.Alive || ds.Shape == DXPhysicalShape.None || (ds.CategoryMask & mask) == 0u) continue;
                         if (ds.Px + ds.RadiusQ16 < minX || ds.Px - ds.RadiusQ16 > maxX || ds.Py + ds.RadiusQ16 < minY || ds.Py - ds.RadiusQ16 > maxY) continue;
-                        if (SegmentIntersectsCircle(ax, ay, bx, by, ds.Px, ds.Py, ds.RadiusQ16, out long tQ20))
+                        if (SegmentIntersectsCircle(ax, ay, bx, by, ds.Px, ds.Py, ds.RadiusQ16 + sweepQ16, out long tQ20))
                             ConsiderHit(slotIdx, tQ20);
                     }
                 }
@@ -2744,7 +2983,7 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
                     if (!sr.Alive || sr.Shape != DXPhysicalShape.Rectangle || (sr.CategoryMask & mask) == 0u) continue;
                     if ((sr.BodyType != DXBodyType.Dynamic && sr.BodyType != DXBodyType.Kinematic) || sr.IsLocalCosmetic) continue;
                     StaticGeom obb = BuildTempRectGeom(slotIdx, in sr);
-                    if (SegmentIntersectsStatic(ax, ay, bx, by, in obb, out long tQ20))
+                    if (SegmentIntersectsStatic(ax, ay, bx, by, in obb, sweepQ16, out long tQ20))
                         ConsiderHit(slotIdx, tQ20);
                 }
             }
@@ -3212,14 +3451,28 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
             List<DXEntity> list = scratch.NearestTmp;
             list.Clear();
             QueryRadius(p, radius, mask, list);
+            long qx = FixedMath.FloatToQ16(p.X);
+            long qy = FixedMath.FloatToQ16(p.Y);
             DXEntity best = null;
-            double bestD2 = double.MaxValue;
+            long bestD2 = long.MaxValue;
             for (int i = 0; i < list.Count; i++)
             {
                 var e = list[i];
                 if (e == null) continue;
-                double dx = e.Position.X - p.X, dy = e.Position.Y - p.Y;
-                double d2 = dx * dx + dy * dy;
+                long ex, ey;
+                var body = e.Body;
+                if (body != null && TryResolveSlot(body.Handle, out int slotIdx))
+                {
+                    ex = _slots[slotIdx].Px;
+                    ey = _slots[slotIdx].Py;
+                }
+                else
+                {
+                    ex = FixedMath.FloatToQ16(e.Position.X);
+                    ey = FixedMath.FloatToQ16(e.Position.Y);
+                }
+                long dx = ex - qx, dy = ey - qy;
+                long d2 = dx * dx + dy * dy;
                 if (d2 < bestD2 || (d2 == bestD2 && best != null && e.ID < best.ID))
                 {
                     bestD2 = d2;

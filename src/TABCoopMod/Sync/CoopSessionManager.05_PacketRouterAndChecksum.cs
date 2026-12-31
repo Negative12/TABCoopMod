@@ -114,6 +114,17 @@ namespace TABCoopMod.Sync
                     {
                         ApplySyncedExperimentalParallelLogic(r.ReadBoolean());
                     }
+                    if (r.BaseStream.Position < r.BaseStream.Length)
+                    {
+                        byte envCount = r.ReadByte();
+                        _peerEnvProfiles.Clear();
+                        for (int i = 0; i < envCount && r.BaseStream.Position + 19 <= r.BaseStream.Length; i++)
+                        {
+                            byte pid = r.ReadByte();
+                            _peerEnvProfiles[pid] = RuntimeEnvFingerprint.Read(r);
+                        }
+                        UpdateLocalPeerEnvProfile();
+                    }
                     Transport.SyncPeers(_lobbyRoster);
                     SyncLocalFactionSlotFromRoster();
                     LobbyStateChanged?.Invoke();
@@ -164,6 +175,30 @@ namespace TABCoopMod.Sync
                     }
                     BroadcastLobbyRoster();
                     LobbyStateChanged?.Invoke();
+                    break;
+                }
+
+                case PacketType.PeerRuntimeEnvReport:
+                {
+                    if (!Transport.IsHost) break;
+                    if (r.BaseStream.Position + 18 > r.BaseStream.Length) break;
+                    var fp = RuntimeEnvFingerprint.Read(r);
+                    bool changedEnv = !_peerEnvProfiles.TryGetValue(senderId, out var prev) || !prev.Equals(fp);
+                    _peerEnvProfiles[senderId] = fp;
+                    _peerEnvProfiles[1] = CaptureLocalRuntimeEnv();
+                    if (changedEnv)
+                    {
+                        var hostEnv = _peerEnvProfiles[1];
+                        bool coreDiff = fp.CoreMathHash != 0UL && hostEnv.CoreMathHash != 0UL && fp.CoreMathHash != hostEnv.CoreMathHash;
+                        bool transDiff = fp.TransMathHash != 0UL && hostEnv.TransMathHash != 0UL && fp.TransMathHash != hostEnv.TransMathHash;
+                        string logMsg = $"[RoomRisk] Peer P{senderId} env: {fp.FormatShortTag()} (coreMatch={!coreDiff}, transMatch={!transDiff})";
+                        if (coreDiff || fp.PlatformKind != SyncPlatformKind.WindowsX64 || fp.HasTierCMod)
+                            ModLogger.Warn(logMsg);
+                        else
+                            ModLogger.Info(logMsg);
+                        BroadcastLobbyRoster();
+                        LobbyStateChanged?.Invoke();
+                    }
                     break;
                 }
 
@@ -1078,6 +1113,22 @@ namespace TABCoopMod.Sync
                             KillZombieIds = favorKillIds,
                             KeepFarFixes = favorKeepFar
                         });
+                    }
+
+                    // In pure-lockstep mode (!EnableAsyncPosAlign && !IsStrictMode), dry-run PosDriftSync probes
+                    // are sent solely when ModLogger.IsVerbose is enabled. Log diagnostics only so verbose logging
+                    // can never alter resync streaks or trigger reloads absent in normal gameplay.
+                    if (!EnableAsyncPosAlign && !IsStrictMode && !wasApplied)
+                    {
+                        string nearSuffixDiag = hasNearPlayerMetrics
+                            ? $" Near(d2={nearPlayerDrifted2},d5={nearPlayerDrifted5},rms={nearPlayerRms:F2},nonZMiss={missingNonZombieOnClient})"
+                            : string.Empty;
+                        ModLogger.Info(
+                            $"[PosDriftStats] (diag-only) Client({senderId}) Tick={pTick} Applied=False(0/{comparedCount}) " +
+                            $"Drifted(>0.001={drifted001}, >0.01={drifted01}, >0.1={drifted1}, >0.5={drifted5}) " +
+                            $"MaxDelta={maxDelta:F4} RmsDelta={rmsDelta:F4} Type={maxType} LifeDiff={lifeDiffCount} " +
+                            $"MissingOnHost={missingOnHost} MissingOnClient={missingOnClient}{nearSuffixDiag}");
+                        break;
                     }
 
                     var peerState = GetOrCreatePeerDesyncState(senderId);
@@ -2346,6 +2397,7 @@ namespace TABCoopMod.Sync
                     ModLogger.Warn($"[StateChecksum] ID COUNTER DRIFT at Tick {tick}: Host={hostRec.SyncedIdCounter}, Client({senderId})={kv.Value.SyncedIdCounter}, delta={idDelta}");
                     double healNow = DXHelper_Environment.Ticks;
                     if (!IsStrictMode
+                        && EnableAsyncPosAlign
                         && IsSessionActive && IsInSyncedLevel && !IsGameplayInputLocked
                         && Math.Abs(idDelta) <= 8192L
                         && (healNow < _lastSyncedIdCounterHealTicks || (healNow - _lastSyncedIdCounterHealTicks) >= 4000.0))
@@ -2400,6 +2452,7 @@ namespace TABCoopMod.Sync
                 // coarse grid cells, or economy. Treat that as soft drift for async pos alignment
                 // instead of stalling both players with a 6.5s full-game snapshot reload.
                 bool softAggroDrift = !IsStrictMode
+                    && EnableAsyncPosAlign
                     && aggroDiff && absAggroDelta <= aggroTol
                     && !lifeDiff && !entityDiff && !econDiff && !coarsePosDiff;
 
@@ -2445,6 +2498,7 @@ namespace TABCoopMod.Sync
                 bool rawEconNeed = hasStage2Detail && (resAmountDiff || resvDiff || (IsMultiFactionActive && host.HardHash != client.HardHash));
                 if (hasStage2Detail)
                     peerState.ConsecutiveResDiffEpochs = rawEconNeed ? peerState.ConsecutiveResDiffEpochs + 1 : 0;
+                bool pureLockstepNoAsync = !EnableAsyncPosAlign && !IsStrictMode;
                 bool longPeriodDue = false;
                 if (!IsStrictMode)
                 {
@@ -2462,11 +2516,19 @@ namespace TABCoopMod.Sync
                     peerState.ConsecutiveIdCounterDrift = (unhealableIdDrift && (hardCoreDiff || coarsePosDiff))
                         ? peerState.ConsecutiveIdCounterDrift + 1
                         : 0;
+                    peerState.ConsecutivePureLockstepCombatMismatch = (pureLockstepNoAsync && hardCoreDiff)
+                        ? peerState.ConsecutivePureLockstepCombatMismatch + 1
+                        : 0;
+                    peerState.ConsecutivePureLockstepCoarsePosMismatch = (pureLockstepNoAsync && coarsePosDiff)
+                        ? peerState.ConsecutivePureLockstepCoarsePosMismatch + 1
+                        : 0;
                     bool substantiveDiff = timeDiff
                         || ccStateDiff
                         || (hasStage2Detail && peerState.ConsecutiveAsyncEconMismatch >= 3)
                         || structuralDiff
-                        || peerState.ConsecutiveIdCounterDrift >= 3;
+                        || peerState.ConsecutiveIdCounterDrift >= 3
+                        || peerState.ConsecutivePureLockstepCombatMismatch >= PureLockstepCombatReloadStreak
+                        || peerState.ConsecutivePureLockstepCoarsePosMismatch >= PureLockstepCoarsePosReloadStreak;
                     if (substantiveDiff)
                     {
                         if (peerState.DivergedSinceTicks < 0) peerState.DivergedSinceTicks = now;
@@ -2477,11 +2539,19 @@ namespace TABCoopMod.Sync
                         peerState.DivergedSinceTicks = -1.0;
                     }
                 }
+                bool pureLockstepL3Wanted = EvaluatePureLockstepL3Reload(
+                    pureLockstepNoAsync,
+                    peerState.ConsecutivePureLockstepCombatMismatch,
+                    peerState.ConsecutiveAsyncEconMismatch,
+                    peerState.ConsecutiveIdCounterDrift,
+                    out string pureLockstepL3Reason,
+                    peerState.ConsecutivePureLockstepCoarsePosMismatch);
                 bool hasConfirmedAsyncEconReload = hasStage2Detail && peerState.ConsecutiveAsyncEconMismatch >= AsyncEconFallbackStreak;
                 bool earlyEconBypass = !IsStrictMode && !peerState.EconEarlyBypassUsed
                     && peerState.VerifiedChecksumCycles <= 3
                     && (peerState.ConsecutiveEconMismatch >= EconReloadStreak || hasConfirmedAsyncEconReload);
                 bool l3HardReloadWanted = !IsStrictMode && (earlyEconBypass
+                    || pureLockstepL3Wanted
                     || peerState.ConsecutiveCcStateMismatch >= CcStateReloadStreak
                     || peerState.ConsecutiveEconMismatch >= EconReloadStreak
                     || peerState.ConsecutiveIdCounterDrift >= IdDriftReloadStreak
@@ -2525,6 +2595,7 @@ namespace TABCoopMod.Sync
                     string reason = IsStrictMode ? "strict"
                         : peerState.ConsecutiveCcStateMismatch >= CcStateReloadStreak ? $"L3:ccState x{peerState.ConsecutiveCcStateMismatch}"
                         : peerState.ConsecutiveEconMismatch >= EconReloadStreak ? $"L3:time/econ x{peerState.ConsecutiveEconMismatch}"
+                        : pureLockstepL3Wanted ? pureLockstepL3Reason
                         : peerState.ConsecutiveIdCounterDrift >= IdDriftReloadStreak ? $"L3:idCounterDrift x{peerState.ConsecutiveIdCounterDrift}"
                         : peerState.ConsecutiveSevereStructuralMismatch >= SevereStructuralL3Streak ? $"L3:severeNonZombieDelta={absNonZombieDelta} x{peerState.ConsecutiveSevereStructuralMismatch}"
                         : peerState.ConsecutiveAsyncEconMismatch >= AsyncEconFallbackStreak ? $"L2:asyncEconFallback x{peerState.ConsecutiveAsyncEconMismatch}"
@@ -2581,13 +2652,15 @@ namespace TABCoopMod.Sync
                     }
                     // Require 2 consecutive checksum epochs and tick >= 60 before applying async resource deltas
                     // so a transient 1-epoch race or startup tick check can never double-deduct player Gold/resources.
-                    bool needEcon = rawEconNeed && peerState.ConsecutiveResDiffEpochs >= 2 && tick >= 60 && !IsStrictMode;
-                    bool needProd = prodDiff && !IsStrictMode;
+                    // Gate all async render-frame state mutations strictly on EnableAsyncPosAlign so DetPhys runs
+                    // pure lockstep without asynchronous velocity/path/HP overwrites.
+                    bool needEcon = EnableAsyncPosAlign && rawEconNeed && peerState.ConsecutiveResDiffEpochs >= 2 && tick >= 60;
+                    bool needProd = EnableAsyncPosAlign && prodDiff;
                     // Never request ID-based structure destruction/rebuild or dynamic entity spawning while
                     // SyncedIdCounter is drifted between Host and Client: shifted IDs cause cross-type collisions.
-                    bool needStructMeta = !idCounterDrifted && (entityDiff || (resvDiff && needEcon)) && !IsStrictMode;
-                    bool needSpawnMeta = (entityDiff || peerState.LastClientMissingOnClient > 0) && !IsStrictMode;
-                    bool needAnySync = posDiff || lifeDiff || entityDiff || needEcon || needProd || aggroDiff;
+                    bool needStructMeta = EnableAsyncPosAlign && !idCounterDrifted && (entityDiff || (resvDiff && needEcon));
+                    bool needSpawnMeta = EnableAsyncPosAlign && (entityDiff || peerState.LastClientMissingOnClient > 0);
+                    bool needAnySync = EnableAsyncPosAlign && (posDiff || lifeDiff || entityDiff || needEcon || needProd || aggroDiff);
                     int awakeDyn = Math.Max(0, LockstepClock.SyncedDynamicBodyCount - ZombieSimulationLodManager.LastTickDormantZombieCount);
                     double effectivePosCooldownMs = awakeDyn > 18000
                         ? AsyncPosAlignCooldownMs * 1.5
@@ -2598,12 +2671,12 @@ namespace TABCoopMod.Sync
                     if (hasStage2Detail && needAnySync && (now - peerLastPosSyncMs >= effectivePosCooldownMs))
                     {
                         _peerLastPosSyncSentTicks[senderId] = now;
-                        bool applyLife = EnableAsyncPosAlign || !IsStrictMode;
+                        bool applyLife = EnableAsyncPosAlign;
                         bool applyPos = applyLife && (posDiff || aggroDiff || entityDiff)
                             && (now - peerLastFullPosAlignMs >= effectiveSoftCooldownMs);
                         if (applyPos)
                             _peerLastFullPosAlignSentTicks[senderId] = now;
-                        bool needTargetMeta = (EnableAsyncPosAlign || !IsStrictMode) && (applyPos || aggroDiff);
+                        bool needTargetMeta = EnableAsyncPosAlign && (applyPos || aggroDiff);
                         ushort lifeEntMask = (lifeDiff || entityDiff || resvDiff) ? ComputeLifeOrEntityDiffBucketMask(in host, in client) : (ushort)0;
                         ushort posMask = (posDiff && (applyPos || needTargetMeta)) ? ComputeDiffBucketMask(in host, in client) : (ushort)0;
                         ushort mask = (ushort)(lifeEntMask | posMask);
@@ -2636,15 +2709,15 @@ namespace TABCoopMod.Sync
                         _lastChecksumSoftLogMs = now;
                         ModLogger.Warn($"[StateChecksum] TRANSIENT PROJ DIFF Client({senderId}) at Tick {tick} (Life/Aggro/Entity/Econ MATCH; PosDiff={posDiff} CoarseDiff={coarsePosDiff}, streak={peerState.ConsecutiveProjOnlyMismatch}).");
                     }
-                    if (hasStage2Detail && (posDiff || coarsePosDiff) && (now - peerLastFullPosAlignMs >= AsyncSoftPosAlignCooldownMs))
+                    if (EnableAsyncPosAlign && hasStage2Detail && (posDiff || coarsePosDiff) && (now - peerLastFullPosAlignMs >= AsyncSoftPosAlignCooldownMs))
                     {
                         _peerLastFullPosAlignSentTicks[senderId] = now;
                         _peerLastPosSyncSentTicks[senderId] = now;
                         TrySendPosDriftSync(
                             senderId,
                             tick,
-                            applyLifeCorrection: EnableAsyncPosAlign,
-                            applyPosCorrection: EnableAsyncPosAlign,
+                            applyLifeCorrection: true,
+                            applyPosCorrection: true,
                             bucketMask: ComputeDiffBucketMask(in host, in client),
                             includeStatic: false,
                             includeTargetMeta: false,
@@ -2663,13 +2736,14 @@ namespace TABCoopMod.Sync
                     _suppressedChecksumSoftCount = 0;
                     _lastChecksumLogKind = "SOFT";
                     _lastChecksumSoftLogMs = now;
+                    string modeLabel = pureLockstepNoAsync ? "det_lockstep" : EffectiveResyncMode;
                     if (softAggroDrift)
                     {
-                        ModLogger.Warn($"[StateChecksum] SOFT AGGRO/POS DRIFT Client({senderId}) at Tick {tick} (AggroCount={host.AggroZombieCount}/{client.AggroZombieCount}; Life/Entity/Proj/Econ/Coarse MATCH, mode={EffectiveResyncMode}).{softSuffix}");
+                        ModLogger.Warn($"[StateChecksum] SOFT AGGRO/POS DRIFT Client({senderId}) at Tick {tick} (AggroCount={host.AggroZombieCount}/{client.AggroZombieCount}; Life/Entity/Proj/Econ/Coarse MATCH, mode={modeLabel}).{softSuffix}");
                     }
                     else
                     {
-                        ModLogger.Warn($"[StateChecksum] SOFT POS DRIFT Client({senderId}) at Tick {tick} (Life/Aggro/Entity/Proj/Econ MATCH! CoarseDiff={coarsePosDiff}, mode={EffectiveResyncMode}).{softSuffix}");
+                        ModLogger.Warn($"[StateChecksum] SOFT POS DRIFT Client({senderId}) at Tick {tick} (Life/Aggro/Entity/Proj/Econ MATCH! CoarseDiff={coarsePosDiff}, mode={modeLabel}).{softSuffix}");
                     }
                     if (ModLogger.IsVerbose)
                     {
@@ -2702,18 +2776,31 @@ namespace TABCoopMod.Sync
                         ? peerState.ConsecutiveSubCoarsePosDrift + 1
                         : 0;
 
-                    if (hasStage2Detail && (now - peerLastFullPosAlignMs >= AsyncSoftPosAlignCooldownMs))
+                    if (EnableAsyncPosAlign && hasStage2Detail && (now - peerLastFullPosAlignMs >= AsyncSoftPosAlignCooldownMs))
                     {
                         _peerLastFullPosAlignSentTicks[senderId] = now;
                         _peerLastPosSyncSentTicks[senderId] = now;
                         TrySendPosDriftSync(
                             senderId,
                             tick,
-                            applyLifeCorrection: EnableAsyncPosAlign,
-                            applyPosCorrection: EnableAsyncPosAlign,
+                            applyLifeCorrection: true,
+                            applyPosCorrection: true,
                             bucketMask: ComputeDiffBucketMask(in host, in client),
                             includeStatic: false,
-                            includeTargetMeta: EnableAsyncPosAlign && (softAggroDrift || coarsePosDiff || peerState.ConsecutiveSubCoarsePosDrift >= 2),
+                            includeTargetMeta: softAggroDrift || coarsePosDiff || peerState.ConsecutiveSubCoarsePosDrift >= 2,
+                            idCounterDrifted: idCounterDrifted);
+                    }
+                    else if (!EnableAsyncPosAlign && ModLogger.IsVerbose && hasStage2Detail && (now - peerLastPosSyncMs >= 4000.0))
+                    {
+                        _peerLastPosSyncSentTicks[senderId] = now;
+                        TrySendPosDriftSync(
+                            senderId,
+                            tick,
+                            applyLifeCorrection: false,
+                            applyPosCorrection: false,
+                            bucketMask: ComputeDiffBucketMask(in host, in client),
+                            includeStatic: true,
+                            includeTargetMeta: false,
                             idCounterDrifted: idCounterDrifted);
                     }
                 }

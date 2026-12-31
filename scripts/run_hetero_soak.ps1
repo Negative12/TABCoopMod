@@ -10,6 +10,7 @@ param(
     [int]$HoldTimeoutSec = 260,
     [string]$Chaos = "latency=90;jitter=35;loss=0.02;seed=2026",
     [int]$ClientPhysUlp = 2,
+    [int]$ClientLogicUlp = 0,
     [int]$ClientWorkers = 1,
     [int]$ClientMinFrameMs = 55,
     [int]$ClientExtraTickMs = 12,
@@ -17,6 +18,7 @@ param(
     [switch]$TriggerFinalSwarm,
     [switch]$ScoutWakeupPulse,
     [switch]$UnthrottledCpu,
+    [switch]$ConfirmExtMods,
     [string]$GameDir = ""
 )
 
@@ -94,7 +96,7 @@ function Start-Peer {
     $psi.UseShellExecute = $false
     foreach ($k in @(
         "TABCOOP_TEST", "COMPlus_EnableAVX", "COMPlus_EnableAVX2", "COMPlus_EnableFMA", "COMPlus_EnableSSE41",
-        "TABCOOP_HETERO_PHYS_ULP", "TABCOOP_HETERO_MXCSR", "TABCOOP_SIM_MIN_FRAME_MS",
+        "TABCOOP_HETERO_PHYS_ULP", "TABCOOP_HETERO_LOGIC_ULP", "TABCOOP_HETERO_MXCSR", "TABCOOP_SIM_MIN_FRAME_MS",
         "TABCOOP_SIM_EXTRA_TICK_MS", "TABCOOP_SIM_JANK_SPIKE", "TABCOOP_PARALLEL_WORKERS", "TABCOOP_VERBOSE_LOG"
     )) {
         $psi.EnvironmentVariables.Remove($k)
@@ -122,6 +124,7 @@ function Start-Peer {
         }
         $psi.EnvironmentVariables["TABCOOP_PARALLEL_WORKERS"] = "$ClientWorkers"
         $psi.EnvironmentVariables["TABCOOP_HETERO_PHYS_ULP"] = "$ClientPhysUlp"
+        if ($ClientLogicUlp -gt 0) { $psi.EnvironmentVariables["TABCOOP_HETERO_LOGIC_ULP"] = "$ClientLogicUlp" }
         $psi.EnvironmentVariables["TABCOOP_HETERO_MXCSR"] = "ftz"
         if ($ClientMinFrameMs -gt 0) { $psi.EnvironmentVariables["TABCOOP_SIM_MIN_FRAME_MS"] = "$ClientMinFrameMs" }
         if ($ClientExtraTickMs -gt 0) { $psi.EnvironmentVariables["TABCOOP_SIM_EXTRA_TICK_MS"] = "$ClientExtraTickMs" }
@@ -167,6 +170,18 @@ try {
         $c = Try-Control 27902 "lobby_state"
         return ($c -and $c.peers.Count -eq 2)
     } | Out-Null
+
+    $hs0 = Invoke-Control 27901 "lobby_state"
+    $cs0 = Invoke-Control 27902 "lobby_state"
+    if ($hs0.hasExternalModsConflict -or $cs0.hasExternalModsConflict) {
+        Write-Host "[Tier1] ExternalModsConflict detected: Host='$($hs0.externalModsSummary)' | Client='$($cs0.externalModsSummary)'"
+        if ($hs0.externalModsWarningDetail) { Write-Host "[Tier1] WarningDetail: $($hs0.externalModsWarningDetail)" }
+        if ($ConfirmExtMods) {
+            Write-Host "[Tier1] Confirming Tier B/C external mods on Host & Client (-ConfirmExtMods)..."
+            Invoke-Control 27901 "lobby_action" @{ action = "confirm_ext_mods" } | Out-Null
+            Invoke-Control 27902 "lobby_action" @{ action = "confirm_ext_mods" } | Out-Null
+        }
+    }
 
     Invoke-Control 27902 "lobby_action" @{ action = "toggle_ready" } | Out-Null
     Wait-Until -TimeoutSec 10 -Description "Host canStart" -Condition { (Invoke-Control 27901 "lobby_state").canStart } | Out-Null

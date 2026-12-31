@@ -1047,7 +1047,7 @@ namespace TABCoopMod.Core
             Method_CNeutralJoinable_Update         = "OnUpdate";
             Method_CLife_Update                    = "Entity_EventOnUpdate";
             Method_CLife_ApplyDamage               = "AddDamage";
-            Method_CLife_ApplyDamage2Arg           = "AddDamage";
+            Method_CLife_ApplyDamage2Arg           = "AddFutureDamage";
             Method_CLife_UpdateSceneObjectParallel = "OnUpdateSceneObjectParallel";
             Method_CLife_IsShowAllMeters           = "get_DisplayAllLifeMeters";
             Method_CLife_SetShowAllMeters          = "set_DisplayAllLifeMeters";

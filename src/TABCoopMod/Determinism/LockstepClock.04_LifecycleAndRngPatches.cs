@@ -40,7 +40,8 @@ namespace TABCoopMod.Determinism
                 Sync.FactionOwnershipTracker.TryLoadLevelMetadataFromScriptVariables();
                 LockstepClock.CalibrateEntityIdCounterFromLoadedLevel(20261109);
             }
-            if (!Sync.CoopSessionManager.IsSessionActive && LockstepClock.IsDeterministicModeActive)
+            if (!Sync.CoopSessionManager.IsSessionActive
+                && (LockstepClock.IsDeterministicModeActive || DeterministicPhysics.DeterministicPhysicsWorld.IsActive))
                 DeterministicPhysics.DeterministicPhysicsWorld.EnsureBackendMatchesPolicy();
             if (!Sync.CoopSessionManager.IsSessionActive)
                 Sync.CoopTechManager.RefreshSceneStateAfterLoad();
@@ -191,6 +192,27 @@ namespace TABCoopMod.Determinism
             RecoverLeakedReadersBeforeWriteLock(DXGame.LockSystems, DXGame.Current);
         }
 
+        private static int ReadRwReaders(DXSimpleReadWriteLock rwLock)
+        {
+            object v = FieldRwReaders.GetValue(rwLock);
+            if (v is short s) return s;
+            if (v is int i) return i;
+            return v != null ? Convert.ToInt32(v) : 0;
+        }
+
+        private static bool ReadRwWriting(DXSimpleReadWriteLock rwLock)
+        {
+            object v = FieldRwWriting.GetValue(rwLock);
+            if (v is bool b) return b;
+            return v != null && Convert.ToInt32(v) != 0;
+        }
+
+        private static void WriteRwReadersZero(DXSimpleReadWriteLock rwLock)
+        {
+            object zero = FieldRwReaders.FieldType == typeof(short) ? (object)(short)0 : (object)0;
+            FieldRwReaders.SetValue(rwLock, zero);
+        }
+
         internal static bool RecoverLeakedReadersBeforeWriteLock(
             DXSimpleReadWriteLock rwLock,
             DXGame game,
@@ -200,7 +222,7 @@ namespace TABCoopMod.Determinism
             if (rwLock == null || FieldRwLock == null || FieldRwReaders == null || FieldRwWriting == null)
                 return false;
 
-            short readers = (short)FieldRwReaders.GetValue(rwLock);
+            int readers = ReadRwReaders(rwLock);
             if (readers <= 0)
                 return false;
 
@@ -215,11 +237,11 @@ namespace TABCoopMod.Determinism
 
             while (true)
             {
-                readers = (short)FieldRwReaders.GetValue(rwLock);
+                readers = ReadRwReaders(rwLock);
                 if (readers <= 0)
                     return false;
 
-                bool writing = (bool)FieldRwWriting.GetValue(rwLock);
+                bool writing = ReadRwWriting(rwLock);
                 bool logicBusy = LockstepClock.LogicTickActive || IsEngineUpdatingGameLogic(game);
 
                 long nowTs = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -239,12 +261,12 @@ namespace TABCoopMod.Determinism
                         innerLock.Enter();
                         try
                         {
-                            short lockedReaders = (short)FieldRwReaders.GetValue(rwLock);
-                            bool lockedWriting = (bool)FieldRwWriting.GetValue(rwLock);
+                            int lockedReaders = ReadRwReaders(rwLock);
+                            bool lockedWriting = ReadRwWriting(rwLock);
                             bool stillBusy = LockstepClock.LogicTickActive || IsEngineUpdatingGameLogic(game);
                             if (lockedReaders > 0 && !lockedWriting && !stillBusy)
                             {
-                                FieldRwReaders.SetValue(rwLock, (short)0);
+                                WriteRwReadersZero(rwLock);
                                 ModLogger.WarnImmediate(
                                     $"[DXSystemLockSystemsLeakGuard] Recovered leaked DXGame.LockSystems._NReaders={lockedReaders} " +
                                     $"before DXSystem write lock after {totalWaitedMs:F0}ms idle wait (prevented permanent spinlock).");
@@ -1045,9 +1067,54 @@ namespace TABCoopMod.Determinism
     [HarmonyPatch(typeof(DXPostMethodManager), nameof(DXPostMethodManager.Invoke))]
     public static class PostMethodInvokeContextPatch
     {
+        [ThreadStatic]
+        private static bool _bypassWrapOnce;
+
+        internal static void EnqueueWrappedOnSimThread(DXPostMethodManager manager, Action wrapped)
+        {
+            if (manager == null || wrapped == null) return;
+            int main = LockstepClock.MainThreadId;
+            bool onMain = main != 0 && Thread.CurrentThread.ManagedThreadId == main;
+            var game = DXGame.Current;
+            if (((DeterministicSandboxPatches.IsAsyncTickInFlight && !onMain) || DeterministicSandboxPatches.DeferPreTickPostMethods)
+                && game != null)
+            {
+                if (object.ReferenceEquals(manager, game.PostMethods_OnStartFrame))
+                {
+                    DeterministicSandboxPatches.EnqueueDeferredAsyncPostMethod(
+                        DeterministicSandboxPatches.DeferredPostQueueKind.StartFrame, wrapped);
+                    return;
+                }
+                if (object.ReferenceEquals(manager, game.PostMethods_OnFinishFrame))
+                {
+                    DeterministicSandboxPatches.EnqueueDeferredAsyncPostMethod(
+                        DeterministicSandboxPatches.DeferredPostQueueKind.FinishFrame, wrapped);
+                    return;
+                }
+                if (object.ReferenceEquals(manager, game.PostMethods_OnSafeLogicAndDrawing))
+                {
+                    DeterministicSandboxPatches.EnqueueDeferredAsyncPostMethod(
+                        DeterministicSandboxPatches.DeferredPostQueueKind.SafeLogicAndDrawing, wrapped);
+                    return;
+                }
+            }
+
+            _bypassWrapOnce = true;
+            try
+            {
+                manager.Invoke(() => LockstepClock.RunInDeterministicContext(wrapped));
+            }
+            finally
+            {
+                _bypassWrapOnce = false;
+            }
+        }
+
         [HarmonyPrefix]
         public static bool Prefix(DXPostMethodManager __instance, ref Action method)
         {
+            if (_bypassWrapOnce)
+                return true;
             if (method == null || !LockstepClock.IsDeterministicModeActive)
                 return true;
             if (LockstepClock.LoadingLevel || LockstepClock.InAudioContext || LockstepClock.InVisualVfxContext)
@@ -1108,6 +1175,15 @@ namespace TABCoopMod.Determinism
                             Commands.CommandExecutor.ActiveCommandPlayerId = prevCmdPlayer;
                     }
                 };
+            }
+
+            // Inside Zone-0 4-Color parallel workers, defer DXPostMethodManager.Invoke (including
+            // OnStartFrame, OnFinishFrame, OnSafeLogicAndDrawing, and DXPhysicWorld.PostMethods) into
+            // the active Super-Tile's OrderKey op buffer so callbacks never enqueue in thread-arrival order.
+            if (Zone0FourColorParallelExecutor.IsInZone0Worker)
+            {
+                Zone0FourColorParallelExecutor.RecordDeferredPostMethod(__instance, wrapped);
+                return false;
             }
 
             // When _TaskLogic runs concurrently with RenderFrame(), defer OnStartFrame/OnFinishFrame/
@@ -1577,8 +1653,14 @@ namespace TABCoopMod.Determinism
         [HarmonyPostfix]
         public static void Postfix()
         {
-            if (!LockstepClock.IsDeterministicModeActive || !DXPhysicWorld.Initialized)
+            if (!DXPhysicWorld.Initialized)
                 return;
+            if (!LockstepClock.IsDeterministicModeActive)
+            {
+                if (DeterministicPhysics.DeterministicPhysicsWorld.IsSyntheticSpaceHandle(DXPhysicWorld.Handle))
+                    DeterministicPhysics.DeterministicPhysicsWorld.RestoreNativeSpaceAfterClear();
+                return;
+            }
 
             lock (DXPhysicWorld.Sync)
             {
@@ -2862,6 +2944,57 @@ namespace TABCoopMod.Determinism
             {
                 _fadeStates.Remove(fire);
             }
+        }
+
+        internal static void ExportFadeStatesForSave(DXGame game, List<DeterministicSavePayload.FireFadeStateEntry> dest)
+        {
+            if (game == null || dest == null) return;
+            Type tFire = GameBridge.GameAssembly?.GetType("ZX.Entities.Fire");
+            if (tFire == null) return;
+            var entities = GameBridge.GetEntitiesList(game);
+            IEnumerable<DXEntity> src = (IEnumerable<DXEntity>)entities ?? game.Entities;
+            if (src == null) return;
+            lock (_fadeSync)
+            {
+                foreach (var e in src)
+                {
+                    if (e == null || e.Disposed || !tFire.IsInstanceOfType(e)) continue;
+                    if (_fadeStates.TryGetValue(e, out var st) && st != null && st.RemainingTicks > 0)
+                    {
+                        dest.Add(new DeterministicSavePayload.FireFadeStateEntry
+                        {
+                            EntityId = e.ID,
+                            RemainingTicks = st.RemainingTicks
+                        });
+                    }
+                }
+            }
+            if (dest.Count > 1)
+                dest.Sort((a, b) => a.EntityId.CompareTo(b.EntityId));
+        }
+
+        internal static int ImportFadeStatesFromSave(DXGame game, List<DeterministicSavePayload.FireFadeStateEntry> src)
+        {
+            if (game == null || src == null || src.Count == 0) return 0;
+            int restored = 0;
+            lock (_fadeSync)
+            {
+                for (int i = 0; i < src.Count; i++)
+                {
+                    var item = src[i];
+                    if (item == null || item.EntityId == 0UL || item.RemainingTicks <= 0) continue;
+                    var e = game.GetEntityByID(item.EntityId);
+                    if (e == null || e.Disposed) continue;
+                    if (!_fadeStates.TryGetValue(e, out var st) || st == null)
+                    {
+                        st = new FadeState();
+                        _fadeStates.Add(e, st);
+                    }
+                    st.RemainingTicks = item.RemainingTicks;
+                    restored++;
+                }
+            }
+            return restored;
         }
 
         private static void EnsureMeta(Type tFire)

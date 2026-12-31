@@ -2137,8 +2137,13 @@ namespace TABCoopMod.Tests
             for (ulong id = 100001UL; id < 101001UL; id++)
             {
                 PointF pos = SwarmAlgorithmicOptManager.ComputeDeterministicOffMapParkPos(id);
-                Assert.True(pos.X <= -4096f && pos.X >= -6142f);
-                Assert.True(pos.Y <= -4096f && pos.Y >= -6142f);
+                Assert.True(pos.X <= -1024f && pos.X >= -3070f);
+                Assert.True(pos.Y <= -1024f && pos.Y >= -3070f);
+                // Strictly inside FixedMath.MaxSafeCoordQ16 (+-4096) so DetPhys never clamps off-map parked coords
+                Assert.Equal(pos.X, TABCoopMod.Determinism.DeterministicPhysics.FixedMath.Q16ToFloat(
+                    TABCoopMod.Determinism.DeterministicPhysics.FixedMath.FloatToQ16(pos.X)));
+                Assert.Equal(pos.Y, TABCoopMod.Determinism.DeterministicPhysics.FixedMath.Q16ToFloat(
+                    TABCoopMod.Determinism.DeterministicPhysics.FixedMath.FloatToQ16(pos.Y)));
                 // Strictly stateless & deterministic
                 Assert.Equal(pos, SwarmAlgorithmicOptManager.ComputeDeterministicOffMapParkPos(id));
                 long key = ((long)(int)pos.X << 32) ^ (uint)(int)pos.Y;
@@ -2614,6 +2619,67 @@ namespace TABCoopMod.Tests
             // Optimal non-corner-cutting detour passes over (20,5) without cutting (20,6):
             // (5,20)->(19,6) 14 diag (1974) + (19,6)->(19,5)->(20,5)->(21,5)->(21,6) 4 ortho (400) + (21,6)->(35,20) 14 diag (1974) = 4348.
             Assert.Equal(4348, totalCost);
+        }
+
+        [Fact]
+        public void SwarmOptM6_TryResolveKinematicCrossCellStepQ16_IsBitExactAndEmitsExactPowerOfTwoCoords()
+        {
+            // Regression test for cross-CPU FMA/FTZ M6 kinematic divergence (2026-12-31):
+            // TryResolveKinematicCrossCellStepQ16 uses pure 64-bit integer Q16.16 arithmetic
+            // (FixedMath.ISqrt64) so Host (AVX/FMA ON) and Client (AVX/FMA OFF + MXCSR FTZ)
+            // never flip crowd-density cell boundaries across 400k+ far-field march steps.
+            const int gW = 32, gH = 32, nCells = 32, posScale = 1024;
+            var crowd = new byte[gW * gH];
+            crowd[16 * gW + 17] = 5; // Saturated primary cell forces flank resolution
+            var flankX = new int[4];
+            var flankY = new int[4];
+            bool AlwaysOpen(int x, int y) => true;
+
+            long curXQ16 = 16L * 65536L + 58000L; // 16.8850...
+            long curYQ16 = 16L * 65536L + 32768L; // 16.5000
+            long stepDistQ16 = 14200L;            // ZombieWeakA 6Hz step (~0.21667 cells)
+            long laneShiftQ16 = -20972L;          // -0.32 lane
+
+            bool ok1 = SwarmAlgorithmicOptManager.TryResolveKinematicCrossCellStepQ16(
+                new PointF(curXQ16 / 65536f, curYQ16 / 65536f),
+                curXQ16, curYQ16,
+                new Point(16, 16),
+                curXQ16 + stepDistQ16, curYQ16,
+                17, 16,
+                10L * 65536L, 0L,
+                stepDistQ16, laneShiftQ16,
+                preferPosPerp: true,
+                crowd, gW, gH, nCells, posScale, 1u,
+                flankX, flankY,
+                out float qx1, out float qy1, out int cx1, out int cy1,
+                out bool flanked1, out bool blocked1, AlwaysOpen);
+
+            bool ok2 = SwarmAlgorithmicOptManager.TryResolveKinematicCrossCellStepQ16(
+                new PointF(curXQ16 / 65536f, curYQ16 / 65536f),
+                curXQ16, curYQ16,
+                new Point(16, 16),
+                curXQ16 + stepDistQ16, curYQ16,
+                17, 16,
+                10L * 65536L, 0L,
+                stepDistQ16, laneShiftQ16,
+                preferPosPerp: true,
+                crowd, gW, gH, nCells, posScale, 1u,
+                flankX, flankY,
+                out float qx2, out float qy2, out int cx2, out int cy2,
+                out bool flanked2, out bool blocked2, AlwaysOpen);
+
+            Assert.True(ok1);
+            Assert.True(flanked1);
+            Assert.False(blocked1);
+            Assert.Equal(ok1, ok2);
+            Assert.Equal(BitConverter.DoubleToInt64Bits(qx1), BitConverter.DoubleToInt64Bits(qx2));
+            Assert.Equal(BitConverter.DoubleToInt64Bits(qy1), BitConverter.DoubleToInt64Bits(qy2));
+            Assert.Equal(cx1, cx2);
+            Assert.Equal(cy1, cy2);
+
+            // Output floats must lie on the exact 1/1024 grid (zero mantissa rounding error)
+            Assert.Equal(Math.Round(qx1 * posScale), qx1 * posScale);
+            Assert.Equal(Math.Round(qy1 * posScale), qy1 * posScale);
         }
 
         private sealed class StubActiveTransport : TABCoopMod.Networking.INetworkTransport

@@ -1372,6 +1372,8 @@ namespace TABCoopMod.Sync
             if (prev.PlayerId != incoming.PlayerId
                 || prev.CommandId != incoming.CommandId
                 || prev.IsShiftQueued != incoming.IsShiftQueued
+                || prev.QueueSlotIndex != incoming.QueueSlotIndex
+                || !string.Equals(prev.BuildingTypeName, incoming.BuildingTypeName, StringComparison.Ordinal)
                 || prev.TargetEntityId != incoming.TargetEntityId
                 || prev.TargetPosition != incoming.TargetPosition
                 || prev.TargetSize != incoming.TargetSize

@@ -111,27 +111,37 @@ namespace TABCoopMod.Sync
             if (!ModLoaderCompat.IsModLoaderRuntime)
             {
                 HasLocalExternalModsConflict = false;
+                HighestLocalExternalModRiskTier = SubModSyncRiskTier.None;
                 LocalExternalModsSummary = string.Empty;
                 LocalExternalModsConfirmedSummary = string.Empty;
                 LocalExternalModsWarningDetail = string.Empty;
                 LocalClientSafeModsSummary = string.Empty;
                 _localSyncModsSignature = string.Empty;
                 _confirmedSyncModsSignature = string.Empty;
+                UpdateLocalPeerEnvProfile();
                 return;
             }
 
             var audits = ModLoaderCompat.GetActiveExternalModAudits();
             var syncMods = new List<SubModAuditRecord>();
             var safeNames = new List<string>();
+            SubModSyncRiskTier highestTier = SubModSyncRiskTier.None;
             for (int i = 0; i < audits.Count; i++)
             {
                 if (audits[i].Safety == SubModSyncSafety.SyncAffecting)
+                {
                     syncMods.Add(audits[i]);
+                    if (audits[i].RiskTier > highestTier)
+                        highestTier = audits[i].RiskTier;
+                }
                 else
+                {
                     safeNames.Add(audits[i].Name);
+                }
             }
 
             bool hasConflict = syncMods.Count > 0;
+            bool hasTierC = highestTier == SubModSyncRiskTier.TierC_HighRiskDll;
             string nextSig = ModLoaderCompat.ComputeSyncModsSignature(syncMods);
             if (!hasConflict || !string.Equals(_localSyncModsSignature, nextSig, StringComparison.Ordinal))
             {
@@ -145,23 +155,24 @@ namespace TABCoopMod.Sync
             string nextWarningDetail = string.Empty;
             if (hasConflict)
             {
+                string confirmedKey = hasTierC ? "sess.ext_mod_confirmed_c" : "sess.ext_mod_confirmed";
                 if (syncMods.Count == 1)
                 {
-                    nextSummary = Loc.F("sess.ext_mod_one", syncMods[0].Name, syncMods[0].Reason);
-                    nextConfirmedSummary = Loc.F("sess.ext_mod_confirmed", syncMods[0].Name);
+                    nextSummary = Loc.F(hasTierC ? "sess.ext_mod_one_c" : "sess.ext_mod_one", syncMods[0].Name, syncMods[0].Reason);
+                    nextConfirmedSummary = Loc.F(confirmedKey, syncMods[0].Name);
                 }
                 else if (syncMods.Count <= 3)
                 {
                     var names = new List<string>(syncMods.Count);
                     for (int i = 0; i < syncMods.Count; i++) names.Add(syncMods[i].Name);
                     string joined = string.Join(Loc.T("sess.list_sep"), names);
-                    nextSummary = Loc.F("sess.ext_mod_few", joined);
-                    nextConfirmedSummary = Loc.F("sess.ext_mod_confirmed", joined);
+                    nextSummary = Loc.F(hasTierC ? "sess.ext_mod_few_c" : "sess.ext_mod_few", joined);
+                    nextConfirmedSummary = Loc.F(confirmedKey, joined);
                 }
                 else
                 {
-                    nextSummary = Loc.F("sess.ext_mod_many", syncMods[0].Name, syncMods[1].Name, syncMods.Count);
-                    nextConfirmedSummary = Loc.F("sess.ext_mod_confirmed", $"{syncMods[0].Name}, {syncMods[1].Name} (+{syncMods.Count - 2})");
+                    nextSummary = Loc.F(hasTierC ? "sess.ext_mod_many_c" : "sess.ext_mod_many", syncMods[0].Name, syncMods[1].Name, syncMods.Count);
+                    nextConfirmedSummary = Loc.F(confirmedKey, $"{syncMods[0].Name}, {syncMods[1].Name} (+{syncMods.Count - 2})");
                 }
 
                 const int maxDetailMods = 4;
@@ -193,15 +204,18 @@ namespace TABCoopMod.Sync
             }
 
             bool changed = HasLocalExternalModsConflict != hasConflict
+                || HighestLocalExternalModRiskTier != highestTier
                 || !string.Equals(_localSyncModsSignature, nextSig, StringComparison.Ordinal)
                 || !string.Equals(LocalExternalModsSummary, nextSummary, StringComparison.Ordinal)
                 || !string.Equals(LocalClientSafeModsSummary, nextSafeSummary, StringComparison.Ordinal);
             HasLocalExternalModsConflict = hasConflict;
+            HighestLocalExternalModRiskTier = highestTier;
             _localSyncModsSignature = nextSig;
             LocalExternalModsSummary = nextSummary;
             LocalExternalModsConfirmedSummary = nextConfirmedSummary;
             LocalExternalModsWarningDetail = nextWarningDetail;
             LocalClientSafeModsSummary = nextSafeSummary;
+            UpdateLocalPeerEnvProfile();
 
             if (hasConflict && !_externalModsBannerLogged)
             {
@@ -223,13 +237,86 @@ namespace TABCoopMod.Sync
                 {
                     if (UnwrapTransport(Transport) is SteamP2PTransport steam)
                         steam.RefreshLobbyVersionMetadata();
+                    BroadcastLobbyRoster();
                 }
-                else if (HasUnconfirmedSyncAffectingMods && LocalPeer != null && LocalPeer.IsReady)
+                else
                 {
-                    SetLocalReady(false);
+                    SendLocalRuntimeEnvReport();
+                    if (HasUnconfirmedSyncAffectingMods && LocalPeer != null && LocalPeer.IsReady)
+                        SetLocalReady(false);
                 }
                 LobbyStateChanged?.Invoke();
             }
+        }
+
+        private static RuntimeEnvFingerprint CaptureLocalRuntimeEnv()
+        {
+            bool hasTierB = false;
+            bool hasTierC = false;
+            bool hasCertified = false;
+            if (ModLoaderCompat.IsModLoaderRuntime)
+            {
+                var audits = ModLoaderCompat.GetActiveExternalModAudits();
+                for (int i = 0; i < audits.Count; i++)
+                {
+                    var a = audits[i];
+                    if (a.Safety == SubModSyncSafety.SyncAffecting)
+                    {
+                        if (a.RiskTier == SubModSyncRiskTier.TierB_LogicDll) hasTierB = true;
+                        else hasTierC = true;
+                    }
+                    else if (a.Safety == SubModSyncSafety.CertifiedSynced)
+                    {
+                        hasCertified = true;
+                    }
+                }
+            }
+            return RuntimeSyncEnvProbe.CaptureLocalFingerprint(
+                ModLoaderCompat.IsModLoaderRuntime,
+                hasTierB,
+                hasTierC,
+                hasCertified);
+        }
+
+        private static void UpdateLocalPeerEnvProfile()
+        {
+            if (!IsSessionActive || Transport == null) return;
+            byte localId = Transport.IsHost ? (byte)1 : Transport.LocalPlayerId;
+            if (localId == 0) return;
+            _peerEnvProfiles[localId] = CaptureLocalRuntimeEnv();
+        }
+
+        public static void SendLocalRuntimeEnvReport()
+        {
+            if (!IsSessionActive || Transport == null || Transport.IsHost) return;
+            byte localId = Transport.LocalPlayerId;
+            var fp = CaptureLocalRuntimeEnv();
+            if (localId != 0) _peerEnvProfiles[localId] = fp;
+            Transport.SendToPeer(1, SendChannel.ReliableCommand, PacketType.PeerRuntimeEnvReport, w => fp.Write(w));
+        }
+
+        public static IReadOnlyDictionary<byte, RuntimeEnvFingerprint> GetPeerEnvProfilesSnapshot()
+        {
+            UpdateLocalPeerEnvProfile();
+            return new Dictionary<byte, RuntimeEnvFingerprint>(_peerEnvProfiles);
+        }
+
+        public static RoomSyncRiskReport GetRoomSyncRiskReport()
+        {
+            UpdateLocalPeerEnvProfile();
+            IReadOnlyList<SubModAuditRecord> localAudits = ModLoaderCompat.IsModLoaderRuntime
+                ? ModLoaderCompat.GetActiveExternalModAudits()
+                : (IReadOnlyList<SubModAuditRecord>)Array.Empty<SubModAuditRecord>();
+            return RuntimeSyncEnvProbe.EvaluateRoomRisk(
+                GetEffectivePeers(),
+                _peerEnvProfiles,
+                ExperimentalPhysicsOverride,
+                ExperimentalParallelLogic,
+                HasVersionMismatch,
+                VersionMismatchSummary,
+                HasUnconfirmedSyncAffectingMods,
+                HasConfirmedSyncAffectingMods,
+                localAudits);
         }
 
         public static PeerInfo LocalPeer
@@ -284,6 +371,7 @@ namespace TABCoopMod.Sync
             {
                 w.Write(ready);
             });
+            SendLocalRuntimeEnvReport();
             LobbyStateChanged?.Invoke();
         }
 
@@ -450,7 +538,7 @@ namespace TABCoopMod.Sync
             if (ExperimentalPhysicsOverride == enabled) return;
             ExperimentalPhysicsOverride = enabled;
             SyncedDeterministicPhysics = enabled;
-            LocalPreferencesStore.SetExperimentalPhysicsOverride(enabled);
+            LocalPreferencesStore.SetExperimentalPhysicsOverride(enabled, persist: !TestHarnessConfig.Enabled);
             ModLogger.Info($"[CoopSessionManager] ExperimentalPhysicsOverride changed to {enabled}.");
             BroadcastLobbyRoster();
             LobbyStateChanged?.Invoke();
@@ -474,7 +562,7 @@ namespace TABCoopMod.Sync
             if (ExperimentalParallelLogic == enabled) return;
             ExperimentalParallelLogic = enabled;
             SyncedExperimentalParallelLogic = enabled;
-            LocalPreferencesStore.SetExperimentalParallelLogic(enabled);
+            LocalPreferencesStore.SetExperimentalParallelLogic(enabled, persist: !TestHarnessConfig.Enabled);
             ModLogger.Info($"[CoopSessionManager] ExperimentalParallelLogic changed to {enabled}.");
             BroadcastLobbyRoster();
             LobbyStateChanged?.Invoke();
@@ -694,6 +782,18 @@ namespace TABCoopMod.Sync
                 w.Write(ResumeCountdownEnabled);
                 w.Write(ExperimentalPhysicsOverride);
                 w.Write(ExperimentalParallelLogic);
+
+                // Optional tail: per-peer runtime environment & math-CRT fingerprints (backward-compatible)
+                _peerEnvProfiles[1] = CaptureLocalRuntimeEnv();
+                var envEntries = new List<KeyValuePair<byte, RuntimeEnvFingerprint>>(_peerEnvProfiles.Count);
+                foreach (var kv in _peerEnvProfiles)
+                    envEntries.Add(kv);
+                w.Write((byte)Math.Min(envEntries.Count, 8));
+                for (int i = 0; i < envEntries.Count && i < 8; i++)
+                {
+                    w.Write(envEntries[i].Key);
+                    envEntries[i].Value.Write(w);
+                }
             });
             SyncLocalFactionSlotFromRoster();
         }
@@ -1100,6 +1200,11 @@ namespace TABCoopMod.Sync
             DefeatRule = MultiFactionDefeatRule.AllBasesLost;
             SpawnMode = MultiFactionSpawnMode.Separated;
             ResumeCountdownEnabled = true;
+            // Optimistic default matching graduated Host defaults until first LobbyRosterSync / SessionStart arrives.
+            ExperimentalPhysicsOverride = true;
+            SyncedDeterministicPhysics = true;
+            ExperimentalParallelLogic = true;
+            SyncedExperimentalParallelLogic = true;
             FactionOwnershipTracker.Reset();
             HostActionHint = string.Empty;
             CommandInterceptor.OnLocalCommandCaptured = OnLocalCommandCaptured;
@@ -1116,6 +1221,11 @@ namespace TABCoopMod.Sync
             CommandInterceptor.InQueueAutoAdvance = false;
             CommandExecutor.IsReplayingCommand = false;
             IsInSyncedLevel = false;
+            if (Transport != null)
+            {
+                Transport.Dispose();
+                Transport = null;
+            }
             RoomPhase = LobbyRoomPhase.Idle;
             HostLaunchIntent = HostLaunchKind.None;
             BalancePreset = CoopBalancePreset.Balanced;
@@ -1123,6 +1233,10 @@ namespace TABCoopMod.Sync
             DefeatRule = MultiFactionDefeatRule.AllBasesLost;
             SpawnMode = MultiFactionSpawnMode.Separated;
             ResumeCountdownEnabled = true;
+            ExperimentalPhysicsOverride = false;
+            SyncedDeterministicPhysics = false;
+            ExperimentalParallelLogic = false;
+            SyncedExperimentalParallelLogic = false;
             FactionOwnershipTracker.Reset();
             HostActionHint = string.Empty;
             HasVersionMismatch = false;
@@ -1139,14 +1253,20 @@ namespace TABCoopMod.Sync
             _pendingClientReturnToMainMenu = false;
             _suppressReturnNotice = false;
             _lobbyRoster.Clear();
+            _peerEnvProfiles.Clear();
             LocalTcpLoopbackTransport.HostRoomPhaseProvider = null;
             LocalTcpLoopbackTransport.HostGameModeProvider = null;
             ResetSyncTrackingState();
-            ExperimentalPhysicsOverride = false;
-            SyncedDeterministicPhysics = false;
-            ExperimentalParallelLogic = false;
-            SyncedExperimentalParallelLogic = false;
             LockstepClock.DisableDeterministicSandbox();
+            try
+            {
+                if (Determinism.DeterministicPhysics.DeterministicPhysicsWorld.IsActive)
+                    Determinism.DeterministicPhysics.DeterministicPhysicsWorld.EnsureBackendMatchesPolicy();
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[CoopSessionManager] StopSession physics backend restore failed: {ex.Message}");
+            }
             AllyStates.Clear();
             _localOutgoingQueue.Clear();
             _hostTurnBuffer.Clear();
@@ -1263,11 +1383,6 @@ namespace TABCoopMod.Sync
             DXGame.LastGameTimeIAUpdate = 0.0;
             DXPhysicWorld.LastGameTimeUpdatePhysics = 0.0;
 
-            if (Transport != null)
-            {
-                Transport.Dispose();
-                Transport = null;
-            }
             try
             {
                 if (DXGame.Current != null && !DXGame.Current.InputEnabled)
@@ -1658,6 +1773,7 @@ namespace TABCoopMod.Sync
                         }
                     }
                     SyncLocalFactionSlotFromRoster();
+                    SendLocalRuntimeEnvReport();
                 }
                 LobbyStateChanged?.Invoke();
             };
@@ -1699,6 +1815,7 @@ namespace TABCoopMod.Sync
                     _lateJoinWasAlreadyPaused = false;
                 }
                 _lobbyRoster.RemoveAll(p => p.PlayerId == playerId);
+                _peerEnvProfiles.Remove(playerId);
                 if (Transport != null && Transport.IsHost)
                     UpdateAdaptiveInputDelay();
 
