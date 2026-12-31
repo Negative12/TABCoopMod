@@ -3044,6 +3044,145 @@ namespace TABCoopMod.Tests
             Assert.Equal((byte)0, seenArr[0][7]);
         }
 
+        [Fact]
+        public void TargetOccupancyKernel_ChunkBitmask_And_MultiCellStamp_AreExact()
+        {
+            const uint ZombieMask = 0x200000u;
+            const uint ScavengerMask = 0x400000u;
+            const uint BothHostile = ZombieMask | ScavengerMask;
+            const uint EmpireMask = 0x100000u;
+
+            var kernel = new TargetOccupancyKernel();
+            kernel.BeginCleanRebuild(nCells: 256);
+            Assert.Equal(32, kernel.CoarseDim);
+
+            // Empty map -> hostile box is empty for tracked subsets, conservatively false for untracked masks.
+            Assert.True(kernel.IsHostileBoxEmpty(100, 100, 14, BothHostile));
+            Assert.True(kernel.IsHostileBoxEmpty(100, 100, 14, ZombieMask));
+            Assert.False(kernel.IsHostileBoxEmpty(100, 100, 14, EmpireMask));
+            Assert.False(kernel.IsHostileBoxEmpty(100, 100, 14, 0u));
+
+            // Stamp a single zombie at (110, 100) -> within rPad=14 of (100, 100)
+            kernel.StampHostileCell(110, 100, ZombieMask);
+            Assert.False(kernel.IsHostileBoxEmpty(100, 100, 14, BothHostile));
+            Assert.False(kernel.IsHostileBoxEmpty(100, 100, 14, ZombieMask));
+            // Scavenger-only mask still sees empty in that chunk even though row bit is set for Zombie!
+            Assert.True(kernel.IsHostileBoxEmpty(100, 100, 14, ScavengerMask));
+            // Watcher far away at (20, 20) still sees completely empty
+            Assert.True(kernel.IsHostileBoxEmpty(20, 20, 14, BothHostile));
+
+            // Multi-cell DoomBuilding straddling chunk boundary (cells 7..9 x 7..9 -> chunks 0 and 1)
+            kernel.StampHostileRect(7, 7, 9, 9, ZombieMask);
+            Assert.False(kernel.IsHostileBoxEmpty(0, 0, 2, ZombieMask));
+            Assert.False(kernel.IsHostileBoxEmpty(14, 14, 4, ZombieMask));
+
+            // Clean rebuild clears previously occupied chunks when enemies are gone
+            kernel.BeginCleanRebuild(nCells: 256);
+            Assert.True(kernel.IsHostileBoxEmpty(100, 100, 14, BothHostile));
+            Assert.True(kernel.IsHostileBoxEmpty(0, 0, 2, ZombieMask));
+
+            // Oversized custom map (dim > 64 -> 600x600 -> dim=75) works cleanly without row-bit overflow
+            kernel.BeginCleanRebuild(nCells: 600);
+            Assert.Equal(75, kernel.CoarseDim);
+            Assert.True(kernel.IsHostileBoxEmpty(580, 580, 14, BothHostile));
+            kernel.StampHostileCellUnlocked(585, 585, ScavengerMask);
+            Assert.False(kernel.IsHostileBoxEmpty(580, 580, 14, BothHostile));
+            Assert.True(kernel.IsHostileBoxEmpty(580, 580, 14, ZombieMask));
+
+            kernel.ResetAll();
+            Assert.Equal(0, kernel.NCells);
+        }
+
+        [Fact]
+        public void LocalVisualPerfPrefs_And_CoopQuickMenuLayout_AreCleanAndNonOverlapping()
+        {
+            var def = TABCoopMod.Core.LocalPreferencesStore.ParseLocalPerfPrefs(null);
+            Assert.False(def.HideColonists);
+            Assert.False(def.ReducedVfx);
+            Assert.False(def.SmartLifeMeters);
+            Assert.False(def.HideUnitRings);
+            Assert.False(def.ToggleLifeMeters);
+
+            var parsed = TABCoopMod.Core.LocalPreferencesStore.ParseLocalPerfPrefs(new[]
+            {
+                "# comment",
+                "perf_hide_colonists=1",
+                "perf_reduced_vfx=true",
+                "perf_smart_life_meters=0",
+                "perf_hide_unit_rings=1",
+                "toggle_life_meters=1",
+                "unknown_key=999"
+            });
+            Assert.True(parsed.HideColonists);
+            Assert.True(parsed.ReducedVfx);
+            Assert.False(parsed.SmartLifeMeters);
+            Assert.True(parsed.HideUnitRings);
+            Assert.True(parsed.ToggleLifeMeters);
+
+            // Toggle Life Meters state machine (vanilla hold vs single-press toggle + modal preservation)
+            bool prev = false, latch = false;
+            // Hold mode: mirrors raw key directly
+            Assert.False(CLifeSetShowAllMetersTestPatch.EvaluateShowAllMetersInput(false, false, false, ref prev, ref latch));
+            Assert.True(CLifeSetShowAllMetersTestPatch.EvaluateShowAllMetersInput(true, false, false, ref prev, ref latch));
+            Assert.False(CLifeSetShowAllMetersTestPatch.EvaluateShowAllMetersInput(false, false, false, ref prev, ref latch));
+            // Toggle mode: rising edge flips ON, stays ON after key release, preserves across modal, second tap flips OFF
+            Assert.False(CLifeSetShowAllMetersTestPatch.EvaluateShowAllMetersInput(false, true, false, ref prev, ref latch));
+            Assert.True(CLifeSetShowAllMetersTestPatch.EvaluateShowAllMetersInput(true, true, false, ref prev, ref latch));
+            Assert.True(CLifeSetShowAllMetersTestPatch.EvaluateShowAllMetersInput(true, true, false, ref prev, ref latch)); // holding stays ON
+            Assert.True(CLifeSetShowAllMetersTestPatch.EvaluateShowAllMetersInput(false, true, false, ref prev, ref latch)); // releasing stays ON
+            Assert.True(CLifeSetShowAllMetersTestPatch.EvaluateShowAllMetersInput(false, true, true, ref prev, ref latch));  // modal preserves latch
+            Assert.True(CLifeSetShowAllMetersTestPatch.EvaluateShowAllMetersInput(false, true, false, ref prev, ref latch)); // still ON after modal
+            Assert.False(CLifeSetShowAllMetersTestPatch.EvaluateShowAllMetersInput(true, true, false, ref prev, ref latch)); // second tap turns OFF
+            Assert.False(CLifeSetShowAllMetersTestPatch.EvaluateShowAllMetersInput(false, true, false, ref prev, ref latch)); // release stays OFF
+            // Turning toggle mode back OFF immediately clears latch
+            Assert.True(CLifeSetShowAllMetersTestPatch.EvaluateShowAllMetersInput(true, true, false, ref prev, ref latch));
+            Assert.False(CLifeSetShowAllMetersTestPatch.EvaluateShowAllMetersInput(false, false, false, ref prev, ref latch));
+            Assert.False(latch);
+
+            // P0 Audit regression guard: VisualVfxIsolationPatch.Finalizer(false) MUST NOT pop outer VFX context!
+            LockstepClock.EnterVisualVfxContext();
+            try
+            {
+                Assert.True(LockstepClock.InVisualVfxContext);
+                VisualVfxIsolationPatch.Finalizer(false);
+                Assert.True(LockstepClock.InVisualVfxContext);
+            }
+            finally
+            {
+                LockstepClock.ExitVisualVfxContext();
+            }
+
+            // NativeUiToolkit font cache returns identical instance for same quantized size/style (zero GDI+ leak)
+            var f1 = TABCoopMod.UI.NativeUiToolkit.GetCachedUiFont(8.5f, System.Drawing.FontStyle.Bold);
+            var f2 = TABCoopMod.UI.NativeUiToolkit.GetCachedUiFont(8.5f, System.Drawing.FontStyle.Bold);
+            Assert.Same(f1, f2);
+
+            // Top-left HUD geometry check: ManualSync [10..126], QuickMenu [131..251], Adjutant [256+] in Co-op
+            TABCoopMod.UI.CoopQuickMenuPanel.ComputeToggleButtonRect(layoutMode: 2, u: 1f, out float cx, out float cy, out float cw, out float ch);
+            Assert.True(cx >= 126f + 4f, "QuickMenu must clear ManualSyncButton right edge (126px)");
+            Assert.True(cx + cw <= 256f - 4f, "QuickMenu must clear TacticalAdjutantPanel left edge (256px)");
+            Assert.Equal(36f, cy);
+            Assert.Equal(26f, ch);
+
+            // Solo modes: QuickMenu [10..126], Adjutant [131+]
+            TABCoopMod.UI.CoopQuickMenuPanel.ComputeToggleButtonRect(layoutMode: 3, u: 1f, out float sx, out float sy, out float sw, out _);
+            Assert.Equal(10f, sx);
+            Assert.Equal(36f, sy);
+            Assert.True(sx + sw <= 131f - 4f);
+
+            TABCoopMod.UI.CoopQuickMenuPanel.ComputeToggleButtonRect(layoutMode: 0, u: 1f, out float spx, out float spy, out float spw, out _);
+            Assert.Equal(10f, spx);
+            Assert.Equal(10f, spy);
+            Assert.True(spx + spw <= 131f - 4f);
+
+            TABCoopMod.UI.CoopQuickMenuPanel.Reset();
+            Assert.False(TABCoopMod.UI.CoopQuickMenuPanel.IsOpen);
+            TABCoopMod.UI.CoopQuickMenuPanel.Toggle();
+            Assert.True(TABCoopMod.UI.CoopQuickMenuPanel.IsOpen);
+            TABCoopMod.UI.CoopQuickMenuPanel.Close();
+            Assert.False(TABCoopMod.UI.CoopQuickMenuPanel.IsOpen);
+        }
+
         private sealed class StubActiveTransport : TABCoopMod.Networking.INetworkTransport
         {
             private static readonly List<TABCoopMod.Networking.PeerInfo> EmptyPeers = new List<TABCoopMod.Networking.PeerInfo>(0);

@@ -10,6 +10,24 @@ namespace TABCoopMod.Localization
             Add("hud.ally_alerts_shown", "队友警告: 显示", "Ally Alerts: On");
             Add("hud.resume_cd_on", "解除倒计时: 开(3s)", "Resume CD: 3s");
             Add("hud.resume_cd_off", "解除倒计时: 关", "Resume CD: Off");
+            Add("hud.qmenu_btn_coop", "联机设置", "Co-op");
+            Add("hud.qmenu_btn_perf", "性能选项", "Perf");
+            Add("hud.qmenu_sec_coop", "联机设置", "Co-op Settings");
+            Add("hud.qmenu_sec_perf", "本地显示与性能 (不影响同步)", "Local Display & Perf");
+            Add("hud.qmenu_resume_cd", "解除暂停倒计时", "Resume Countdown");
+            Add("hud.qmenu_ally_alerts", "队友受击/完工告警", "Ally Alerts");
+            Add("hud.qmenu_toggle_hp", "显血键模式", "HP Bar Key");
+            Add("hud.qmenu_hide_colonists", "隐藏游走平民", "Hide Colonists");
+            Add("hud.qmenu_reduced_vfx", "精简战斗特效", "Reduced Combat VFX");
+            Add("hud.qmenu_smart_hp", "智能显血 (仅残血)", "Smart HP Bars");
+            Add("hud.qmenu_hide_rings", "隐藏阵营色环", "Hide Unit Rings");
+            Add("hud.qmenu_val_on", "开", "ON");
+            Add("hud.qmenu_val_off", "关", "OFF");
+            Add("hud.qmenu_val_toggle", "切换", "Toggle");
+            Add("hud.qmenu_val_hold", "按住", "Hold");
+            Add("hud.qmenu_val_3s", "开(3s)", "ON (3s)");
+            Add("hud.qmenu_val_muted", "屏蔽", "Muted");
+            Add("hud.qmenu_val_shown", "显示", "Shown");
 
             Add("perf.ping_solo", "主机延迟: 单机", "Ping: Solo");
             Add("perf.ping_host", "主机延迟: 0ms(房主)", "Ping: 0ms (Host)");

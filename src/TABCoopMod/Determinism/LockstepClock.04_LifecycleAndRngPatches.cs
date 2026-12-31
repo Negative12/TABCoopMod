@@ -47,6 +47,9 @@ namespace TABCoopMod.Determinism
                 Sync.CoopTechManager.RefreshSceneStateAfterLoad();
             LockstepClock.InvalidateAllStage4Caches();
             LockstepClock.OnLevelLoadComplete();
+            CLifeSetShowAllMetersTestPatch.ResetToggleState(clearLatch: false);
+            if (LocalPreferencesStore.HideCosmeticColonists)
+                Patches.LocalPerfColonistVisualPatch.ApplyColonistVisibilityNow(true);
             Testing.TickBisectionTracer.Reset();
             Testing.DeterministicReplayVerifier.OnLevelLoadComplete();
             Sync.CoopSessionManager.OnLevelLoadComplete();
@@ -119,6 +122,7 @@ namespace TABCoopMod.Determinism
             try
             {
                 ZombieWatcherCoarseGrid.RebuildForTick(game);
+                TargetOccupancyGrid.RebuildForTick(game);
                 Physics1uGrid.EnsureSynced(game);
                 ActiveUpdateEntityManager.PrepareForTick(game);
                 SwarmAlgorithmicOptManager.PumpDeferredMobilizations(game);
@@ -1013,10 +1017,18 @@ namespace TABCoopMod.Determinism
         }
 
         [HarmonyPrefix]
-        public static void Prefix() => LockstepClock.EnterVisualVfxContext();
+        public static void Prefix(out bool __state)
+        {
+            LockstepClock.EnterVisualVfxContext();
+            __state = true;
+        }
 
         [HarmonyFinalizer]
-        public static void Finalizer() => LockstepClock.ExitVisualVfxContext();
+        public static void Finalizer(bool __state)
+        {
+            if (__state)
+                LockstepClock.ExitVisualVfxContext();
+        }
     }
 
     /// <summary>
@@ -1037,8 +1049,12 @@ namespace TABCoopMod.Determinism
         }
 
         [HarmonyPrefix]
+        [HarmonyPriority(Priority.Low)]
         public static bool Prefix(DXEntity __instance)
         {
+            if (LocalPreferencesStore.HideCosmeticColonists && !LockstepClock.LoadingLevel)
+                return false;
+
             if (!LockstepClock.IsDeterministicModeActive
                 || Testing.DeterministicReplayVerifier.IsRunning
                 || LockstepClock.LoadingLevel

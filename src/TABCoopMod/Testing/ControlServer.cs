@@ -4388,6 +4388,7 @@ namespace TABCoopMod.Testing
                 GameBridge.FlushPhysicsPostMethods();
                 Determinism.ActiveUpdateEntityManager.Invalidate();
                 Determinism.ZombieWatcherCoarseGrid.Invalidate();
+                Determinism.TargetOccupancyGrid.Invalidate();
 
                 // 2. For each base, grant ample resources/workers/food/energy headroom, construct a dense
                 //    defensive & economic fortress, and spawn Titans + Snipers around the CC.
@@ -4547,6 +4548,7 @@ namespace TABCoopMod.Testing
                     Sync.FactionContextManager.RecalculateAllFactions();
                 Determinism.ActiveUpdateEntityManager.Invalidate();
                 Determinism.ZombieWatcherCoarseGrid.Invalidate();
+                Determinism.TargetOccupancyGrid.Invalidate();
             });
 
             int totalZombies = 0;
@@ -6602,6 +6604,15 @@ namespace TABCoopMod.Testing
 
             switch (op)
             {
+                case "toggle_quick_menu":
+                    UI.CoopQuickMenuPanel.Toggle();
+                    break;
+                case "open_quick_menu":
+                    UI.CoopQuickMenuPanel.SetOpen(true);
+                    break;
+                case "close_quick_menu":
+                    UI.CoopQuickMenuPanel.Close();
+                    break;
                 case "toggle_drawer":
                     UI.TacticalAdjutantPanel.ToggleDrawer();
                     break;
@@ -6785,6 +6796,7 @@ namespace TABCoopMod.Testing
 
             Determinism.ActiveUpdateEntityManager.Invalidate();
             Determinism.ZombieWatcherCoarseGrid.Invalidate();
+            Determinism.TargetOccupancyGrid.Invalidate();
 
             long saveSize = 0L;
             if (!string.IsNullOrWhiteSpace(savePath))

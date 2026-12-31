@@ -509,6 +509,7 @@ namespace TABCoopMod.Determinism
         internal static void InvalidateAllStage4Caches()
         {
             ZombieWatcherCoarseGrid.Invalidate();
+            TargetOccupancyGrid.Invalidate();
             Physics1uGrid.Invalidate();
             ActiveUpdateEntityManager.Invalidate();
             ZombieSimulationLodManager.Invalidate();

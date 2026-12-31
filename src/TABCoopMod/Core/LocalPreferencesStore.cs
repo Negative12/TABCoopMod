@@ -25,6 +25,36 @@ namespace TABCoopMod.Core
         private static volatile DXKeys _adjutantPanelToggleKey = DXKeys.F8;
         private static volatile bool _adjutantPermanentReleaseOnRightClick; // Default false: right-click suspends 6s then auto-resumes
 
+        // Pure-visual local performance & display toggles (100% local, zero lockstep/determinism impact)
+        private static volatile bool _hideCosmeticColonists;
+        private static volatile bool _reducedCombatVfx;
+        private static volatile bool _smartLifeMeters;
+        private static volatile bool _hideUnitRings;
+        private static volatile bool _toggleLifeMetersMode;
+
+        // Optional environment overrides for automated A/B benchmarks & asymmetric replay verification
+        // (never written back to TABCoopMod_Prefs.txt).
+        private static readonly bool? _envPerfAll = ReadEnvBool("TABCOOP_PERF_OPT_ALL");
+        private static readonly bool? _envHideColonists = ReadEnvBool("TABCOOP_PERF_HIDE_COLONISTS");
+        private static readonly bool? _envReducedVfx = ReadEnvBool("TABCOOP_PERF_REDUCED_VFX");
+        private static readonly bool? _envSmartLifeMeters = ReadEnvBool("TABCOOP_PERF_SMART_LIFE_METERS");
+        private static readonly bool? _envHideUnitRings = ReadEnvBool("TABCOOP_PERF_HIDE_UNIT_RINGS");
+        private static readonly bool? _envToggleLifeMeters = ReadEnvBool("TABCOOP_TOGGLE_LIFE_METERS");
+
+        private static bool? ReadEnvBool(string name)
+        {
+            try
+            {
+                string raw = Environment.GetEnvironmentVariable(name);
+                if (string.IsNullOrWhiteSpace(raw)) return null;
+                raw = raw.Trim();
+                if (raw == "1" || raw.Equals("true", StringComparison.OrdinalIgnoreCase)) return true;
+                if (raw == "0" || raw.Equals("false", StringComparison.OrdinalIgnoreCase)) return false;
+            }
+            catch { }
+            return null;
+        }
+
         public enum ModLanguagePref
         {
             Auto = 0,
@@ -147,6 +177,89 @@ namespace TABCoopMod.Core
             }
         }
 
+        /// <summary>
+        /// Local pure-visual toggle: suppress spawning new street colonists and hide existing
+        /// cosmetic street colonists (0x8000... local colonists also skip logic update).
+        /// </summary>
+        public static bool HideCosmeticColonists
+        {
+            get
+            {
+                if (_envHideColonists.HasValue) return _envHideColonists.Value;
+                if (_envPerfAll.HasValue) return _envPerfAll.Value;
+                if (!_loaded) EnsureLoaded();
+                return _hideCosmeticColonists;
+            }
+        }
+
+        /// <summary>
+        /// Local pure-visual toggle: skip pure-visual blood splatter, hit sparks, explosion sprites,
+        /// muzzle flashes, and smoke puffs (projectile &amp; damage simulation remain 100% untouched).
+        /// </summary>
+        public static bool ReducedCombatVfx
+        {
+            get
+            {
+                if (_envReducedVfx.HasValue) return _envReducedVfx.Value;
+                if (_envPerfAll.HasValue) return _envPerfAll.Value;
+                if (!_loaded) EnsureLoaded();
+                return _reducedCombatVfx;
+            }
+        }
+
+        /// <summary>
+        /// Local pure-visual toggle: hide full-HP unit/building health bars even when Alt
+        /// (DisplayAllLifeMeters) is active, while keeping damaged, selected, and hovered bars visible.
+        /// </summary>
+        public static bool SmartLifeMeters
+        {
+            get
+            {
+                if (_envSmartLifeMeters.HasValue) return _envSmartLifeMeters.Value;
+                if (_envPerfAll.HasValue) return _envPerfAll.Value;
+                if (!_loaded) EnsureLoaded();
+                return _smartLifeMeters;
+            }
+        }
+
+        /// <summary>
+        /// Local pure-visual toggle: hide ally/faction ownership circles drawn under units.
+        /// </summary>
+        public static bool HideUnitRings
+        {
+            get
+            {
+                if (_envHideUnitRings.HasValue) return _envHideUnitRings.Value;
+                if (_envPerfAll.HasValue) return _envPerfAll.Value;
+                if (!_loaded) EnsureLoaded();
+                return _hideUnitRings;
+            }
+        }
+
+        /// <summary>
+        /// Local display toggle: turns the native ShowLifeMeters key (default Alt, or any custom
+        /// binding in Configuration.txt) from hold-to-show into single-press toggle ON/OFF.
+        /// </summary>
+        public static bool ToggleLifeMetersMode
+        {
+            get
+            {
+                if (_envToggleLifeMeters.HasValue) return _envToggleLifeMeters.Value;
+                if (!_loaded) EnsureLoaded();
+                return _toggleLifeMetersMode;
+            }
+        }
+
+        public static int GetActiveLocalPerfOptCount(bool includeCoopOnly)
+        {
+            int c = 0;
+            if (HideCosmeticColonists) c++;
+            if (ReducedCombatVfx) c++;
+            if (SmartLifeMeters) c++;
+            if (includeCoopOnly && HideUnitRings) c++;
+            return c;
+        }
+
         public static void EnsureLoaded()
         {
             if (_loaded) return;
@@ -228,6 +341,41 @@ namespace TABCoopMod.Core
                                 _adjutantPermanentReleaseOnRightClick = true;
                             else if (value == "0" || value.Equals("false", StringComparison.OrdinalIgnoreCase))
                                 _adjutantPermanentReleaseOnRightClick = false;
+                        }
+                        else if (key.Equals("perf_hide_colonists", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (value == "1" || value.Equals("true", StringComparison.OrdinalIgnoreCase))
+                                _hideCosmeticColonists = true;
+                            else if (value == "0" || value.Equals("false", StringComparison.OrdinalIgnoreCase))
+                                _hideCosmeticColonists = false;
+                        }
+                        else if (key.Equals("perf_reduced_vfx", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (value == "1" || value.Equals("true", StringComparison.OrdinalIgnoreCase))
+                                _reducedCombatVfx = true;
+                            else if (value == "0" || value.Equals("false", StringComparison.OrdinalIgnoreCase))
+                                _reducedCombatVfx = false;
+                        }
+                        else if (key.Equals("perf_smart_life_meters", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (value == "1" || value.Equals("true", StringComparison.OrdinalIgnoreCase))
+                                _smartLifeMeters = true;
+                            else if (value == "0" || value.Equals("false", StringComparison.OrdinalIgnoreCase))
+                                _smartLifeMeters = false;
+                        }
+                        else if (key.Equals("perf_hide_unit_rings", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (value == "1" || value.Equals("true", StringComparison.OrdinalIgnoreCase))
+                                _hideUnitRings = true;
+                            else if (value == "0" || value.Equals("false", StringComparison.OrdinalIgnoreCase))
+                                _hideUnitRings = false;
+                        }
+                        else if (key.Equals("toggle_life_meters", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (value == "1" || value.Equals("true", StringComparison.OrdinalIgnoreCase))
+                                _toggleLifeMetersMode = true;
+                            else if (value == "0" || value.Equals("false", StringComparison.OrdinalIgnoreCase))
+                                _toggleLifeMetersMode = false;
                         }
                     }
                 }
@@ -390,6 +538,122 @@ namespace TABCoopMod.Core
             return next;
         }
 
+        public static void SetHideCosmeticColonists(bool enabled, bool persist = true)
+        {
+            EnsureLoaded();
+            if (_hideCosmeticColonists == enabled) return;
+            _hideCosmeticColonists = enabled;
+            if (persist) Save();
+            Patches.LocalPerfColonistVisualPatch.ApplyColonistVisibilityNow(HideCosmeticColonists);
+            ModLogger.Info($"[LocalPreferencesStore] HideCosmeticColonists set to {enabled}.");
+        }
+
+        public static bool ToggleHideCosmeticColonists()
+        {
+            bool next = !HideCosmeticColonists;
+            SetHideCosmeticColonists(next);
+            return next;
+        }
+
+        public static void SetReducedCombatVfx(bool enabled, bool persist = true)
+        {
+            EnsureLoaded();
+            if (_reducedCombatVfx == enabled) return;
+            _reducedCombatVfx = enabled;
+            if (persist) Save();
+            ModLogger.Info($"[LocalPreferencesStore] ReducedCombatVfx set to {enabled}.");
+        }
+
+        public static bool ToggleReducedCombatVfx()
+        {
+            bool next = !ReducedCombatVfx;
+            SetReducedCombatVfx(next);
+            return next;
+        }
+
+        public static void SetSmartLifeMeters(bool enabled, bool persist = true)
+        {
+            EnsureLoaded();
+            if (_smartLifeMeters == enabled) return;
+            _smartLifeMeters = enabled;
+            if (persist) Save();
+            ModLogger.Info($"[LocalPreferencesStore] SmartLifeMeters set to {enabled}.");
+        }
+
+        public static bool ToggleSmartLifeMeters()
+        {
+            bool next = !SmartLifeMeters;
+            SetSmartLifeMeters(next);
+            return next;
+        }
+
+        public static void SetHideUnitRings(bool enabled, bool persist = true)
+        {
+            EnsureLoaded();
+            if (_hideUnitRings == enabled) return;
+            _hideUnitRings = enabled;
+            if (persist) Save();
+            if (HideUnitRings)
+                UI.AllyOverlayRenderer.ClearUnitFactionRings();
+            ModLogger.Info($"[LocalPreferencesStore] HideUnitRings set to {enabled}.");
+        }
+
+        public static bool ToggleHideUnitRings()
+        {
+            bool next = !HideUnitRings;
+            SetHideUnitRings(next);
+            return next;
+        }
+
+        public static void SetToggleLifeMetersMode(bool enabled, bool persist = true)
+        {
+            EnsureLoaded();
+            if (_toggleLifeMetersMode == enabled) return;
+            _toggleLifeMetersMode = enabled;
+            if (persist) Save();
+            Determinism.CLifeSetShowAllMetersTestPatch.OnToggleModeChanged(ToggleLifeMetersMode);
+            ModLogger.Info($"[LocalPreferencesStore] ToggleLifeMetersMode set to {enabled}.");
+        }
+
+        public static bool ToggleToggleLifeMetersMode()
+        {
+            bool next = !ToggleLifeMetersMode;
+            SetToggleLifeMetersMode(next);
+            return next;
+        }
+
+        /// <summary>
+        /// Pure parser helper for local pure-visual performance &amp; display preferences (used by unit tests
+        /// without touching user disk files).
+        /// </summary>
+        internal static (bool HideColonists, bool ReducedVfx, bool SmartLifeMeters, bool HideUnitRings, bool ToggleLifeMeters)
+            ParseLocalPerfPrefs(System.Collections.Generic.IEnumerable<string> lines)
+        {
+            bool hideCol = false, redVfx = false, smartHp = false, hideRings = false, toggleHp = false;
+            if (lines == null) return (hideCol, redVfx, smartHp, hideRings, toggleHp);
+            foreach (string raw in lines)
+            {
+                string line = (raw ?? string.Empty).Trim();
+                if (line.Length == 0 || line.StartsWith("#", StringComparison.Ordinal))
+                    continue;
+                int eq = line.IndexOf('=');
+                if (eq <= 0) continue;
+                string key = line.Substring(0, eq).Trim();
+                string value = line.Substring(eq + 1).Trim();
+                bool? parsed = null;
+                if (value == "1" || value.Equals("true", StringComparison.OrdinalIgnoreCase)) parsed = true;
+                else if (value == "0" || value.Equals("false", StringComparison.OrdinalIgnoreCase)) parsed = false;
+                if (!parsed.HasValue) continue;
+
+                if (key.Equals("perf_hide_colonists", StringComparison.OrdinalIgnoreCase)) hideCol = parsed.Value;
+                else if (key.Equals("perf_reduced_vfx", StringComparison.OrdinalIgnoreCase)) redVfx = parsed.Value;
+                else if (key.Equals("perf_smart_life_meters", StringComparison.OrdinalIgnoreCase)) smartHp = parsed.Value;
+                else if (key.Equals("perf_hide_unit_rings", StringComparison.OrdinalIgnoreCase)) hideRings = parsed.Value;
+                else if (key.Equals("toggle_life_meters", StringComparison.OrdinalIgnoreCase)) toggleHp = parsed.Value;
+            }
+            return (hideCol, redVfx, smartHp, hideRings, toggleHp);
+        }
+
         /// <summary>
         /// Pure read-only check whether local alerts/voices/blinks for <paramref name="entity"/> should be suppressed.
         /// Never mutates FactionOwnershipTracker state so asymmetric toggle settings across peers remain 100% lockstep-safe.
@@ -435,6 +699,12 @@ namespace TABCoopMod.Core
                     sb.AppendLine("# Tactical Adjutant unit micro-assist HUDhotkey (e.g. F8, None) & right-click release mode (0 = 6s temp suspend, 1 = permanent)");
                     sb.AppendLine("adjutant_panel_key=" + _adjutantPanelToggleKey);
                     sb.AppendLine("adjutant_perm_release_right_click=" + (_adjutantPermanentReleaseOnRightClick ? "1" : "0"));
+                    sb.AppendLine("# Local pure-visual performance & display options (100% client-side, never affects co-op lockstep sync)");
+                    sb.AppendLine("perf_hide_colonists=" + (_hideCosmeticColonists ? "1" : "0"));
+                    sb.AppendLine("perf_reduced_vfx=" + (_reducedCombatVfx ? "1" : "0"));
+                    sb.AppendLine("perf_smart_life_meters=" + (_smartLifeMeters ? "1" : "0"));
+                    sb.AppendLine("perf_hide_unit_rings=" + (_hideUnitRings ? "1" : "0"));
+                    sb.AppendLine("toggle_life_meters=" + (_toggleLifeMetersMode ? "1" : "0"));
                     File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
                 }
                 catch (Exception ex)

@@ -1613,6 +1613,8 @@ namespace TABCoopMod.Core
         public static bool TrySetShowAllHealthBarsForTest(bool show)
         {
             ForceShowAllMetersForTest = show;
+            if (!show)
+                Determinism.CLifeSetShowAllMetersTestPatch.ResetToggleState(clearLatch: true);
             if (MethodCLifeSetShowAllMeters == null) return false;
             try
             {

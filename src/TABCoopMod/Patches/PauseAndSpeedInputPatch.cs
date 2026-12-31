@@ -20,6 +20,7 @@ namespace TABCoopMod.Patches
     public static class PauseAndSpeedInputPatch
     {
         private static FieldInfo _pauseButtonField;
+        private static double _escConsumedByQuickMenuTicks = -10000.0;
 
         private static bool CanIntercept()
         {
@@ -61,6 +62,16 @@ namespace TABCoopMod.Patches
             [HarmonyPrefix]
             public static bool Prefix(DXKeys __0, ref bool __result)
             {
+                if (__0 == DXKeys.Escape
+                    && UI.CoopQuickMenuPanel.IsOpen
+                    && !DXModalScreen.IsInModal)
+                {
+                    UI.CoopQuickMenuPanel.Close();
+                    _escConsumedByQuickMenuTicks = DXHelper_Environment.Ticks;
+                    __result = true;
+                    return false;
+                }
+
                 if (__0 == DXKeys.F9
                     && CoopSessionManager.IsSessionActive
                     && CoopSessionManager.IsInSyncedLevel
@@ -212,6 +223,17 @@ namespace TABCoopMod.Patches
             [HarmonyPrefix]
             public static bool Prefix(DXKeys __0, ref bool __result)
             {
+                if (__0 == DXKeys.Escape && _escConsumedByQuickMenuTicks > 0.0)
+                {
+                    double dt = DXHelper_Environment.Ticks - _escConsumedByQuickMenuTicks;
+                    _escConsumedByQuickMenuTicks = -10000.0;
+                    if (dt >= 0.0 && dt <= 600.0)
+                    {
+                        __result = true;
+                        return false;
+                    }
+                }
+
                 // Vanilla OnKeyUp hardcodes +/- (no ZXKeyboardCommand entry exists for game speed).
                 double delta;
                 switch (__0)

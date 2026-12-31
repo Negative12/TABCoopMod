@@ -1405,11 +1405,14 @@ namespace TABCoopMod.Determinism
                 long p1SkipAvg = ZombieSimulationLodManager.DiagWindowPhys1Bypassed / Math.Max(1, DiagPhysStepWindowCount);
                 string parLogicSuffix = parLogicAvg > 0 ? $" parLogic={parLogicAvg}/t" : string.Empty;
                 string optSuffix = SwarmAlgorithmicOptManager.FormatPerfSummary(tc, DiagPhysStepWindowCount);
+                long vfxSkip = (Patches.LocalVisualPerfDiag.SuppressedVfxCalls + Patches.LocalVisualPerfDiag.SuppressedShotEffects) / tc;
+                long hpHide = Patches.LocalVisualPerfDiag.SmartLifeMetersHidden / tc;
+                string vfxSuffix = (vfxSkip > 0 || hpHide > 0) ? $" vfxSkip={vfxSkip}/t hpHide={hpHide}/t" : string.Empty;
                 ModLogger.Info($"[Perf] tick={game.IAIterationInt} frame={DiagAvgFrameMs:F1}ms logic={DiagAvgTickLogicMs:F1}ms(wait={_diagAsyncWaitMs:F1}ms) phys={DiagAvgPhysicsMs:F1}ms(x{DiagPhysStepWindowCount}/60t) " +
                     $"| movSync={movMs:F2}ms({DiagTickMovableSyncCalls / tc}/t) pullSync={pullMs:F2}ms({DiagTickPullSyncCalls / Math.Max(1, DiagPhysStepWindowCount)}/p) " +
                     $"physFor1={pFor1Ms:F2}ms(skip={p1SkipAvg}/p) physFor2={pFor2Ms:F2}ms quant={pQuantMs:F2}ms({pQuantMod}/{pQuantDyn}) pIter={AdaptivePhysicsStepPatch.CurrentIterations} path={pathMs:F2}ms({DiagTickPathfindCalls / tc}/t,hit={DiagTickPathfindCacheHits / tc}/t) p1uFast={DiagTickPath1uBypassed / tc}+{DiagTickPath1uRejected / tc}/t " +
                     $"watch={watchMs:F2}ms({DiagTickWatcherCalls / tc}/t,pre={DiagTickWatcherPrecompHits / tc}/t,skip={DiagTickWatcherBypassed / tc}/t) precomp={preMs:F2}ms({DiagTickPrecompBuilt / tc}/t) zDorm={zDormAvg}/{zTotAvg} behSkip={behSkipAvg}/t{parLogicSuffix} actEnt={DiagActiveUpdateEntitiesCount}/{DiagTotalEntitiesCount} coopTick={hashMs:F2}ms drain={drainMs:F2}ms " +
-                    $"| calls/t: rngG={DiagRngGlobalCalls / tc} scoped={DiagRngScopedCalls / tc} gen={DiagRngGenCalls / tc} ctor={DiagRngCtorCalls / tc} guid={DiagGuidCalls / tc} post={DiagPostWrapCalls / tc} want={DiagLastWantedTicks} ran={ranThisFrame} {optSuffix}");
+                    $"| calls/t: rngG={DiagRngGlobalCalls / tc} scoped={DiagRngScopedCalls / tc} gen={DiagRngGenCalls / tc} ctor={DiagRngCtorCalls / tc} guid={DiagGuidCalls / tc} post={DiagPostWrapCalls / tc} want={DiagLastWantedTicks} ran={ranThisFrame} {optSuffix}{vfxSuffix}");
                 if (!Testing.TestHarnessConfig.Enabled && !Testing.TestHarnessConfig.ForcePerfDiag)
                 {
                     DiagPerfSamplingActive = false;
@@ -1433,6 +1436,7 @@ namespace TABCoopMod.Determinism
             DiagPhysQuantDynTotal = 0;
             DiagRngGlobalCalls = 0; DiagRngScopedCalls = 0; DiagRngGenCalls = 0; DiagRngCtorCalls = 0; DiagGuidCalls = 0; DiagPostWrapCalls = 0;
             DiagTickWatcherBypassed = 0; DiagTickPath1uBypassed = 0; DiagTickPath1uRejected = 0;
+            Patches.LocalVisualPerfDiag.ResetCounters();
             DiagTickWatcherTicks = 0; DiagTickWatcherCalls = 0; DiagTickWatcherPrecompHits = 0; DiagTickPrecompTicks = 0; DiagTickPrecompBuilt = 0;
             ZombieSimulationLodManager.ResetPerfCounters();
             SwarmAlgorithmicOptManager.ResetPerfCounters();
@@ -1450,6 +1454,7 @@ namespace TABCoopMod.Determinism
             DiagPhysQuantDynTotal = 0;
             DiagRngGlobalCalls = 0; DiagRngScopedCalls = 0; DiagRngGenCalls = 0; DiagRngCtorCalls = 0; DiagGuidCalls = 0; DiagPostWrapCalls = 0;
             DiagTickWatcherBypassed = 0; DiagTickPath1uBypassed = 0; DiagTickPath1uRejected = 0;
+            Patches.LocalVisualPerfDiag.ResetCounters();
             DiagTickWatcherTicks = 0; DiagTickWatcherCalls = 0; DiagTickWatcherPrecompHits = 0; DiagTickPrecompTicks = 0; DiagTickPrecompBuilt = 0;
             ZombieSimulationLodManager.ResetPerfCounters();
             SwarmAlgorithmicOptManager.ResetPerfCounters();
@@ -2867,6 +2872,57 @@ namespace TABCoopMod.Determinism
     [HarmonyPatch]
     public static class CLifeSetShowAllMetersTestPatch
     {
+        private static bool _prevRawPressed;
+        private static bool _latchedOn;
+
+        public static bool IsLatchedOn => _latchedOn;
+
+        public static void ResetToggleState(bool clearLatch = true)
+        {
+            _prevRawPressed = false;
+            if (clearLatch)
+                _latchedOn = false;
+        }
+
+        public static void OnToggleModeChanged(bool toggleModeEnabled)
+        {
+            _prevRawPressed = false;
+            if (!toggleModeEnabled)
+                _latchedOn = false;
+        }
+
+        /// <summary>
+        /// Pure state machine converting vanilla per-frame hold-state calls
+        /// (CLife.SetShowAllMeters(IsPressed(ShowLifeMeters) &amp;&amp; InputEnabled))
+        /// into single-press toggle ON/OFF when <paramref name="toggleModeEnabled"/> is true.
+        /// Works automatically with default Alt or any user-remapped ShowLifeMeters keybinding.
+        /// </summary>
+        internal static bool EvaluateShowAllMetersInput(
+            bool rawPressed,
+            bool toggleModeEnabled,
+            bool inputBlocked,
+            ref bool prevRawPressed,
+            ref bool latchedOn)
+        {
+            if (!toggleModeEnabled)
+            {
+                prevRawPressed = false;
+                latchedOn = false;
+                return rawPressed;
+            }
+
+            if (inputBlocked)
+            {
+                prevRawPressed = false;
+                return latchedOn;
+            }
+
+            if (rawPressed && !prevRawPressed)
+                latchedOn = !latchedOn;
+            prevRawPressed = rawPressed;
+            return latchedOn;
+        }
+
         public static MethodBase TargetMethod() =>
             GameBridge.MethodCLifeSetShowAllMeters
             ?? (GameBridge.TypeCLife != null
@@ -2877,7 +2933,37 @@ namespace TABCoopMod.Determinism
         public static void Prefix(ref bool __0)
         {
             if (GameBridge.ForceShowAllMetersForTest)
+            {
                 __0 = true;
+                return;
+            }
+
+            bool toggleMode = LocalPreferencesStore.ToggleLifeMetersMode;
+            if (!toggleMode)
+            {
+                if (_prevRawPressed || _latchedOn)
+                {
+                    _prevRawPressed = false;
+                    _latchedOn = false;
+                }
+                return;
+            }
+
+            var game = DXGame.Current;
+            bool inputBlocked = LockstepClock.LoadingLevel
+                || DXVision.GUI.DXModalScreen.IsInModal
+                || (game != null && (!game.InputEnabled || !game.Focused));
+
+            // Suppress spurious Alt+Tab latch flips when Tab is held alongside Alt.
+            if (!inputBlocked && __0 && !_prevRawPressed
+                && DXInputState.Current != null && DXInputState.Current.IsKeyPressed(DXKeys.Tab))
+            {
+                _prevRawPressed = true;
+                __0 = _latchedOn;
+                return;
+            }
+
+            __0 = EvaluateShowAllMetersInput(__0, true, inputBlocked, ref _prevRawPressed, ref _latchedOn);
         }
     }
 

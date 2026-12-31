@@ -1103,6 +1103,13 @@ namespace TABCoopMod.Determinism
             if (!detActive)
                 return true;
 
+            if (TargetOccupancyGrid.TryBypassEmptyWatch(__instance, __0))
+            {
+                if (samplePerf)
+                    Interlocked.Increment(ref DeterministicSandboxPatches.DiagTickWatcherBypassed);
+                return false;
+            }
+
             if (PrecomputedPerceptionManager.TryApplyPrecomputed(__instance, __0)
                 || SwarmAlgorithmicOptManager.TryApplyPlayerPrecomputed(__instance, __0))
             {
@@ -1176,6 +1183,8 @@ namespace TABCoopMod.Determinism
             if (PrecomputedPerceptionManager.InWatchWindow)
                 PrecomputedPerceptionManager.NotifyEntityGridOrMaskMutated(__0);
             SwarmAlgorithmicOptManager.NotifyPlayerPrecompDirtyEntity(__0, isDeath: false);
+            if (LockstepClock.IsDeterministicModeActive && !LockstepClock.LoadingLevel)
+                TargetOccupancyGrid.OnEntityAddedToGrid(__0);
         }
     }
 
@@ -1191,6 +1200,8 @@ namespace TABCoopMod.Determinism
             if (PrecomputedPerceptionManager.InWatchWindow)
                 PrecomputedPerceptionManager.NotifyEntityGridOrMaskMutated(__instance);
             SwarmAlgorithmicOptManager.NotifyPlayerPrecompDirtyEntity(__instance, isDeath: false);
+            if (LockstepClock.IsDeterministicModeActive && !LockstepClock.LoadingLevel)
+                TargetOccupancyGrid.OnEntityAddedToGrid(__instance);
         }
     }
 
@@ -1204,6 +1215,8 @@ namespace TABCoopMod.Determinism
             {
                 if (LockstepClock.LogicTickActive && (__instance._BodyCategoryMask & ZombieWatcherCoarseGrid.WatchInterestMask) != 0u)
                     ZombieWatcherCoarseGrid.OnEntityPositionChanging(__instance, __0);
+                if ((__instance._BodyCategoryMask & TargetOccupancyKernel.TrackedHostileMask) != 0u)
+                    TargetOccupancyGrid.OnEntityPositionChanging(__instance, __0);
                 if (PrecomputedPerceptionManager.InWatchWindow)
                 {
                     PrecomputedPerceptionManager.NotifyEntityGridOrMaskMutated(__instance);

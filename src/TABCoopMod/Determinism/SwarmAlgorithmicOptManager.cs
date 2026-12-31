@@ -161,6 +161,7 @@ namespace TABCoopMod.Determinism
             DeterministicPhysics.DeterministicPhysicsWorld.Engine.ResetQueryDiagnostics();
             LockstepClock.ResetPhys2DiagCounters();
             ZombieSimulationLodManager.ResetPerfCounters();
+            TargetOccupancyGrid.ResetPerfCounters();
             Zone0FourColorParallelExecutor.ResetDiagCounters();
         }
 
@@ -177,7 +178,9 @@ namespace TABCoopMod.Determinism
             long hPreHit = DiagHumanPrecompHits / tc;
             long kinAvg = DiagFarKinematicActiveSum / tc;
             long kinQ = DiagFarKinematicQueuedSteps / pc;
-            return $"| opt[p1Par={p1Fast}/{p1Fast + p1Fb} p2Arb={p2Arb} flat={flatHit}/t topSel={topSel}/t hPre={hPreHit}/{hPreBuilt}/t wHold={DiagWaveMeterDeferred}(pend={DiagRoamerStaggerPending}) fKin={kinAvg}(q={kinQ})]";
+            long occT1 = TargetOccupancyGrid.DiagTier1Bypassed / tc;
+            long occPreSkip = TargetOccupancyGrid.DiagPrecompSkippedEmpty / tc;
+            return $"| opt[p1Par={p1Fast}/{p1Fast + p1Fb} p2Arb={p2Arb} flat={flatHit}/t topSel={topSel}/t hPre={hPreHit}/{hPreBuilt}/t occ={occT1}(pSkip={occPreSkip})/t wHold={DiagWaveMeterDeferred}(pend={DiagRoamerStaggerPending}) fKin={kinAvg}(q={kinQ})]";
         }
 
         // =====================================================================
@@ -2537,6 +2540,13 @@ namespace TABCoopMod.Determinism
             DXEntity snapPrev = _fastGetWatcherTarget(watcher);
             PointF pos = _fastGetRawPos(e);
             Point cell = _fastGetRawCell(e);
+            if (TargetOccupancyGrid.IsReadyForCurrentTick()
+                && TargetOccupancyGrid.IsHostileBoxEmptyForRange(cell, watchRange, mask))
+            {
+                if (DeterministicSandboxPatches.DiagPerfSamplingActive)
+                    Interlocked.Increment(ref TargetOccupancyGrid.DiagPrecompSkippedEmpty);
+                return false;
+            }
             int baseOff = slot * PlayerWatcherTopKCore.TopKCapacity;
 
             if (prio == 0)

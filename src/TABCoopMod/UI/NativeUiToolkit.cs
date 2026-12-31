@@ -40,7 +40,25 @@ namespace TABCoopMod.UI
         public static readonly Color DimBrassBorder = Color.FromArgb(200, 114, 90, 52);
 
         private static readonly Dictionary<string, DXProjectImage> _imageCache = new Dictionary<string, DXProjectImage>(StringComparer.Ordinal);
+        private static readonly Dictionary<string, Font> _fontCache = new Dictionary<string, Font>(StringComparer.Ordinal);
         private static readonly object _cacheLock = new object();
+
+        public static Font GetCachedUiFont(float fontSize, FontStyle style)
+        {
+            float clamped = Math.Max(6.5f, fontSize);
+            int halfPts = (int)Math.Round(clamped * 2f);
+            float quantized = halfPts * 0.5f;
+            string family = ResolveUiFontFamily();
+            string key = family + "|" + halfPts + "|" + ((int)style);
+            lock (_cacheLock)
+            {
+                if (_fontCache.TryGetValue(key, out Font cached) && cached != null)
+                    return cached;
+                var created = new Font(family, quantized, style);
+                _fontCache[key] = created;
+                return created;
+            }
+        }
 
         public sealed class NativeProgressBar
         {
@@ -184,7 +202,7 @@ namespace TABCoopMod.UI
                 };
                 Label.State.AreaStyle = DXObjectState.TAreaStyle.AreaInParentCoordinates;
                 Label.State.Area = new RectangleF(textLeft, textTop, Math.Max(10f, w - textLeft - 4f), textH);
-                Label.TextRenderer.Font = new Font(ResolveUiFontFamily(), Math.Max(8f, fontSize), FontStyle.Bold);
+                Label.TextRenderer.Font = GetCachedUiFont(fontSize, FontStyle.Bold);
                 Label.TextRenderer.TextAlign = ContentAlignment.MiddleCenter;
                 Label.TextRenderer.ColorText = textColor;
                 Label.TextRenderer.ColorBackground = Color.Transparent;
@@ -531,7 +549,7 @@ namespace TABCoopMod.UI
                 ? DXObjectState.TAreaStyle.AreaInPixels
                 : DXObjectState.TAreaStyle.AreaInParentCoordinates;
             t.State.Area = new RectangleF(x, y, w, h);
-            t.TextRenderer.Font = new Font(ResolveUiFontFamily(), Math.Max(8f, fontSize), style);
+            t.TextRenderer.Font = GetCachedUiFont(fontSize, style);
             t.TextRenderer.ColorText = fg;
             t.TextRenderer.TextAlign = align;
             t.TextRenderer.ColorBackground = Color.Transparent;

@@ -1275,6 +1275,7 @@ namespace TABCoopMod.Sync
             CommandInterceptor.ClearPendingLocalBuilds();
             UI.MultiFactionPanel.Reset();
             UI.ManualSyncButton.Reset();
+            UI.CoopQuickMenuPanel.Reset();
             UI.ResumeCountdownToggleButton.Reset();
             UI.AllyAlertToggleButton.Reset();
             UI.PerfOverlayRenderer.Reset();
@@ -1427,6 +1428,7 @@ namespace TABCoopMod.Sync
             CommandInterceptor.ClearPendingLocalBuilds();
             UI.MultiFactionPanel.Reset();
             UI.ManualSyncButton.Reset();
+            UI.CoopQuickMenuPanel.Reset();
             UI.ResumeCountdownToggleButton.Reset();
             UI.AllyAlertToggleButton.Reset();
             UI.PerfOverlayRenderer.Reset();

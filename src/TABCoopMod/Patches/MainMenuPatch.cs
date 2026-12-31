@@ -139,6 +139,8 @@ namespace TABCoopMod.Patches
                 }
                 CoopLobbyWindow.OnMainMenuLoadComplete();
                 AI.TacticalAdjutantManager.Reset();
+                UI.CoopQuickMenuPanel.Reset();
+                Determinism.CLifeSetShowAllMetersTestPatch.ResetToggleState(clearLatch: true);
                 UI.TacticalAdjutantPanel.Reset();
                 GameBridge.ClearWaitCursor();
             }

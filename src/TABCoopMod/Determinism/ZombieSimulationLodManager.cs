@@ -3277,8 +3277,24 @@ namespace TABCoopMod.Determinism
 
             if (kind == ZombieKind_CosmeticLocal)
             {
+                bool hideCol = LocalPreferencesStore.HideCosmeticColonists
+                    && _tColonist != null && _tColonist.IsAssignableFrom(entity.GetType());
+                if (hideCol)
+                {
+                    var so = entity.SceneObject;
+                    if (so != null && so.Visible)
+                        so.Visible = false;
+                }
+
                 if ((entity.ID & 0x8000000000000000UL) != 0UL)
                 {
+                    if (hideCol)
+                    {
+                        int cRawIdx = _fastGetRawIndex(entity);
+                        StampDormancyRawIdx(entity, cRawIdx, _builtSimTick + 1);
+                        return;
+                    }
+
                     int cSimTick = _builtSimTick;
                     if (_hasLocalCamSceneBounds && (unchecked((uint)(cSimTick + entity.HashCode)) & 31u) != 0u)
                     {

@@ -335,6 +335,7 @@ namespace TABCoopMod.Determinism
             if (LockstepClock.IsDeterministicModeActive)
             {
                 ZombieWatcherCoarseGrid.OnEntityBodyMaskRefreshed(__instance);
+                TargetOccupancyGrid.OnEntityBodyMaskRefreshed(__instance);
                 ActiveUpdateEntityManager.OnEntityMaskOrTeamRefreshed(__instance);
                 if (PrecomputedPerceptionManager.InWatchWindow)
                     PrecomputedPerceptionManager.NotifyEntityGridOrMaskMutated(__instance);

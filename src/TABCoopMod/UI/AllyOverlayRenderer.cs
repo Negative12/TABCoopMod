@@ -273,13 +273,15 @@ namespace TABCoopMod.UI
         }
 
         private static bool IsMultiFactionRingsEnabled() =>
-            (CoopSessionManager.IsMultiFactionActive || RingBench.IsActive)
+            (!LocalPreferencesStore.HideUnitRings || RingBench.IsActive)
+            && (CoopSessionManager.IsMultiFactionActive || RingBench.IsActive)
             && (CoopSessionManager.IsInSyncedLevel || RingBench.IsActive)
             && FactionOwnershipTracker.IsInitialized
             && !LockstepClock.LoadingLevel;
 
         private static bool IsArchonRingsEnabled() =>
-            !CoopSessionManager.IsMultiFactionActive
+            (!LocalPreferencesStore.HideUnitRings || RingBench.IsActive)
+            && !CoopSessionManager.IsMultiFactionActive
             && ShowArchonOwnershipRings
             && CoopSessionManager.IsArchonStickyOwnerRingsActive
             && !LockstepClock.LoadingLevel;
@@ -506,7 +508,10 @@ namespace TABCoopMod.UI
 
         private static void UpdateArchonUnitOwnershipRings()
         {
-            if (!ShowArchonOwnershipRings || !CoopSessionManager.IsArchonStickyOwnerRingsActive || LockstepClock.LoadingLevel)
+            if ((LocalPreferencesStore.HideUnitRings && !RingBench.IsActive)
+                || !ShowArchonOwnershipRings
+                || !CoopSessionManager.IsArchonStickyOwnerRingsActive
+                || LockstepClock.LoadingLevel)
             {
                 if (_unitRingPool.Count > 0) ClearUnitFactionRings();
                 return;

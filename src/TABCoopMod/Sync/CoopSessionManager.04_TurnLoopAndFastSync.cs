@@ -59,6 +59,7 @@ namespace TABCoopMod.Sync
             CoopLobbyWindow.Tick();
             UI.MultiFactionPanel.Tick();
             UI.ManualSyncButton.Tick();
+            UI.CoopQuickMenuPanel.Tick();
             UI.ResumeCountdownToggleButton.Tick();
             UI.AllyAlertToggleButton.Tick();
             UI.DisconnectNoticeOverlay.Tick();

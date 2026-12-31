@@ -143,7 +143,11 @@ namespace TABCoopMod.UI
             if (!TacticalAdjutantManager.IsAvailableInCurrentLevel())
                 return;
             IsDrawerOpen = !IsDrawerOpen;
-            if (!IsDrawerOpen)
+            if (IsDrawerOpen)
+            {
+                CoopQuickMenuPanel.Close();
+            }
+            else
             {
                 IsHelpOpen = false;
                 TacticalAdjutantManager.PickingSectorSquadId = 0;
@@ -173,38 +177,27 @@ namespace TABCoopMod.UI
             DestroyWorldOverlays();
         }
 
-        private static int ResolveLayoutMode()
-        {
-            if (CoopSessionManager.IsMultiFactionActive) return 2;
-            if (CoopSessionManager.IsSessionActive) return 1;
-            if (LockstepClock.IsDeterministicModeActive) return 3;
-            return 0; // Pure Singleplayer -> top-left (10, 10)
-        }
+        private static int ResolveLayoutMode() => CoopQuickMenuPanel.ResolveLayoutMode();
 
         private static void ComputeAnchorPosition(int layoutMode, float u, out float capX, out float capY, out float winX, out float winY)
         {
             switch (layoutMode)
             {
-                case 2: // Multi-Faction: right after [F9], [Countdown], [AllyAlerts]
-                    capX = 406f * u;
+                case 2: // Multi-Faction: right after [F9 (10..126)] and [CoopQuickMenu (131..251)]
+                case 1: // Co-op Archon: same compact 3-item top bar
+                    capX = 256f * u;
                     capY = 36f * u;
                     winX = 10f * u;
                     winY = 66f * u;
                     break;
-                case 1: // Co-op Archon: right after [F9], [Countdown]
-                    capX = 275f * u;
+                case 3: // Solo deterministic test mode (PerfOverlay at Y=8..33, PerfMenu at 10..126)
+                    capX = 131f * u;
                     capY = 36f * u;
                     winX = 10f * u;
                     winY = 66f * u;
                     break;
-                case 3: // Solo deterministic test mode (PerfOverlay visible at Y=8..33)
-                    capX = 10f * u;
-                    capY = 36f * u;
-                    winX = 10f * u;
-                    winY = 66f * u;
-                    break;
-                default: // Standard Singleplayer -> flush top-left (10, 10)
-                    capX = 10f * u;
+                default: // Standard Singleplayer -> right after [PerfMenu (10..126)] at Y=10
+                    capX = 131f * u;
                     capY = 10f * u;
                     winX = 10f * u;
                     winY = 40f * u;

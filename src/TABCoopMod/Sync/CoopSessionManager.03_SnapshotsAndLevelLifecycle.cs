@@ -2341,6 +2341,7 @@ namespace TABCoopMod.Sync
             PauseSyncController.CancelCountdown();
             LockstepClock.SetSessionPause(false);
             UI.ManualSyncButton.Reset();
+            UI.CoopQuickMenuPanel.Reset();
             UI.ResumeCountdownToggleButton.Reset();
             UI.AllyAlertToggleButton.Reset();
             RenderVisualInterpolationPatch.ExitVisualSceneUpdate(DXGame.Current);
