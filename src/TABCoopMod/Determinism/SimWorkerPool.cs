@@ -80,6 +80,7 @@ namespace TABCoopMod.Determinism
 
         private void WorkerLoop(int workerId, int initialEpoch)
         {
+            HybridCpuTopology.ApplySimWorkerThreadHint(workerId);
             int seenEpoch = initialEpoch;
             int epochSlot = workerId * EpochStride;
             int bit = 1 << workerId;
@@ -90,12 +91,12 @@ namespace TABCoopMod.Determinism
                 int spin = 0;
                 while (Volatile.Read(ref _workerEpochs[epochSlot]) == seenEpoch && !_disposed)
                 {
-                    if (spin < 100)
+                    if (spin < 60)
                     {
                         Thread.SpinWait(12);
                         spin++;
                     }
-                    else if (spin < 140)
+                    else if (spin < 95)
                     {
                         Thread.Yield();
                         spin++;
@@ -247,7 +248,7 @@ namespace TABCoopMod.Determinism
                 int spin = 0;
                 while (Volatile.Read(ref _doneCount) < needed)
                 {
-                    if (spin < 160)
+                    if (spin < 80)
                     {
                         Thread.SpinWait(8);
                         spin++;
@@ -294,6 +295,34 @@ namespace TABCoopMod.Determinism
                     int c = Interlocked.Increment(ref nextChunk);
                     if (c >= chunkCount) break;
                     chunkAction(c);
+                }
+            });
+        }
+
+        /// <summary>
+        /// Dynamic work-stealing chunk dispatch that supplies both the canonical chunk index [0, chunkCount)
+        /// and the executing worker index [0, effectiveWorkers), enabling per-chunk ordered queues alongside
+        /// small per-worker thread-private scratch buffers (e.g., L2-resident swarm tile bitmaps).
+        /// </summary>
+        public void RunChunksWithWorker(int chunkCount, int requestedWorkers, Action<int, int> chunkAndWorkerAction)
+        {
+            if (chunkCount <= 0 || chunkAndWorkerAction == null) return;
+            int w = Math.Min(chunkCount, requestedWorkers < 1 ? 1 : (requestedWorkers > MaxWorkers ? MaxWorkers : requestedWorkers));
+            if (w <= 1)
+            {
+                for (int c = 0; c < chunkCount; c++)
+                    chunkAndWorkerAction(c, 0);
+                return;
+            }
+
+            int nextChunk = -1;
+            Run(w, workerIdx =>
+            {
+                while (true)
+                {
+                    int c = Interlocked.Increment(ref nextChunk);
+                    if (c >= chunkCount) break;
+                    chunkAndWorkerAction(c, workerIdx);
                 }
             });
         }

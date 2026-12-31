@@ -155,6 +155,7 @@ namespace TABCoopMod.Core
 
         private static void WriterLoop()
         {
+            try { Determinism.HybridCpuTopology.ApplyLowPriorityBackgroundHint(); } catch { }
             while (true)
             {
                 bool immediateFlush = DrainQueue();

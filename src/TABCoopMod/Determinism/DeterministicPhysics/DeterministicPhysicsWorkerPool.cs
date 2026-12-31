@@ -6,14 +6,16 @@ using System.Threading;
 namespace TABCoopMod.Determinism.DeterministicPhysics
 {
     /// <summary>
-    /// Persistent low-latency worker pool for deterministic parallel physics sweeps.
-    /// Uses a short spin-wait followed by Yield/Event parking so background or render
-    /// threads preempting a worker never cause multi-millisecond spin stalls.
+    /// Persistent low-latency worker pool facade for deterministic parallel physics sweeps.
+    /// Defaults to delegating directly to SimWorkerPool.Shared so Logic and Physics (which run
+    /// sequentially on DedicatedSimWorker) reuse the exact same warm P-core worker threads instead
+    /// of maintaining 7 duplicate idle OS threads and cold-migrating L2/L3 cache across pools.
     /// </summary>
     internal sealed class DeterministicPhysicsWorkerPool : IDisposable
     {
-        public const int MaxWorkers = 8;
+        public const int MaxWorkers = SimWorkerPool.MaxWorkers;
 
+        private readonly bool _useSharedSimPool;
         private readonly object _lifecycleLock = new object();
         private Thread[] _threads;
         private ManualResetEventSlim _wake;
@@ -24,11 +26,21 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
         private int _doneCount;
         private Exception _capturedException;
 
+        public DeterministicPhysicsWorkerPool(bool useSharedSimPool = true)
+        {
+            _useSharedSimPool = useSharedSimPool;
+        }
+
         public int Workers => _workerCount;
 
         public void EnsureWorkers(int desiredWorkers)
         {
             int clamped = desiredWorkers < 1 ? 1 : (desiredWorkers > MaxWorkers ? MaxWorkers : desiredWorkers);
+            if (_useSharedSimPool)
+            {
+                _workerCount = clamped;
+                return;
+            }
             if (_workerCount == clamped && (_threads != null || clamped == 1))
                 return;
 
@@ -120,7 +132,19 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
         public void Run(Action<int> action)
         {
             int w = _workerCount;
-            if (w <= 1 || _threads == null)
+            if (w <= 1)
+            {
+                action(0);
+                return;
+            }
+
+            if (_useSharedSimPool)
+            {
+                SimWorkerPool.Shared.Run(w, action);
+                return;
+            }
+
+            if (_threads == null)
             {
                 action(0);
                 return;
@@ -165,12 +189,18 @@ namespace TABCoopMod.Determinism.DeterministicPhysics
 
         public void Park()
         {
-            _wake?.Reset();
+            if (!_useSharedSimPool)
+                _wake?.Reset();
         }
 
         private void ShutdownThreadsLocked()
         {
             _disposed = true;
+            if (_useSharedSimPool)
+            {
+                _workerCount = 1;
+                return;
+            }
             _wake?.Set();
             if (_threads != null)
             {

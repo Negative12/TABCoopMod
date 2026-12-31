@@ -1075,7 +1075,9 @@ namespace TABCoopMod.Sync
                 }
 
                 _peerSmoothedFrameMs.TryGetValue(slowPid, out double peerFrameMs);
-                double peerMaxTicksPerFrame = gameSpeed > 1.05 ? Math.Max(2.0, Math.Ceiling(gameSpeed)) : 2.0;
+                double peerMaxTicksPerFrame = gameSpeed > 1.05
+                    ? Math.Max(2.0, Math.Ceiling(gameSpeed))
+                    : Determinism.DeterministicSandboxPatches.ComputeOneXRenderDecoupleMaxTicks(slowPeerMspt, peerFrameMs);
                 bottleneckPid = slowPid;
                 bottleneckKind = (slowPeerMspt > 0.5 && slowPeerMspt < tickBudgetMs * 0.72 && (peerFrameMs / peerMaxTicksPerFrame) > tickBudgetMs * 1.08)
                     ? BottleneckKind_FrameRate
@@ -1090,7 +1092,9 @@ namespace TABCoopMod.Sync
                 return;
             }
 
-            double hostMaxTicksPerFrame = gameSpeed > 1.05 ? Math.Max(2.0, Math.Ceiling(gameSpeed)) : 2.0;
+            double hostMaxTicksPerFrame = gameSpeed > 1.05
+                ? Math.Max(2.0, Math.Ceiling(gameSpeed))
+                : Determinism.DeterministicSandboxPatches.ComputeOneXRenderDecoupleMaxTicks(hostMspt, Determinism.DeterministicSandboxPatches.DiagAvgPureRenderMs);
             if ((hostFrameMs / hostMaxTicksPerFrame) > tickBudgetMs * 1.08 && hostMspt < tickBudgetMs * 0.78)
             {
                 bottleneckPid = 1;

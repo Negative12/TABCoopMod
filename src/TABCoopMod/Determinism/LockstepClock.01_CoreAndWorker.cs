@@ -323,11 +323,11 @@ namespace TABCoopMod.Determinism
             _lastHostPaceMultiplier = clampedPace;
             double stepMs = (MsPerLogicTick * clampedPace) / gameSpeed;
             double nowMs = System.Diagnostics.Stopwatch.GetTimestamp() * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
-            // Clamp stale backlog to <= 2 ticks so a temporary GC/physics/render spike cannot
-            // trap Host in an 8-tick catchup death spiral (4 FPS).
-            if (_nextHostRealTickMs <= 0.0 || nowMs - _nextHostRealTickMs > Math.Max(120.0, stepMs * 3.0))
+            // Clamp stale backlog so a temporary GC/physics/render spike cannot trap Host in a death spiral,
+            // while allowing low-FPS render-decouple mode (maxTicks == 3) to claim up to 2.5 due ticks cleanly.
+            if (_nextHostRealTickMs <= 0.0 || nowMs - _nextHostRealTickMs > Math.Max(140.0, stepMs * 3.5))
             {
-                double resetBacklogTicks = maxTicks > 3 ? Math.Min(maxTicks, 6) : 1.5;
+                double resetBacklogTicks = maxTicks > 3 ? Math.Min(maxTicks, 6) : (maxTicks >= 3 ? 2.5 : 1.5);
                 _nextHostRealTickMs = _nextHostRealTickMs <= 0.0 ? nowMs : nowMs - stepMs * resetBacklogTicks;
             }
 
@@ -3194,6 +3194,7 @@ namespace TABCoopMod.Determinism
         }
 
         private const int MaxPhysicsWorkers = 8;
+        private const int MaxPhysicsChunks = 32;
         private static bool _mergedPhysAccessorsTried;
         private static bool _mergedPhysAccessorsReady;
         internal static bool IsMergedPhysicsReadbackReady => _mergedPhysAccessorsReady;
@@ -3788,17 +3789,17 @@ namespace TABCoopMod.Determinism
                     _physGetRawIndex = (Func<DXEntity, int>)dmGi.CreateDelegate(typeof(Func<DXEntity, int>));
                 }
 
-                _physNativeQueues = new List<NativePhysWrite>[MaxPhysicsWorkers];
-                _physCrossedQueues = new List<CrossedBodyWrite>[MaxPhysicsWorkers];
-                _physPullCandidateQueues = new List<PullCandidate>[MaxPhysicsWorkers];
-                for (int w = 0; w < MaxPhysicsWorkers; w++)
+                _physNativeQueues = new List<NativePhysWrite>[MaxPhysicsChunks];
+                _physCrossedQueues = new List<CrossedBodyWrite>[MaxPhysicsChunks];
+                _physPullCandidateQueues = new List<PullCandidate>[MaxPhysicsChunks];
+                for (int c = 0; c < MaxPhysicsChunks; c++)
                 {
-                    _physNativeQueues[w] = new List<NativePhysWrite>(256);
-                    _physCrossedQueues[w] = new List<CrossedBodyWrite>(64);
-                    _physPullCandidateQueues[w] = new List<PullCandidate>(64);
+                    _physNativeQueues[c] = new List<NativePhysWrite>(128);
+                    _physCrossedQueues[c] = new List<CrossedBodyWrite>(32);
+                    _physPullCandidateQueues[c] = new List<PullCandidate>(32);
                 }
-                _physModCounts = new int[MaxPhysicsWorkers];
-                _physDynCounts = new int[MaxPhysicsWorkers];
+                _physModCounts = new int[MaxPhysicsChunks];
+                _physDynCounts = new int[MaxPhysicsChunks];
 
                 _mergedPhysAccessorsReady = true;
                 ModLogger.Info("[Perf] Compiled DynamicMethods for Two-Phase Merged Physics Readback+Quantize.");
@@ -3889,7 +3890,8 @@ namespace TABCoopMod.Determinism
         }
 
         private static void ProcessPhysicsReadbackWorker(
-            int workerIdx,
+            int chunkIdx,
+            int midpointWorkerIdx,
             IList<DXPhysicBody> bodies,
             int sliceStart,
             int sliceEnd,
@@ -3908,9 +3910,9 @@ namespace TABCoopMod.Determinism
             int heteroUlp,
             int heteroTick)
         {
-            var nativeQ = _physNativeQueues[workerIdx];
-            var crossedQ = _physCrossedQueues[workerIdx];
-            var pullQ = _physPullCandidateQueues[workerIdx];
+            var nativeQ = _physNativeQueues[chunkIdx];
+            var crossedQ = _physCrossedQueues[chunkIdx];
+            var pullQ = _physPullCandidateQueues[chunkIdx];
             nativeQ.Clear();
             crossedQ.Clear();
             pullQ.Clear();
@@ -4036,7 +4038,7 @@ namespace TABCoopMod.Determinism
                 if (midpointMode != ZombieMidpointCanceller.ModeOff)
                 {
                     bool hasArb = directPhys && didMoveStep && NativePhysicsDirectAccessor.HasActiveArbiter(h);
-                    ZombieMidpointCanceller.ObserveBody(workerIdx, midpointMode, ent, rawPhysPos, rawPhysVel, qPos, hasArb, posValid, velValid, posScale, velScale);
+                    ZombieMidpointCanceller.ObserveBody(midpointWorkerIdx, midpointMode, ent, rawPhysPos, rawPhysVel, qPos, hasArb, posValid, velValid, posScale, velScale);
                 }
 
                 PointF targetPos = (posScaleInt > 0 && posValid) ? qPos : rawPhysPos;
@@ -4186,8 +4188,8 @@ namespace TABCoopMod.Determinism
 
             if (samplePerf && arbDirectCount > 0)
                 Interlocked.Add(ref SwarmAlgorithmicOptManager.DiagPhys2ArbDirect, arbDirectCount);
-            _physModCounts[workerIdx] = modCount;
-            _physDynCounts[workerIdx] = dynCount;
+            _physModCounts[chunkIdx] = modCount;
+            _physDynCounts[chunkIdx] = dynCount;
         }
 
         internal static bool TryConsumeMergedPullCandidates(out List<PullCandidate>[] queues, out int workerCount)
@@ -4249,24 +4251,28 @@ namespace TABCoopMod.Determinism
             int midpointMode = detPhysActive ? ZombieMidpointCanceller.ModeOff : ZombieMidpointCanceller.BeginPhysicsStep(posScaleInt, velScaleInt, workerCount);
 
             long tPhys1Start = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
+            int chunkCount;
             if (workerCount == 1)
             {
-                ProcessPhysicsReadbackWorker(0, bodies, start, end, posScaleInt, posScale, invPosScale, velScaleInt, velScale, invVelScale, nCells, maxCoord, collectPull, pullColdScan, activePullSet, midpointMode, heteroUlp, heteroTick);
+                chunkCount = 1;
+                ProcessPhysicsReadbackWorker(0, 0, bodies, start, end, posScaleInt, posScale, invPosScale, velScaleInt, velScale, invVelScale, nCells, maxCoord, collectPull, pullColdScan, activePullSet, midpointMode, heteroUlp, heteroTick);
             }
             else
             {
-                SimWorkerPool.Shared.Run(workerCount, w =>
+                chunkCount = Math.Min(MaxPhysicsChunks, Math.Max(workerCount * 4, total / 512));
+                if (chunkCount > total) chunkCount = total;
+                SimWorkerPool.Shared.RunChunksWithWorker(chunkCount, workerCount, (c, wid) =>
                 {
-                    int wStart = start + (int)(((long)total * w) / workerCount);
-                    int wEnd = start + (int)(((long)total * (w + 1)) / workerCount);
-                    ProcessPhysicsReadbackWorker(w, bodies, wStart, wEnd, posScaleInt, posScale, invPosScale, velScaleInt, velScale, invVelScale, nCells, maxCoord, collectPull, pullColdScan, activePullSet, midpointMode, heteroUlp, heteroTick);
+                    int cStart = start + (int)(((long)total * c) / chunkCount);
+                    int cEnd = start + (int)(((long)total * (c + 1)) / chunkCount);
+                    ProcessPhysicsReadbackWorker(c, wid, bodies, cStart, cEnd, posScaleInt, posScale, invPosScale, velScaleInt, velScale, invVelScale, nCells, maxCoord, collectPull, pullColdScan, activePullSet, midpointMode, heteroUlp, heteroTick);
                 });
             }
             long tPhys2AStart = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
 
             if (collectPull)
             {
-                _physPullWorkerCount = workerCount;
+                _physPullWorkerCount = chunkCount;
                 _physPullLevel = DXLevel.Current;
             }
 
@@ -4274,15 +4280,15 @@ namespace TABCoopMod.Determinism
             int totalDyn = 0;
             var setLastPos = _physSetRawLastPos;
 
-            // Phase 2A: Drain ALL remaining native non-crossed Chipmunk writes in ascending body index order first,
+            // Phase 2A: Drain ALL remaining native non-crossed Chipmunk writes in ascending chunk & body index order first,
             // matching workerCount==1 ordering before any CrossedBodyWrite (which invokes ent.Position / grid updates).
             bool directPhysSeq = NativePhysicsDirectAccessor.IsEnabled;
-            for (int w = 0; w < workerCount; w++)
+            for (int c = 0; c < chunkCount; c++)
             {
-                totalModified += _physModCounts[w];
-                totalDyn += _physDynCounts[w];
+                totalModified += _physModCounts[c];
+                totalDyn += _physDynCounts[c];
 
-                var nq = _physNativeQueues[w];
+                var nq = _physNativeQueues[c];
                 for (int i = 0; i < nq.Count; i++)
                 {
                     var item = nq[i];
@@ -4297,12 +4303,12 @@ namespace TABCoopMod.Determinism
             }
 
             // Phase 2B: Drain ALL crossed writes (Chipmunk + managed ent.Position / DXWorldGrid.SetNewCellFor)
-            // sequentially in ascending worker + body index order.
+            // sequentially in ascending chunk + body index order.
             long tPhys2BStart = samplePerf ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
             int crossedTotal = 0;
-            for (int w = 0; w < workerCount; w++)
+            for (int ch = 0; ch < chunkCount; ch++)
             {
-                var cq = _physCrossedQueues[w];
+                var cq = _physCrossedQueues[ch];
                 crossedTotal += cq.Count;
                 for (int i = 0; i < cq.Count; i++)
                 {

@@ -2682,6 +2682,368 @@ namespace TABCoopMod.Tests
             Assert.Equal(Math.Round(qy1 * posScale), qy1 * posScale);
         }
 
+        [Fact]
+        public void HybridCpuTopology_ClassifiesHomogeneousTwoTierAndThreeTierCpusSafely()
+        {
+            // 1) Homogeneous 6C/12T desktop (e.g. AMD Ryzen 5 9600X): zero CPU-set restrictions, NCores untouched.
+            var ryzen9600x = new HybridCpuTopology.CpuSetRecord[12];
+            for (int i = 0; i < 12; i++)
+            {
+                ryzen9600x[i] = new HybridCpuTopology.CpuSetRecord
+                {
+                    Id = (uint)(0x100 + i),
+                    LogicalProcessorIndex = (byte)i,
+                    CoreIndex = (byte)(i / 2),
+                    LastLevelCacheIndex = 0,
+                    EfficiencyClass = 0
+                };
+            }
+            var p9600 = HybridCpuTopology.AnalyzeCpuSets(ryzen9600x);
+            Assert.True(p9600.Supported);
+            Assert.False(p9600.IsHybrid);
+            Assert.False(p9600.HasSocLpeCores);
+            Assert.Equal(6, p9600.TotalPhysicalCount);
+            Assert.Equal(12, p9600.RecommendedRenderNCores);
+
+            // 2) Homogeneous dual-CCD 16C/32T desktop (e.g. Ryzen 9 9950X): never excludes CCDs, caps NCores to 12.
+            var ryzen9950x = new HybridCpuTopology.CpuSetRecord[32];
+            for (int i = 0; i < 32; i++)
+            {
+                ryzen9950x[i] = new HybridCpuTopology.CpuSetRecord
+                {
+                    Id = (uint)(0x200 + i),
+                    LogicalProcessorIndex = (byte)i,
+                    CoreIndex = (byte)(i / 2),
+                    LastLevelCacheIndex = (byte)(i >= 16 ? 1 : 0),
+                    EfficiencyClass = 0
+                };
+            }
+            var p9950 = HybridCpuTopology.AnalyzeCpuSets(ryzen9950x);
+            Assert.False(p9950.IsHybrid);
+            Assert.False(p9950.HasSocLpeCores);
+            Assert.Equal(32, p9950.ComputeTileCpuSetIds.Length);
+            Assert.Equal(12, p9950.RecommendedRenderNCores);
+
+            // 3) 2-tier Intel 13th/14th Gen desktop (6P/12T + 8E/8T = 20T, shared L3): NEVER excludes E-cores.
+            var i5_13600k = new HybridCpuTopology.CpuSetRecord[20];
+            for (int i = 0; i < 12; i++)
+            {
+                i5_13600k[i] = new HybridCpuTopology.CpuSetRecord
+                {
+                    Id = (uint)(0x300 + i),
+                    LogicalProcessorIndex = (byte)i,
+                    CoreIndex = (byte)(i / 2),
+                    LastLevelCacheIndex = 0,
+                    EfficiencyClass = 1
+                };
+            }
+            for (int i = 0; i < 8; i++)
+            {
+                i5_13600k[12 + i] = new HybridCpuTopology.CpuSetRecord
+                {
+                    Id = (uint)(0x300 + 12 + i),
+                    LogicalProcessorIndex = (byte)(12 + i),
+                    CoreIndex = (byte)(6 + i),
+                    LastLevelCacheIndex = 0,
+                    EfficiencyClass = 0
+                };
+            }
+            var p13600 = HybridCpuTopology.AnalyzeCpuSets(i5_13600k);
+            Assert.True(p13600.IsHybrid);
+            Assert.False(p13600.HasSocLpeCores);
+            Assert.Equal(6, p13600.PCorePhysicalCount);
+            Assert.Equal(8, p13600.ComputeECorePhysicalCount);
+            Assert.Equal(20, p13600.ComputeTileCpuSetIds.Length);
+            Assert.Equal(8, p13600.RecommendedRenderNCores);
+
+            // 4) 2-tier AMD Strix Point (4 Zen5 / 8T LLC=0 + 8 Zen5c / 16T LLC=1): NEVER excludes Zen5c.
+            var strix = new HybridCpuTopology.CpuSetRecord[24];
+            for (int i = 0; i < 8; i++)
+            {
+                strix[i] = new HybridCpuTopology.CpuSetRecord
+                {
+                    Id = (uint)(0x400 + i),
+                    LogicalProcessorIndex = (byte)i,
+                    CoreIndex = (byte)(i / 2),
+                    LastLevelCacheIndex = 0,
+                    EfficiencyClass = 1
+                };
+            }
+            for (int i = 0; i < 16; i++)
+            {
+                strix[8 + i] = new HybridCpuTopology.CpuSetRecord
+                {
+                    Id = (uint)(0x400 + 8 + i),
+                    LogicalProcessorIndex = (byte)(8 + i),
+                    CoreIndex = (byte)(4 + i / 2),
+                    LastLevelCacheIndex = 1,
+                    EfficiencyClass = 0
+                };
+            }
+            var pStrix = HybridCpuTopology.AnalyzeCpuSets(strix);
+            Assert.True(pStrix.IsHybrid);
+            Assert.False(pStrix.HasSocLpeCores);
+            Assert.Equal(24, pStrix.ComputeTileCpuSetIds.Length);
+            Assert.Equal(6, pStrix.RecommendedRenderNCores);
+
+            // 5) 3-tier Intel Meteor Lake Core Ultra 7 155H (6P/12T Eff=2 LLC=0 + 8E/8T Eff=1 LLC=0 + 2LPE/2T Eff=0 LLC=1):
+            // Excludes ONLY the 2 L3-less SoC LP-E cores and caps render NCores from 22 -> 8.
+            var u7_155h = new HybridCpuTopology.CpuSetRecord[22];
+            for (int i = 0; i < 12; i++)
+            {
+                u7_155h[i] = new HybridCpuTopology.CpuSetRecord
+                {
+                    Id = (uint)(0x500 + i),
+                    LogicalProcessorIndex = (byte)i,
+                    CoreIndex = (byte)(i / 2),
+                    LastLevelCacheIndex = 0,
+                    EfficiencyClass = 2
+                };
+            }
+            for (int i = 0; i < 8; i++)
+            {
+                u7_155h[12 + i] = new HybridCpuTopology.CpuSetRecord
+                {
+                    Id = (uint)(0x500 + 12 + i),
+                    LogicalProcessorIndex = (byte)(12 + i),
+                    CoreIndex = (byte)(6 + i),
+                    LastLevelCacheIndex = 0,
+                    EfficiencyClass = 1
+                };
+            }
+            for (int i = 0; i < 2; i++)
+            {
+                u7_155h[20 + i] = new HybridCpuTopology.CpuSetRecord
+                {
+                    Id = (uint)(0x500 + 20 + i),
+                    LogicalProcessorIndex = (byte)(20 + i),
+                    CoreIndex = (byte)(14 + i),
+                    LastLevelCacheIndex = 1,
+                    EfficiencyClass = 0
+                };
+            }
+            var p155h = HybridCpuTopology.AnalyzeCpuSets(u7_155h);
+            Assert.True(p155h.IsHybrid);
+            Assert.True(p155h.HasSocLpeCores);
+            Assert.Equal(3, p155h.DistinctEfficiencyClasses);
+            Assert.Equal(6, p155h.PCorePhysicalCount);
+            Assert.Equal(12, p155h.PCoreCpuSetIds.Length);
+            Assert.Equal(8, p155h.ComputeECorePhysicalCount);
+            Assert.Equal(2, p155h.SocLpeLogicalCount);
+            Assert.Equal(20, p155h.ComputeTileCpuSetIds.Length);
+            Assert.Equal(8, p155h.RecommendedRenderNCores);
+            Assert.DoesNotContain(0x500u + 20u, p155h.ComputeTileCpuSetIds);
+            Assert.DoesNotContain(0x500u + 21u, p155h.ComputeTileCpuSetIds);
+
+            // 6) Real Windows 11 Meteor Lake 155H 2-EfficiencyClass split-LLC reporting:
+            //    6P/12T (Eff=1, LLC=0) + 8E/8T (Eff=0, LLC=0) + 2LPE/2T (Eff=0, LLC=1), WITH all P-cores dynamically Parked at launch!
+            var u7_155h_win11 = new HybridCpuTopology.CpuSetRecord[22];
+            for (int i = 0; i < 12; i++)
+            {
+                u7_155h_win11[i] = new HybridCpuTopology.CpuSetRecord
+                {
+                    Id = (uint)(0x600 + i),
+                    LogicalProcessorIndex = (byte)i,
+                    CoreIndex = (byte)(i / 2),
+                    LastLevelCacheIndex = 0,
+                    EfficiencyClass = 1,
+                    Parked = true // Transient Windows 11 Core Parking at idle launch MUST NOT drop P-cores!
+                };
+            }
+            for (int i = 0; i < 8; i++)
+            {
+                u7_155h_win11[12 + i] = new HybridCpuTopology.CpuSetRecord
+                {
+                    Id = (uint)(0x600 + 12 + i),
+                    LogicalProcessorIndex = (byte)(12 + i),
+                    CoreIndex = (byte)(6 + i),
+                    LastLevelCacheIndex = 0,
+                    EfficiencyClass = 0
+                };
+            }
+            for (int i = 0; i < 2; i++)
+            {
+                u7_155h_win11[20 + i] = new HybridCpuTopology.CpuSetRecord
+                {
+                    Id = (uint)(0x600 + 20 + i),
+                    LogicalProcessorIndex = (byte)(20 + i),
+                    CoreIndex = (byte)(14 + i),
+                    LastLevelCacheIndex = 1,
+                    EfficiencyClass = 0
+                };
+            }
+            var p155hWin11 = HybridCpuTopology.AnalyzeCpuSets(u7_155h_win11);
+            Assert.True(p155hWin11.IsHybrid);
+            Assert.True(p155hWin11.HasSocLpeCores);
+            Assert.Equal(2, p155hWin11.DistinctEfficiencyClasses);
+            Assert.Equal(12, p155hWin11.ParkedDiagnosticCount);
+            Assert.Equal(6, p155hWin11.PCorePhysicalCount);
+            Assert.Equal(12, p155hWin11.PCoreCpuSetIds.Length);
+            Assert.Equal(8, p155hWin11.ComputeECorePhysicalCount);
+            Assert.Equal(2, p155hWin11.SocLpeLogicalCount);
+            Assert.Equal(20, p155hWin11.ComputeTileCpuSetIds.Length);
+            Assert.Equal(8, p155hWin11.RecommendedRenderNCores);
+            Assert.DoesNotContain(0x600u + 20u, p155hWin11.ComputeTileCpuSetIds);
+            Assert.DoesNotContain(0x600u + 21u, p155hWin11.ComputeTileCpuSetIds);
+
+            // 7) Intel Lunar Lake (4P/4T Eff=1 LLC=0 + 4LPE/4T Eff=0 LLC=1): no on-LLC E-cores and <8 Compute LPs -> NEVER excludes.
+            var lunarLake = new HybridCpuTopology.CpuSetRecord[8];
+            for (int i = 0; i < 4; i++)
+            {
+                lunarLake[i] = new HybridCpuTopology.CpuSetRecord { Id = (uint)(0x700 + i), CoreIndex = (byte)i, LastLevelCacheIndex = 0, EfficiencyClass = 1 };
+                lunarLake[4 + i] = new HybridCpuTopology.CpuSetRecord { Id = (uint)(0x704 + i), CoreIndex = (byte)(4 + i), LastLevelCacheIndex = 1, EfficiencyClass = 0 };
+            }
+            var pLunar = HybridCpuTopology.AnalyzeCpuSets(lunarLake);
+            Assert.True(pLunar.IsHybrid);
+            Assert.False(pLunar.HasSocLpeCores);
+            Assert.Equal(8, pLunar.ComputeTileCpuSetIds.Length);
+
+            // 8) Homogeneous 8C/16T (7800X3D) & multi-group >64-core server: monotonic NCores == 12, distinct groups.
+            var ryzen7800 = new HybridCpuTopology.CpuSetRecord[16];
+            for (int i = 0; i < 16; i++)
+                ryzen7800[i] = new HybridCpuTopology.CpuSetRecord { Id = (uint)(0x800 + i), CoreIndex = (byte)(i / 2), LastLevelCacheIndex = 0, EfficiencyClass = 0 };
+            var p7800 = HybridCpuTopology.AnalyzeCpuSets(ryzen7800);
+            Assert.False(p7800.IsHybrid);
+            Assert.Equal(12, p7800.RecommendedRenderNCores);
+
+            var server128 = new HybridCpuTopology.CpuSetRecord[128];
+            for (int i = 0; i < 128; i++)
+                server128[i] = new HybridCpuTopology.CpuSetRecord { Id = (uint)(0x900 + i), Group = (ushort)(i / 64), CoreIndex = (byte)((i % 64) / 2), LastLevelCacheIndex = (byte)(i / 16), EfficiencyClass = 0 };
+            var pSrv = HybridCpuTopology.AnalyzeCpuSets(server128);
+            Assert.False(pSrv.IsHybrid);
+            Assert.Equal(64, pSrv.TotalPhysicalCount);
+            Assert.Equal(12, pSrv.RecommendedRenderNCores);
+
+            // 9) TABCOOP_DISABLE_HYBRID_OPT=1 must short-circuit BEFORE first Current probe and no-op cleanly.
+            string prevDisableEnv = Environment.GetEnvironmentVariable("TABCOOP_DISABLE_HYBRID_OPT");
+            try
+            {
+                Environment.SetEnvironmentVariable("TABCOOP_DISABLE_HYBRID_OPT", "1");
+                HybridCpuTopology.ResetCachedStateForTests();
+                Assert.True(HybridCpuTopology.IsDisabledByEnv);
+                HybridCpuTopology.ApplyLowPriorityBackgroundHint();
+                HybridCpuTopology.ApplySimWorkerThreadHint(0);
+                Assert.False(HybridCpuTopology.Current.Supported);
+                Assert.False(HybridCpuTopology.ConfigureProcessAndResolveRenderCores(12, out int targetN, out bool appliedProc));
+                Assert.Equal(12, targetN);
+                Assert.False(appliedProc);
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable("TABCOOP_DISABLE_HYBRID_OPT", prevDisableEnv);
+                HybridCpuTopology.ResetCachedStateForTests();
+            }
+
+            // 10) Null/Wine/Proton fallback must never throw.
+            var pFallback = HybridCpuTopology.AnalyzeCpuSets(null);
+            Assert.False(pFallback.Supported);
+            Assert.False(pFallback.IsHybrid);
+            Assert.False(pFallback.HasSocLpeCores);
+            Assert.True(pFallback.RecommendedRenderNCores >= 1);
+        }
+
+        [Fact]
+        public void RenderBoundLowFpsCatchupBudget_ExpandsOnlyWhenCpuHasHeadroom()
+        {
+            // Normal 60 FPS desktop (pureRender=16ms): completely unchanged.
+            Assert.Equal(2, DeterministicSandboxPatches.ComputeOneXRenderDecoupleMaxTicks(16.0, 16.7));
+            Assert.Equal(62.0, DeterministicSandboxPatches.ComputeCatchupFrameBudgetMs(1.0, 16.0, isClientCatchingUp: false, pureRenderElapsedMs: 16.0));
+
+            // CPU-saturated peer (estSingle >= 29.5ms): NEVER expands budget or maxTicks even when render is slow.
+            Assert.Equal(2, DeterministicSandboxPatches.ComputeOneXRenderDecoupleMaxTicks(31.0, 75.0));
+            Assert.Equal(52.0, DeterministicSandboxPatches.ComputeCatchupFrameBudgetMs(1.0, 31.0, isClientCatchingUp: false, pureRenderElapsedMs: 75.0));
+
+            // Render-bound while CPU simulation has headroom (e.g. Ultra 7 155H zoomed-out 3P 900% wave):
+            // expands maxTicks to 3 and allows bounded post-render simulation work clamped to <=120ms.
+            Assert.Equal(3, DeterministicSandboxPatches.ComputeOneXRenderDecoupleMaxTicks(20.5, 68.6));
+            Assert.Equal(112.6, DeterministicSandboxPatches.ComputeCatchupFrameBudgetMs(1.0, 20.5, isClientCatchingUp: false, pureRenderElapsedMs: 68.6), 4);
+            Assert.Equal(114.0, DeterministicSandboxPatches.ComputeCatchupFrameBudgetMs(1.0, 27.0, isClientCatchingUp: false, pureRenderElapsedMs: 84.0), 4);
+            // Total frame ceiling is strictly capped at 120ms (>=8.3 FPS UI responsiveness).
+            Assert.Equal(120.0, DeterministicSandboxPatches.ComputeCatchupFrameBudgetMs(1.0, 18.0, isClientCatchingUp: false, pureRenderElapsedMs: 95.0));
+            // Fast render (<40ms) with slow Tick#1 CPU wait MUST NOT trigger render-bound expansion.
+            Assert.Equal(2, DeterministicSandboxPatches.ComputeOneXRenderDecoupleMaxTicks(24.0, 22.0));
+            Assert.Equal(62.0, DeterministicSandboxPatches.ComputeCatchupFrameBudgetMs(1.0, 24.0, isClientCatchingUp: false, pureRenderElapsedMs: 22.0));
+        }
+
+        [Fact]
+        public void SimWorkerPool_RunChunksWithWorker_EdgeCases_SharedPoolDisposeSafety_And_LodInvalidate()
+        {
+            const int ChunkCount = 32;
+            const int Workers = 6;
+            using (var pool = new SimWorkerPool("TestChunks-"))
+            {
+                int[] hitCount = new int[ChunkCount];
+                int[] outVal = new int[ChunkCount];
+
+                pool.RunChunksWithWorker(ChunkCount, Workers, (c, wid) =>
+                {
+                    Assert.InRange(wid, 0, Workers - 1);
+                    System.Threading.Interlocked.Increment(ref hitCount[c]);
+                    outVal[c] = c * 17 + 3;
+                });
+
+                for (int c = 0; c < ChunkCount; c++)
+                {
+                    Assert.Equal(1, hitCount[c]);
+                    Assert.Equal(c * 17 + 3, outVal[c]);
+                }
+
+                // Edge case 1: chunkCount < requestedWorkers
+                int[] smallHits = new int[3];
+                pool.RunChunksWithWorker(3, 8, (c, wid) =>
+                {
+                    Assert.InRange(wid, 0, 2);
+                    System.Threading.Interlocked.Increment(ref smallHits[c]);
+                });
+                Assert.Equal(new[] { 1, 1, 1 }, smallHits);
+
+                // Edge case 2: reentrant nested call must fall back sequentially on workerIdx == 0 without deadlocking
+                int nestedCount = 0;
+                pool.RunChunksWithWorker(4, 4, (outerC, outerW) =>
+                {
+                    if (outerC == 0)
+                    {
+                        pool.RunChunksWithWorker(5, 4, (innerC, innerW) =>
+                        {
+                            Assert.Equal(0, innerW);
+                            System.Threading.Interlocked.Increment(ref nestedCount);
+                        });
+                    }
+                });
+                Assert.Equal(5, nestedCount);
+
+                // Edge case 3: exception propagation leaves pool healthy for subsequent calls
+                Assert.Throws<InvalidOperationException>(() =>
+                    pool.RunChunksWithWorker(8, 4, (c, wid) =>
+                    {
+                        if (c == 3) throw new InvalidOperationException("synthetic chunk fault");
+                    }));
+                int recovered = 0;
+                pool.RunChunksWithWorker(6, 4, (c, wid) => System.Threading.Interlocked.Increment(ref recovered));
+                Assert.Equal(6, recovered);
+            }
+
+            // Edge case 4: Disposing DeterministicPhysicsWorkerPool (shared facade) MUST leave SimWorkerPool.Shared intact
+            var physPool = new TABCoopMod.Determinism.DeterministicPhysics.DeterministicPhysicsWorkerPool();
+            physPool.EnsureWorkers(4);
+            int sharedHits = 0;
+            physPool.Run(_ => System.Threading.Interlocked.Increment(ref sharedHits));
+            Assert.Equal(4, sharedHits);
+            physPool.Dispose();
+
+            int afterDisposeHits = 0;
+            SimWorkerPool.Shared.Run(4, _ => System.Threading.Interlocked.Increment(ref afterDisposeHits));
+            Assert.Equal(4, afterDisposeHits);
+
+            // Edge case 5: ZombieSimulationLodManager.Invalidate() clears dirty _parWorkerSwarmSeen arrays
+            var fSeen = typeof(ZombieSimulationLodManager).GetField("_parWorkerSwarmSeen", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+            var seenArr = (byte[][])fSeen.GetValue(null);
+            seenArr[0] = new byte[16];
+            seenArr[0][7] = 1;
+            ZombieSimulationLodManager.Invalidate();
+            Assert.Equal((byte)0, seenArr[0][7]);
+        }
+
         private sealed class StubActiveTransport : TABCoopMod.Networking.INetworkTransport
         {
             private static readonly List<TABCoopMod.Networking.PeerInfo> EmptyPeers = new List<TABCoopMod.Networking.PeerInfo>(0);

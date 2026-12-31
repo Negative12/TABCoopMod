@@ -28,6 +28,7 @@ namespace TABCoopMod.Determinism
     internal static class SwarmAlgorithmicOptManager
     {
         private const int MaxWorkers = 8;
+        private const int MaxParallelChunks = 32;
         private const int MaxCellCrowdDensity = 5;
 
         // =====================================================================
@@ -493,11 +494,11 @@ namespace TABCoopMod.Determinism
                         _fastIsEntityJumping = (Func<DXEntity, bool>)dm.CreateDelegate(typeof(Func<DXEntity, bool>));
                     }
 
-                    _phys1FallbackQueues = new List<int>[MaxWorkers];
-                    for (int w = 0; w < MaxWorkers; w++)
-                        _phys1FallbackQueues[w] = new List<int>(256);
-                    _phys1FastCounts = new long[MaxWorkers];
-                    _phys1SkipCounts = new long[MaxWorkers];
+                    _phys1FallbackQueues = new List<int>[MaxParallelChunks];
+                    for (int c = 0; c < MaxParallelChunks; c++)
+                        _phys1FallbackQueues[c] = new List<int>(128);
+                    _phys1FastCounts = new long[MaxParallelChunks];
+                    _phys1SkipCounts = new long[MaxParallelChunks];
 
                     _metaValid = _fastEvalParallelSteer != null && _fastFlatZombieStep != null;
                     ModLogger.Info($"[Perf] Compiled SwarmAlgorithmicOptManager zero-reflection delegates (valid={_metaValid}, m4={_fastGetPower != null}, m6={_fastGetKinematicInfo != null}).");
@@ -1638,30 +1639,34 @@ namespace TABCoopMod.Determinism
 
             bool samplePerf = DeterministicSandboxPatches.DiagPerfSamplingActive;
 
+            int chunkCount;
             if (workerCount <= 1)
             {
                 workerCount = 1;
+                chunkCount = 1;
                 RunParallelPhys1Worker(0, bodies, start, end, simTimeInt, hasDorm, dormArr, dormIdArr, dormStamp, detPhys);
             }
             else
             {
-                SimWorkerPool.Shared.Run(workerCount, w =>
+                chunkCount = Math.Min(MaxParallelChunks, Math.Max(workerCount * 4, total / 512));
+                if (chunkCount > total) chunkCount = total;
+                SimWorkerPool.Shared.RunChunks(chunkCount, workerCount, c =>
                 {
-                    int wStart = start + (int)(((long)total * w) / workerCount);
-                    int wEnd = start + (int)(((long)total * (w + 1)) / workerCount);
-                    RunParallelPhys1Worker(w, bodies, wStart, wEnd, simTimeInt, hasDorm, dormArr, dormIdArr, dormStamp, detPhys);
+                    int cStart = start + (int)(((long)total * c) / chunkCount);
+                    int cEnd = start + (int)(((long)total * (c + 1)) / chunkCount);
+                    RunParallelPhys1Worker(c, bodies, cStart, cEnd, simTimeInt, hasDorm, dormArr, dormIdArr, dormStamp, detPhys);
                 });
             }
 
-            // Phase 1B: Drain all sleeping-island / non-standard / braking bodies strictly in ascending index order.
+            // Phase 1B: Drain all sleeping-island / non-standard / braking bodies strictly in ascending chunk & index order.
             long totalFast = 0;
             long totalFallback = 0;
             long totalSkip = 0;
-            for (int w = 0; w < workerCount; w++)
+            for (int c = 0; c < chunkCount; c++)
             {
-                totalFast += _phys1FastCounts[w];
-                totalSkip += _phys1SkipCounts[w];
-                var fb = _phys1FallbackQueues[w];
+                totalFast += _phys1FastCounts[c];
+                totalSkip += _phys1SkipCounts[c];
+                var fb = _phys1FallbackQueues[c];
                 int fbCount = fb.Count;
                 totalFallback += fbCount;
                 for (int k = 0; k < fbCount; k++)
@@ -1685,7 +1690,7 @@ namespace TABCoopMod.Determinism
         }
 
         private static void RunParallelPhys1Worker(
-            int workerIdx,
+            int chunkIdx,
             List<DXPhysicBody> bodies,
             int sliceStart,
             int sliceEnd,
@@ -1696,7 +1701,7 @@ namespace TABCoopMod.Determinism
             int dormStamp,
             bool detPhys)
         {
-            var fb = _phys1FallbackQueues[workerIdx];
+            var fb = _phys1FallbackQueues[chunkIdx];
             fb.Clear();
             long fastCount = 0;
             long skipCount = 0;
@@ -1904,8 +1909,8 @@ namespace TABCoopMod.Determinism
                 fastCount++;
             }
 
-            _phys1FastCounts[workerIdx] = fastCount;
-            _phys1SkipCounts[workerIdx] = skipCount;
+            _phys1FastCounts[chunkIdx] = fastCount;
+            _phys1SkipCounts[chunkIdx] = skipCount;
         }
 
         // =====================================================================
@@ -3431,15 +3436,15 @@ namespace TABCoopMod.Determinism
 
         private static List<KinStepItem>[] CreateKinCrossQueues()
         {
-            var arr = new List<KinStepItem>[MaxWorkers];
-            for (int i = 0; i < MaxWorkers; i++) arr[i] = new List<KinStepItem>(512);
+            var arr = new List<KinStepItem>[MaxParallelChunks];
+            for (int i = 0; i < MaxParallelChunks; i++) arr[i] = new List<KinStepItem>(256);
             return arr;
         }
 
         private static List<int>[] CreateKinRemoveQueues()
         {
-            var arr = new List<int>[MaxWorkers];
-            for (int i = 0; i < MaxWorkers; i++) arr[i] = new List<int>(64);
+            var arr = new List<int>[MaxParallelChunks];
+            for (int i = 0; i < MaxParallelChunks; i++) arr[i] = new List<int>(32);
             return arr;
         }
 
@@ -4863,34 +4868,38 @@ namespace TABCoopMod.Determinism
                 ? Math.Min(MaxWorkers, Math.Max(1, TestHarnessConfig.ParallelWorkers))
                 : 1;
 
-            // Phase A: Evaluate steering & handle same-cell moves in parallel (zero DXWorldGrid contention).
+            // Phase A: Evaluate steering & handle same-cell moves in parallel via dynamic work-stealing chunks.
+            int kinChunks;
             if (workers <= 1)
             {
+                kinChunks = 1;
                 AdvanceKinematicPhaseA(0, 0, count, g0, g1, nCells, posScaleInt, stepParity);
             }
             else
             {
-                SimWorkerPool.Shared.Run(workers, w =>
+                kinChunks = Math.Min(MaxParallelChunks, Math.Max(workers * 4, count / 256));
+                if (kinChunks > count) kinChunks = count;
+                SimWorkerPool.Shared.RunChunks(kinChunks, workers, c =>
                 {
-                    int wStart = (int)(((long)count * w) / workers);
-                    int wEnd = (int)(((long)count * (w + 1)) / workers);
-                    AdvanceKinematicPhaseA(w, wStart, wEnd, g0, g1, nCells, posScaleInt, stepParity);
+                    int cStart = (int)(((long)count * c) / kinChunks);
+                    int cEnd = (int)(((long)count * (c + 1)) / kinChunks);
+                    AdvanceKinematicPhaseA(c, cStart, cEnd, g0, g1, nCells, posScaleInt, stepParity);
                 });
             }
 
-            // Phase B: Sequential commit ONLY for cross-cell moves (and rare unparks/removals) in ascending Entity.ID order.
+            // Phase B: Sequential commit ONLY for cross-cell moves (and rare unparks/removals) in ascending chunk & Entity.ID order.
             long queuedSteps = 0;
             bool anyRemovals = false;
             byte[] crowd = _crowdCellCount;
             int[] flankX = _flankCandX;
             int[] flankY = _flankCandY;
 
-            for (int w = 0; w < workers; w++)
+            for (int c = 0; c < kinChunks; c++)
             {
-                if (_kinWorkerRemoveQueues[w].Count > 0)
+                if (_kinWorkerRemoveQueues[c].Count > 0)
                     anyRemovals = true;
 
-                var cq = _kinWorkerCrossQueues[w];
+                var cq = _kinWorkerCrossQueues[c];
                 int cqCount = cq.Count;
                 for (int i = 0; i < cqCount; i++)
                 {
@@ -4974,9 +4983,9 @@ namespace TABCoopMod.Determinism
             {
                 int writeIdx = 0;
                 int readIdx = 0;
-                for (int w = 0; w < workers; w++)
+                for (int c = 0; c < kinChunks; c++)
                 {
-                    var rq = _kinWorkerRemoveQueues[w];
+                    var rq = _kinWorkerRemoveQueues[c];
                     int rqCount = rq.Count;
                     for (int k = 0; k < rqCount; k++)
                     {
@@ -5024,7 +5033,7 @@ namespace TABCoopMod.Determinism
         }
 
         private static void AdvanceKinematicPhaseA(
-            int workerIdx,
+            int chunkIdx,
             int start,
             int end,
             int g0,
@@ -5033,8 +5042,8 @@ namespace TABCoopMod.Determinism
             int posScaleInt,
             int stepParity)
         {
-            var cq = _kinWorkerCrossQueues[workerIdx];
-            var rq = _kinWorkerRemoveQueues[workerIdx];
+            var cq = _kinWorkerCrossQueues[chunkIdx];
+            var rq = _kinWorkerRemoveQueues[chunkIdx];
             cq.Clear();
             rq.Clear();
 
@@ -5195,10 +5204,10 @@ namespace TABCoopMod.Determinism
             _parkedRawIdxOccupants.Clear();
             Array.Clear(_kinematicOrderedArr, 0, _kinematicOrderedCount);
             _kinematicOrderedCount = 0;
-            for (int w = 0; w < MaxWorkers; w++)
+            for (int c = 0; c < MaxParallelChunks; c++)
             {
-                _kinWorkerCrossQueues[w].Clear();
-                _kinWorkerRemoveQueues[w].Clear();
+                _kinWorkerCrossQueues[c].Clear();
+                _kinWorkerRemoveQueues[c].Clear();
             }
             _kinematicCount = 0;
             _farKinematicEngaged = false;

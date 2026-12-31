@@ -145,17 +145,18 @@ namespace TABCoopMod.Determinism
         private const byte PreAct_ParallelDone = 9;
 
         private const int MaxParallelLogicWorkers = 8;
-        private static readonly int[][] _parSeqQueues = new int[MaxParallelLogicWorkers][];
-        private static readonly int[] _parSeqCounts = new int[MaxParallelLogicWorkers];
-        private static readonly int[][] _parZone0Queues = new int[MaxParallelLogicWorkers][];
-        private static readonly int[] _parZone0Counts = new int[MaxParallelLogicWorkers];
+        private const int MaxParallelLogicChunks = 32;
+        private static readonly int[][] _parSeqQueues = new int[MaxParallelLogicChunks][];
+        private static readonly int[] _parSeqCounts = new int[MaxParallelLogicChunks];
+        private static readonly int[][] _parZone0Queues = new int[MaxParallelLogicChunks][];
+        private static readonly int[] _parZone0Counts = new int[MaxParallelLogicChunks];
         private static readonly byte[][] _parWorkerSwarmSeen = new byte[MaxParallelLogicWorkers][];
         private static readonly int[][] _parWorkerSwarmTouched = new int[MaxParallelLogicWorkers][];
         private static readonly int[] _parWorkerSwarmTouchedCounts = new int[MaxParallelLogicWorkers];
-        private static readonly int[] _parWorkerZombieTotals = new int[MaxParallelLogicWorkers];
-        private static readonly long[] _parWorkerFlatHits = new long[MaxParallelLogicWorkers];
-        private static readonly long[] _parWorkerBehLodSkipped = new long[MaxParallelLogicWorkers];
-        private static readonly long[] _parWorkerParallelLogicHits = new long[MaxParallelLogicWorkers];
+        private static readonly int[] _parChunkZombieTotals = new int[MaxParallelLogicChunks];
+        private static readonly long[] _parChunkFlatHits = new long[MaxParallelLogicChunks];
+        private static readonly long[] _parChunkBehLodSkipped = new long[MaxParallelLogicChunks];
+        private static readonly long[] _parChunkParallelLogicHits = new long[MaxParallelLogicChunks];
 
         private struct LodPreSlot
         {
@@ -356,6 +357,14 @@ namespace TABCoopMod.Determinism
             Array.Clear(_nextSwarmTiles, 0, _nextSwarmTiles.Length);
             Array.Clear(_entityDormantSimTick, 0, _entityDormantSimTick.Length);
             Array.Clear(_entityDormantIdByRawIdx, 0, _entityDormantIdByRawIdx.Length);
+            for (int w = 0; w < MaxParallelLogicWorkers; w++)
+            {
+                if (_parWorkerSwarmSeen[w] != null)
+                    Array.Clear(_parWorkerSwarmSeen[w], 0, _parWorkerSwarmSeen[w].Length);
+                _parWorkerSwarmTouchedCounts[w] = 0;
+            }
+            Array.Clear(_parSeqCounts, 0, _parSeqCounts.Length);
+            Array.Clear(_parZone0Counts, 0, _parZone0Counts.Length);
             Zone0FourColorParallelExecutor.Reset();
             ClearDormantBucketsOnReset(restoreLiveMasks: false);
         }
@@ -1132,20 +1141,24 @@ namespace TABCoopMod.Determinism
             }
         }
 
-        private static void EnsureParallelLogicBuffers(int wCount, int initialCount, int tileLen)
+        private static void EnsureParallelLogicBuffers(int wCount, int chunkCount, int initialCount, int tileLen)
         {
-            int perWorkerCap = Math.Max(256, (initialCount / Math.Max(1, wCount)) + 512);
+            int perChunkCap = Math.Max(128, (initialCount / Math.Max(1, chunkCount)) + 128);
             int swarmCap = Math.Max(MaxTileDim * MaxTileDim, tileLen);
+            for (int c = 0; c < chunkCount; c++)
+            {
+                if (_parSeqQueues[c] == null || _parSeqQueues[c].Length < perChunkCap)
+                    _parSeqQueues[c] = new int[perChunkCap];
+                if (_parZone0Queues[c] == null || _parZone0Queues[c].Length < perChunkCap)
+                    _parZone0Queues[c] = new int[perChunkCap];
+            }
             for (int w = 0; w < wCount; w++)
             {
-                if (_parSeqQueues[w] == null || _parSeqQueues[w].Length < perWorkerCap)
-                    _parSeqQueues[w] = new int[perWorkerCap];
-                if (_parZone0Queues[w] == null || _parZone0Queues[w].Length < perWorkerCap)
-                    _parZone0Queues[w] = new int[perWorkerCap];
                 if (_parWorkerSwarmSeen[w] == null || _parWorkerSwarmSeen[w].Length < swarmCap)
                     _parWorkerSwarmSeen[w] = new byte[swarmCap];
                 if (_parWorkerSwarmTouched[w] == null || _parWorkerSwarmTouched[w].Length < swarmCap)
                     _parWorkerSwarmTouched[w] = new int[swarmCap];
+                _parWorkerSwarmTouchedCounts[w] = 0;
             }
         }
 
@@ -1990,7 +2003,11 @@ namespace TABCoopMod.Determinism
                     if (detPhys)
                         DeterministicPhysics.DeterministicPhysicsWorld.PrepareForParallelQueries();
                     int effWorkers = initialCount >= 256 ? wCount : 1;
-                    EnsureParallelLogicBuffers(effWorkers, initialCount, tileLen);
+                    int chunkCount = effWorkers <= 1
+                        ? 1
+                        : Math.Min(MaxParallelLogicChunks, Math.Max(effWorkers * 4, initialCount / 512));
+                    if (chunkCount > initialCount) chunkCount = initialCount;
+                    EnsureParallelLogicBuffers(effWorkers, chunkCount, initialCount, tileLen);
                     bool coarseReady = ZombieWatcherCoarseGrid.IsReadyForCurrentTick();
                     bool hasFallenBases = Sync.CoopSessionManager.IsMultiFactionActive
                         && Sync.FactionOwnershipTracker.HasFallenBasesOrExiledPlayers;
@@ -2000,29 +2017,44 @@ namespace TABCoopMod.Determinism
                     bool infectedDisabledUntilWatched = _curTickInfectedDisabledUntilWatched;
 
                     long tPhaseAStart = perfActive ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
-                    SimWorkerPool.Shared.Run(effWorkers, w =>
+                    try
                     {
-                        int wStart = (int)(((long)initialCount * w) / effWorkers);
-                        int wEnd = (int)(((long)initialCount * (w + 1)) / effWorkers);
-                        LockstepClock.IsParallelLogicSubWorker = true;
-                        try
+                        SimWorkerPool.Shared.RunChunksWithWorker(chunkCount, effWorkers, (c, wid) =>
                         {
-                            PreClassifyAndExecuteSafeParallelSlots(
-                                w, activeList, wStart, wEnd, simTick, allowParking, dormEnabled, behLodEnabled,
-                                showFullMap, hideEnemies, bypassEndgame, directPhys, detPhys,
-                                coarseReady, hasFallenBases, zone0FourColorEnabled, perfActive,
-                                terrainCells, liveZombieCount, infectedDisabledUntilWatched, tileFlags, tileLen, dim);
-                        }
-                        finally
+                            int cStart = (int)(((long)initialCount * c) / chunkCount);
+                            int cEnd = (int)(((long)initialCount * (c + 1)) / chunkCount);
+                            LockstepClock.IsParallelLogicSubWorker = true;
+                            try
+                            {
+                                PreClassifyAndExecuteSafeParallelSlots(
+                                    c, wid, activeList, cStart, cEnd, simTick, allowParking, dormEnabled, behLodEnabled,
+                                    showFullMap, hideEnemies, bypassEndgame, directPhys, detPhys,
+                                    coarseReady, hasFallenBases, zone0FourColorEnabled, perfActive,
+                                    terrainCells, liveZombieCount, infectedDisabledUntilWatched, tileFlags, tileLen, dim);
+                            }
+                            finally
+                            {
+                                _activeSequentialSkipStep = false;
+                                _activeSequentialZombie = null;
+                                LockstepClock.IsParallelLogicSubWorker = false;
+                            }
+                        });
+                    }
+                    catch
+                    {
+                        // Clear any eager _parWorkerSwarmSeen marks left by a mid-chunk exception so subsequent
+                        // ticks can never lose swarm tile stamping silently.
+                        for (int w = 0; w < effWorkers; w++)
                         {
-                            _activeSequentialSkipStep = false;
-                            _activeSequentialZombie = null;
-                            LockstepClock.IsParallelLogicSubWorker = false;
+                            if (_parWorkerSwarmSeen[w] != null)
+                                Array.Clear(_parWorkerSwarmSeen[w], 0, _parWorkerSwarmSeen[w].Length);
+                            _parWorkerSwarmTouchedCounts[w] = 0;
                         }
-                    });
+                        throw;
+                    }
                     long tPhaseAEnd = perfActive ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
 
-                    // Merge per-worker touched swarm presence tiles & diagnostic counters deterministically.
+                    // Merge per-worker touched swarm presence tiles & per-chunk diagnostic counters/queues in canonical order.
                     long phaseADoneThisTick = 0;
                     int totalZone0 = 0;
                     bool anyZone0KinUpdated = false;
@@ -2031,14 +2063,6 @@ namespace TABCoopMod.Determinism
 
                     for (int w = 0; w < effWorkers; w++)
                     {
-                        _curTickZombieTotal += _parWorkerZombieTotals[w];
-                        if (perfActive)
-                        {
-                            SwarmAlgorithmicOptManager.DiagFlatMarchHits += _parWorkerFlatHits[w];
-                            DiagWindowBehLodSkipped += _parWorkerBehLodSkipped[w];
-                            DiagWindowParallelLogicHits += _parWorkerParallelLogicHits[w];
-                            phaseADoneThisTick += _parWorkerParallelLogicHits[w];
-                        }
                         int touchedCnt = _parWorkerSwarmTouchedCounts[w];
                         if (touchedCnt > 0)
                         {
@@ -2052,12 +2076,24 @@ namespace TABCoopMod.Determinism
                             }
                             _parWorkerSwarmTouchedCounts[w] = 0;
                         }
+                    }
+
+                    for (int c = 0; c < chunkCount; c++)
+                    {
+                        _curTickZombieTotal += _parChunkZombieTotals[c];
+                        if (perfActive)
+                        {
+                            SwarmAlgorithmicOptManager.DiagFlatMarchHits += _parChunkFlatHits[c];
+                            DiagWindowBehLodSkipped += _parChunkBehLodSkipped[c];
+                            DiagWindowParallelLogicHits += _parChunkParallelLogicHits[c];
+                            phaseADoneThisTick += _parChunkParallelLogicHits[c];
+                        }
                         if (zone0FourColorEnabled)
                         {
-                            int zCnt = _parZone0Counts[w];
+                            int zCnt = _parZone0Counts[c];
                             if (zCnt > 0)
                             {
-                                int[] zq = _parZone0Queues[w];
+                                int[] zq = _parZone0Queues[c];
                                 for (int k = 0; k < zCnt; k++)
                                 {
                                     int slotIdx = zq[k];
@@ -2074,7 +2110,7 @@ namespace TABCoopMod.Determinism
                                     Zone0FourColorParallelExecutor.EnqueueSlot(slotIdx, zs.CellX, zs.CellY);
                                 }
                                 totalZone0 += zCnt;
-                                _parZone0Counts[w] = 0;
+                                _parZone0Counts[c] = 0;
                             }
                         }
                     }
@@ -2135,10 +2171,10 @@ namespace TABCoopMod.Determinism
                     _preSlotLoopActiveSimTick = simTick;
                     try
                     {
-                        for (int w = 0; w < effWorkers; w++)
+                        for (int c = 0; c < chunkCount; c++)
                         {
-                            int[] seqQ = _parSeqQueues[w];
-                            int seqCnt = _parSeqCounts[w];
+                            int[] seqQ = _parSeqQueues[c];
+                            int seqCnt = _parSeqCounts[c];
                             for (int k = 0; k < seqCnt; k++)
                             {
                                 ExecuteSequentialPreSlot(
@@ -2175,12 +2211,14 @@ namespace TABCoopMod.Determinism
                 }
 
                 long tStdAStart = perfActive ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
-                SimWorkerPool.Shared.Run(wCount, w =>
+                int stdChunks = Math.Min(MaxParallelLogicChunks, Math.Max(wCount * 4, initialCount / 512));
+                if (stdChunks > initialCount) stdChunks = initialCount;
+                SimWorkerPool.Shared.RunChunks(stdChunks, wCount, c =>
                 {
-                    int wStart = (int)(((long)initialCount * w) / wCount);
-                    int wEnd = (int)(((long)initialCount * (w + 1)) / wCount);
+                    int cStart = (int)(((long)initialCount * c) / stdChunks);
+                    int cEnd = (int)(((long)initialCount * (c + 1)) / stdChunks);
                     PreClassifySlots(
-                        activeList, wStart, wEnd, simTick, allowParking, dormEnabled, behLodEnabled,
+                        activeList, cStart, cEnd, simTick, allowParking, dormEnabled, behLodEnabled,
                         showFullMap, hideEnemies, bypassEndgame, directPhys, detPhys, tileFlags, tileLen, dim);
                 });
                 long tStdAEnd = perfActive ? System.Diagnostics.Stopwatch.GetTimestamp() : 0L;
@@ -2595,6 +2633,7 @@ namespace TABCoopMod.Determinism
         }
 
         private static void PreClassifyAndExecuteSafeParallelSlots(
+            int chunkIdx,
             int workerIdx,
             List<DXEntity> activeList,
             int start,
@@ -2628,23 +2667,25 @@ namespace TABCoopMod.Determinism
             var typeCache = ActiveUpdateEntityManager.SlotPackedType;
             int typeCacheLen = typeCache.Length;
 
-            int[] seqQ = _parSeqQueues[workerIdx];
+            int[] seqQ = _parSeqQueues[chunkIdx];
             int seqCap = seqQ.Length;
             int seqCnt = 0;
 
-            int[] z0Q = _parZone0Queues[workerIdx];
+            int[] z0Q = _parZone0Queues[chunkIdx];
             int z0Cap = z0Q != null ? z0Q.Length : 0;
             int z0Cnt = 0;
 
             byte[] localSwarmSeen = _parWorkerSwarmSeen[workerIdx];
             int[] localSwarmTouched = _parWorkerSwarmTouched[workerIdx];
-            int swarmTouchedCnt = 0;
+            int swarmTouchedCnt = _parWorkerSwarmTouchedCounts[workerIdx];
 
             int localZombieTotal = 0;
             long localFlatHits = 0;
             long localBehSkipHits = 0;
             long localParLogicHits = 0;
 
+            try
+            {
             for (int j = start; j < end; j++)
             {
                 if (allowParking && (uint)j < (uint)parkedLen)
@@ -2660,7 +2701,7 @@ namespace TABCoopMod.Determinism
                             {
                                 pre[j].Action = PreAct_ParkedDormant;
                                 pre[j].RawIdx = rawIdxArr[j];
-                                if (seqCnt == seqCap) { Array.Resize(ref seqQ, seqCap * 2); _parSeqQueues[workerIdx] = seqQ; seqCap = seqQ.Length; }
+                                if (seqCnt == seqCap) { Array.Resize(ref seqQ, seqCap * 2); _parSeqQueues[chunkIdx] = seqQ; seqCap = seqQ.Length; }
                                 seqQ[seqCnt++] = j;
                                 continue;
                             }
@@ -2696,14 +2737,14 @@ namespace TABCoopMod.Determinism
                 if (kind == ZombieKind_NotZombie)
                 {
                     pre[j].Action = PreAct_InvokeRaw;
-                    if (seqCnt == seqCap) { Array.Resize(ref seqQ, seqCap * 2); _parSeqQueues[workerIdx] = seqQ; seqCap = seqQ.Length; }
+                    if (seqCnt == seqCap) { Array.Resize(ref seqQ, seqCap * 2); _parSeqQueues[chunkIdx] = seqQ; seqCap = seqQ.Length; }
                     seqQ[seqCnt++] = j;
                     continue;
                 }
                 if (kind == ZombieKind_CosmeticLocal || kind == ZombieKind_BossExempt || bypassEndgame)
                 {
                     pre[j].Action = PreAct_Fallback;
-                    if (seqCnt == seqCap) { Array.Resize(ref seqQ, seqCap * 2); _parSeqQueues[workerIdx] = seqQ; seqCap = seqQ.Length; }
+                    if (seqCnt == seqCap) { Array.Resize(ref seqQ, seqCap * 2); _parSeqQueues[chunkIdx] = seqQ; seqCap = seqQ.Length; }
                     seqQ[seqCnt++] = j;
                     continue;
                 }
@@ -2760,7 +2801,7 @@ namespace TABCoopMod.Determinism
                 if ((stateMask & StateBit_Disabled) != 0)
                 {
                     pre[j].Action = PreAct_Fallback;
-                    if (seqCnt == seqCap) { Array.Resize(ref seqQ, seqCap * 2); _parSeqQueues[workerIdx] = seqQ; seqCap = seqQ.Length; }
+                    if (seqCnt == seqCap) { Array.Resize(ref seqQ, seqCap * 2); _parSeqQueues[chunkIdx] = seqQ; seqCap = seqQ.Length; }
                     seqQ[seqCnt++] = j;
                     continue;
                 }
@@ -2782,7 +2823,7 @@ namespace TABCoopMod.Determinism
                     if (bodyAtRest)
                     {
                         pre[j].Action = PreAct_Dormant;
-                        if (seqCnt == seqCap) { Array.Resize(ref seqQ, seqCap * 2); _parSeqQueues[workerIdx] = seqQ; seqCap = seqQ.Length; }
+                        if (seqCnt == seqCap) { Array.Resize(ref seqQ, seqCap * 2); _parSeqQueues[chunkIdx] = seqQ; seqCap = seqQ.Length; }
                         seqQ[seqCnt++] = j;
                         continue;
                     }
@@ -2980,23 +3021,26 @@ namespace TABCoopMod.Determinism
 
                     if (zone0Safe)
                     {
-                        if (z0Cnt == z0Cap) { Array.Resize(ref z0Q, Math.Max(256, z0Cap * 2)); _parZone0Queues[workerIdx] = z0Q; z0Cap = z0Q.Length; }
+                        if (z0Cnt == z0Cap) { Array.Resize(ref z0Q, Math.Max(256, z0Cap * 2)); _parZone0Queues[chunkIdx] = z0Q; z0Cap = z0Q.Length; }
                         z0Q[z0Cnt++] = j;
                         continue;
                     }
                 }
 
-                if (seqCnt == seqCap) { Array.Resize(ref seqQ, seqCap * 2); _parSeqQueues[workerIdx] = seqQ; seqCap = seqQ.Length; }
+                if (seqCnt == seqCap) { Array.Resize(ref seqQ, seqCap * 2); _parSeqQueues[chunkIdx] = seqQ; seqCap = seqQ.Length; }
                 seqQ[seqCnt++] = j;
             }
-
-            _parSeqCounts[workerIdx] = seqCnt;
-            _parZone0Counts[workerIdx] = z0Cnt;
-            _parWorkerSwarmTouchedCounts[workerIdx] = swarmTouchedCnt;
-            _parWorkerZombieTotals[workerIdx] = localZombieTotal;
-            _parWorkerFlatHits[workerIdx] = localFlatHits;
-            _parWorkerBehLodSkipped[workerIdx] = localBehSkipHits;
-            _parWorkerParallelLogicHits[workerIdx] = localParLogicHits;
+            }
+            finally
+            {
+                _parSeqCounts[chunkIdx] = seqCnt;
+                _parZone0Counts[chunkIdx] = z0Cnt;
+                _parWorkerSwarmTouchedCounts[workerIdx] = swarmTouchedCnt;
+                _parChunkZombieTotals[chunkIdx] = localZombieTotal;
+                _parChunkFlatHits[chunkIdx] = localFlatHits;
+                _parChunkBehLodSkipped[chunkIdx] = localBehSkipHits;
+                _parChunkParallelLogicHits[chunkIdx] = localParLogicHits;
+            }
         }
 
         private static void PreClassifySlots(

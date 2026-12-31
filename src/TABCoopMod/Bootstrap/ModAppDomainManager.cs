@@ -137,6 +137,8 @@ namespace TABCoopMod.Bootstrap
                     return;
                 }
 
+                ApplyCpuTopologyAndRenderCores();
+
                 ModLogger.Info("Applying Harmony patches...");
                 HarmonyInstance = new Harmony("com.tabcoopmod.archon");
 
@@ -191,6 +193,37 @@ namespace TABCoopMod.Bootstrap
                 ModLogger.Error("Exception in ModEntry.Initialize", ex);
             }
         }
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void ApplyCpuTopologyAndRenderCores()
+        {
+            try
+            {
+                int prevNCores = DXVision.DXHelper_Task.NCores;
+                if (!Determinism.HybridCpuTopology.ConfigureProcessAndResolveRenderCores(prevNCores, out int targetNCores, out bool appliedProcSet))
+                    return;
+
+                // Only lower DXHelper_Task.NCores before DXGame/DXScene construct per-core arrays, and clear
+                // this thread's cached [ThreadStatic] _TaskList so Task.WaitAll(_TaskList) can never see null tails.
+                if (targetNCores != prevNCores && targetNCores >= 1
+                    && DXVision.DXGame.Current == null && DXVision.DXScene.Current == null)
+                {
+                    try
+                    {
+                        var fTaskList = AccessTools.Field(typeof(DXVision.DXHelper_Task), "_TaskList");
+                        fTaskList?.SetValue(null, null);
+                    }
+                    catch { }
+                    DXVision.DXHelper_Task.NCores = targetNCores;
+                }
+
+                ModLogger.Info(Determinism.HybridCpuTopology.FormatStartupSummary(appliedProcSet, prevNCores, DXVision.DXHelper_Task.NCores));
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[CpuTopology] ApplyCpuTopologyAndRenderCores skipped: {ex.Message}");
+            }
+        }
+
         private static string FormatExceptionChain(Exception ex)
         {
             var sb = new System.Text.StringBuilder(256);
