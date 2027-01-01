@@ -471,6 +471,8 @@ namespace TABCoopMod.Testing
                     return LoadArenaSaveTool(args);
                 case "step_ticks":
                     return StepTicksTool(args);
+                case "audit_zombies":
+                    return AuditZombiesTool(args);
                 default: throw new InvalidOperationException($"unknown tool '{tool}'");
             }
         }
@@ -6998,6 +7000,176 @@ namespace TABCoopMod.Testing
 
             ScheduleDeferredStage(1, waitStepped);
             return null;
+        }
+
+        private static object AuditZombiesTool(Dictionary<string, object> args)
+        {
+            var game = DXGame.Current;
+            if (game == null)
+                return new Dictionary<string, object> { ["ok"] = false, ["error"] = "no DXGame" };
+
+            int maxSamples = GetInt(args, "maxSamples", 20);
+            if (maxSamples < 1) maxSamples = 1;
+            if (maxSamples > 100) maxSamples = 100;
+
+            object mapLayers = Determinism.HumanUnitDeathDiag.GetCurrentMapLayersSafe();
+            bool showFull = GameBridge.GetLevelStateShowFullMap();
+            bool hideEnemies = GameBridge.IsHideEnemiesIfNotWatched();
+            var tZombie = GameBridge.TypeZombie;
+            var tHuman = GameBridge.TypeHuman;
+
+            var humanPositions = new List<PointF>(16);
+            var humanSamples = new List<Dictionary<string, object>>(16);
+            int oobHumanCount = 0;
+
+            if (tHuman != null && game.EntitiesOfType(tHuman) is HashSet<DXEntity> humans)
+            {
+                foreach (DXEntity h in humans)
+                {
+                    if (h == null || h.Disposed || (h.ID & 0x8000000000000000UL) != 0UL) continue;
+                    bool alive = GameBridge.IsEntityAlive(h);
+                    Point cell = h.Cell;
+                    bool existCell = DXWorldGrid.ExistCell(cell);
+                    if (!existCell) oobHumanCount++;
+                    if (alive) humanPositions.Add(h.Position);
+                    var hso = h.SceneObject;
+                    humanSamples.Add(new Dictionary<string, object>
+                    {
+                        ["id"] = h.ID,
+                        ["type"] = h.GetType().Name,
+                        ["owner"] = FactionOwnershipTracker.GetOwner(h.ID),
+                        ["alive"] = alive,
+                        ["life"] = GameBridge.GetLifeValue(h),
+                        ["x"] = Math.Round(h.Position.X, 2),
+                        ["y"] = Math.Round(h.Position.Y, 2),
+                        ["cx"] = cell.X,
+                        ["cy"] = cell.Y,
+                        ["existCell"] = existCell,
+                        ["vis"] = hso != null && hso.Visible,
+                        ["opac"] = hso != null ? Math.Round(hso.Opacity, 3) : -1.0,
+                        ["skip"] = hso != null && hso.SkipRenderingInNextFrame,
+                        ["inScene"] = h.InScene && hso?.Scene != null
+                    });
+                }
+            }
+
+            int totalZ = 0, watchedZ = 0, invisWatched = 0, fadingWatched = 0, skipWatched = 0;
+            int notInSceneWatched = 0, posBodyMismatch = 0, nearPlayerParked = 0, oobZ = 0;
+            int dormCount = 0, kinCount = 0, offMapCount = 0;
+            var samples = new List<Dictionary<string, object>>();
+
+            if (tZombie != null && game.EntitiesOfType(tZombie) is HashSet<DXEntity> zombies)
+            {
+                foreach (DXEntity z in zombies)
+                {
+                    if (z == null || z.Disposed || (z.ID & 0x8000000000000000UL) != 0UL) continue;
+                    if (!GameBridge.IsEntityAlive(z)) continue;
+                    totalZ++;
+
+                    Point cell = z.Cell;
+                    bool existCell = DXWorldGrid.ExistCell(cell);
+                    if (!existCell) oobZ++;
+
+                    bool watched = mapLayers == null || Determinism.DeterministicFogWatchHelpers.IsCellWatchedForVisibility(mapLayers, cell);
+                    bool dorm = Determinism.ZombieSimulationLodManager.IsEntityInDormantBucket(z);
+                    bool kin = Determinism.SwarmAlgorithmicOptManager.IsKinematicBodyParked(z);
+                    bool offMap = Determinism.ZombieSimulationLodManager.IsDormantBodyParkedOffMap(z);
+                    if (dorm) dormCount++;
+                    if (kin) kinCount++;
+                    if (offMap) offMapCount++;
+
+                    var so = z.SceneObject;
+                    bool vis = so != null && so.Visible;
+                    float opac = so != null ? so.Opacity : -1f;
+                    bool skip = so != null && so.SkipRenderingInNextFrame;
+                    bool inSc = z.InScene && so?.Scene != null;
+                    PointF zp = z.Position;
+                    PointF bp = z.Body != null && z.Body.Handle != IntPtr.Zero ? z.Body.PhysicPosition : zp;
+                    float pbDist = (float)Math.Sqrt((bp.X - zp.X) * (bp.X - zp.X) + (bp.Y - zp.Y) * (bp.Y - zp.Y));
+                    bool mismatch = !kin && !offMap && z.Body != null && z.Body.Handle != IntPtr.Zero && pbDist > 1.5f;
+                    if (mismatch) posBodyMismatch++;
+
+                    float minHumanDist = float.MaxValue;
+                    for (int i = 0; i < humanPositions.Count; i++)
+                    {
+                        float dx = humanPositions[i].X - zp.X;
+                        float dy = humanPositions[i].Y - zp.Y;
+                        float d = (float)Math.Sqrt(dx * dx + dy * dy);
+                        if (d < minHumanDist) minHumanDist = d;
+                    }
+                    bool badNearPark = (dorm || kin || offMap) && minHumanDist <= 12f;
+                    if (badNearPark) nearPlayerParked++;
+
+                    bool addSample = false;
+                    string reason = null;
+                    if (watched)
+                    {
+                        watchedZ++;
+                        if (!vis || opac < 0.05f) { invisWatched++; addSample = true; reason = "invisWatched"; }
+                        else if (opac < 0.99f) { fadingWatched++; if (minHumanDist <= 14f) { addSample = true; reason = "fadingNearHuman"; } }
+                        if (skip) { skipWatched++; addSample = true; reason = reason ?? "skipRenderWatched"; }
+                        if (!inSc) { notInSceneWatched++; addSample = true; reason = reason ?? "notInSceneWatched"; }
+                    }
+                    if (!existCell) { addSample = true; reason = reason ?? "oobCell"; }
+                    if (mismatch) { addSample = true; reason = reason ?? "posBodyMismatch"; }
+                    if (badNearPark) { addSample = true; reason = reason ?? "nearPlayerParked"; }
+
+                    if (addSample && samples.Count < maxSamples)
+                    {
+                        samples.Add(new Dictionary<string, object>
+                        {
+                            ["reason"] = reason,
+                            ["id"] = z.ID,
+                            ["type"] = z.GetType().Name,
+                            ["x"] = Math.Round(zp.X, 2),
+                            ["y"] = Math.Round(zp.Y, 2),
+                            ["cx"] = cell.X,
+                            ["cy"] = cell.Y,
+                            ["bx"] = Math.Round(bp.X, 2),
+                            ["by"] = Math.Round(bp.Y, 2),
+                            ["pbDist"] = Math.Round(pbDist, 2),
+                            ["minHumanDist"] = minHumanDist < 9999f ? Math.Round(minHumanDist, 2) : -1.0,
+                            ["watched"] = watched,
+                            ["vis"] = vis,
+                            ["opac"] = Math.Round(opac, 3),
+                            ["skip"] = skip,
+                            ["inScene"] = inSc,
+                            ["enabled"] = GameBridge.IsEntityEnabled(z),
+                            ["dormant"] = dorm,
+                            ["kinParked"] = kin,
+                            ["offMap"] = offMap
+                        });
+                    }
+                }
+            }
+
+            return new Dictionary<string, object>
+            {
+                ["ok"] = true,
+                ["tick"] = game.IAIterationInt,
+                ["showFullMap"] = showFull,
+                ["hideEnemiesIfNotWatched"] = hideEnemies,
+                ["m6Engaged"] = Determinism.SwarmAlgorithmicOptManager.IsFarKinematicEngaged,
+                ["totalZombies"] = totalZ,
+                ["watchedZombies"] = watchedZ,
+                ["dormantZombies"] = dormCount,
+                ["kinParkedZombies"] = kinCount,
+                ["offMapZombies"] = offMapCount,
+                ["invisibleWatchedCount"] = invisWatched,
+                ["fadingWatchedCount"] = fadingWatched,
+                ["skipRenderWatchedCount"] = skipWatched,
+                ["notInSceneWatchedCount"] = notInSceneWatched,
+                ["posBodyMismatchCount"] = posBodyMismatch,
+                ["nearPlayerParkedCount"] = nearPlayerParked,
+                ["oobZombieCount"] = oobZ,
+                ["oobHumanCount"] = oobHumanCount,
+                ["inlineFogFixCount"] = Determinism.ZombieSimulationLodManager.InlineFogVisibleFixCount,
+                ["humanDeathLogCount"] = Determinism.HumanUnitDeathDiag.DeathLogCount,
+                ["humanDeathAlertCount"] = Determinism.HumanUnitDeathDiag.AlertLogCount,
+                ["humanHitCount"] = Determinism.HumanUnitDeathDiag.TotalHitCount,
+                ["humans"] = humanSamples,
+                ["anomalies"] = samples
+            };
         }
     }
 }

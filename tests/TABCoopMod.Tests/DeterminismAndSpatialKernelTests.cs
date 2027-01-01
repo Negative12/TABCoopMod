@@ -3637,6 +3637,101 @@ namespace TABCoopMod.Tests
             }
         }
 
+        [Fact]
+        public void LiveSavePaths_DoNotFlushM6OrDormantState_AndRestoreHelpersAreNonDestructive()
+        {
+            const System.Reflection.BindingFlags F = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+            const System.Reflection.BindingFlags FI = System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+
+            var mFlushKin = typeof(SwarmAlgorithmicOptManager).GetMethod("FlushAllKinematicBodiesToPhysics", F);
+            var mFlushDorm = typeof(ZombieSimulationLodManager).GetMethod("FlushAllDormantBucketsAndRestoreMasks", F);
+            Assert.NotNull(mFlushKin);
+            Assert.NotNull(mFlushDorm);
+
+            var saveMethods = new[]
+            {
+                HarmonyLib.AccessTools.DeclaredMethod(typeof(LockstepClock), "CaptureCurrentSavePayload"),
+                HarmonyLib.AccessTools.DeclaredMethod(typeof(TABCoopMod.Core.GameBridge), "WriteSaveFile"),
+                HarmonyLib.AccessTools.DeclaredMethod(typeof(TABCoopMod.Core.GameBridge), "SaveCurrentLevelAndExit"),
+            };
+            foreach (var sm in saveMethods)
+            {
+                Assert.NotNull(sm);
+                var ins = HarmonyLib.PatchProcessor.GetOriginalInstructions(sm);
+                Assert.DoesNotContain(ins, ci => Equals(ci.operand, mFlushKin));
+                Assert.DoesNotContain(ins, ci => Equals(ci.operand, mFlushDorm));
+            }
+
+            // Verify SwarmAlgorithmicOptManager.TryGetParkedRestoreState is non-destructive
+            var tOpt = typeof(SwarmAlgorithmicOptManager);
+            var fEngaged = tOpt.GetField("_farKinematicEngaged", F);
+            var fKinDict = tOpt.GetField("_kinematicByEntity", F);
+            var fKinCount = tOpt.GetField("_kinematicCount", F);
+            var tParked = tOpt.GetNestedType("ParkedKinematicBody", System.Reflection.BindingFlags.NonPublic);
+            var dictKin = (System.Collections.IDictionary)fKinDict.GetValue(null);
+
+            var prevEngaged = fEngaged.GetValue(null);
+            var prevKinCount = fKinCount.GetValue(null);
+
+            // Verify ZombieSimulationLodManager.TryGetDormantRestoreState is non-destructive
+            var tLod = typeof(ZombieSimulationLodManager);
+            var fDormDict = tLod.GetField("_dormantParkedBodies", F);
+            var fDormOffMap = tLod.GetField("_dormantOffMapCount", F);
+            var tDormState = tLod.GetNestedType("DormantParkedState", System.Reflection.BindingFlags.NonPublic);
+            var dictDorm = (System.Collections.IDictionary)fDormDict.GetValue(null);
+            var prevDormOffMap = fDormOffMap.GetValue(null);
+
+            var eKin = (DXVision.DXEntity)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(DXVision.DXEntity));
+            var eUnparked = (DXVision.DXEntity)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(DXVision.DXEntity));
+            var eDorm = (DXVision.DXEntity)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(DXVision.DXEntity));
+
+            try
+            {
+                var pActive = Activator.CreateInstance(tParked);
+                tParked.GetField("Entity", FI).SetValue(pActive, eKin);
+                tParked.GetField("OrigCollisionMask", FI).SetValue(pActive, 0x12345678u);
+                tParked.GetField("Unparked", FI).SetValue(pActive, false);
+
+                var pUnparked = Activator.CreateInstance(tParked);
+                tParked.GetField("Entity", FI).SetValue(pUnparked, eUnparked);
+                tParked.GetField("OrigCollisionMask", FI).SetValue(pUnparked, 0x11111111u);
+                tParked.GetField("Unparked", FI).SetValue(pUnparked, true);
+
+                dictKin[eKin] = pActive;
+                dictKin[eUnparked] = pUnparked;
+                fKinCount.SetValue(null, dictKin.Count);
+                fEngaged.SetValue(null, true);
+
+                Assert.True(SwarmAlgorithmicOptManager.TryGetParkedRestoreState(eKin, out uint m6Mask, out bool m6Restore));
+                Assert.Equal(0x12345678u, m6Mask);
+                Assert.True(m6Restore);
+                Assert.False(SwarmAlgorithmicOptManager.TryGetParkedRestoreState(eUnparked, out _, out _));
+                Assert.True((bool)fEngaged.GetValue(null));
+                Assert.True(dictKin.Contains(eKin));
+
+                object dState = Activator.CreateInstance(tDormState);
+                tDormState.GetField("OrigMask", FI).SetValue(dState, 0x87654321u);
+                tDormState.GetField("ParkedOffMap", FI).SetValue(dState, true);
+                dictDorm[eDorm] = dState;
+                fDormOffMap.SetValue(null, 1);
+
+                Assert.True(ZombieSimulationLodManager.TryGetDormantRestoreState(eDorm, out uint dormMask, out bool dormOffMap));
+                Assert.Equal(0x87654321u, dormMask);
+                Assert.True(dormOffMap);
+                Assert.True(dictDorm.Contains(eDorm));
+                Assert.Equal(1, (int)fDormOffMap.GetValue(null));
+            }
+            finally
+            {
+                dictKin.Remove(eKin);
+                dictKin.Remove(eUnparked);
+                fKinCount.SetValue(null, prevKinCount);
+                fEngaged.SetValue(null, prevEngaged);
+                dictDorm.Remove(eDorm);
+                fDormOffMap.SetValue(null, prevDormOffMap);
+            }
+        }
+
         private sealed class StubActiveTransport : TABCoopMod.Networking.INetworkTransport
         {
             private static readonly List<TABCoopMod.Networking.PeerInfo> EmptyPeers = new List<TABCoopMod.Networking.PeerInfo>(0);

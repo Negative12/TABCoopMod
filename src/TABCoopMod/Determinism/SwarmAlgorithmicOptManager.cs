@@ -4254,6 +4254,19 @@ namespace TABCoopMod.Determinism
         }
 
 
+        internal static bool TryGetParkedRestoreState(DXEntity entity, out uint origCollisionMask, out bool restoreCollisionMask)
+        {
+            origCollisionMask = 0u;
+            restoreCollisionMask = false;
+            if (_kinematicCount <= 0 || entity == null)
+                return false;
+            if (!_kinematicByEntity.TryGetValue(entity, out var parked) || parked == null || parked.Unparked)
+                return false;
+            origCollisionMask = parked.OrigCollisionMask;
+            restoreCollisionMask = !IsEntityJumpingFast(entity);
+            return true;
+        }
+
         internal static void FlushAllKinematicBodiesToPhysics()
         {
             lock (_kinematicStagingLock)
@@ -4268,6 +4281,8 @@ namespace TABCoopMod.Determinism
             }
             _newlyParkedBatch.Clear();
             if (_kinematicCount == 0 && _kinematicOrderedCount == 0) return;
+            bool wasEngaged = _farKinematicEngaged;
+            int flushedCount = _kinematicCount;
             for (int i = 0; i < _kinematicOrderedCount; i++)
             {
                 DXEntity e = _kinematicOrderedArr[i]?.Entity;
@@ -4284,6 +4299,8 @@ namespace TABCoopMod.Determinism
             _farZoneTileDim = 0;
             if (_crowdCellCount.Length > 0)
                 Array.Clear(_crowdCellCount, 0, _crowdCellCount.Length);
+            if (wasEngaged || flushedCount > 0)
+                ModLogger.Info($"[SwarmOpt-M6] Flushed {flushedCount} parked kinematic body(ies) (wasEngaged={wasEngaged}).");
         }
 
         /// <summary>

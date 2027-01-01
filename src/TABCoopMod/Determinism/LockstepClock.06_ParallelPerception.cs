@@ -1164,6 +1164,7 @@ namespace TABCoopMod.Determinism
                 PrecomputedPerceptionManager.NotifyEntityGridOrMaskMutated(__0);
             SwarmAlgorithmicOptManager.NotifyPlayerPrecompDirtyEntity(__0, isDeath: true);
             ZombieSimulationLodManager.MarkEntityPreSlotDirty(__0);
+            HumanUnitDeathDiag.OnHumanEntityDied(__0);
             Sync.CoopSessionManager.OnSyncedEntityDied(__0);
         }
 
@@ -1225,6 +1226,297 @@ namespace TABCoopMod.Determinism
                 SwarmAlgorithmicOptManager.NotifyPlayerPrecompDirtyEntity(__instance, isDeath: false);
                 SwarmAlgorithmicOptManager.NotifyPlayerPrecompDirtyPoint(__instance, __0);
             }
+        }
+    }
+
+    /// <summary>
+    /// Lightweight read-only forensic tracer for player Human unit damage and death.
+    /// Zero allocation and immediate type-check return on all non-Human entities (zombies, walls, etc.);
+    /// never alters RNG, GUIDs, physics, or game state.
+    /// </summary>
+    internal static class HumanUnitDeathDiag
+    {
+        private const int RingCap = 32;
+
+        private struct HitRecord
+        {
+            public int Tick;
+            public ulong TargetId;
+            public PointF TargetPos;
+            public Point TargetCell;
+            public ulong AttackerId;
+            public string AttackerType;
+            public PointF AttackerPos;
+            public PointF AttackerBodyPos;
+            public bool AttackerVis;
+            public float AttackerOpac;
+            public bool AttackerSkip;
+            public bool AttackerInScene;
+            public bool AttackerDormant;
+            public bool AttackerKinParked;
+            public bool AttackerOffMap;
+            public int Damage;
+            public float Dist;
+        }
+
+        private static readonly object _sync = new object();
+        private static readonly HitRecord[] _ring = new HitRecord[RingCap];
+        private static int _ringHead;
+        private static int _ringCount;
+        private static int _deathLogCount;
+        private static int _alertLogCount;
+        private static int _totalHitCount;
+        private static PropertyInfo _lastDmgTypeProp;
+        private static Type _lastDmgTypeDecl;
+        private static FieldInfo _mapLayersCurrentField;
+        private static bool _mapLayersLookupDone;
+
+        internal static int DeathLogCount => Volatile.Read(ref _deathLogCount);
+        internal static int AlertLogCount => Volatile.Read(ref _alertLogCount);
+        internal static int TotalHitCount => Volatile.Read(ref _totalHitCount);
+
+        internal static void Reset()
+        {
+            lock (_sync)
+            {
+                Array.Clear(_ring, 0, _ring.Length);
+                _ringHead = 0;
+                _ringCount = 0;
+            }
+            Volatile.Write(ref _deathLogCount, 0);
+            Volatile.Write(ref _alertLogCount, 0);
+            Volatile.Write(ref _totalHitCount, 0);
+        }
+
+        internal static object GetCurrentMapLayersSafe()
+        {
+            if (!_mapLayersLookupDone)
+            {
+                _mapLayersLookupDone = true;
+                var t = Core.GameBridge.GameAssembly?.GetType(Core.ObfuscatedSymbols.Type_ZXSystemMapLayers);
+                if (t != null)
+                    _mapLayersCurrentField = t.GetField(Core.ObfuscatedSymbols.Field_MapLayers_Current, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
+            }
+            try { return _mapLayersCurrentField?.GetValue(null); } catch { return null; }
+        }
+
+        private static string GetLastDamageTypeName(DXEntity ent)
+        {
+            object life = Core.GameBridge.GetLifeObject(ent);
+            if (life == null) return "noLife";
+            Type t = life.GetType();
+            if (_lastDmgTypeDecl != t)
+            {
+                _lastDmgTypeDecl = t;
+                _lastDmgTypeProp = t.GetProperty("LastDamageType", BindingFlags.Public | BindingFlags.Instance);
+            }
+            try { return _lastDmgTypeProp?.GetValue(life)?.ToString() ?? "null"; }
+            catch { return "err"; }
+        }
+
+        internal static void RecordHumanDamage(object attackerObj, object targetObj, int damage)
+        {
+            var tHuman = Core.GameBridge.TypeHuman;
+            if (tHuman == null || !(targetObj is DXEntity target) || !tHuman.IsInstanceOfType(target))
+                return;
+            if ((target.ID & 0x8000000000000000UL) != 0UL)
+                return;
+
+            var attacker = attackerObj as DXEntity;
+            PointF tPos = target.Position;
+            PointF aPos = attacker != null ? attacker.Position : PointF.Empty;
+            PointF aBodyPos = attacker?.Body != null && attacker.Body.Handle != IntPtr.Zero ? attacker.Body.PhysicPosition : PointF.Empty;
+            float dist = attacker != null
+                ? (float)Math.Sqrt((aPos.X - tPos.X) * (aPos.X - tPos.X) + (aPos.Y - tPos.Y) * (aPos.Y - tPos.Y))
+                : -1f;
+            var aSo = attacker?.SceneObject;
+
+            var rec = new HitRecord
+            {
+                Tick = DXGame.Current?.IAIterationInt ?? -1,
+                TargetId = target.ID,
+                TargetPos = tPos,
+                TargetCell = target.Cell,
+                AttackerId = attacker?.ID ?? 0UL,
+                AttackerType = attacker != null ? attacker.GetType().Name : "null",
+                AttackerPos = aPos,
+                AttackerBodyPos = aBodyPos,
+                AttackerVis = aSo != null && aSo.Visible,
+                AttackerOpac = aSo != null ? aSo.Opacity : -1f,
+                AttackerSkip = aSo != null && aSo.SkipRenderingInNextFrame,
+                AttackerInScene = attacker != null && attacker.InScene && aSo?.Scene != null,
+                AttackerDormant = attacker != null && ZombieSimulationLodManager.IsEntityInDormantBucket(attacker),
+                AttackerKinParked = attacker != null && SwarmAlgorithmicOptManager.IsKinematicBodyParked(attacker),
+                AttackerOffMap = attacker != null && ZombieSimulationLodManager.IsDormantBodyParkedOffMap(attacker),
+                Damage = damage,
+                Dist = dist
+            };
+
+            lock (_sync)
+            {
+                _ring[_ringHead] = rec;
+                _ringHead = (_ringHead + 1) % RingCap;
+                if (_ringCount < RingCap) _ringCount++;
+            }
+            Interlocked.Increment(ref _totalHitCount);
+        }
+
+        internal static void OnHumanEntityDied(DXEntity deadEnt)
+        {
+            var tHuman = Core.GameBridge.TypeHuman;
+            if (tHuman == null || deadEnt == null || !tHuman.IsInstanceOfType(deadEnt))
+                return;
+            if ((deadEnt.ID & 0x8000000000000000UL) != 0UL)
+                return;
+
+            int logIdx = Interlocked.Increment(ref _deathLogCount);
+            if (logIdx > 64)
+                return;
+
+            try
+            {
+                var game = DXGame.Current;
+                int tick = game?.IAIterationInt ?? -1;
+                PointF pos = deadEnt.Position;
+                PointF lastPos = deadEnt.LastPosition;
+                Point cell = deadEnt.Cell;
+                bool existCell = DXWorldGrid.ExistCell(cell);
+                PointF bodyPos = deadEnt.Body != null && deadEnt.Body.Handle != IntPtr.Zero ? deadEnt.Body.PhysicPosition : PointF.Empty;
+                var so = deadEnt.SceneObject;
+                string lastDmg = GetLastDamageTypeName(deadEnt);
+                byte owner = Sync.FactionOwnershipTracker.GetOwner(deadEnt.ID);
+                object mapLayers = GetCurrentMapLayersSafe();
+                bool selfWatched = mapLayers == null || DeterministicFogWatchHelpers.IsCellWatchedForVisibility(mapLayers, cell);
+
+                var hitsSb = new System.Text.StringBuilder();
+                bool anyAbnormalHit = false;
+                lock (_sync)
+                {
+                    int shown = 0;
+                    for (int step = 0; step < _ringCount && shown < 6; step++)
+                    {
+                        int idx = (_ringHead - 1 - step + RingCap) % RingCap;
+                        HitRecord h = _ring[idx];
+                        if (h.TargetId != deadEnt.ID) continue;
+                        if (!h.AttackerVis || h.AttackerOpac < 0.2f || h.AttackerSkip || !h.AttackerInScene
+                            || h.AttackerDormant || h.AttackerKinParked || h.AttackerOffMap || h.Dist > 2.0f)
+                        {
+                            anyAbnormalHit = true;
+                        }
+                        if (shown > 0) hitsSb.Append("; ");
+                        hitsSb.AppendFormat(System.Globalization.CultureInfo.InvariantCulture,
+                            "t={0} {1}(0x{2:X}) dmg={3} d={4:F2} pos=({5:F2},{6:F2}) bpos=({7:F2},{8:F2}) vis={9} op={10:F2} sk={11} sc={12} dm={13} kp={14} om={15}",
+                            h.Tick, h.AttackerType, h.AttackerId, h.Damage, h.Dist,
+                            h.AttackerPos.X, h.AttackerPos.Y, h.AttackerBodyPos.X, h.AttackerBodyPos.Y,
+                            h.AttackerVis ? 1 : 0, h.AttackerOpac, h.AttackerSkip ? 1 : 0, h.AttackerInScene ? 1 : 0,
+                            h.AttackerDormant ? 1 : 0, h.AttackerKinParked ? 1 : 0, h.AttackerOffMap ? 1 : 0);
+                        shown++;
+                    }
+                }
+
+                var nearSb = new System.Text.StringBuilder();
+                int nearCount = 0;
+                int invisNear12 = 0;
+                var tZombie = Core.GameBridge.TypeZombie;
+                if (game != null && tZombie != null && game.EntitiesOfType(tZombie) is HashSet<DXEntity> zombies)
+                {
+                    foreach (DXEntity z in zombies)
+                    {
+                        if (z == null || z.Disposed) continue;
+                        PointF zp = z.Position;
+                        float dx = zp.X - pos.X;
+                        float dy = zp.Y - pos.Y;
+                        float d2 = dx * dx + dy * dy;
+
+                        PointF zb = z.Body != null && z.Body.Handle != IntPtr.Zero ? z.Body.PhysicPosition : zp;
+                        float bdx = zb.X - pos.X;
+                        float bdy = zb.Y - pos.Y;
+                        float bd2 = bdx * bdx + bdy * bdy;
+
+                        if (d2 <= 144f)
+                        {
+                            var zso = z.SceneObject;
+                            bool zWatched = mapLayers == null || DeterministicFogWatchHelpers.IsCellWatchedForVisibility(mapLayers, z.Cell);
+                            bool zInvis = zso == null || !zso.Visible || zso.Opacity < 0.2f || zso.SkipRenderingInNextFrame || !z.InScene || zso.Scene == null;
+                            if (zWatched && zInvis) invisNear12++;
+                        }
+
+                        if (d2 <= 42.25f || bd2 <= 42.25f)
+                        {
+                            nearCount++;
+                            if (nearCount <= 12)
+                            {
+                                var zso = z.SceneObject;
+                                bool zDorm = ZombieSimulationLodManager.IsEntityInDormantBucket(z);
+                                bool zKin = SwarmAlgorithmicOptManager.IsKinematicBodyParked(z);
+                                bool zOff = ZombieSimulationLodManager.IsDormantBodyParkedOffMap(z);
+                                bool zWatched = mapLayers == null || DeterministicFogWatchHelpers.IsCellWatchedForVisibility(mapLayers, z.Cell);
+                                PointF soCtr = zso != null ? zso.Center : PointF.Empty;
+                                if (nearCount > 1) nearSb.Append("; ");
+                                nearSb.AppendFormat(System.Globalization.CultureInfo.InvariantCulture,
+                                    "{0}(0x{1:X}) d={2:F2} pos=({3:F2},{4:F2}) c=({5},{6}) bp=({7:F2},{8:F2}) soC=({9:F1},{10:F1}) w={11} vis={12} op={13:F2} sk={14} sc={15} en={16} dm={17} kp={18} om={19}",
+                                    z.GetType().Name, z.ID, (float)Math.Sqrt(d2), zp.X, zp.Y, z.Cell.X, z.Cell.Y,
+                                    zb.X, zb.Y, soCtr.X, soCtr.Y,
+                                    zWatched ? 1 : 0, zso != null && zso.Visible ? 1 : 0, zso != null ? zso.Opacity : -1f,
+                                    zso != null && zso.SkipRenderingInNextFrame ? 1 : 0,
+                                    z.InScene && zso?.Scene != null ? 1 : 0, Core.GameBridge.IsEntityEnabled(z) ? 1 : 0,
+                                    zDorm ? 1 : 0, zKin ? 1 : 0, zOff ? 1 : 0);
+                            }
+                        }
+                    }
+                }
+
+                bool alert = !existCell
+                    || string.Equals(lastDmg, "None", StringComparison.Ordinal)
+                    || string.Equals(lastDmg, "Water", StringComparison.Ordinal)
+                    || anyAbnormalHit
+                    || invisNear12 > 0
+                    || nearCount == 0;
+                if (alert)
+                    Interlocked.Increment(ref _alertLogCount);
+
+                string tag = alert ? "[UnitDeathDiag:ALERT]" : "[UnitDeathDiag]";
+                ModLogger.Warn(string.Format(
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    "{0} t={1} {2}(0x{3:X}) owner=P{4} pos=({5:F2},{6:F2}) lpos=({7:F2},{8:F2}) cell=({9},{10}) exist={11} bp=({12:F2},{13:F2}) selfW={14} lastDmg={15} vis={16} op={17:F2} sk={18} sc={19} m6={20} invis12={21} nearCnt={22} | hits=[{23}] | near=[{24}]",
+                    tag, tick, deadEnt.GetType().Name, deadEnt.ID, owner,
+                    pos.X, pos.Y, lastPos.X, lastPos.Y, cell.X, cell.Y, existCell ? 1 : 0,
+                    bodyPos.X, bodyPos.Y, selfWatched ? 1 : 0, lastDmg,
+                    so != null && so.Visible ? 1 : 0, so != null ? so.Opacity : -1f,
+                    so != null && so.SkipRenderingInNextFrame ? 1 : 0,
+                    deadEnt.InScene && so?.Scene != null ? 1 : 0,
+                    SwarmAlgorithmicOptManager.IsFarKinematicEngaged ? 1 : 0,
+                    invisNear12, nearCount, hitsSb, nearSb));
+            }
+            catch (Exception ex)
+            {
+                ModLogger.Warn($"[UnitDeathDiag] Failed to inspect dead entity 0x{deadEnt.ID:X}: {ex.Message}");
+            }
+        }
+    }
+
+    /// <summary>
+    /// Read-only Harmony observer on ZXCommand.ApplyDamageToTarget to keep a tiny ring buffer
+    /// of recent hits against player Human units for [UnitDeathDiag].
+    /// </summary>
+    [HarmonyPatch]
+    public static class HumanDamageDiagPatch
+    {
+        public static MethodBase TargetMethod()
+        {
+            var tCmd = Core.GameBridge.GameAssembly?.GetType("ZX.Commands.ZXCommand");
+            var tEnt = Core.GameBridge.GameAssembly?.GetType("ZX.Entities.ZXEntity");
+            if (tCmd == null || tEnt == null) return null;
+            return AccessTools.Method(tCmd, Core.ObfuscatedSymbols.Method_ZXCommand_ApplyDamageToTarget,
+                new[] { tEnt, tEnt, typeof(int) });
+        }
+
+        [HarmonyPostfix]
+        [HarmonyPriority(Priority.Last)]
+        public static void Postfix(object __0, object __1, int __2)
+        {
+            if (__2 <= 0) return;
+            HumanUnitDeathDiag.RecordHumanDamage(__0, __1, __2);
         }
     }
 }

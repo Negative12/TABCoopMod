@@ -334,6 +334,9 @@ namespace TABCoopMod.Determinism
             DiagLogicPhaseADoneCount = 0;
         }
 
+        private static int _inlineFogVisibleFixCount;
+        internal static int InlineFogVisibleFixCount => Volatile.Read(ref _inlineFogVisibleFixCount);
+
         internal static void Invalidate()
         {
             _fieldReadyForTick = false;
@@ -352,6 +355,7 @@ namespace TABCoopMod.Determinism
             _curTickZombieTotal = 0;
             LastTickDormantZombieCount = 0;
             LastTickTotalZombieCount = 0;
+            Volatile.Write(ref _inlineFogVisibleFixCount, 0);
             ResetPerfCounters();
             Array.Clear(_prevSwarmTiles, 0, _prevSwarmTiles.Length);
             Array.Clear(_nextSwarmTiles, 0, _nextSwarmTiles.Length);
@@ -1391,6 +1395,24 @@ namespace TABCoopMod.Determinism
 
         internal static bool HasPendingDormantMaskOps => _pendingDormantMaskOpCount > 0;
         internal static int DormantOffMapParkedCount => _dormantOffMapCount;
+
+        internal static bool TryGetDormantRestoreState(DXEntity entity, out uint origMask, out bool parkedOffMap)
+        {
+            origMask = 0u;
+            parkedOffMap = false;
+            if (entity == null)
+                return false;
+            lock (_dormantMaskLock)
+            {
+                if (_dormantParkedBodies.Count == 0)
+                    return false;
+                if (!_dormantParkedBodies.TryGetValue(entity, out var st))
+                    return false;
+                origMask = st.OrigMask;
+                parkedOffMap = st.ParkedOffMap;
+                return true;
+            }
+        }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static bool IsDormantBodyParkedOffMap(DXEntity ent)
@@ -3517,8 +3539,15 @@ namespace TABCoopMod.Determinism
                 {
                     float next = opacity + fadeStep;
                     so.Opacity = next > 1f ? 1f : next;
-                    if (so.Opacity == 0f)
-                        so.Visible = false;
+                }
+                if (!so.Visible)
+                {
+                    int fixN = Interlocked.Increment(ref _inlineFogVisibleFixCount);
+                    if (fixN <= 16)
+                    {
+                        ModLogger.Warn($"[InlineFogFix] Restored Visible=true on watched zombie id={entity.ID} type={entity.GetType().Name} cell=({cellX},{cellY}) opacity={so.Opacity:F2} tick={_builtSimTick}.");
+                    }
+                    so.Visible = true;
                 }
             }
             else if (opacity > 0f)

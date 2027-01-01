@@ -529,6 +529,7 @@ namespace TABCoopMod.Determinism
             ActiveUpdateEntityManager.Invalidate();
             ZombieSimulationLodManager.Invalidate();
             PrecomputedPerceptionManager.Invalidate();
+            HumanUnitDeathDiag.Reset();
             DeterministicPathfindingPatch.InvalidateAllCachedData();
             AdaptivePhysicsStepPatch.Reset();
             ZombieMidpointCanceller.Reset();
@@ -1942,8 +1943,10 @@ namespace TABCoopMod.Determinism
 
         internal static DeterministicSavePayload CaptureCurrentSavePayload(DXGame game = null)
         {
-            SwarmAlgorithmicOptManager.FlushAllKinematicBodiesToPhysics();
-            ZombieSimulationLodManager.FlushAllDormantBucketsAndRestoreMasks();
+            // Keep M6 and Stage 5A dormant parked state untouched during live saves (Host-only
+            // vanilla autosaves/manual saves must never silently clear _farKinematicEngaged or wake
+            // dormant buckets). CaptureDynamicPhysicsEntities substitutes logical on-map coordinates
+            // and original collision masks directly, and DXEntity.Body is [ExcludeFromSerialization].
             game = game ?? DXGame.Current;
             var payload = new DeterministicSavePayload();
             if (game != null)
@@ -2098,6 +2101,37 @@ namespace TABCoopMod.Determinism
                 uint colMask = hasShape ? b.CollisionMask : uint.MaxValue;
                 float idleTime = hasBody && !DeterministicPhysics.DeterministicPhysicsWorld.IsSyntheticBodyHandle(b.Handle)
                     ? NativePhysicsDirectAccessor.ReadIdleTimeIfAwake(b.Handle) : 0f;
+
+                if (hasBody)
+                {
+                    if (SwarmAlgorithmicOptManager.TryGetParkedRestoreState(e, out uint m6OrigMask, out bool m6RestoreMask))
+                    {
+                        pPos = pos;
+                        pComp = pos;
+                        lpComp = lastPos;
+                        pVel = PointF.Empty;
+                        vel = PointF.Empty;
+                        pForce = PointF.Empty;
+                        idleTime = 0f;
+                        if (hasShape && m6RestoreMask)
+                            colMask = m6OrigMask;
+                    }
+                    else if (ZombieSimulationLodManager.TryGetDormantRestoreState(e, out uint dormOrigMask, out bool dormOffMap))
+                    {
+                        if (dormOffMap)
+                        {
+                            pPos = pos;
+                            pComp = pos;
+                            lpComp = lastPos;
+                            pVel = PointF.Empty;
+                            vel = PointF.Empty;
+                            pForce = PointF.Empty;
+                            idleTime = 0f;
+                        }
+                        if (hasShape)
+                            colMask = dormOrigMask;
+                    }
+                }
 
                 var rec = new DeterministicSavePayload.DynamicPhysicsEntityState
                 {
