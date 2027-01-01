@@ -37,8 +37,10 @@ namespace TABCoopMod.Tests
                 Assert.False(string.IsNullOrEmpty(rec1.ContentDigestHex));
                 Assert.Equal(16, rec1.ContentDigestHex.Length);
 
-                // Changing rules bytes updates digest deterministically.
-                File.WriteAllBytes(Path.Combine(rulesDir, "ZXRules.dat"), new byte[] { 1, 2, 3, 5 });
+                // Changing rules bytes updates digest deterministically (advance mtime past 15.6ms NTFS tick granularity).
+                string rulesFile = Path.Combine(rulesDir, "ZXRules.dat");
+                File.WriteAllBytes(rulesFile, new byte[] { 1, 2, 3, 5 });
+                File.SetLastWriteTimeUtc(rulesFile, File.GetLastWriteTimeUtc(rulesFile).AddSeconds(2));
                 var rec2 = ModLoaderSubModAuditor.AuditMod("16200ZXRules", "16200数据包", "1.0.0", false, rulesDir, null);
                 Assert.Equal(SubModSyncSafety.CertifiedSynced, rec2.Safety);
                 Assert.NotEqual(rec1.ContentDigestHex, rec2.ContentDigestHex);
