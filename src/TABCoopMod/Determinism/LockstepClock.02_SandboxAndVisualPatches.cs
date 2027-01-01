@@ -478,6 +478,12 @@ namespace TABCoopMod.Determinism
             DiagLastFrameDtMs = 0.0;
             DiagAvgFrameMs = 0.0;
             DiagAvgPureRenderMs = 0.0;
+            _diagLastPureRenderMs = 0.0;
+            _framePacer.Reset();
+            _activeFramePacerPlan = default;
+            _lastLoggedPacerCadence = FramePacerCadence.Free;
+            _lastLoggedPacerMode = FramePacerMode.FpsFirst;
+            _paceSleepGranularityMs = 2.0;
             DiagAvgTickLogicMs = 0.0;
             DiagAvgPhysicsMs = 0.0;
             _diagAsyncWaitMs = 0.0;
@@ -616,6 +622,12 @@ namespace TABCoopMod.Determinism
 
         private static int _pendingPostRenderCatchupTicks;
         private static double _asyncFrameEntryMs;
+        private static readonly DynamicFramePacer _framePacer = new DynamicFramePacer();
+        private static FramePacerPlan _activeFramePacerPlan;
+        private static FramePacerMode _lastLoggedPacerMode = FramePacerMode.FpsFirst;
+        private static FramePacerCadence _lastLoggedPacerCadence = FramePacerCadence.Free;
+        private static double _diagLastPureRenderMs;
+        private static double _paceSleepGranularityMs = 2.0;
         internal static double DiagLastFrameDtMs { get; private set; }
         internal static double DiagAvgFrameMs { get; private set; }
         internal static double DiagAvgPureRenderMs { get; private set; }
@@ -934,15 +946,29 @@ namespace TABCoopMod.Determinism
                     }
                     else
                     {
-                        // Decouple render FPS from simulation TPS: normally allow up to 2 ticks per render frame at 1x,
-                        // expanding to 3 ONLY when pure render time is GPU/draw-bound (>=46ms / <22 FPS) while
-                        // simulation CPU still has clear headroom (<29ms/t) so low-FPS iGPUs stay near 30 TPS
-                        // without positive-feedback stickiness from catchup ticks inflating total frame time.
+                        // Dynamic TPS/FPS pacing: maximize FPS whenever TPS is full; only when TPS lags
+                        // (and CPU has headroom) switch to uniform 1x catchup (steady 15/10 FPS or Bresenham).
                         double estSingleMs = Math.Max(4.0, DiagAvgTickLogicMs + DiagAvgPhysicsMs * 0.4);
-                        int oneXCap = ComputeOneXRenderDecoupleMaxTicks(estSingleMs, DiagAvgPureRenderMs);
+                        bool allowTpsPriority = __instance.GameSpeed <= 1.05
+                            && hostPaceMult <= 1.05
+                            && hostMaxTicks >= 2;
+                        double dueBacklog = LockstepClock.PeekDueHostRealTimeTicks(__instance.GameSpeed, hostPaceMult);
+                        GetPerfMetrics(out _, out double recentHostTps);
+                        var plan = _framePacer.PlanFrame(
+                            __instance.GameSpeed,
+                            DiagAvgPureRenderMs,
+                            _diagLastPureRenderMs,
+                            estSingleMs,
+                            recentHostTps,
+                            dueBacklog,
+                            SecondsSinceLastSimPauseOrLoad,
+                            allowTpsPriority,
+                            hasEnoughSamples: _perfSampleCount >= 20);
+                        _activeFramePacerPlan = plan;
+                        LogFramePacerTransitionIfNeeded(plan, recentHostTps, estSingleMs);
                         int effectiveHostMax = __instance.GameSpeed > 1.05
                             ? hostMaxTicks
-                            : Math.Min(hostMaxTicks, oneXCap);
+                            : Math.Min(hostMaxTicks, plan.MaxTicksThisFrame);
                         maxTicksThisFrame = LockstepClock.ConsumeHostRealTimeTicks(__instance.GameSpeed, effectiveHostMax, hostPaceMult);
                     }
                 }
@@ -983,7 +1009,22 @@ namespace TABCoopMod.Determinism
                         double clientSpeed = __instance.GameSpeed;
                         int clientSpeedCeil = clientSpeed > 1.05 ? Math.Max(2, (int)Math.Ceiling(clientSpeed)) : 1;
                         double clientEstMs = Math.Max(4.0, DiagAvgTickLogicMs + DiagAvgPhysicsMs * 0.4);
-                        int clientOneXCap = ComputeOneXRenderDecoupleMaxTicks(clientEstMs, DiagAvgPureRenderMs);
+                        bool allowClientTpsPriority = clientSpeed <= 1.05 && effectiveAhead >= 1 && (effectiveAhead - 1) <= 2;
+                        double clientDueBacklog = LockstepClock.PeekDueHostRealTimeTicks(clientSpeed);
+                        GetPerfMetrics(out _, out double recentClientTps);
+                        var clientPlan = _framePacer.PlanFrame(
+                            clientSpeed,
+                            DiagAvgPureRenderMs,
+                            _diagLastPureRenderMs,
+                            clientEstMs,
+                            recentClientTps,
+                            clientDueBacklog,
+                            SecondsSinceLastSimPauseOrLoad,
+                            allowClientTpsPriority,
+                            hasEnoughSamples: _perfSampleCount >= 20);
+                        _activeFramePacerPlan = clientPlan;
+                        LogFramePacerTransitionIfNeeded(clientPlan, recentClientTps, clientEstMs);
+                        int clientOneXCap = clientPlan.MaxTicksThisFrame;
                         if (effectiveAhead <= 1)
                         {
                             if (clientSpeedCeil > 1)
@@ -1037,9 +1078,35 @@ namespace TABCoopMod.Determinism
                 {
                     double soloSpeed = __instance.GameSpeed;
                     double soloEstMs = Math.Max(4.0, DiagAvgTickLogicMs + DiagAvgPhysicsMs * 0.4);
-                    int soloMax = soloSpeed > 1.05
-                        ? Math.Max(2, (int)Math.Ceiling(soloSpeed))
-                        : ComputeOneXRenderDecoupleMaxTicks(soloEstMs, DiagAvgPureRenderMs);
+                    int soloMax;
+                    if (soloSpeed > 1.05)
+                    {
+                        _activeFramePacerPlan = default;
+                        soloMax = Math.Max(2, (int)Math.Ceiling(soloSpeed));
+                    }
+                    else if (Testing.TestHarnessConfig.HeadlessNoRender)
+                    {
+                        _activeFramePacerPlan = default;
+                        soloMax = ComputeOneXRenderDecoupleMaxTicks(soloEstMs, DiagAvgPureRenderMs);
+                    }
+                    else
+                    {
+                        double soloDueBacklog = LockstepClock.PeekDueHostRealTimeTicks(soloSpeed);
+                        GetPerfMetrics(out _, out double recentSoloTps);
+                        var soloPlan = _framePacer.PlanFrame(
+                            soloSpeed,
+                            DiagAvgPureRenderMs,
+                            _diagLastPureRenderMs,
+                            soloEstMs,
+                            recentSoloTps,
+                            soloDueBacklog,
+                            SecondsSinceLastSimPauseOrLoad,
+                            allowTpsPriority: true,
+                            hasEnoughSamples: _perfSampleCount >= 20);
+                        _activeFramePacerPlan = soloPlan;
+                        LogFramePacerTransitionIfNeeded(soloPlan, recentSoloTps, soloEstMs);
+                        soloMax = soloPlan.MaxTicksThisFrame;
+                    }
                     if (Testing.TestHarnessConfig.HeadlessNoRender && soloMax > 8)
                     {
                         // Cap each zero-render outer iteration to 8 ticks (~0.267s game time) so ControlServer
@@ -1972,12 +2039,23 @@ namespace TABCoopMod.Determinism
         // DXSystem.OnFinishFrame() and ProcessInputEvents(false) (mouse clicks/moves/hotkeys, command UI
         // CanExecute/IsVisible, Structure diagonal/EntitiesOfType checks, OCellAreaCursor). Flush any in-flight
         // async tick BEFORE FinishFrame touches simulation collections, FactionContextManager, or templates.
+        private static void LogFramePacerTransitionIfNeeded(in FramePacerPlan plan, double recentTps, double estTickMs)
+        {
+            if (plan.Mode == _lastLoggedPacerMode && plan.Cadence == _lastLoggedPacerCadence)
+                return;
+            _lastLoggedPacerMode = plan.Mode;
+            _lastLoggedPacerCadence = plan.Cadence;
+            ModLogger.Info($"[FramePacer] mode={plan.Mode} cadence={plan.Cadence} maxTicks={plan.MaxTicksThisFrame} targetMs={plan.TargetFrameMs:F1} tps={recentTps:F1} renderAvg={DiagAvgPureRenderMs:F1}ms tickEst={estTickMs:F1}ms needExtra={plan.NeededExtraPerFrame:F2}");
+        }
+
         internal static int ComputeOneXRenderDecoupleMaxTicks(double estSingleTickMs, double pureRenderAvgMs)
         {
-            // Keep default 2 ticks/frame at normal >=22 FPS or whenever CPU simulation itself is near/past 30 TPS.
-            // Expand to 3 ONLY when pure render work (excluding WaitForGameLogic & catchup ticks) is slow (>=46ms)
-            // while simulation CPU still has real headroom (<29ms/t).
-            return (pureRenderAvgMs >= 46.0 && estSingleTickMs < 29.0) ? 3 : 2;
+            if (estSingleTickMs >= DynamicFramePacer.CpuExitLimitMs || pureRenderAvgMs < DynamicFramePacer.RenderEnterMs)
+                return 1;
+            int maxFeasible = DynamicFramePacer.ComputeMaxFeasibleTotalTicks(pureRenderAvgMs, estSingleTickMs);
+            if (maxFeasible >= 3 && pureRenderAvgMs >= 46.0)
+                return 3;
+            return Math.Min(2, maxFeasible);
         }
 
         internal static double ComputeCatchupFrameBudgetMs(
@@ -1994,6 +2072,8 @@ namespace TABCoopMod.Determinism
             bool isClientCatchingUp,
             double pureRenderElapsedMs)
         {
+            // Legacy stateless overload preserved for diagnostics/tests: matches TpsPriority framing
+            // capped to 120ms when CPU still has headroom (<29.5ms/t) and render is >=40ms.
             if (gameSpeed > 1.05)
                 return Math.Min(120.0, 28.0 * Math.Min(5.0, gameSpeed));
 
@@ -2001,37 +2081,39 @@ namespace TABCoopMod.Determinism
                 ? 76.0
                 : (estSingleTickMs >= 26.0 ? 52.0 : 62.0);
 
-            // Strict CPU-saturation guard: never stretch frame time when CPU simulation itself is >=29.5ms/t
-            // (prevents FPS-halving death spirals on CPU-bound machines).
-            if (estSingleTickMs >= 29.5 || pureRenderElapsedMs < 40.0)
+            if (estSingleTickMs >= DynamicFramePacer.CpuExitLimitMs || pureRenderElapsedMs < 40.0)
                 return baseBudget;
 
-            // Render-bound while simulation CPU still has headroom (e.g., laptop iGPU or 4K/1080p zoomed-out
-            // final wave where pure RenderFrame takes 40..85ms while cpuMSPT is only 15..28ms): grant bounded
-            // post-render simulation allowance while clamping total frame time <=120ms (>=8.3 FPS UI responsiveness).
             double simAllowanceMs = estSingleTickMs < 22.0 ? 44.0 : 30.0;
-            return Math.Min(120.0, Math.Max(baseBudget, pureRenderElapsedMs + simAllowanceMs));
+            return Math.Min(DynamicFramePacer.MaxFrameCeilingMs, Math.Max(baseBudget, pureRenderElapsedMs + simAllowanceMs));
         }
 
-        private static void RunBoundedPostRenderCatchupTicks(DXGame game, int requestedExtraTicks, double frameEntryMs, double pureRenderElapsedMs)
+        private static int RunBoundedPostRenderCatchupTicks(
+            DXGame game,
+            int requestedExtraTicks,
+            double frameEntryMs,
+            double pureRenderElapsedMs,
+            in FramePacerPlan pacerPlan,
+            out bool wasClientCatchingUp)
         {
-            if (requestedExtraTicks <= 0 || game == null || game.Disposing) return;
+            wasClientCatchingUp = false;
+            if (requestedExtraTicks <= 0 || game == null || game.Disposing) return 0;
             if (!LockstepClock.IsDeterministicModeActive || LockstepClock.LoadingLevel || LockstepClock.PausedBySession || game.Paused)
             {
                 LockstepClock.RefundHostRealTimeTicks(game.GameSpeed, requestedExtraTicks);
-                return;
+                return 0;
             }
             if (DXScene.Current == null || !(DXScene.Current.RootObject is DXIsometricGridObject))
             {
                 LockstepClock.RefundHostRealTimeTicks(game.GameSpeed, requestedExtraTicks);
-                return;
+                return 0;
             }
 
             EnsureFastLogicLambdaCompiled();
             if (_fastRunLogicLambda == null && _mUpdateGameLogic == null)
             {
                 LockstepClock.RefundHostRealTimeTicks(game.GameSpeed, requestedExtraTicks);
-                return;
+                return 0;
             }
 
             bool inCoop = Sync.CoopSessionManager.IsInSyncedLevel;
@@ -2039,15 +2121,21 @@ namespace TABCoopMod.Determinism
             double swFreqMs = 1000.0 / System.Diagnostics.Stopwatch.Frequency;
             double estSingleTickMs = Math.Max(4.0, DiagAvgTickLogicMs + DiagAvgPhysicsMs * 0.4);
 
-            // Preserve camera/UI smoothness while allowing multi-tick catchup across VSync boundaries,
-            // Client lag, low-FPS GPU render frames, and fast-forward speeds. When CPU MSPT is already
-            // near/past 30ms at 1x, avoid chaining extra synchronous MainThread ticks that halve render FPS.
+            // Preserve camera/UI smoothness while allowing multi-tick catchup across Client lag,
+            // TpsPriority render-bound frames, and fast-forward speeds. When CPU MSPT is already near
+            // or past 29.5ms at 1x, avoid chaining extra synchronous MainThread ticks that halve FPS.
             bool clientCatchingUp = !isHost && inCoop && LockstepClock.TickGate is TurnInputTickGate cGate
                 && (cGate.ReadyThrough - game.IAIterationInt - Sync.CoopSessionManager.InputDelayTicks) >= 4;
-            double maxFrameTotalMs = ComputeCatchupFrameBudgetMs(game.GameSpeed, estSingleTickMs, clientCatchingUp, pureRenderElapsedMs);
-            // In render-bound expansion mode (pureRenderElapsedMs >= 40ms), do not discount estSingleTickMs so
-            // a 12Hz physics tick launched late in the frame cannot silently overshoot the 120ms responsiveness cap.
-            double tickCostEstimate = (game.GameSpeed <= 1.05 && pureRenderElapsedMs >= 40.0)
+            wasClientCatchingUp = clientCatchingUp;
+            double maxFrameTotalMs = DynamicFramePacer.ComputeFrameBudgetMs(
+                game.GameSpeed,
+                estSingleTickMs,
+                clientCatchingUp,
+                pureRenderElapsedMs,
+                in pacerPlan);
+            // In TpsPriority expansion mode, do not discount estSingleTickMs so a late 12Hz physics tick
+            // cannot silently overshoot the uniform target or the 120ms responsiveness ceiling.
+            double tickCostEstimate = (game.GameSpeed <= 1.05 && pacerPlan.Mode == FramePacerMode.TpsPriority && pureRenderElapsedMs >= 33.0)
                 ? estSingleTickMs
                 : (estSingleTickMs * 0.85);
 
@@ -2088,6 +2176,42 @@ namespace TABCoopMod.Determinism
             int unrun = requestedExtraTicks - extraRan;
             if (unrun > 0 && !LockstepClock.PausedBySession)
                 LockstepClock.RefundHostRealTimeTicks(game.GameSpeed, unrun);
+            return extraRan;
+        }
+
+        private static void WaitForUniformFramePace(double waitMs)
+        {
+            if (waitMs <= 0.5) return;
+            double swFreqMs = 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+            double startMs = System.Diagnostics.Stopwatch.GetTimestamp() * swFreqMs;
+            double targetEndMs = startMs + Math.Min(DynamicFramePacer.MaxPaceWaitMs, waitMs);
+
+            // Coarse Sleep(1) only when remaining time safely clears observed Windows timer granularity,
+            // avoiding 15.6ms overshoot on default-timer systems while keeping CPU usage near 0%.
+            while (true)
+            {
+                double nowMs = System.Diagnostics.Stopwatch.GetTimestamp() * swFreqMs;
+                double rem = targetEndMs - nowMs;
+                if (rem <= 0.0) return;
+
+                if (rem > _paceSleepGranularityMs + 1.0)
+                {
+                    Thread.Sleep(1);
+                    double afterMs = System.Diagnostics.Stopwatch.GetTimestamp() * swFreqMs;
+                    double sleptMs = afterMs - nowMs;
+                    if (sleptMs > 3.0)
+                        _paceSleepGranularityMs = Math.Min(16.0, Math.Max(_paceSleepGranularityMs, sleptMs));
+                    continue;
+                }
+
+                // Short bounded tail (<= 3ms) for tight frame-time uniformity; skip spinning if timer is coarse.
+                if (rem <= 2.5)
+                {
+                    while ((System.Diagnostics.Stopwatch.GetTimestamp() * swFreqMs) < targetEndMs)
+                        Thread.SpinWait(16);
+                }
+                return;
+            }
         }
 
         [HarmonyPatch(typeof(DXGame), "FinishFrame")]
@@ -2101,11 +2225,12 @@ namespace TABCoopMod.Determinism
                 // DedicatedSimWorker, so CPU simulation waits or prior catchup ticks never masquerade
                 // as slow GPU/render frames or cause positive-feedback stickiness in DiagAvgPureRenderMs.
                 double entryMs = _asyncFrameEntryMs;
+                double swFreqMs = 1000.0 / System.Diagnostics.Stopwatch.Frequency;
                 double pureRenderElapsedMs = 0.0;
                 if (_asyncTickInFlight && entryMs > 0.0)
                 {
-                    double swFreqMs = 1000.0 / System.Diagnostics.Stopwatch.Frequency;
                     pureRenderElapsedMs = Math.Max(0.0, System.Diagnostics.Stopwatch.GetTimestamp() * swFreqMs - entryMs);
+                    _diagLastPureRenderMs = pureRenderElapsedMs;
                     double clampedRender = pureRenderElapsedMs > 250.0 ? 250.0 : pureRenderElapsedMs;
                     DiagAvgPureRenderMs = DiagAvgPureRenderMs <= 0.0
                         ? clampedRender
@@ -2116,11 +2241,25 @@ namespace TABCoopMod.Determinism
                     FlushPendingAsyncTick(__instance);
 
                 int extra = _pendingPostRenderCatchupTicks;
+                FramePacerPlan activePlan = _activeFramePacerPlan;
                 if (extra > 0 && !_asyncTickInFlight && !_inFinalizeAsyncTick)
                 {
                     _pendingPostRenderCatchupTicks = 0;
                     _asyncFrameEntryMs = 0.0;
-                    RunBoundedPostRenderCatchupTicks(__instance, extra, entryMs, pureRenderElapsedMs);
+                    int extraRan = RunBoundedPostRenderCatchupTicks(__instance, extra, entryMs, pureRenderElapsedMs, in activePlan, out bool clientCatchingUp);
+
+                    if (!Testing.TestHarnessConfig.HeadlessNoRender && entryMs > 0.0 && activePlan.ShouldPaceSleep)
+                    {
+                        double totalElapsedMs = System.Diagnostics.Stopwatch.GetTimestamp() * swFreqMs - entryMs;
+                        double waitMs = DynamicFramePacer.ComputeUniformPaceWaitMs(
+                            in activePlan,
+                            totalTicksRan: 1 + extraRan,
+                            pureRenderElapsedMs,
+                            totalElapsedMs,
+                            clientCatchingUp);
+                        if (waitMs > 0.5)
+                            WaitForUniformFramePace(waitMs);
+                    }
                 }
             }
         }

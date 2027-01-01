@@ -341,6 +341,21 @@ namespace TABCoopMod.Determinism
             return count;
         }
 
+        /// <summary>
+        /// Read-only estimate of how many fixed 30Hz ticks are currently owed relative to
+        /// the monotonic real-time pacing accumulator (without mutating state).
+        /// </summary>
+        internal static double PeekDueHostRealTimeTicks(double gameSpeed, double paceMultiplier = 1.0)
+        {
+            if (gameSpeed <= 0.001 || _nextHostRealTickMs <= 0.0)
+                return 0.0;
+            double clampedPace = paceMultiplier > 0.1 ? paceMultiplier : 1.0;
+            double stepMs = (MsPerLogicTick * clampedPace) / gameSpeed;
+            double nowMs = System.Diagnostics.Stopwatch.GetTimestamp() * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+            double due = ((nowMs + 1.5) - _nextHostRealTickMs) / stepMs;
+            return due < 0.0 ? 0.0 : (due > 8.0 ? 8.0 : due);
+        }
+
         internal static void RefundHostRealTimeTicks(double gameSpeed, int unrunTicks)
         {
             if (unrunTicks <= 0 || gameSpeed <= 0.001 || _nextHostRealTickMs <= 0.0)

@@ -2945,24 +2945,140 @@ namespace TABCoopMod.Tests
         [Fact]
         public void RenderBoundLowFpsCatchupBudget_ExpandsOnlyWhenCpuHasHeadroom()
         {
-            // Normal 60 FPS desktop (pureRender=16ms): completely unchanged.
-            Assert.Equal(2, DeterministicSandboxPatches.ComputeOneXRenderDecoupleMaxTicks(16.0, 16.7));
+            // Normal 60 FPS desktop (pureRender=16ms): stays strictly at 1 tick/frame to maximize FPS.
+            Assert.Equal(1, DeterministicSandboxPatches.ComputeOneXRenderDecoupleMaxTicks(16.0, 16.7));
             Assert.Equal(62.0, DeterministicSandboxPatches.ComputeCatchupFrameBudgetMs(1.0, 16.0, isClientCatchingUp: false, pureRenderElapsedMs: 16.0));
 
             // CPU-saturated peer (estSingle >= 29.5ms): NEVER expands budget or maxTicks even when render is slow.
-            Assert.Equal(2, DeterministicSandboxPatches.ComputeOneXRenderDecoupleMaxTicks(31.0, 75.0));
+            Assert.Equal(1, DeterministicSandboxPatches.ComputeOneXRenderDecoupleMaxTicks(31.0, 75.0));
             Assert.Equal(52.0, DeterministicSandboxPatches.ComputeCatchupFrameBudgetMs(1.0, 31.0, isClientCatchingUp: false, pureRenderElapsedMs: 75.0));
 
-            // Render-bound while CPU simulation has headroom (e.g. Ultra 7 155H zoomed-out 3P 900% wave):
-            // expands maxTicks to 3 and allows bounded post-render simulation work clamped to <=120ms.
+            // Render-bound while CPU simulation has headroom: expands maxTicks up to 3 and clamps budget <=120ms.
             Assert.Equal(3, DeterministicSandboxPatches.ComputeOneXRenderDecoupleMaxTicks(20.5, 68.6));
             Assert.Equal(112.6, DeterministicSandboxPatches.ComputeCatchupFrameBudgetMs(1.0, 20.5, isClientCatchingUp: false, pureRenderElapsedMs: 68.6), 4);
             Assert.Equal(114.0, DeterministicSandboxPatches.ComputeCatchupFrameBudgetMs(1.0, 27.0, isClientCatchingUp: false, pureRenderElapsedMs: 84.0), 4);
-            // Total frame ceiling is strictly capped at 120ms (>=8.3 FPS UI responsiveness).
             Assert.Equal(120.0, DeterministicSandboxPatches.ComputeCatchupFrameBudgetMs(1.0, 18.0, isClientCatchingUp: false, pureRenderElapsedMs: 95.0));
             // Fast render (<40ms) with slow Tick#1 CPU wait MUST NOT trigger render-bound expansion.
-            Assert.Equal(2, DeterministicSandboxPatches.ComputeOneXRenderDecoupleMaxTicks(24.0, 22.0));
+            Assert.Equal(1, DeterministicSandboxPatches.ComputeOneXRenderDecoupleMaxTicks(24.0, 22.0));
             Assert.Equal(62.0, DeterministicSandboxPatches.ComputeCatchupFrameBudgetMs(1.0, 24.0, isClientCatchingUp: false, pureRenderElapsedMs: 22.0));
+        }
+
+        [Fact]
+        public void DynamicFramePacer_PrioritizesFpsWhenTpsFull_AndUniformlyPacesWhenLagging()
+        {
+            var pacer = new DynamicFramePacer();
+
+            // 1) TPS full at 60 FPS (render=16.7ms): always stays FpsFirst with 1 tick/frame, zero sleep.
+            for (int i = 0; i < 30; i++)
+            {
+                var p = pacer.PlanFrame(1.0, 16.7, 16.7, 14.0, 30.0, 0.9, 5.0, allowTpsPriority: true, hasEnoughSamples: true);
+                Assert.Equal(FramePacerMode.FpsFirst, p.Mode);
+                Assert.Equal(FramePacerCadence.Free, p.Cadence);
+                Assert.Equal(1, p.MaxTicksThisFrame);
+                Assert.False(p.ShouldPaceSleep);
+            }
+
+            // 2) Mild lag (render=34ms, tps=29.4): keeps FPS maximized without thrashing into catchup.
+            for (int i = 0; i < 20; i++)
+            {
+                var p = pacer.PlanFrame(1.0, 34.0, 34.0, 14.0, 29.4, 1.1, 5.0, allowTpsPriority: true, hasEnoughSamples: true);
+                Assert.Equal(FramePacerMode.FpsFirst, p.Mode);
+                Assert.Equal(1, p.MaxTicksThisFrame);
+            }
+
+            // 3) Single spike never flips mode (debounce = 8 frames).
+            var spike = pacer.PlanFrame(1.0, 48.0, 48.0, 15.0, 26.0, 2.0, 5.0, allowTpsPriority: true, hasEnoughSamples: true);
+            Assert.Equal(FramePacerMode.FpsFirst, spike.Mode);
+            pacer.Reset();
+
+            // 4) Sustained moderate GPU-bound lag (render=38ms, tick=15ms, neededExtra≈0.25):
+            //    enters TpsPriority with Bresenham {1,2} (never jumps to 3!).
+            FramePacerPlan last = default;
+            int twoCount = 0;
+            int bresFrames = 0;
+            for (int i = 0; i < 28; i++)
+            {
+                last = pacer.PlanFrame(1.0, 38.0, 38.0, 15.0, 26.3, 1.6, 5.0, allowTpsPriority: true, hasEnoughSamples: true);
+                if (last.Mode == FramePacerMode.TpsPriority)
+                {
+                    bresFrames++;
+                    Assert.Equal(FramePacerCadence.Bresenham, last.Cadence);
+                    Assert.InRange(last.MaxTicksThisFrame, 1, 2);
+                    Assert.False(last.ShouldPaceSleep);
+                    if (last.MaxTicksThisFrame == 2) twoCount++;
+                }
+            }
+            Assert.Equal(FramePacerMode.TpsPriority, last.Mode);
+            Assert.InRange(twoCount, 3, 9); // ~25% of ~20 frames spread evenly
+
+            // 5) Render worsens near 2-tick multiple (render=48ms, tick=15ms, neededExtra≈0.80):
+            //    locks cleanly to steady 2 ticks @ 66.67ms (15.0 FPS uniform).
+            var lock2 = pacer.PlanFrame(1.0, 48.0, 48.0, 15.0, 24.0, 2.0, 5.0, allowTpsPriority: true, hasEnoughSamples: true);
+            Assert.Equal(FramePacerMode.TpsPriority, lock2.Mode);
+            Assert.Equal(FramePacerCadence.Locked2, lock2.Cadence);
+            Assert.Equal(2, lock2.MaxTicksThisFrame);
+            Assert.Equal(DynamicFramePacer.TargetTickMs * 2.0, lock2.TargetFrameMs, 3);
+            Assert.True(lock2.ShouldPaceSleep);
+            double wait2 = DynamicFramePacer.ComputeUniformPaceWaitMs(in lock2, totalTicksRan: 2, pureRenderElapsedMs: 48.0, totalFrameElapsedMs: 63.0, isClientCatchingUp: false);
+            Assert.Equal(lock2.TargetFrameMs - 63.0, wait2, 3);
+            Assert.Equal(0.0, DynamicFramePacer.ComputeUniformPaceWaitMs(in lock2, totalTicksRan: 1, pureRenderElapsedMs: 48.0, totalFrameElapsedMs: 48.0, isClientCatchingUp: false));
+
+            // 6) Render worsens near 3-tick multiple (render=66ms, tick=16ms, neededExtra≈1.89):
+            //    locks cleanly to steady 3 ticks @ 100.0ms (10.0 FPS uniform).
+            var lock3 = pacer.PlanFrame(1.0, 66.0, 66.0, 16.0, 22.0, 2.5, 5.0, allowTpsPriority: true, hasEnoughSamples: true);
+            Assert.Equal(FramePacerCadence.Locked3, lock3.Cadence);
+            Assert.Equal(3, lock3.MaxTicksThisFrame);
+            Assert.Equal(DynamicFramePacer.TargetTickMs * 3.0, lock3.TargetFrameMs, 3);
+
+            // 7) Very slow render where 3 ticks exceed 120ms (render=95ms, tick=18ms): clamps to 2 ticks <=120ms.
+            var clamped = pacer.PlanFrame(1.0, 95.0, 95.0, 18.0, 18.0, 2.5, 5.0, allowTpsPriority: true, hasEnoughSamples: true);
+            Assert.Equal(2, clamped.MaxTicksThisFrame);
+            double clampedBudget = DynamicFramePacer.ComputeFrameBudgetMs(1.0, 18.0, isClientCatchingUp: false, pureRenderElapsedMs: 95.0, in clamped);
+            Assert.Equal(120.0, clampedBudget, 3);
+
+            // 8) Zooming back in (2 fast frames <28ms) immediately restores FpsFirst with zero sleep.
+            pacer.PlanFrame(1.0, 30.0, 20.0, 15.0, 29.0, 0.8, 5.0, allowTpsPriority: true, hasEnoughSamples: true);
+            var backFast = pacer.PlanFrame(1.0, 26.0, 18.0, 15.0, 30.0, 0.8, 5.0, allowTpsPriority: true, hasEnoughSamples: true);
+            Assert.Equal(FramePacerMode.FpsFirst, backFast.Mode);
+            Assert.Equal(1, backFast.MaxTicksThisFrame);
+            Assert.False(backFast.ShouldPaceSleep);
+
+            // 9) CPU saturation (>=29.5ms) forces immediate exit to FpsFirst (no death spiral).
+            for (int i = 0; i < 12; i++)
+                pacer.PlanFrame(1.0, 50.0, 50.0, 15.0, 22.0, 2.0, 5.0, allowTpsPriority: true, hasEnoughSamples: true);
+            Assert.Equal(FramePacerMode.TpsPriority, pacer.Mode);
+            var cpuSat = pacer.PlanFrame(1.0, 50.0, 50.0, 30.0, 20.0, 2.0, 5.0, allowTpsPriority: true, hasEnoughSamples: true);
+            Assert.Equal(FramePacerMode.FpsFirst, cpuSat.Mode);
+            Assert.Equal(1, cpuSat.MaxTicksThisFrame);
+            Assert.False(cpuSat.ShouldPaceSleep);
+
+            // 10) Host backpressure / disallow TPS priority resets cleanly to FpsFirst.
+            for (int i = 0; i < 12; i++)
+                pacer.PlanFrame(1.0, 50.0, 50.0, 15.0, 22.0, 2.0, 5.0, allowTpsPriority: true, hasEnoughSamples: true);
+            Assert.Equal(FramePacerMode.TpsPriority, pacer.Mode);
+            var backpressured = pacer.PlanFrame(1.0, 50.0, 50.0, 15.0, 22.0, 2.0, 5.0, allowTpsPriority: false, hasEnoughSamples: true);
+            Assert.Equal(FramePacerMode.FpsFirst, backpressured.Mode);
+            Assert.Equal(1, backpressured.MaxTicksThisFrame);
+
+            // 11) Locked2 exits upward to Bresenham when neededExtra climbs above 1.12 (no TPS trap at 27 TPS).
+            for (int i = 0; i < 12; i++)
+                pacer.PlanFrame(1.0, 55.0, 55.0, 7.4, 22.0, 2.0, 5.0, allowTpsPriority: true, hasEnoughSamples: true);
+            Assert.Equal(FramePacerCadence.Locked2, pacer.Cadence);
+            var climbed = pacer.PlanFrame(1.0, 66.0, 66.0, 7.4, 27.0, 2.0, 5.0, allowTpsPriority: true, hasEnoughSamples: true);
+            Assert.Equal(FramePacerCadence.Bresenham, climbed.Cadence);
+            Assert.False(climbed.ShouldPaceSleep);
+            Assert.InRange(climbed.MaxTicksThisFrame, 2, 3);
+
+            // 12) Fast render (<36.5ms) with a Tick#1 CPU/load TPS dip NEVER enters TpsPriority or flaps.
+            pacer.Reset();
+            for (int i = 0; i < 20; i++)
+            {
+                var fastDip = pacer.PlanFrame(1.0, 14.5, 14.5, 25.0, 23.7, 1.0, 5.0, allowTpsPriority: true, hasEnoughSamples: true);
+                Assert.Equal(FramePacerMode.FpsFirst, fastDip.Mode);
+                Assert.Equal(FramePacerCadence.Free, fastDip.Cadence);
+                Assert.False(fastDip.ModeChanged);
+                Assert.False(fastDip.ShouldPaceSleep);
+            }
         }
 
         [Fact]
