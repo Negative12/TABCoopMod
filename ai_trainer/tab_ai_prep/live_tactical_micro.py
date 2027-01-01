@@ -57,6 +57,42 @@ FIREWALL_DEMOLISH_NAMES: Set[str] = {
     "StoneHouse",
 }
 
+# Exact vanilla max HP for post-clear `ZX.Commands.Repair` checks (supplemented by live `bldg_peak_hp[bid]` tracking)
+VANILLA_BLDG_MAX_HP: Dict[str, int] = {
+    "CommandCenter": 5000,
+    "TentHouse": 60,
+    "CottageHouse": 200,
+    "StoneHouse": 500,
+    "EnergyWoodTower": 140,
+    "Sawmill": 200,
+    "HunterCottage": 160,
+    "FishermanCottage": 160,
+    "Farm": 300,
+    "Quarry": 200,
+    "MillWood": 200,
+    "MillIron": 400,
+    "PowerPlant": 600,
+    "WoodWorkshop": 500,
+    "StoneWorkshop": 700,
+    "Foundry": 900,
+    "SoldiersCenter": 600,
+    "AdvancedUnitCenter": 800,
+    "Market": 500,
+    "WareHouse": 500,
+    "Bank": 600,
+    "WallWood": 400,
+    "GateWood": 600,
+    "WallStone": 1000,
+    "GateStone": 1500,
+    "Ballista": 500,
+    "ShockingTower": 600,
+    "Executor": 800,
+    "WatchTowerWood": 300,
+    "WatchTowerStone": 600,
+    "LookoutTower": 300,
+    "RadarTower": 400,
+}
+
 # Threat priority weights per enemy category (`zt` from `AiLiveObsTool`: 0..7 zombies, 8 nest)
 ZOMBIE_THREAT_WEIGHT: Dict[int, float] = {
     0: 1.0,   # Weak / Slow
@@ -191,6 +227,8 @@ class UnlimitedTacticalMicro:
         self.retreating_ids: Set[int] = set()
         self.demolished_ids: Set[int] = set()
         self._demolish_sent_t: Dict[int, float] = {}
+        self.bldg_peak_hp: Dict[int, int] = {}
+        self._repair_sent_t: Dict[int, float] = {}
         self._last_game_t: Optional[float] = None
         self.unit_sector_map: Dict[int, int] = {}            # unit_id -> sector_id
         self.unit_last_cmd_t: Dict[int, float] = {}          # unit_id -> wall time of last micro cmd
@@ -223,6 +261,8 @@ class UnlimitedTacticalMicro:
         self.prev_bldg_hp.clear()
         self.demolished_ids.clear()
         self._demolish_sent_t.clear()
+        self.bldg_peak_hp.clear()
+        self._repair_sent_t.clear()
         self._prev_bldg_meta.clear()
         self._prev_unit_meta.clear()
         self._last_dem_skip_t = -1e9
@@ -518,6 +558,12 @@ class UnlimitedTacticalMicro:
             dist_goal = math.hypot(prev[1] - gx, prev[2] - gy)
             if dist_goal <= goal_tol and (now_t - last_t) < cd:
                 return False
+            # Prevent 12x-SimSpeed `atk <-> atk` pointer/reposition oscillation (`> goal_tol` apart every 0.15s)
+            # from perpetually cancelling 0.20s..1.66s weapon windups before a single shot fires (`live_run91c` fix)!
+            if kind == "atk" and (now_t - last_t) < min(cd, 0.55):
+                return False
+        elif prev is not None and prev[0] == "hold" and kind == "atk" and (now_t - last_t) < min(cd, 0.45):
+            return False
         elif prev is not None and kind == "patrol" and (now_t - last_t) < 0.75:
             # Never override an active intercept/retreat immediately back to patrol;
             # conversely, escalating from patrol -> intercept/retreat executes immediately!
@@ -708,6 +754,72 @@ class UnlimitedTacticalMicro:
                 "cut_count": len(fw_ids),
                 "skip_reason": "executed",
             })
+
+    def _auto_repair_cleared_buildings(
+        self,
+        parsed: Dict[str, Any],
+        enemies: List[Tuple[float, float, int, int]],
+        now_t: Optional[float] = None,
+        gold_avail: Optional[float] = None,
+        stone_avail: Optional[float] = None,
+    ) -> None:
+        """Vanilla-compliant post-clear auto-repair (`ZX.Commands.Repair`):
+        Once enemies have been cleared (`> 5.5` cells away, safely outside vanilla `HasNearEnemies`),
+        repairs damaged completed buildings so surviving tents/walls/towers don't stay one bite from infection."""
+        cur_t = float(now_t) if now_t is not None else (float(self._last_game_t) if self._last_game_t is not None else float(time.time()))
+        enemy_pts = [(float(ex), float(ey)) for ex, ey, _zt, _w in enemies]
+        repair_ids: List[int] = []
+
+        all_b_entries: List[Tuple[str, Dict[str, Any]]] = []
+        cc_ent = parsed.get("cc")
+        if cc_ent is not None:
+            all_b_entries.append(("CommandCenter", cc_ent))
+        for b_name, b_list in (parsed.get("buildings") or {}).items():
+            if b_name == "CommandCenter":
+                continue
+            for b in b_list:
+                all_b_entries.append((b_name, b))
+
+        alive_ids: Set[int] = set()
+        for b_name, b in all_b_entries:
+            bid = int(b["id"])
+            alive_ids.add(bid)
+            if not b.get("enabled") or bid in self.demolished_ids:
+                continue
+            hp = int(b.get("hp", 0))
+            if hp <= 0:
+                continue
+            prev_pk = self.bldg_peak_hp.get(bid, 0)
+            if hp > prev_pk:
+                self.bldg_peak_hp[bid] = hp
+                prev_pk = hp
+            max_hp = max(prev_pk, VANILLA_BLDG_MAX_HP.get(b_name, 0))
+            if max_hp <= 0 or hp >= max_hp:
+                continue
+            # Preserve scarce early Stone (< 30S, needed for 20S SoldiersCenter) instead of spending Stone to
+            # top off minor CommandCenter scratches (> 85% of 5000 HP)!
+            if b_name == "CommandCenter" and hp >= int(max_hp * 0.85) and (stone_avail is not None and stone_avail < 30.0):
+                continue
+            if gold_avail is not None and gold_avail < 10.0:
+                continue
+            if (cur_t - self._repair_sent_t.get(bid, -1e9)) < 6.0:
+                continue
+            bx, by = float(b["x"]), float(b["y"])
+            if enemy_pts and any((ex - bx) ** 2 + (ey - by) ** 2 <= 30.25 for ex, ey in enemy_pts):  # <= 5.5 cells
+                continue
+            repair_ids.append(bid)
+            self._repair_sent_t[bid] = cur_t
+
+        if len(self.bldg_peak_hp) > len(alive_ids) + 32:
+            for stale_id in list(self.bldg_peak_hp.keys()):
+                if stale_id not in alive_ids:
+                    self.bldg_peak_hp.pop(stale_id, None)
+                    self._repair_sent_t.pop(stale_id, None)
+
+        if repair_ids:
+            self.dispatch("issue_command", {"type": 1, "commandName": "ZX.Commands.Repair", "ids": repair_ids[:8]})
+            self.stats["auto_repairs"] += min(8, len(repair_ids))
+            self.stats["cmds_dispatched"] += 1
 
     def _handle_wounded_pullbacks(
         self,
@@ -1125,8 +1237,15 @@ class UnlimitedTacticalMicro:
         # 0. One-shot target priority assignment (Snipers -> Strongest, others -> Nearest)
         self._assign_target_priorities(all_units)
 
-        # 1. Emergency bitten-building demolish
+        # 1. Emergency bitten-building firewall demolish + post-clear auto-repair
         self._emergency_demolish_bitten_buildings(parsed, enemies, now_t=t)
+        eco_r = obs.get("economy") or {}
+        self._auto_repair_cleared_buildings(
+            parsed,
+            enemies,
+            now_t=t,
+            gold_avail=(float(eco_r["gold"]) if "gold" in eco_r else None),
+        )
 
         # 2. Update live outward building envelope & wall/tower status per open sector
         self._update_sector_envelopes(parsed, enemies)
@@ -1203,10 +1322,20 @@ class UnlimitedTacticalMicro:
         parsed: Dict[str, Any],
         role: str,
         wave_imminent: bool = False,
+        derule_macro: bool = False,
     ) -> List[Dict[str, Any]]:
         """Selects units for macro-level orders (`scout`, `clear`, `garrison`, `retreat`)
         while protecting actively wounded units and essential 1-per-sector perimeter guards."""
         u_dict = parsed["units"]
+        non_ret_all = [u for u in self._collect_all_units(parsed) if int(u["id"]) not in self.retreating_ids]
+        if derule_macro:
+            if role == "scout":
+                rangers = [u for u in u_dict["Ranger"] if int(u["id"]) not in self.retreating_ids]
+                if rangers:
+                    self.scout_unit_id = int(rangers[0]["id"])
+                    return [rangers[0]]
+                return []
+            return non_ret_all
         essential_ids = self.get_essential_guard_ids()
 
         if role == "scout":
@@ -1223,7 +1352,7 @@ class UnlimitedTacticalMicro:
         # Mobile strike / garrison / retreat force:
         # All Snipers + Heavies + Soldiers + excess Rangers (or ALL healthy units if wave is imminent!)
         if wave_imminent and role == "garrison":
-            return [u for u in self._collect_all_units(parsed) if int(u["id"]) not in self.retreating_ids]
+            return non_ret_all
 
         squad = (
             [u for u in u_dict["Soldier"] if int(u["id"]) not in self.retreating_ids]
@@ -1240,8 +1369,13 @@ class UnlimitedTacticalMicro:
             t = float(self._last_game_t)
         else:
             return  # Avoid poisoning game-time `macro_busy_until` with wall-clock `time.time()` before first step!
+        focus_map = getattr(self, "_unit_focus_tgt", None)
         for uid in unit_ids:
-            self.macro_busy_until[int(uid)] = max(self.macro_busy_until.get(int(uid), 0.0), t + duration_s)
+            u_i = int(uid)
+            self.macro_busy_until[u_i] = max(self.macro_busy_until.get(u_i, 0.0), t + duration_s)
+            self.unit_last_goal.pop(u_i, None)
+            if focus_map is not None:
+                focus_map.pop(u_i, None)
 
     def get_placement_safety_args(
         self,

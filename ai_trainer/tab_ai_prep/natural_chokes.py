@@ -130,7 +130,6 @@ def extract_fog_honest_natural_chokes(
         # Walk outward along ray from `min_r` to `max_r` in 1.5-cell steps
         best_r_w = 999.0
         best_pt: Optional[Tuple[float, float, float, float]] = None
-        samples: List[Tuple[float, float, float, float]] = []  # (r, width, mid_x, mid_y)
         r = float(min_r)
         while r <= max_r:
             px = cx + ux * r
@@ -182,7 +181,6 @@ def extract_fog_honest_natural_chokes(
                     mlx = int(np.clip(round(mx) - x0, 0, cw - 1))
                     mly = int(np.clip(round(my) - y0, 0, ch - 1))
                     if reach[mly, mlx]:
-                        samples.append((r, tot_w, mx, my))
                         if tot_w < best_r_w - 0.35:
                             best_r_w = tot_w
                             best_pt = (r, tot_w, mx, my)
@@ -380,6 +378,6 @@ def compute_region_expansion_geometry_torch(
     est_perim = (4.0 * torch.sqrt(reg_area.clamp(min=16.0))).clamp(min=12.0)
     natural_backing = (1.0 - seam_sum / est_perim).clamp(0.0, 1.0) * vis_m
 
-    c_vis = (((u_exp_v >= 0.25) | (v_exp_v >= 0.25)) & chk_valid).float()
+    c_vis = (((u_exp_v >= 0.20) | (v_exp_v >= 0.20)) & chk_valid).float()
     choke_q = anc * ((14.0 - w_raw) / 12.0).clamp(0.0, 1.0) * c_vis
     return perim_gain, natural_backing, choke_q

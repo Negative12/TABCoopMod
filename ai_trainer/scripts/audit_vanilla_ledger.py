@@ -35,9 +35,9 @@ SURROGATE_ENTITY_TABLE: Dict[str, Dict[str, Any]] = {
     "CottageHouse": {"cost": (int(vz.COTTAGE_GOLD_COST), int(vz.COTTAGE_WOOD_COST), 0, 0, 0, int(vz.COTTAGE_FOOD_NEED), 0, int(vz.COTTAGE_ENERGY_NEED)), "gold_gen": vz.COTTAGE_GOLD_8H, "colonists": vz.COTTAGE_COLONISTS, "workers_sup": vz.COTTAGE_WORKERS, "build_h": vz.COTTAGE_BUILD_HOURS},
     "StoneHouse": {"cost": (int(vz.STONEHOUSE_GOLD_COST), int(vz.STONEHOUSE_WOOD_COST), int(vz.STONEHOUSE_STONE_COST), 0, 0, int(vz.STONEHOUSE_FOOD_NEED), 0, int(vz.STONEHOUSE_ENERGY_NEED)), "gold_gen": vz.STONEHOUSE_GOLD_8H, "colonists": vz.STONEHOUSE_COLONISTS, "workers_sup": vz.STONEHOUSE_WORKERS, "build_h": vz.STONEHOUSE_BUILD_HOURS},
     "EnergyWoodTower": {"cost": (int(vz.TESLA_TOWER_COST[0]), int(vz.TESLA_TOWER_COST[1]), 0, 0, 0, 0, 1, 0), "gold_gen": -vz.TESLA_GOLD_UPKEEP, "build_h": vz.TESLA_BUILD_HOURS},
-    "HunterCottage": {"cost": (int(vz.HUNTER_COST[0]), int(vz.HUNTER_COST[1]), 0, 0, 0, 0, 0, 1), "gold_gen": -vz.HUNTER_GOLD_UPKEEP, "build_h": vz.HUNTER_BUILD_HOURS},
-    "FishermanCottage": {"cost": (int(vz.HUNTER_COST[0]), int(vz.HUNTER_COST[1]), 0, 0, 0, 0, 0, 1), "gold_gen": -vz.HUNTER_GOLD_UPKEEP, "build_h": vz.HUNTER_BUILD_HOURS},
-    "Farm": {"cost": (int(vz.FARM_COST[0]), int(vz.FARM_COST[1]), 0, 0, 0, 0, 0, 4), "gold_gen": -vz.FARM_GOLD_UPKEEP, "build_h": vz.FARM_BUILD_HOURS},
+    "HunterCottage": {"cost": (int(vz.HUNTER_COST[0]), int(vz.HUNTER_COST[1]), 0, 0, 0, 0, 0, 1), "colonists": vz.HUNTER_COLONISTS, "gold_gen": -vz.HUNTER_GOLD_UPKEEP, "build_h": vz.HUNTER_BUILD_HOURS},
+    "FishermanCottage": {"cost": (int(vz.HUNTER_COST[0]), int(vz.HUNTER_COST[1]), 0, 0, 0, 0, 0, 1), "colonists": vz.HUNTER_COLONISTS, "gold_gen": -vz.HUNTER_GOLD_UPKEEP, "build_h": vz.HUNTER_BUILD_HOURS},
+    "Farm": {"cost": (int(vz.FARM_COST[0]), int(vz.FARM_COST[1]), 0, 0, 0, 0, 0, 4), "colonists": vz.FARM_COLONISTS, "gold_gen": -vz.FARM_GOLD_UPKEEP, "build_h": vz.FARM_BUILD_HOURS},
     "Sawmill": {"cost": (int(vz.SAWMILL_COST[0]), int(vz.SAWMILL_COST[1]), 0, 0, 0, 0, 4, 4), "gold_gen": -vz.SAWMILL_GOLD_UPKEEP, "build_h": vz.SAWMILL_BUILD_HOURS},
     "Quarry": {"cost": (int(vz.QUARRY_STONE_COST[0]), int(vz.QUARRY_STONE_COST[1]), 0, 0, 0, 0, 4, 4), "gold_gen": -vz.QUARRY_GOLD_UPKEEP, "build_h": vz.QUARRY_BUILD_HOURS},
     "OilPlatform": {"cost": (int(vz.OIL_PLATFORM_COST[0]), 0, int(vz.OIL_PLATFORM_COST[1]), int(vz.OIL_PLATFORM_COST[2]), 0, 0, 10, 30), "gold_gen": -vz.OIL_PLATFORM_GOLD_UPKEEP, "build_h": vz.OIL_PLATFORM_BUILD_HOURS},
@@ -92,8 +92,9 @@ SURROGATE_TECH_COSTS: Dict[str, float] = {
     "TechPowerPlant": vz.ECON_TECH_COSTS[2],
     "TechStoneHouse": vz.ECON_TECH_COSTS[3],
     "TechBallista": vz.DEF_TECH_COSTS[0],
-    "TechStoneWall": vz.TECH_STONE_WALL_GOLD,
-    "TechExecutor": vz.DEF_TECH_COSTS[2],
+    "TechStoneWall": vz.DEF_TECH_COSTS[1],
+    "TechShockingTower": vz.DEF_TECH_COSTS[2],
+    "TechExecutor": vz.DEF_TECH_COSTS[3],
     "TechSniper": vz.UNIT_TECH_COSTS[0],
     "TechAdvancedUnitCenter": vz.UNIT_TECH_COSTS[1],
     "TechThanatos": vz.UNIT_TECH_COSTS[2],
@@ -394,19 +395,20 @@ def audit_rules_json(rules_path: Path) -> Tuple[List[str], int]:
             if tname in SURROGATE_TECH_COSTS:
                 sgc = float(SURROGATE_TECH_COSTS[tname])
                 ok = abs(gc - sgc) < 1e-3
+                if bth is not None and abs(bth - vz.TECH_RESEARCH_HOURS) > 0.25:
+                    ok = False
                 if not ok:
                     mismatches += 1
                 lines.append(f"| `{tname}` | {gc:g} | {sgc:g} | {bts} | {'OK' if ok else 'MISMATCH'} |")
             else:
                 lines.append(f"| `{tname}` | {gc:g} | *(optional/bundled)* | {bts} | info |")
-        # Check bundled `TechShockingTower + TechStoneWall` == `DEF_TECH_COSTS[1]`
-        if "TechShockingTower" in techs and "TechStoneWall" in techs:
-            v_def2 = float(techs["TechShockingTower"].get("GoldCost", 0)) + float(techs["TechStoneWall"].get("GoldCost", 0))
-            s_def2 = float(vz.DEF_TECH_COSTS[1])
-            ok_d2 = abs(v_def2 - s_def2) < 1e-3
-            if not ok_d2:
+        # Verify Wonder research duration (`WONDER_RESEARCH_HOURS = 40.0h` = 140s)
+        if "TechWonder" in techs or "TechTheGreatTelescope" in techs:
+            wt_key = "TechTheGreatTelescope" if "TechTheGreatTelescope" in techs else "TechWonder"
+            w_bth = _extract_build_h(techs[wt_key])
+            if w_bth is not None and abs(w_bth - vz.WONDER_RESEARCH_HOURS) > 0.25:
                 mismatches += 1
-            lines.append(f"| `TechShockingTower + TechStoneWall` | {v_def2:g} | {s_def2:g} | 56s / 16.00h | {'OK' if ok_d2 else 'MISMATCH'} |")
+                lines.append(f"| `{wt_key}` | {techs[wt_key].get('GoldCost')} | {vz.WONDER_TECH_GOLD:g} | {w_bth:.2f}h vs {vz.WONDER_RESEARCH_HOURS:.2f}h | MISMATCH |")
         lines.append("")
 
     # 5. Themes (ScoreFactor + Exact Live Mods -> `map_schema.VANILLA_THEMES`)
@@ -522,12 +524,19 @@ def audit_rules_json(rules_path: Path) -> Tuple[List[str], int]:
                     mismatches += 1
                 lines.append(f"| `micro.{ename}` | `{ck}` | {vv:g} | {sv:g} | {'OK' if ok else 'MISMATCH'} |")
 
-        # Placement radii checks (`UpdateEntityEnergy`: ET + 1; `SameBuildingMargin`: footprint + SameBM)
+        # Placement radii checks (`UpdateEntityEnergy`: ET + 1; `SameBuildingMargin`: cellSize + SameBM)
+        def _sbm_center_dist(ename: str) -> float:
+            er = entities.get(ename) or {}
+            sz0 = float((er.get("cellSize") or [2, 2])[0])
+            return sz0 + float((er.get("params") or {}).get("SameBuildingMargin", 0))
+
         cc_et = float(((entities.get("CommandCenter") or {}).get("params") or {}).get("EnergyTransferRadius", 0)) + 1.0
         ts_et = float(((entities.get("EnergyWoodTower") or {}).get("params") or {}).get("EnergyTransferRadius", 0)) + 1.0
-        ts_sbm = float(((entities.get("EnergyWoodTower") or {}).get("params") or {}).get("SameBuildingMargin", 0)) + 2.0
-        ml_sbm = float(((entities.get("MillWood") or {}).get("params") or {}).get("SameBuildingMargin", 0)) + 2.0
-        mk_sbm = float(((entities.get("Market") or {}).get("params") or {}).get("SameBuildingMargin", 0)) + 3.0
+        ts_sbm = _sbm_center_dist("EnergyWoodTower")
+        ml_sbm = _sbm_center_dist("MillWood")
+        mk_sbm = _sbm_center_dist("Market")
+        bk_sbm = _sbm_center_dist("Bank")
+        wh_sbm = _sbm_center_dist("WareHouse")
         bal_rng = float((((entities.get("Ballista") or {}).get("attacks") or {}).get("AttackCommandBasic") or {}).get("ActionRange", 0))
         place_checks = [
             ("CC_ENERGY_R", cc_et, float(place_sb.CC_ENERGY_R)),
@@ -536,8 +545,8 @@ def audit_rules_json(rules_path: Path) -> Tuple[List[str], int]:
             ("EXCL_RADII[B_TESLA]", ts_sbm, float(place_sb.EXCL_RADII[place_sb.B_TESLA])),
             ("EXCL_RADII[B_MILL]", ml_sbm, float(place_sb.EXCL_RADII[place_sb.B_MILL])),
             ("EXCL_RADII[B_MARKET]", mk_sbm, float(place_sb.EXCL_RADII[place_sb.B_MARKET])),
-            ("EXCL_RADII[B_BANK]", mk_sbm, float(place_sb.EXCL_RADII[place_sb.B_BANK])),
-            ("EXCL_RADII[B_WAREHOUSE]", mk_sbm, float(place_sb.EXCL_RADII[place_sb.B_WAREHOUSE])),
+            ("EXCL_RADII[B_BANK]", bk_sbm, float(place_sb.EXCL_RADII[place_sb.B_BANK])),
+            ("EXCL_RADII[B_WAREHOUSE]", wh_sbm, float(place_sb.EXCL_RADII[place_sb.B_WAREHOUSE])),
         ]
         for ck, vv, sv in place_checks:
             ok = abs(vv - sv) <= 0.01

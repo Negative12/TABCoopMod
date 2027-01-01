@@ -230,8 +230,15 @@ class TacticalMicroPolicyNet(nn.Module):
             + ws[:, 4:5] * r_al
         )
         v_move = v_e + v_a + v_b + v_self  # [N, 2]
+        # Bound SO(2) movement vector norm (`Micro v6_1` fix):
+        # Previously, unbounded `v_e + v_b` aligned to `+7.0..+8.2` whenever a bitten building and zombie lay along
+        # the same ray (unit standing between CC and Tent), overpowering `AtkMove (+2.3)` and forcing a holstered
+        # walk straight into melee! Smooth unit normalization (`||v_unit|| < 1`) strictly caps `|dir_pref| <= 2.2`
+        # while preserving exact antipodal SO(2) symmetry (`0.5*(m[d] + m[d+4]) == move_gate`)!
+        v_unit = v_move * torch.rsqrt((v_move * v_move).sum(dim=-1, keepdim=True) + 1.0)
+        dir_pref = torch.matmul(v_unit, self.dir8_t) * 2.8
         pass_scale = F.softplus(self.move_pass_head(emb))  # [N, 1] >= 0
-        move_logits = self.move_gate_head(emb) + torch.matmul(v_move, self.dir8_t) + pass_scale * (sf[:, 13:21] - 1.0)
+        move_logits = self.move_gate_head(emb) + dir_pref + pass_scale * (sf[:, 13:21] - 1.0)
         base_logits = torch.cat([s_logits[:, :2], move_logits, s_logits[:, 2:]], dim=-1)  # [N, 13]
 
         eq = self.enemy_ptr_q(emb).unsqueeze(1)  # [N, 1, D]

@@ -15,7 +15,8 @@ param(
     [string]$RecordVideo = "",
     [switch]$Deterministic,
     [switch]$HeadlessTurbo,
-    [switch]$ExpPhysics
+    [switch]$ExpPhysics,
+    [switch]$NoExpPhysics
 )
 
 $ErrorActionPreference = "Stop"
@@ -65,11 +66,14 @@ try {
     $env:TABCOOP_SILENT_BG = "1"
     $env:TABCOOP_BG_HETERO = "0"
     if ($HeadlessTurbo) {
+        if (-not $PSBoundParameters.ContainsKey("SimSpeed")) {
+            $SimSpeed = 10.0
+        }
         $env:TABCOOP_HEADLESS_NO_RENDER = "1"
         $env:TABCOOP_DET_SOLO = "1"
         $env:TABCOOP_EXP_PAR_LOGIC = "1"
-        $env:TABCOOP_DET_PHYSICS = if ($ExpPhysics) { "1" } else { "0" }
-        $env:TABCOOP_PARALLEL_WORKERS = "4"
+        $env:TABCOOP_DET_PHYSICS = if ($NoExpPhysics) { "0" } else { "1" }
+        $env:TABCOOP_PARALLEL_WORKERS = "8"
         $env:TABCOOP_BG_SIZE = "640x360"
         $env:TABCOOP_BG_FPS = "0"
         $env:TABCOOP_BG_AUDIO = "null"

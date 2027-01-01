@@ -921,9 +921,9 @@ class TestMicroSandboxAndPolicy(unittest.TestCase):
             ctrl.step({"gameTimeMs": 2000, "visibleEnemies": [[1, 148.0, 128.0, 1, 100, "910"]]}, parsed_sn)
             self.assertTrue(any(t == "issue_command" and a.get("commandName") == "ZX.Commands.Attack" and 21 in a["ids"] for t, a in issued), f"Wave Soldier should Attack-move to CC: {issued}")
 
-            # 0.25s half-life on bldg_under_atk_map
+            # 2.0s real-TAB bite-interval half-life on bldg_under_atk_map
             ctrl.bldg_under_atk_map[1] = 1.0
-            ctrl.step({"gameTimeMs": 2250, "visibleEnemies": []}, parsed_sn)
+            ctrl.step({"gameTimeMs": 4000, "visibleEnemies": []}, parsed_sn)
             self.assertAlmostEqual(ctrl.bldg_under_atk_map.get(1, 0.0), 0.50, places=2)
 
             # _pickup_first_try cleared during active threat
@@ -1064,7 +1064,7 @@ class TestMicroSandboxAndPolicy(unittest.TestCase):
             NUM_SCENARIOS,
         )
 
-        self.assertEqual(NUM_SCENARIOS, 10)
+        self.assertEqual(NUM_SCENARIOS, 11)
 
         # 1. Strict vanilla fog vision: awake Runner at d=10 from Ranger (Watch=8) and d=10 from Tent (Watch=6) MUST be HIDDEN!
         env = BatchMicroSandbox(batch_size=2, device="cpu", seed=303)
@@ -1501,11 +1501,12 @@ class TestMicroSandboxAndPolicy(unittest.TestCase):
         self.assertGreater(int(env.e_is_outer_sea.sum().item()), 40)
         self.assertFalse(bool((env.e_is_outer_sea & env.e_awake).any().item()))
 
-        # Place unit 0 in arena 0 at (55, 40) near explored boundary (CC at 40,40 r=16 explores x<=56, x>58 is black fog!)
+        # Place unit 0 in arena 0 at (50, 40) near explored boundary (clear outer buildings to isolate fog vs rock rays!)
         env.u_alive[0] = False
         env.u_alive[0, 0] = True
         env.u_type[0, 0] = 0
         env.u_pos[0, 0] = torch.tensor([50.0, 40.0])
+        env.b_alive[0, 1:] = False
         env.obs_circles[0] = torch.tensor([[50.0, 45.5, 4.0], [5.0, 5.0, 1.0], [5.0, 10.0, 1.0]])  # Large rock directly South (+y) covering all 3 samples
         env.explored_grid[0] = False
         # Mark West (x <= 52) explored, East (x > 52) unexplored black fog!
@@ -1515,6 +1516,12 @@ class TestMicroSandboxAndPolicy(unittest.TestCase):
         self.assertAlmostEqual(float(rays[4].item()), 1.0, places=2)
         self.assertAlmostEqual(float(rays[0].item()), 0.30, places=2)
         self.assertAlmostEqual(float(rays[2].item()), 0.0, places=2)
+        # Solid building right at `dist=2.5c` West `(47.5, 40.0)` occludes near-step sample (`1.0 -> 2/3 = 0.67`):
+        env.b_alive[0, 1] = True
+        env.b_kind[0, 1] = 0
+        env.b_pos[0, 1] = torch.tensor([47.5, 40.0])
+        rays_b = env._compute_8ray_passability()[0, 0]
+        self.assertAlmostEqual(float(rays_b[4].item()), 2.0 / 3.0, places=2)
 
         # Walking directly into a rock for 5 steps increments `u_stuck_steps` & `ep_stuck_steps`!
         env.e_alive[0] = False
@@ -1571,6 +1578,61 @@ class TestMicroSandboxAndPolicy(unittest.TestCase):
             self.assertAlmostEqual(float(rays_live[4]), 1.0, places=2)   # West -> explored clear
             self.assertAlmostEqual(float(rays_live[0]), 0.30, places=2)  # East -> unexplored black fog
             self.assertLess(float(rays_live[2]), 0.15)                   # South -> mountain blocked
+
+    def test_v5_1_large_swarm_s10_anti_pingpong_bystander_and_dt_jitter(self) -> None:
+        from tab_ai_prep.micro_sandbox import (
+            ACT_ATTACK_NEAREST,
+            ACT_HOLD_FIRE,
+            ACT_SET_NEAREST,
+            ACT_SET_STRONGEST,
+            GOAL_CLEAR_PUSH,
+        )
+
+        # 1. S10_LargeSwarmFreeFire spawns 12 mixed units (5 Snipers + 3 Soldiers + 2 Rangers + 2 Thanatos) & 36-zombie wave cleanly
+        probs_s10 = tuple(1.0 if i == 10 else 0.0 for i in range(11))
+        env10 = BatchMicroSandbox(batch_size=4, device="cpu", seed=20261260, scenario_probs=probs_s10, exact_atomic_cmds=True, randomize_dt=True)
+        self.assertTrue((env10.scenario_id == 10).all())
+        self.assertTrue((env10.u_alive.sum(dim=-1) == 12).all())
+        self.assertTrue((env10.e_alive[:, :36].all()))
+        self.assertFalse(env10.e_is_outer_sea.any())
+
+        # 2. Priority cooldown tracking (1:1 with live_neural_micro mask) + AttackMove GOAL_CLEAR_PUSH movement
+        env_p = BatchMicroSandbox(batch_size=1, device="cpu", seed=20261261, scenario_probs=(1.0,), exact_atomic_cmds=True, randomize_dt=False)
+        env_p.e_alive[:] = False
+        env_p.u_alive[:] = False
+        env_p.u_alive[0, 0] = True
+        env_p.u_type[0, 0] = 2  # Sniper
+        env_p.u_pos[0, 0] = torch.tensor([40.0, 40.0])
+        env_p.goal_type[0] = GOAL_CLEAR_PUSH
+        env_p.goal_pos[0] = torch.tensor([55.0, 40.0])
+        env_p.get_obs()
+        acts_sw = torch.full((1, U_MAX), ACT_HOLD_FIRE, dtype=torch.long)
+        acts_sw[0, 0] = ACT_SET_STRONGEST
+        env_p.step(acts_sw)
+        self.assertEqual(int(env_p.u_prio[0, 0].item()), 1)
+        self.assertEqual(int(env_p.u_prio_cd[0, 0].item()), 16)
+        x0 = float(env_p.u_pos[0, 0, 0].item())
+        acts_am = torch.full((1, U_MAX), ACT_HOLD_FIRE, dtype=torch.long)
+        acts_am[0, 0] = ACT_ATTACK_NEAREST
+        env_p.step(acts_am)
+        self.assertGreater(float(env_p.u_pos[0, 0, 0].item()), x0 + 0.2)
+
+        # 3. Bitten-building bystander penalty MUST NOT punish a Ranger reloading inside firing range (`d=4.5 <= 6.0`),
+        #    while strictly penalizing an idle Ranger standing outside range (`d=7.5 > 6.0`)!
+        env_b = BatchMicroSandbox(batch_size=2, device="cpu", seed=20261262, scenario_probs=(1.0,), exact_atomic_cmds=True, randomize_dt=False)
+        env_b.e_alive[:] = False
+        env_b.u_alive[:] = False
+        env_b.u_alive[:, 0] = True
+        env_b.u_type[:, 0] = 0  # Ranger (range 6.0)
+        env_b.u_cd[:, 0] = 0.60  # Reloading -> firing=False!
+        env_b.b_alive[:, 1:] = False
+        env_b.b_pos[:, 0] = torch.tensor([40.0, 40.0])
+        env_b.b_under_atk[:, 0] = 1.0  # Actively bitten (> 0.25 after 0.5x decay -> 0.50 > 0.25!)
+        env_b.u_pos[0, 0] = torch.tensor([44.5, 40.0])  # Arena 0: INSIDE range (`d=4.5 <= 6.0`) -> 0 penalty!
+        env_b.u_pos[1, 0] = torch.tensor([47.5, 40.0])  # Arena 1: OUTSIDE range (`d=7.5 > 6.0`) -> -0.045 penalty!
+        env_b.get_obs()
+        _, rew_b, _, _ = env_b.step(torch.full((2, U_MAX), ACT_HOLD_FIRE, dtype=torch.long))
+        self.assertGreater(float(rew_b[0, 0].item()), float(rew_b[1, 0].item()) + 0.035)
 
 
 if __name__ == "__main__":

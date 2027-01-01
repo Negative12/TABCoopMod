@@ -155,13 +155,15 @@ class VanillaCoopGraphPolicy(nn.Module):
             nn.init.zeros_(self.spatial_to_ctx.weight)
             nn.init.zeros_(self.spatial_to_ctx.bias)
             # v24.5 Coordinate-aligned 8x8 local CNN terrain bridges onto every Region & Chokepoint token
-            # (zero-initialized -> exact <1e-6 warm-start parity from v24_4; 100% pure ONNX opset-17 Gather!)
-            self.region_spatial_proj = nn.Linear(48, d_model)
-            self.choke_spatial_proj = nn.Linear(48, d_model)
-            nn.init.zeros_(self.region_spatial_proj.weight)
-            nn.init.zeros_(self.region_spatial_proj.bias)
-            nn.init.zeros_(self.choke_spatial_proj.weight)
-            nn.init.zeros_(self.choke_spatial_proj.bias)
+            # (LayerNorm(48) + orthogonal symmetry-broken projection gated by zero-init scalar `spatial_tok_gate`,
+            # guaranteeing <1e-6 warm-start parity from v24_4 without a 6,144-weight simultaneous AdamW step-1 jump!)
+            self.region_spatial_proj = nn.Sequential(nn.LayerNorm(48), nn.Linear(48, d_model))
+            self.choke_spatial_proj = nn.Sequential(nn.LayerNorm(48), nn.Linear(48, d_model))
+            nn.init.orthogonal_(self.region_spatial_proj[1].weight, gain=0.10)
+            nn.init.zeros_(self.region_spatial_proj[1].bias)
+            nn.init.orthogonal_(self.choke_spatial_proj[1].weight, gain=0.10)
+            nn.init.zeros_(self.choke_spatial_proj[1].bias)
+            self.spatial_tok_gate = nn.Parameter(torch.zeros(2))
             g8_l = torch.arange(8, dtype=torch.float32)
             gy8, gx8 = torch.meshgrid(g8_l, g8_l, indexing="ij")
             self.register_buffer("_grid8_x", gx8.unsqueeze(0), persistent=False)
@@ -176,19 +178,47 @@ class VanillaCoopGraphPolicy(nn.Module):
             )
             nn.init.zeros_(self.global_action_skip[2].weight)
             nn.init.zeros_(self.global_action_skip[2].bias)
+            # v25.2 Training-only 4-phase asymmetric privileged critic heads (omitted from ONNX export):
+            # Slot 0 (FullMatch) stays routed to `value_head`/`win_value_head` so exported ONNX `state_value`
+            # stays 100% consistent with FullMatch returns, while slots 1..3 serve S1(D20)/S2(D50)/S3(D70)
+            # independently to eliminate cross-horizon D10-D20 critic interference!
+            self.phase_value_head = nn.Sequential(
+                nn.Linear(d_model, d_model),
+                nn.SiLU(),
+                nn.Linear(d_model, 3),
+            )
+            self.phase_win_head = nn.Sequential(
+                nn.Linear(d_model, d_model // 2),
+                nn.SiLU(),
+                nn.Linear(d_model // 2, 3),
+            )
+            # v25.3 Training-only asymmetric privileged auxiliary heads (omitted from ONNX export; 0ms inference cost!):
+            # 1) `aux_risk_head`: predicts P(breach/leak/defeat within next 12h) from fog-honest `ctx`;
+            # 2) `aux_reg_feas_head`: predicts per-region true expansion/clearing feasibility [0..1] from `[r_out, ctx]`,
+            #    supervised strictly by privileged ground-truth combat & perimeter-delta ratios during training!
+            self.aux_risk_head = nn.Sequential(
+                nn.Linear(d_model, max(16, d_model // 4)),
+                nn.SiLU(),
+                nn.Linear(max(16, d_model // 4), 1),
+            )
+            self.aux_reg_feas_head = nn.Sequential(
+                nn.Linear(d_model * 2, max(16, d_model // 4)),
+                nn.SiLU(),
+                nn.Linear(max(16, d_model // 4), 1),
+            )
         finally:
             torch.set_rng_state(_rng_st)
 
-    def forward_with_ctx(
+    def _forward_core(
         self,
-        global_feat: torch.Tensor,   # [B, 58]
-        region_feat: torch.Tensor,   # [B, 36, 32]
-        choke_feat: torch.Tensor,    # [B, 64, 18]
+        global_feat: torch.Tensor,   # [B, 68]
+        region_feat: torch.Tensor,   # [B, 36, 34]
+        choke_feat: torch.Tensor,    # [B, 64, 21]
         choke_edges: torch.Tensor,   # [B, 64, 2] int64
-        action_mask: torch.Tensor,   # [B, 30] bool
-        target_mask: torch.Tensor,   # [B, 30, 100] bool
+        action_mask: torch.Tensor,   # [B, 32] bool
+        target_mask: torch.Tensor,   # [B, 32, 100] bool
         map_grid: Optional[torch.Tensor] = None,  # [B, 12, 32, 32] float32
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         B = global_feat.shape[0]
         if map_grid is not None:
             sp_emb, feat_8x8 = self.spatial_encoder.forward_with_grid(map_grid)
@@ -212,7 +242,7 @@ class VanillaCoopGraphPolicy(nn.Module):
             r_idx64 = (r_gy.round().long() * 8 + r_gx.round().long()).clamp(0, 63)  # [B, 36]
             h8_flat = feat_8x8.permute(0, 2, 3, 1).reshape(B, 64, 48)
             r_sp = torch.gather(h8_flat, 1, r_idx64.unsqueeze(-1).expand(-1, -1, 48))
-            r_base = r_base + self.region_spatial_proj(r_sp)
+            r_base = r_base + torch.tanh(self.spatial_tok_gate[0]) * self.region_spatial_proj(r_sp)
         else:
             r_gx = None
             r_gy = None
@@ -232,7 +262,7 @@ class VanillaCoopGraphPolicy(nn.Module):
             c_gy = 0.5 * (torch.gather(r_gy, 1, u_raw) + torch.gather(r_gy, 1, v_raw))
             c_idx64 = (c_gy.round().long() * 8 + c_gx.round().long()).clamp(0, 63)
             c_sp = torch.gather(h8_flat, 1, c_idx64.unsqueeze(-1).expand(-1, -1, 48))
-            c_base = c_base + self.choke_spatial_proj(c_sp)
+            c_base = c_base + torch.tanh(self.spatial_tok_gate[1]) * self.choke_spatial_proj(c_sp)
         c_tok = c_base + self.token_type_emb[2].view(1, 1, -1)
 
         # Visibility padding mask: hide unrevealed black-fog tokens from attention keys
@@ -275,7 +305,41 @@ class VanillaCoopGraphPolicy(nn.Module):
         )
 
         value = self.value_head(ctx).squeeze(-1)
-        return masked_act_logits, masked_tgt_logits, value, ctx
+        return masked_act_logits, masked_tgt_logits, value, ctx, r_out
+
+    def forward_with_ctx(
+        self,
+        global_feat: torch.Tensor,   # [B, 68]
+        region_feat: torch.Tensor,   # [B, 36, 34]
+        choke_feat: torch.Tensor,    # [B, 64, 21]
+        choke_edges: torch.Tensor,   # [B, 64, 2] int64
+        action_mask: torch.Tensor,   # [B, 32] bool
+        target_mask: torch.Tensor,   # [B, 32, 100] bool
+        map_grid: Optional[torch.Tensor] = None,  # [B, 12, 32, 32] float32
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        a_log, t_log, val, ctx, _r_out = self._forward_core(
+            global_feat, region_feat, choke_feat, choke_edges, action_mask, target_mask, map_grid
+        )
+        return a_log, t_log, val, ctx
+
+    def forward_with_aux(
+        self,
+        global_feat: torch.Tensor,
+        region_feat: torch.Tensor,
+        choke_feat: torch.Tensor,
+        choke_edges: torch.Tensor,
+        action_mask: torch.Tensor,
+        target_mask: torch.Tensor,
+        map_grid: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Training-only forward returning `(act_logits, tgt_logits, val, ctx, risk_logit[B], reg_feas_logit[B,36])`."""
+        a_log, t_log, val, ctx, r_out = self._forward_core(
+            global_feat, region_feat, choke_feat, choke_edges, action_mask, target_mask, map_grid
+        )
+        risk_logit = self.aux_risk_head(ctx).squeeze(-1)
+        ctx_rep = ctx.unsqueeze(1).expand(-1, MAX_REGIONS, -1)
+        reg_feas_logit = self.aux_reg_feas_head(torch.cat([r_out, ctx_rep], dim=-1)).squeeze(-1)
+        return a_log, t_log, val, ctx, risk_logit, reg_feas_logit
 
     def forward(
         self,
@@ -361,6 +425,21 @@ class VanillaCoopGraphPolicy(nn.Module):
         """Predicts discounted survival/win value `V_win(s)` from macro `ctx` embedding."""
         return self.win_value_head(ctx).squeeze(-1)
 
+    def predict_phase_values_from_ctx(
+        self, ctx: torch.Tensor, phase_cap: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Asymmetric privileged 4-phase critic `(V_score, V_win)` indexed by training-only `ep_phase_cap`.
+
+        - `phase_cap == 0` (FullMatch, or out-of-range): uses `value_head` & `win_value_head` directly
+          (exact match to ONNX-exported `state_value`).
+        - `phase_cap in {1, 2, 3}` (S1/S2/S3): uses dedicated `phase_value_head` & `phase_win_head` slots.
+        """
+        v_all = torch.cat([self.value_head(ctx), self.phase_value_head(ctx)], dim=-1)      # [B, 4]
+        w_all = torch.cat([self.win_value_head(ctx), self.phase_win_head(ctx)], dim=-1)    # [B, 4]
+        idx = torch.where((phase_cap >= 1) & (phase_cap <= 3), phase_cap, torch.zeros_like(phase_cap))
+        ar = torch.arange(ctx.shape[0], device=ctx.device)
+        return v_all[ar, idx], w_all[ar, idx]
+
     def forward_dual_values(
         self,
         global_feat: torch.Tensor,
@@ -415,6 +494,18 @@ def load_macro_weights_compat(model: VanillaCoopGraphPolicy, state_dict: dict) -
             expanded = True
         else:
             raise RuntimeError(f"Incompatible macro weight shape for {k}: checkpoint {tuple(sv.shape)} vs model {tuple(v.shape)}")
+    # Warm-initialize training-only 4-phase critic heads from loaded `value_head`/`win_value_head` when absent
+    # in legacy checkpoints, guaranteeing bit-exact step-0 critic continuity across all 4 phases!
+    if "phase_value_head.0.weight" not in sd and "value_head.0.weight" in merged:
+        merged["phase_value_head.0.weight"] = merged["value_head.0.weight"].clone()
+        merged["phase_value_head.0.bias"] = merged["value_head.0.bias"].clone()
+        merged["phase_value_head.2.weight"] = merged["value_head.2.weight"].expand(3, -1).clone()
+        merged["phase_value_head.2.bias"] = merged["value_head.2.bias"].expand(3).clone()
+    if "phase_win_head.0.weight" not in sd and "win_value_head.0.weight" in merged:
+        merged["phase_win_head.0.weight"] = merged["win_value_head.0.weight"].clone()
+        merged["phase_win_head.0.bias"] = merged["win_value_head.0.bias"].clone()
+        merged["phase_win_head.2.weight"] = merged["win_value_head.2.weight"].expand(3, -1).clone()
+        merged["phase_win_head.2.bias"] = merged["win_value_head.2.bias"].expand(3).clone()
     model.load_state_dict(merged, strict=True)
     return expanded
 
@@ -489,14 +580,18 @@ class FusedMacroPlacementPolicy(nn.Module):
 
     def place_with_ctx(
         self,
-        local_grid: torch.Tensor,   # [B, 23, 48, 48]
-        cond_vec: torch.Tensor,     # [B, 42]
+        local_grid: torch.Tensor,   # [B, C, 48, 48]
+        cond_vec: torch.Tensor,     # [B, 42 or 44]
         legal_mask: torch.Tensor,   # [B, 48, 48] bool
         macro_ctx: torch.Tensor,    # [B, 128]
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Runs the 48x48 dual-head placement UNet conditioned on a macro strategic context vector."""
         h_proj = self.placement.macro_ctx_proj(macro_ctx)  # [B, 12]
-        cond_fused = torch.cat([cond_vec[:, :16], cond_vec[:, 16:28] + h_proj, cond_vec[:, 28:]], dim=-1)
+        # Macro intent occupies the 12 slots immediately after the building one-hot (`cond_dim - 26 : cond_dim - 14`),
+        # cleanly supporting both 44-dim (`18:30`) and legacy 42-dim (`16:28`) layouts!
+        m_start = self.placement.cond_dim - 26
+        m_end = m_start + 12
+        cond_fused = torch.cat([cond_vec[:, :m_start], cond_vec[:, m_start:m_end] + h_proj, cond_vec[:, m_end:]], dim=-1)
         return self.placement(local_grid, cond_fused, legal_mask)
 
     def forward(
@@ -535,6 +630,7 @@ def export_fused_policy_to_onnx(model: FusedMacroPlacementPolicy, out_onnx_path:
         c_emb=model.placement.c_emb,
         channels=model.placement.channels,
         n_heads=model.placement.n_heads,
+        enable_skip_action=getattr(model.placement, "enable_skip_action", False),
     ).cpu()
     cpu_place.load_state_dict(model.placement.state_dict())
     cpu_fused = FusedMacroPlacementPolicy(macro=cpu_macro, placement=cpu_place, zero_init_bridge=False).cpu().eval()
@@ -548,7 +644,7 @@ def export_fused_policy_to_onnx(model: FusedMacroPlacementPolicy, out_onnx_path:
     dummy_am = torch.ones(1, NUM_MACRO_ACTIONS, dtype=torch.bool)
     dummy_tm = torch.ones(1, NUM_MACRO_ACTIONS, NUM_POINTER_TARGETS, dtype=torch.bool)
     dummy_lg = torch.randn(1, cpu_place.in_channels, PATCH_SIZE, PATCH_SIZE, dtype=torch.float32)
-    dummy_cv = torch.zeros(1, COND_DIM, dtype=torch.float32)
+    dummy_cv = torch.zeros(1, cpu_place.cond_dim, dtype=torch.float32)
     dummy_cv[0, 0] = 1.0
     dummy_lm = torch.ones(1, PATCH_SIZE, PATCH_SIZE, dtype=torch.bool)
     dummy_mg = torch.zeros(1, MAP_GRID_CHANNELS, MAP_GRID_RES, MAP_GRID_RES, dtype=torch.float32)

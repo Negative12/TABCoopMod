@@ -26,8 +26,15 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from tab_ai_prep.placement_dataset import PATCH_SIZE
-from tab_ai_prep.placement_policy import SpatialPlacementUNet, count_parameters, export_placement_onnx
+from tab_ai_prep.placement_policy import (
+    SpatialPlacementUNet,
+    count_parameters,
+    export_placement_onnx,
+    greedy_placement_action,
+    load_placement_weights_compat,
+)
 from tab_ai_prep.placement_sandbox import (
+    B_TESLA,
     COND_DIM,
     GRID_CHANNELS,
     MAX_SEQ_LEN,
@@ -45,6 +52,7 @@ def evaluate_placement_policy(
     seed: int = 77777,
     fog_progressive: bool = True,
     capture_rgb_indices: Tuple[int, ...] = (),
+    zero_blueprint: bool = False,
 ) -> Tuple[Dict[str, float], Dict[int, np.ndarray]]:
     """Evaluates across ALL held-out test patches in a single deterministic pass."""
     n_val = int(np.load(val_npz)["terrain"].shape[0])
@@ -59,18 +67,22 @@ def evaluate_placement_policy(
         include_defense=True,
         sequential_eval=True,
         blueprint_aug=False,
+        zero_blueprint=bool(zero_blueprint),
     )
     B = env.B
     grid, cond, legal = env.reset()
     ep_ret = torch.zeros(B, dtype=torch.float32, device=env.device)
     done_seen = torch.zeros(B, dtype=torch.bool, device=env.device)
+    tes_r_sum = 0.0
+    tes_lt7_cnt = 0.0
+    tes_tot_cnt = 0.0
 
     metrics: Dict[str, torch.Tensor] = {
         k: torch.zeros(B, dtype=torch.float32, device=env.device)
         for k in (
             "dual_cov_pct", "mean_farm_food", "grass_encr_pct", "sust_pop",
             "total_gold_8h", "total_food_prod", "total_res_prod",
-            "econ_choke_cells", "n_failed_key", "ep_exposure", "ep_def_score", "n_houses", "n_farms",
+            "econ_choke_cells", "n_failed_key", "ep_skips", "ep_exposure", "stone_burial", "ep_def_score", "n_houses", "n_farms",
             "sealed_house_frac", "dir_sealed_frac", "dir_surv_h_frac", "dir_cc_surv", "cc_survived", "infected_houses", "n_wall_tiles", "n_wall_anchored",
             "bp_house_pct", "bp_brick_pct", "bp_core_hit", "bp_has_city",
         )
@@ -85,6 +97,13 @@ def evaluate_placement_policy(
                     captured[ci] = env.render_layout_rgb(ci)
 
             acts = action_fn(env, grid, cond, legal)
+            t_m = (~done_seen) & (env.cur_type == B_TESLA) & (env.has_cc > 0.5) & legal.view(B, -1).any(dim=1) & (acts < PATCH_SIZE * PATCH_SIZE)
+            if t_m.any():
+                ta = acts[t_m]
+                tr = env.rr_center[ta // PATCH_SIZE, ta % PATCH_SIZE]
+                tes_r_sum += float(tr.sum().item())
+                tes_lt7_cnt += float((tr < 7.0).float().sum().item())
+                tes_tot_cnt += float(tr.numel())
             (grid, cond, legal), rew, done, info = env.step(acts)
             ep_ret += torch.where(~done_seen, rew, torch.zeros_like(rew))
             newly = done & (~done_seen)
@@ -108,8 +127,10 @@ def evaluate_placement_policy(
         "econ_choke_cells": round(float(metrics["econ_choke_cells"].mean().item()), 2),
         "def_score": round(float(metrics["ep_def_score"].mean().item()), 2),
         "exposure": round(float(metrics["ep_exposure"].mean().item()), 2),
+        "stone_burial": round(float(metrics["stone_burial"].mean().item()), 2),
         "fail_key_pct": round(float((metrics["n_failed_key"] > 0.5).float().mean().item()) * 100.0, 2),
         "mean_fail_key": round(float(metrics["n_failed_key"].mean().item()), 3),
+        "mean_skips": round(float(metrics["ep_skips"].mean().item()), 2),
         "n_houses": round(float(metrics["n_houses"].mean().item()), 1),
         "sealed_pct": round(float(metrics["sealed_house_frac"].mean().item()) * 100.0, 1),
         "dir_seal_pct": round(float(metrics["dir_sealed_frac"].mean().item()) * 100.0, 1),
@@ -130,6 +151,8 @@ def evaluate_placement_policy(
             1,
         ),
         "bp_core_pct": round(float(metrics["bp_core_hit"].mean().item()) * 100.0, 1),
+        "tes_mean_r": round(tes_r_sum / max(1.0, tes_tot_cnt), 2),
+        "tes_lt7_pct": round(tes_lt7_cnt / max(1.0, tes_tot_cnt) * 100.0, 1),
     }
     return out, captured
 
@@ -182,7 +205,8 @@ def _fmt_eval(tag: str, ev: Dict[str, float]) -> str:
         f"dual={ev['dual_cov_pct']:5.1f}% seal={ev.get('dir_seal_pct', 0.0):4.1f}/{ev.get('sealed_pct', 0.0):4.1f}% "
         f"hsurv={ev.get('dir_hsurv_pct', 0.0):4.1f}% "
         f"inf={ev.get('inf_houses', 0.0):4.1f} wt={ev.get('wall_tiles', 0.0):4.1f}(a={ev.get('wall_anchored', 0.0):.1f}) "
-        f"farm={ev['mean_farm_food']:4.1f} grass={ev['grass_encr_pct']:4.1f}% fail={ev['fail_key_pct']:4.1f}%"
+        f"farm={ev['mean_farm_food']:4.1f} grass={ev['grass_encr_pct']:4.1f}% "
+        f"exp={ev.get('exposure', 0.0):4.2f} stBur={ev.get('stone_burial', 0.0):4.2f} fail={ev['fail_key_pct']:4.1f}%"
     )
 
 
@@ -202,6 +226,12 @@ def main() -> None:
     parser.add_argument("--eval-every", type=int, default=20)
     parser.add_argument("--no-amp", action="store_true")
     parser.add_argument("--run-name", type=str, default="exp_placement_v1")
+    parser.add_argument("--zero-blueprint", action="store_true", help="Zero ch23..27 blueprint channels for pure-vanilla zero-blueprint parity")
+    parser.add_argument("--bp-shaping-scale", type=float, default=0.0, help="Blueprint shaping multiplier (default 0.0 = pure vanilla)")
+    parser.add_argument("--warm-start", type=str, default="", help="Optional legacy/v45 placement .pt checkpoint (auto-expanded 42->44)")
+    parser.add_argument("--critic-warmup", type=int, default=0, help="Updates to train value head only before actor PPO updates")
+    parser.add_argument("--cc-patch-prob", type=float, default=0.0, help="Sampling probability of CC patches (0.0 = uniform dataset mix)")
+    parser.add_argument("--enable-skip-action", action="store_true", help="Enable v51 2305th learnable SKIP/ABORT veto action")
     args = parser.parse_args()
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -213,10 +243,15 @@ def main() -> None:
     onnx_out = ROOT / "models" / f"tab_{args.run_name}.onnx"
     ckpt_out = run_dir / "best_placement.pt"
 
-    policy = SpatialPlacementUNet().to(device)
+    policy = SpatialPlacementUNet(enable_skip_action=bool(args.enable_skip_action)).to(device)
+    if args.warm_start and Path(args.warm_start).exists():
+        ck_ws = torch.load(args.warm_start, map_location=device, weights_only=False)
+        sd_ws = ck_ws.get("placement_state_dict") or ck_ws.get("state_dict") or ck_ws
+        exp_ws = load_placement_weights_compat(policy, sd_ws)
+        print(f"[PlaceExp] Warm-started from {args.warm_start} (expanded={exp_ws})", flush=True)
     n_params = count_parameters(policy)
     print(
-        f"[PlaceExp] Device={device} (amp_bf16={use_amp}) Params={n_params:,} "
+        f"[PlaceExp] Device={device} (amp_bf16={use_amp}) Params={n_params:,} zero_bp={args.zero_blueprint} bp_sh={args.bp_shaping_scale} "
         f"B={args.batch_size} H={args.horizon} Updates={args.updates} (~{args.batch_size*args.horizon*args.updates/1e6:.2f}M placements)",
         flush=True,
     )
@@ -224,9 +259,9 @@ def main() -> None:
     vis_ids = (0, 24, 88, 150)
 
     # 1. Apples-to-apples baselines on ALL 203 held-out test patches (48 unseen real maps!)
-    rand_ev, rand_rgb = evaluate_placement_policy(test_npz, device, lambda e, g, c, m: random_legal_actions(e, m), capture_rgb_indices=vis_ids)
-    greedy_ev, greedy_rgb = evaluate_placement_policy(test_npz, device, lambda e, g, c, m: greedy_find_build_spot_actions(e, g, m), capture_rgb_indices=vis_ids)
-    human_ev, human_rgb = evaluate_placement_policy(test_npz, device, lambda e, g, c, m: human_heuristic_actions(e, g, m), capture_rgb_indices=vis_ids)
+    rand_ev, rand_rgb = evaluate_placement_policy(test_npz, device, lambda e, g, c, m: random_legal_actions(e, m), capture_rgb_indices=vis_ids, zero_blueprint=args.zero_blueprint)
+    greedy_ev, greedy_rgb = evaluate_placement_policy(test_npz, device, lambda e, g, c, m: greedy_find_build_spot_actions(e, g, m), capture_rgb_indices=vis_ids, zero_blueprint=args.zero_blueprint)
+    human_ev, human_rgb = evaluate_placement_policy(test_npz, device, lambda e, g, c, m: human_heuristic_actions(e, g, m), capture_rgb_indices=vis_ids, zero_blueprint=args.zero_blueprint)
     print(_fmt_eval("Random Legal", rand_ev), flush=True)
     print(_fmt_eval("Greedy FindSpot", greedy_ev), flush=True)
     print(_fmt_eval("Human Heuristic", human_ev), flush=True)
@@ -241,6 +276,9 @@ def main() -> None:
         fog_progressive=True,
         ally_interference_prob=0.25,
         include_defense=True,
+        bp_shaping_scale=float(args.bp_shaping_scale),
+        zero_blueprint=bool(args.zero_blueprint),
+        cc_patch_prob=float(args.cc_patch_prob),
     )
     optimizer = torch.optim.AdamW(policy.parameters(), lr=args.lr, eps=1e-5, weight_decay=1e-4)
 
@@ -265,7 +303,7 @@ def main() -> None:
     def neural_greedy(_e: BatchPlacementSandbox, g: torch.Tensor, c: torch.Tensor, m: torch.Tensor) -> torch.Tensor:
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
             lg, _ = policy(g, c, m)
-        return lg.float().argmax(dim=-1)
+        return greedy_placement_action(lg)
 
     for upd in range(1, args.updates + 1):
         frac = 1.0 - (upd - 1) / max(1, args.updates)
@@ -338,9 +376,11 @@ def main() -> None:
                 logits_f = logits.float()
                 logp_all = F.log_softmax(logits_f, dim=-1)
                 new_lp = logp_all.gather(1, fa[mb].unsqueeze(1)).squeeze(1)
-                # Masked entropy over legal cells only
+                # Masked entropy over legal cells (+ optional 2305th SKIP action slot)
                 p_all = logp_all.exp()
                 m_flat = fm[mb].reshape(-1, PATCH_SIZE * PATCH_SIZE)
+                if logits_f.shape[-1] == PATCH_SIZE * PATCH_SIZE + 1:
+                    m_flat = torch.cat([m_flat, torch.ones((m_flat.shape[0], 1), dtype=torch.bool, device=device)], dim=-1)
                 ent = -(p_all * torch.where(m_flat, logp_all, torch.zeros_like(logp_all))).sum(dim=-1)
 
                 w_ok = fok[mb]
@@ -352,7 +392,10 @@ def main() -> None:
                 v_loss = 0.5 * ((vals.float() - fret[mb]) ** 2).mean()
                 ent_loss = -(ent * w_ok).sum() / w_sum
 
-                loss = pg_loss + 0.45 * v_loss + ent_coef * ent_loss
+                if upd <= args.critic_warmup:
+                    loss = 0.45 * v_loss
+                else:
+                    loss = pg_loss + 0.45 * v_loss + ent_coef * ent_loss
                 optimizer.zero_grad(set_to_none=True)
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(policy.parameters(), 0.7)
@@ -360,7 +403,7 @@ def main() -> None:
 
         if upd == 1 or upd % args.eval_every == 0 or upd == args.updates:
             policy.eval()
-            ev, _ = evaluate_placement_policy(test_npz, device, neural_greedy)
+            ev, _ = evaluate_placement_policy(test_npz, device, neural_greedy, zero_blueprint=args.zero_blueprint)
             star = ""
             if ev["mean_return"] > best_ret:
                 best_ret = ev["mean_return"]
@@ -373,8 +416,8 @@ def main() -> None:
                 f"[PPO {upd:3d}/{args.updates}] {steps_m:4.2f}M | ret={ev['mean_return']:6.2f}{star:<1} "
                 f"pop={ev['sust_pop']:5.1f} gold={ev['gold_8h']:6.1f} res={ev['res_prod']:5.1f} "
                 f"dual={ev['dual_cov_pct']:5.1f}% farm={ev['mean_farm_food']:4.1f} grass={ev['grass_encr_pct']:4.1f}% "
-                f"chk={ev['econ_choke_cells']:4.1f} def={ev['def_score']:5.2f} exp={ev['exposure']:4.2f} "
-                f"fail={ev['fail_key_pct']:4.1f}% | lr={cur_lr:.1e} {elapsed:.0f}s",
+                f"chk={ev['econ_choke_cells']:4.1f} def={ev['def_score']:5.2f} cc={ev.get('cc_surv_pct', 0.0):4.1f}% exp={ev['exposure']:4.2f} "
+                f"skp={ev.get('mean_skips', 0.0):4.1f} fail={ev['fail_key_pct']:4.1f}% | lr={cur_lr:.1e} {elapsed:.0f}s",
                 flush=True,
             )
             history.append({"update": upd, "steps_m": round(steps_m, 3), "elapsed_s": round(elapsed, 1), **ev})
@@ -384,7 +427,7 @@ def main() -> None:
         ck = torch.load(ckpt_out, map_location=device, weights_only=False)
         policy.load_state_dict(ck["state_dict"])
     policy.eval()
-    final_ev, neural_rgb = evaluate_placement_policy(test_npz, device, neural_greedy, capture_rgb_indices=vis_ids)
+    final_ev, neural_rgb = evaluate_placement_policy(test_npz, device, neural_greedy, capture_rgb_indices=vis_ids, zero_blueprint=args.zero_blueprint)
     for ci in vis_ids:
         if ci in neural_rgb and ci in rand_rgb and ci in greedy_rgb and ci in human_rgb:
             save_comparison_strip(

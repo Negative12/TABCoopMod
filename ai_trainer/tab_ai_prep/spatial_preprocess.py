@@ -28,10 +28,17 @@ from .map_schema import (
     BOSS_KIND_GIANT,
     BOSS_KIND_MUTANT,
     NUM_ZOMBIE_TIERS,
+    OBJ_GOLD,
     OBJ_IRON,
+    OBJ_MOUNTAIN,
     OBJ_STONE,
     OBJ_TREE,
+    TERRAIN_ABYSS,
+    TERRAIN_EARTH,
     TERRAIN_GRASS,
+    TERRAIN_NONE,
+    TERRAIN_SKY,
+    TERRAIN_WATER,
     TabMapSnapshot,
     read_tabmap_bin,
 )
@@ -40,6 +47,20 @@ from .topology_preprocess import MAX_PLAYERS, MAX_REGIONS
 FLOW_RES = 64
 MAP_GRID_RES = 32
 MAP_STATIC_CHANNELS = 6
+K_TESLA_TIERS = 4
+K_PREFARM_SPOTS = 12
+K_FARM_SPOTS = 12
+K_SAWMILL_SPOTS = 10
+K_QUARRY_SPOTS = 8
+# Exact vanilla ZXMapTheme.AllThemes (EarthFoodFactor, GrassFoodFactor, TreesFoodFactor)
+_THEME_FOOD_FACTORS: Dict[int, Tuple[float, float, float]] = {
+    1: (0.15, 0.30, 0.60),  # BR
+    2: (0.10, 0.30, 0.50),  # TM
+    3: (0.00, 0.40, 0.60),  # AL
+    4: (0.00, 0.30, 0.60),  # DS
+    5: (0.20, 0.30, 0.60),  # FA
+    6: (0.15, 0.30, 0.60),  # VO
+}
 K_INDIV_ROAM = 32
 K_PACK_ROAM = 24
 K_NEAR = K_INDIV_ROAM + K_PACK_ROAM  # 56
@@ -227,8 +248,8 @@ def extract_initial_particles_for_slot(
         z_xy = z[:, :2].astype(np.float32)
         z_tier = np.clip(z[:, 2].astype(np.int32), 0, NUM_ZOMBIE_TIERS - 1)
         d_cc = np.linalg.norm(z_xy - cc_xy[None, :], axis=1)
-        # Filter out any rare noise zombie inside the 20-cell CC safe ring
-        keep = d_cc >= 20.0
+        # Keep authentic near-CC zombies (`r >= 8.0`, outside the 5x5 CC footprint) so VO900/DS800 near-ring threats are preserved!
+        keep = d_cc >= 8.0
         z_xy = z_xy[keep]
         z_tier = z_tier[keep]
         d_cc = d_cc[keep]
@@ -467,16 +488,60 @@ def _match_snapshots_to_graphs(
     return matched
 
 
+def _energy_conductive_mask(snap: TabMapSnapshot) -> np.ndarray:
+    """Exact vanilla `ZXSystemMapLayers` energy conduction mask:
+    Sea/Sky/Abyss/None, Mountain, and Wood clear energy; walkable Earth/Grass and Mineral veins conduct!"""
+    terr = snap.terrain
+    objs = snap.objects
+    bad_t = (terr == TERRAIN_WATER) | (terr == TERRAIN_SKY) | (terr == TERRAIN_ABYSS) | (terr == TERRAIN_NONE)
+    return (snap.playable > 0) & (~bad_t) & (objs != OBJ_MOUNTAIN) & (objs != OBJ_TREE)
+
+
+def _flood_4conn_box(allowed: np.ndarray, seed: np.ndarray, max_iters: int = 40) -> np.ndarray:
+    """Fast pure-NumPy 4-neighbor BFS flood-fill inside a 2D boolean box."""
+    cur = seed & allowed
+    if not cur.any():
+        return cur
+    for _ in range(max_iters):
+        nxt = cur.copy()
+        nxt[1:, :] |= cur[:-1, :]
+        nxt[:-1, :] |= cur[1:, :]
+        nxt[:, 1:] |= cur[:, :-1]
+        nxt[:, :-1] |= cur[:, 1:]
+        nxt &= allowed
+        if np.array_equal(nxt, cur):
+            break
+        cur = nxt
+    return cur
+
+
+def _box_sum_2d(grid: np.ndarray, ry0: int, ry1: int, rx0: int, rx1: int) -> np.ndarray:
+    """Vectorized 2D sum over relative inclusive window `[y+ry0..y+ry1, x+rx0..x+rx1]` via integral image."""
+    h, w = grid.shape
+    pad_top = max(0, -ry0)
+    pad_bot = max(0, ry1)
+    pad_left = max(0, -rx0)
+    pad_right = max(0, rx1)
+    padded = np.pad(grid.astype(np.float32), ((pad_top, pad_bot), (pad_left, pad_right)), mode="constant", constant_values=0.0)
+    ii = np.zeros((padded.shape[0] + 1, padded.shape[1] + 1), dtype=np.float32)
+    np.cumsum(np.cumsum(padded, axis=0, out=ii[1:, 1:]), axis=1, out=ii[1:, 1:])
+    y_a = pad_top + ry0
+    y_b = pad_top + ry1 + 1
+    x_a = pad_left + rx0
+    x_b = pad_left + rx1 + 1
+    return ii[y_b : y_b + h, x_b : x_b + w] - ii[y_a : y_a + h, x_b : x_b + w] - ii[y_b : y_b + h, x_a : x_a + w] + ii[y_a : y_a + h, x_a : x_a + w]
+
+
 def compute_cc_res_needs_tesla(
     snap: TabMapSnapshot,
     cc_x: float,
     cc_y: float,
 ) -> np.ndarray:
     """Computes exact `[wood_needs_tesla, stone_needs_tesla, iron_needs_tesla]` booleans inside CC's
-    exact vanilla `EnergyTransferRadius = 10` around its `5x5` footprint.
+    exact vanilla `DXHelper_Circle.ProcessCells` `< 11` (`dx²+dy² < 121`, 373 cells) + 4-neighbor conductive grid.
 
     Returns bool `[3]`: True means NO legal `2x2` Sawmill (`>=5` wood) / Stone Quarry (`>=2` stone) /
-    Iron Quarry (`>=2` iron) exists within CC's initial energy grid, so at least 1 Tesla Tower is required.
+    Iron Quarry (`>=2` iron) exists within CC's initial 4-connected energy grid, so >= 1 Tesla Tower is required.
     """
     gn = int(snap.grid_n)
     cx = int(round(cc_x))
@@ -489,18 +554,31 @@ def compute_cc_res_needs_tesla(
     if x1 <= x0 or y1 <= y0:
         return np.array([False, True, True], dtype=bool)
 
+    cond_full = _energy_conductive_mask(snap)
+    # Exact vanilla CC energy disk `(x-cx)^2 + (y-cy)^2 < 121` + 4-neighbor flood from CC 5x5!
+    by0, by1 = max(0, cy - 12), min(gn, cy + 13)
+    bx0, bx1 = max(0, cx - 12), min(gn, cx + 13)
+    byy, bxx = np.meshgrid(np.arange(by0, by1), np.arange(bx0, bx1), indexing="ij")
+    cc_disk = ((bxx - cx) ** 2 + (byy - cy) ** 2) < 121
+    cc_allow = cc_disk & cond_full[by0:by1, bx0:bx1]
+    cc_seed = np.zeros_like(cc_allow)
+    sy0, sy1 = max(0, cy - 2 - by0), min(by1 - by0, cy + 3 - by0)
+    sx0, sx1 = max(0, cx - 2 - bx0), min(bx1 - bx0, cx + 3 - bx0)
+    cc_seed[sy0:sy1, sx0:sx1] = True
+    cc_allow[sy0:sy1, sx0:sx1] = True
+    cc_pow_box = _flood_4conn_box(cc_allow, cc_seed, max_iters=24)
+    cc_pow = np.zeros((gn, gn), dtype=bool)
+    cc_pow[by0:by1, bx0:bx1] = cc_pow_box
+
     free = snap.walkable_mask.astype(bool)
-    # 2x2 top-left buildable grid in the local window [y0..y1, x0..x1]
     ys = np.arange(y0, y1)
     xs = np.arange(x0, x1)
     yy, xx = np.meshgrid(ys, xs, indexing="ij")
 
-    # Outside CC's 5x5 footprint + 1-cell BuildingMargin (i.e. 7x7 exclusion `[cx-3..cx+3, cy-3..cy+3]`)
+    # Outside CC's 5x5 footprint + 1-cell BuildingMargin (`[cx-3..cx+3, cy-3..cy+3]`)
     excl_cc = (xx + 1 >= cx - 3) & (xx <= cx + 3) & (yy + 1 >= cy - 3) & (yy <= cy + 3)
-    # Euclidean distance from 2x2 center `(xx+0.5, yy+0.5)` to nearest cell of CC's 5x5 `[cx-2..cx+2, cy-2..cy+2]` <= 10.0
-    dx_cc = np.maximum(0.0, np.maximum((cx - 2) - (xx + 0.5), (xx + 0.5) - (cx + 2)))
-    dy_cc = np.maximum(0.0, np.maximum((cy - 2) - (yy + 0.5), (yy + 0.5) - (cy + 2)))
-    in_cc_energy = (dx_cc * dx_cc + dy_cc * dy_cc) <= (10.25 * 10.25)
+    # Exact vanilla: all 4 cells of a 2x2 building must be walkable AND inside CC's 4-connected `<11c` energy!
+    in_cc_energy = cc_pow[yy, xx] & cc_pow[yy, xx + 1] & cc_pow[yy + 1, xx] & cc_pow[yy + 1, xx + 1]
 
     ok_2x2 = (
         free[yy, xx]
@@ -521,20 +599,427 @@ def compute_cc_res_needs_tesla(
     for dy_i, dx_i in zip(cand_ys.tolist(), cand_xs.tolist()):
         py = y0 + dy_i
         px = x0 + dx_i
-        if not has_wood:
-            # Sawmill: ResourceCollectionRadius=3 around 2x2 -> [py-3..py+4, px-3..px+4], >=10 trees -> >=5 wood
-            if int((objs[py - 3 : py + 5, px - 3 : px + 5] == OBJ_TREE).sum()) >= 10:
+        # Exact vanilla 8-orthogonal adjacency around 2x2 `[py..py+1, px..px+1]`
+        adj8 = (
+            objs[py - 1, px], objs[py - 1, px + 1],
+            objs[py + 2, px], objs[py + 2, px + 1],
+            objs[py, px - 1], objs[py + 1, px - 1],
+            objs[py, px + 2], objs[py + 1, px + 2],
+        )
+        if not has_wood and (OBJ_TREE in adj8):
+            # Sawmill: 8x8-4=60 box `[py-3..py+4, px-3..px+4]`, ceil(trees*0.5) >= 5 -> >= 9 trees
+            if int((objs[py - 3 : py + 5, px - 3 : px + 5] == OBJ_TREE).sum()) >= 9:
                 has_wood = True
-        if not has_stone or not has_iron:
+        if not has_stone and (OBJ_STONE in adj8):
             patch = objs[py - 2 : py + 4, px - 2 : px + 4]
-            if not has_stone and int((patch == OBJ_STONE).sum()) >= 4:
+            if int((patch == OBJ_STONE).sum()) >= 3:
                 has_stone = True
-            if not has_iron and int((patch == OBJ_IRON).sum()) >= 4:
+        if not has_iron and (OBJ_IRON in adj8):
+            patch = objs[py - 2 : py + 4, px - 2 : px + 4]
+            if int((patch == OBJ_IRON).sum()) >= 3:
                 has_iron = True
         if has_wood and has_stone and has_iron:
             break
 
     return np.array([not has_wood, not has_stone, not has_iron], dtype=bool)
+
+
+def compute_region_2d_tables(
+    snap: TabMapSnapshot,
+    reg_cent: np.ndarray,
+    reg_valid: np.ndarray,
+    cc_coords: np.ndarray,
+    cc_regions: np.ndarray,
+) -> Dict[str, np.ndarray]:
+    """Precomputes exact vanilla 2D per-region buildable capacities & greedy non-overlapping Top-K collector
+    yields per Tesla tier (`0/1/2/3+`), eliminating ALL empirical scalar caps in `surrogate_env.py`!
+
+    Strictly internal simulator ground-truth physics (NEVER leaked into unexplored `region_feat`!).
+    """
+    gn = int(snap.grid_n)
+    valid_ids = np.nonzero(reg_valid.astype(bool))[0]
+    reg_cap_2d = np.zeros((MAX_PLAYERS, MAX_REGIONS, K_TESLA_TIERS, 4), dtype=np.float16)
+    reg_prefarm_y = np.zeros((MAX_PLAYERS, MAX_REGIONS, K_PREFARM_SPOTS), dtype=np.uint8)
+    reg_prefarm_t = np.full((MAX_PLAYERS, MAX_REGIONS, K_PREFARM_SPOTS), 255, dtype=np.uint8)
+    reg_farm_y = np.zeros((MAX_PLAYERS, MAX_REGIONS, K_FARM_SPOTS), dtype=np.uint8)
+    reg_farm_t = np.full((MAX_PLAYERS, MAX_REGIONS, K_FARM_SPOTS), 255, dtype=np.uint8)
+    reg_saw_y = np.zeros((MAX_PLAYERS, MAX_REGIONS, K_SAWMILL_SPOTS), dtype=np.uint8)
+    reg_saw_t = np.full((MAX_PLAYERS, MAX_REGIONS, K_SAWMILL_SPOTS), 255, dtype=np.uint8)
+    reg_quarry_y = np.zeros((MAX_PLAYERS, MAX_REGIONS, K_QUARRY_SPOTS, 3), dtype=np.uint8)
+    reg_quarry_t = np.full((MAX_PLAYERS, MAX_REGIONS, K_QUARRY_SPOTS), 255, dtype=np.uint8)
+
+    if len(valid_ids) == 0:
+        return {
+            "reg_cap_2d": reg_cap_2d,
+            "reg_prefarm_y": reg_prefarm_y, "reg_prefarm_t": reg_prefarm_t,
+            "reg_farm_y": reg_farm_y, "reg_farm_t": reg_farm_t,
+            "reg_saw_y": reg_saw_y, "reg_saw_t": reg_saw_t,
+            "reg_quarry_y": reg_quarry_y, "reg_quarry_t": reg_quarry_t,
+        }
+
+    # 1. Assign every map cell `(y, x)` to its nearest valid region centroid (exact Voronoi)
+    cents = reg_cent[valid_ids].astype(np.float32)  # [V, 2]
+    yy_f, xx_f = np.mgrid[0:gn, 0:gn]
+    reg_id_full = np.empty((gn, gn), dtype=np.int16)
+    cx_v = cents[:, 0].reshape(1, 1, -1)
+    cy_v = cents[:, 1].reshape(1, 1, -1)
+    for y_s in range(0, gn, 32):
+        y_e = min(gn, y_s + 32)
+        dx = xx_f[y_s:y_e, :, None].astype(np.float32) - cx_v
+        dy = yy_f[y_s:y_e, :, None].astype(np.float32) - cy_v
+        reg_id_full[y_s:y_e] = valid_ids[np.argmin(dx * dx + dy * dy, axis=-1)]
+
+    # 2. Precompute full-map exact vanilla terrain/resource yield maps via O(1) integral images
+    walk = snap.walkable_mask.astype(bool)
+    cond_full = _energy_conductive_mask(snap)
+    terr = snap.terrain
+    objs = snap.objects
+    is_earth = (terr == TERRAIN_EARTH) & walk
+    is_grass = (terr == TERRAIN_GRASS) & walk
+    is_water = terr == TERRAIN_WATER
+    is_tree = objs == OBJ_TREE
+    is_stone = objs == OBJ_STONE
+    is_iron = objs == OBJ_IRON
+    is_gold = objs == OBJ_GOLD
+
+    # Buildable 2x2 & 4x4(+margin=6x6 clear) top-left masks
+    ok_2x2 = np.zeros((gn, gn), dtype=bool)
+    ok_2x2[:-1, :-1] = walk[:-1, :-1] & walk[:-1, 1:] & walk[1:, :-1] & walk[1:, 1:]
+    # 4x4 building with BuildingMargin=1 requires 6x6 clear footprint (sum == 36)
+    ok_4x4 = _box_sum_2d(walk, -1, 4, -1, 4) >= 35.5
+
+    # 1x1 Hunter (7x7-1=48 box, exact theme factors, Water=0) & Fisherman (NearSea 4-adj, ceil(Sea*0.66))
+    ef, gf, tf = _THEME_FOOD_FACTORS.get(int(snap.theme_id), (0.15, 0.30, 0.60))
+    food_pot = is_earth.astype(np.float32) * ef + is_grass.astype(np.float32) * gf + is_tree.astype(np.float32) * tf
+    raw_h = _box_sum_2d(food_pot, -3, 3, -3, 3) - food_pot
+    hunter_y = np.where(walk & (raw_h > 1e-4), np.ceil(raw_h * 0.8 - 1e-6), 0.0).astype(np.int16)
+    near_sea4 = (_box_sum_2d(is_water, -1, 1, 0, 0) + _box_sum_2d(is_water, 0, 0, -1, 1) - 2.0 * is_water.astype(np.float32)) >= 0.5
+    sea_48 = _box_sum_2d(is_water, -3, 3, -3, 3) - is_water.astype(np.float32)
+    fisher_y = np.where(walk & near_sea4 & (sea_48 >= 0.5), np.ceil(sea_48 * 0.66 - 1e-6), 0.0).astype(np.int16)
+
+    # 8-orthogonal adjacency helper for 2x2 top-left `(y, x)`
+    def _adj8_2x2(mask_b: np.ndarray) -> np.ndarray:
+        a = np.zeros((gn, gn), dtype=bool)
+        if gn >= 4:
+            m = mask_b
+            a[1:-2, 1:-2] = (
+                m[0:-3, 1:-2] | m[0:-3, 2:-1]
+                | m[3:, 1:-2] | m[3:, 2:-1]
+                | m[1:-2, 0:-3] | m[2:-1, 0:-3]
+                | m[1:-2, 3:] | m[2:-1, 3:]
+            )
+        return a
+
+    # 2x2 Farm (6x6-4=32 box, Grass*2 ONLY, Earth=0, 8-orth NearGrass)
+    g_32 = _box_sum_2d(is_grass, -2, 3, -2, 3) - _box_sum_2d(is_grass, 0, 1, 0, 1)
+    farm_y = np.where(ok_2x2 & _adj8_2x2(is_grass) & (g_32 >= 0.5), np.minimum(64.0, np.ceil(g_32 * 2.0 - 1e-6)), 0.0).astype(np.int16)
+
+    # 2x2 Sawmill (8x8-4=60 box, ceil(Wood*0.5), 8-orth NearWood)
+    t_60 = _box_sum_2d(is_tree, -3, 4, -3, 4) - _box_sum_2d(is_tree, 0, 1, 0, 1)
+    saw_y = np.where(ok_2x2 & _adj8_2x2(is_tree) & (t_60 >= 0.5), np.ceil(t_60 * 0.5 - 1e-6), 0.0).astype(np.int16)
+
+    # 2x2 Quarry (6x6-4=32 box, ceil(Stone*0.5), ceil(Iron*0.5), Gold tiles, 8-orth NearMineral)
+    near_min = _adj8_2x2(is_stone | is_iron | is_gold)
+    s_32 = _box_sum_2d(is_stone, -2, 3, -2, 3)
+    i_32 = _box_sum_2d(is_iron, -2, 3, -2, 3)
+    gd_32 = _box_sum_2d(is_gold, -2, 3, -2, 3)
+    q_st_y = np.where(ok_2x2 & near_min & (s_32 >= 0.5), np.ceil(s_32 * 0.5 - 1e-6), 0.0).astype(np.int16)
+    q_ir_y = np.where(ok_2x2 & near_min & (i_32 >= 0.5), np.ceil(i_32 * 0.5 - 1e-6), 0.0).astype(np.int16)
+    q_gd_y = np.where(ok_2x2 & near_min & (gd_32 >= 0.5), np.rint(gd_32), 0.0).astype(np.int16)
+
+    # Precompute region bounding boxes
+    reg_bboxes: Dict[int, Tuple[int, int, int, int]] = {}
+    for r_id in valid_ids.tolist():
+        ys_r, xs_r = np.nonzero(reg_id_full == r_id)
+        if len(ys_r) == 0:
+            continue
+        reg_bboxes[r_id] = (max(0, int(ys_r.min()) - 4), min(gn, int(ys_r.max()) + 5), max(0, int(xs_r.min()) - 4), min(gn, int(xs_r.max()) + 5))
+
+    # Helper: pick best 1x1 Tesla anchor inside `cand_mask` maximizing newly powered conductive walkable cells inside `reg_mask`
+    def _add_best_tesla_in_box(
+        cur_pow: np.ndarray,
+        cand_mask: np.ndarray,
+        reg_walk: np.ndarray,
+        box_cond: np.ndarray,
+        placed_teslas: List[Tuple[int, int]],
+    ) -> np.ndarray:
+        cy_c, cx_c = np.nonzero(cand_mask)
+        if len(cy_c) == 0:
+            return cur_pow
+        # Subsample every 2 cells for speed (~0.2ms per region!)
+        sub = ((cy_c & 1) == 0) & ((cx_c & 1) == 0)
+        if sub.any():
+            cy_c, cx_c = cy_c[sub], cx_c[sub]
+        unpow_rw = (reg_walk & (~cur_pow)).astype(np.float32)
+        if unpow_rw.sum() < 1.0:
+            return cur_pow
+        # Exact score via integral box approximation of `<9c` disk (15x15), then exact `<81` flood on the winning spot!
+        gain_est = _box_sum_2d(unpow_rw, -7, 7, -7, 7)
+        best_g = -1.0
+        best_pt: Optional[Tuple[int, int]] = None
+        for py, px in zip(cy_c.tolist(), cx_c.tolist()):
+            if any(max(abs(py - ty), abs(px - tx)) < 5 for ty, tx in placed_teslas):
+                continue
+            g_v = float(gain_est[py, px])
+            if g_v > best_g:
+                best_g = g_v
+                best_pt = (py, px)
+        if best_pt is None or best_g <= 0.0:
+            return cur_pow
+        ty, tx = best_pt
+        placed_teslas.append((ty, tx))
+        bh, bw = cur_pow.shape
+        byy, bxx = np.mgrid[0:bh, 0:bw]
+        disk9 = ((bxx - tx) ** 2 + (byy - ty) ** 2) < 81
+        seed_t = cur_pow.copy()
+        seed_t[ty, tx] = True
+        allow_t = cur_pow | (disk9 & box_cond)
+        allow_t[ty, tx] = True
+        return _flood_4conn_box(allow_t, seed_t, max_iters=24)
+
+    # Compute tables per player slot (mirror unused slots to slot 0)
+    for slot in range(MAX_PLAYERS):
+        h_reg = int(cc_regions[slot])
+        if h_reg < 0 or (cc_coords[slot, 0] <= 0.1 and cc_coords[slot, 1] <= 0.1):
+            if slot > 0:
+                reg_cap_2d[slot] = reg_cap_2d[0]
+                reg_prefarm_y[slot] = reg_prefarm_y[0]
+                reg_prefarm_t[slot] = reg_prefarm_t[0]
+                reg_farm_y[slot] = reg_farm_y[0]
+                reg_farm_t[slot] = reg_farm_t[0]
+                reg_saw_y[slot] = reg_saw_y[0]
+                reg_saw_t[slot] = reg_saw_t[0]
+                reg_quarry_y[slot] = reg_quarry_y[0]
+                reg_quarry_t[slot] = reg_quarry_t[0]
+            continue
+
+        ccx = int(round(float(cc_coords[slot, 0])))
+        ccy = int(round(float(cc_coords[slot, 1])))
+        # Build CC exclusion mask (5x5 footprint + 1-cell BuildingMargin = 7x7)
+        cc_excl = np.zeros((gn, gn), dtype=bool)
+        cc_excl[max(0, ccy - 3) : min(gn, ccy + 4), max(0, ccx - 3) : min(gn, ccx + 4)] = True
+
+        for r_id in valid_ids.tolist():
+            if r_id not in reg_bboxes:
+                continue
+            y0, y1, x0, x1 = reg_bboxes[r_id]
+            bh, bw = y1 - y0, x1 - x0
+            in_r = reg_id_full[y0:y1, x0:x1] == r_id
+            w_b = walk[y0:y1, x0:x1]
+            c_b = cond_full[y0:y1, x0:x1]
+            rw_b = in_r & w_b
+            tot_rw = max(1, int(rw_b.sum()))
+            ok2_b = ok_2x2[y0:y1, x0:x1] & in_r & (~cc_excl[y0:y1, x0:x1])
+            ok4_b = ok_4x4[y0:y1, x0:x1] & in_r & (~cc_excl[y0:y1, x0:x1])
+            # Also forbid 2x2 top-left from overlapping cc_excl on its right/bottom cells
+            if r_id == h_reg and bh >= 2 and bw >= 2:
+                ce_b = cc_excl[y0:y1, x0:x1]
+                ok2_b[:-1, :-1] &= ~(ce_b[:-1, 1:] | ce_b[1:, :-1] | ce_b[1:, 1:])
+
+            # Build exact 4 Tesla power masks E[0..3] inside box `[y0:y1, x0:x1]`
+            placed_t: List[Tuple[int, int]] = []
+            E_list: List[np.ndarray] = []
+            byy, bxx = np.mgrid[0:bh, 0:bw]
+            if r_id == h_reg:
+                ly_c, lx_c = ccy - y0, ccx - x0
+                disk_cc = ((bxx - lx_c) ** 2 + (byy - ly_c) ** 2) < 121
+                seed_cc = np.zeros((bh, bw), dtype=bool)
+                seed_cc[max(0, ly_c - 2) : min(bh, ly_c + 3), max(0, lx_c - 2) : min(bw, lx_c + 3)] = True
+                allow_cc = (disk_cc & c_b) | seed_cc
+                e0 = _flood_4conn_box(allow_cc, seed_cc, max_iters=24)
+                e1 = _add_best_tesla_in_box(e0, e0 & w_b, rw_b, c_b, placed_t)
+                e2 = _add_best_tesla_in_box(e1, e1 & w_b, rw_b, c_b, placed_t)
+                e3 = c_b & in_r
+                E_list = [e0, e1, e2, e3]
+            else:
+                e0 = np.zeros((bh, bw), dtype=bool)
+                # Entry Tesla placed ~4 cells inside region boundary closest to CC
+                ry_w, rx_w = np.nonzero(rw_b)
+                if len(ry_w) > 0:
+                    d2_cc = (rx_w + x0 - ccx) ** 2 + (ry_w + y0 - ccy) ** 2
+                    k_near = int(np.argmin(d2_cc))
+                    # Shift slightly toward region centroid by ~3 cells so Tesla powers max interior land
+                    ey_n, ex_n = int(ry_w[k_near]), int(rx_w[k_near])
+                    near_band = rw_b & (((bxx - ex_n) ** 2 + (byy - ey_n) ** 2) <= 49)
+                    e1 = _add_best_tesla_in_box(e0, near_band, rw_b, c_b, placed_t)
+                    e2 = _add_best_tesla_in_box(e1, e1 & w_b, rw_b, c_b, placed_t)
+                else:
+                    e1 = e0
+                    e2 = e0
+                e3 = c_b & in_r
+                E_list = [e0, e1, e2, e3]
+
+            # Exact 2D capacities per Tesla tier `t in 0..3`
+            for t in range(K_TESLA_TIERS):
+                et = E_list[t]
+                if not et.any():
+                    continue
+                et_2x2 = np.zeros((bh, bw), dtype=bool)
+                if bh >= 2 and bw >= 2:
+                    et_2x2[:-1, :-1] = et[:-1, :-1] & et[:-1, 1:] & et[1:, :-1] & et[1:, 1:]
+                # [0] Exact 2x2 housing plots with vanilla 2-row street packing (period 5 rows: rows 0,2 open; row 4 street!)
+                house_grid_m = ok2_b & et_2x2 & (((byy + y0) % 5 == 0) | ((byy + y0) % 5 == 2)) & (((bxx + x0) % 2) == 0)
+                n_houses_t = int(house_grid_m.sum())
+                # [1] Exact non-overlapping 4x4+margin (5x5 stride) large facility slots
+                f4_ys, f4_xs = np.nonzero(ok4_b & et_2x2)
+                f4_occ: List[Tuple[int, int]] = []
+                for fy, fx in zip(f4_ys.tolist(), f4_xs.tolist()):
+                    if all(max(abs(fy - oy), abs(fx - ox)) >= 5 for oy, ox in f4_occ):
+                        f4_occ.append((fy, fx))
+                        if len(f4_occ) >= 48:
+                            break
+                # [2] Exact non-overlapping MillWood slots (SameBuildingMargin=4 -> Chebyshev d>=6)
+                m_ys, m_xs = np.nonzero(ok2_b & et_2x2)
+                m_occ: List[Tuple[int, int]] = []
+                for my, mx in zip(m_ys.tolist(), m_xs.tolist()):
+                    if all(max(abs(my - oy), abs(mx - ox)) >= 6 for oy, ox in m_occ):
+                        m_occ.append((my, mx))
+                        if len(m_occ) >= 48:
+                            break
+                # [3] Exact powered walkable cell fraction in region
+                cov_f = float((rw_b & et).sum()) / float(tot_rw)
+                reg_cap_2d[slot, r_id, t, 0] = np.float16(min(400.0, float(n_houses_t)))
+                reg_cap_2d[slot, r_id, t, 1] = np.float16(float(len(f4_occ)))
+                reg_cap_2d[slot, r_id, t, 2] = np.float16(float(len(m_occ)))
+                reg_cap_2d[slot, r_id, t, 3] = np.float16(min(1.0, cov_f))
+
+            # Precompute min_tesla_tier per cell (`0..3`, `255` = never powered)
+            cell_tier = np.full((bh, bw), 255, dtype=np.uint8)
+            cell_tier_2x2 = np.full((bh, bw), 255, dtype=np.uint8)
+            for t in range(K_TESLA_TIERS - 1, -1, -1):
+                et = E_list[t]
+                cell_tier[et] = t
+                if bh >= 2 and bw >= 2:
+                    et2 = et[:-1, :-1] & et[:-1, 1:] & et[1:, :-1] & et[1:, 1:]
+                    cell_tier_2x2[:-1, :-1][et2] = t
+
+            # Exact greedy non-overlapping Top-K collector extraction (strictly respecting ActivityArea resource claim & SBM!)
+            # A) Pre-Farm Food (1x1 Hunter + Fisherman merged, SameBuildingMargin=4 -> d>=5 + non-overlapping resource box)
+            hy_b = hunter_y[y0:y1, x0:x1]
+            fy_b = fisher_y[y0:y1, x0:x1]
+            pf_y_b = np.maximum(hy_b, fy_b)
+            pf_is_fish = fy_b > hy_b
+            pf_cand = in_r & (~cc_excl[y0:y1, x0:x1]) & (pf_y_b >= 1) & (cell_tier < 255)
+            pys, pxs = np.nonzero(pf_cand)
+            if len(pys) > 0:
+                order = np.lexsort((-pf_y_b[pys, pxs], cell_tier[pys, pxs]))
+                claimed_h = np.zeros((bh, bw), dtype=bool)
+                claimed_fi = np.zeros((bh, bw), dtype=bool)
+                placed_h: List[Tuple[int, int]] = []
+                placed_fi: List[Tuple[int, int]] = []
+                k_out = 0
+                h_res_b = is_tree[y0:y1, x0:x1] | is_grass[y0:y1, x0:x1] | (is_earth[y0:y1, x0:x1] & (ef > 1e-4))
+                w_res_b = is_water[y0:y1, x0:x1]
+                for oi in order.tolist():
+                    py, px = int(pys[oi]), int(pxs[oi])
+                    isf = bool(pf_is_fish[py, px])
+                    pl = placed_fi if isf else placed_h
+                    if any(max(abs(py - ty), abs(px - tx)) < 5 for ty, tx in pl):
+                        continue
+                    ra, rb_y = max(0, py - 3), min(bh, py + 4)
+                    ca, cb_x = max(0, px - 3), min(bw, px + 4)
+                    cl = claimed_fi if isf else claimed_h
+                    rm = w_res_b if isf else h_res_b
+                    if (cl[ra:rb_y, ca:cb_x] & rm[ra:rb_y, ca:cb_x]).any():
+                        continue
+                    cl[ra:rb_y, ca:cb_x] |= rm[ra:rb_y, ca:cb_x]
+                    pl.append((py, px))
+                    reg_prefarm_y[slot, r_id, k_out] = min(255, int(pf_y_b[py, px]))
+                    reg_prefarm_t[slot, r_id, k_out] = int(cell_tier[py, px])
+                    k_out += 1
+                    if k_out >= K_PREFARM_SPOTS:
+                        break
+
+            # B) Farms (2x2, 6x6-4=32 box, non-overlapping Grass claim, BuildingMargin=1 -> Chebyshev d>=3)
+            fmy_b = farm_y[y0:y1, x0:x1]
+            fm_cand = ok2_b & (fmy_b >= 2) & (cell_tier_2x2 < 255)
+            fys, fxs = np.nonzero(fm_cand)
+            if len(fys) > 0:
+                order = np.lexsort((-fmy_b[fys, fxs], cell_tier_2x2[fys, fxs]))
+                claimed_g = np.zeros((bh, bw), dtype=bool)
+                g_b = is_grass[y0:y1, x0:x1]
+                placed_fm: List[Tuple[int, int]] = []
+                k_out = 0
+                for oi in order.tolist():
+                    py, px = int(fys[oi]), int(fxs[oi])
+                    if any(max(abs(py - ty), abs(px - tx)) < 3 for ty, tx in placed_fm):
+                        continue
+                    ra, rb_y = max(0, py - 2), min(bh, py + 4)
+                    ca, cb_x = max(0, px - 2), min(bw, px + 4)
+                    if (claimed_g[ra:rb_y, ca:cb_x] & g_b[ra:rb_y, ca:cb_x]).any():
+                        continue
+                    claimed_g[ra:rb_y, ca:cb_x] |= g_b[ra:rb_y, ca:cb_x]
+                    placed_fm.append((py, px))
+                    reg_farm_y[slot, r_id, k_out] = min(64, int(fmy_b[py, px]))
+                    reg_farm_t[slot, r_id, k_out] = int(cell_tier_2x2[py, px])
+                    k_out += 1
+                    if k_out >= K_FARM_SPOTS:
+                        break
+
+            # C) Sawmills (2x2, 8x8-4=60 box, SameBuildingMargin=4 -> d>=6 + non-overlapping Tree claim)
+            swy_b = saw_y[y0:y1, x0:x1]
+            sw_cand = ok2_b & (swy_b >= 1) & (cell_tier_2x2 < 255)
+            sys_c, sxs_c = np.nonzero(sw_cand)
+            if len(sys_c) > 0:
+                order = np.lexsort((-swy_b[sys_c, sxs_c], cell_tier_2x2[sys_c, sxs_c]))
+                claimed_t = np.zeros((bh, bw), dtype=bool)
+                tr_b = is_tree[y0:y1, x0:x1]
+                placed_sw: List[Tuple[int, int]] = []
+                k_out = 0
+                for oi in order.tolist():
+                    py, px = int(sys_c[oi]), int(sxs_c[oi])
+                    if any(max(abs(py - ty), abs(px - tx)) < 6 for ty, tx in placed_sw):
+                        continue
+                    ra, rb_y = max(0, py - 3), min(bh, py + 5)
+                    ca, cb_x = max(0, px - 3), min(bw, px + 5)
+                    if (claimed_t[ra:rb_y, ca:cb_x] & tr_b[ra:rb_y, ca:cb_x]).any():
+                        continue
+                    claimed_t[ra:rb_y, ca:cb_x] |= tr_b[ra:rb_y, ca:cb_x]
+                    placed_sw.append((py, px))
+                    reg_saw_y[slot, r_id, k_out] = min(255, int(swy_b[py, px]))
+                    reg_saw_t[slot, r_id, k_out] = int(cell_tier_2x2[py, px])
+                    k_out += 1
+                    if k_out >= K_SAWMILL_SPOTS:
+                        break
+
+            # D) Quarries (2x2, 6x6-4=32 box, mixed Stone/Iron/Gold, non-overlapping mineral claim, d>=3)
+            qs_b = q_st_y[y0:y1, x0:x1]
+            qi_b = q_ir_y[y0:y1, x0:x1]
+            qg_b = q_gd_y[y0:y1, x0:x1]
+            q_score_b = qs_b.astype(np.int32) * 3 + qi_b.astype(np.int32) * 3 + qg_b.astype(np.int32) * 4
+            q_cand = ok2_b & (q_score_b >= 1) & (cell_tier_2x2 < 255)
+            qys, qxs = np.nonzero(q_cand)
+            if len(qys) > 0:
+                order = np.lexsort((-q_score_b[qys, qxs], cell_tier_2x2[qys, qxs]))
+                claimed_m = np.zeros((bh, bw), dtype=bool)
+                min_b = is_stone[y0:y1, x0:x1] | is_iron[y0:y1, x0:x1] | is_gold[y0:y1, x0:x1]
+                placed_q: List[Tuple[int, int]] = []
+                k_out = 0
+                for oi in order.tolist():
+                    py, px = int(qys[oi]), int(qxs[oi])
+                    if any(max(abs(py - ty), abs(px - tx)) < 3 for ty, tx in placed_q):
+                        continue
+                    ra, rb_y = max(0, py - 2), min(bh, py + 4)
+                    ca, cb_x = max(0, px - 2), min(bw, px + 4)
+                    if (claimed_m[ra:rb_y, ca:cb_x] & min_b[ra:rb_y, ca:cb_x]).any():
+                        continue
+                    claimed_m[ra:rb_y, ca:cb_x] |= min_b[ra:rb_y, ca:cb_x]
+                    placed_q.append((py, px))
+                    reg_quarry_y[slot, r_id, k_out, 0] = min(255, int(qs_b[py, px]))
+                    reg_quarry_y[slot, r_id, k_out, 1] = min(255, int(qi_b[py, px]))
+                    reg_quarry_y[slot, r_id, k_out, 2] = min(255, int(qg_b[py, px]))
+                    reg_quarry_t[slot, r_id, k_out] = int(cell_tier_2x2[py, px])
+                    k_out += 1
+                    if k_out >= K_QUARRY_SPOTS:
+                        break
+
+    return {
+        "reg_cap_2d": reg_cap_2d,
+        "reg_prefarm_y": reg_prefarm_y, "reg_prefarm_t": reg_prefarm_t,
+        "reg_farm_y": reg_farm_y, "reg_farm_t": reg_farm_t,
+        "reg_saw_y": reg_saw_y, "reg_saw_t": reg_saw_t,
+        "reg_quarry_y": reg_quarry_y, "reg_quarry_t": reg_quarry_t,
+    }
 
 
 def compute_map_static_32(snap: TabMapSnapshot, res: int = MAP_GRID_RES) -> np.ndarray:
@@ -668,6 +1153,90 @@ def backfill_cc_res_needs_tesla(
     return sp_path, cc_needs
 
 
+def backfill_region_2d_tables(
+    graphs_npz_path: str | Path,
+    maps_dir: str | Path,
+    spatial_npz_path: Optional[str | Path] = None,
+) -> Path:
+    """Fast in-place backfill of exact 2D per-region capacities, Top-K collector yields, and fixed `<11c`
+    `cc_res_needs_tesla` into an existing `*_spatial.npz`."""
+    t0 = time.perf_counter()
+    g_path = Path(graphs_npz_path)
+    sp_path = (
+        Path(spatial_npz_path)
+        if spatial_npz_path is not None
+        else g_path.with_name(g_path.name.replace("_graphs.npz", "_spatial.npz"))
+    )
+    graphs = np.load(g_path)
+    snaps = _match_snapshots_to_graphs(graphs, Path(maps_dir))
+    cc_regions = graphs["cc_regions"]
+    cc_coords = graphs["cc_coords"]
+    reg_valid = graphs["region_valid"]
+    reg_cent = graphs["region_centroids"]
+    n_maps = len(snaps)
+
+    cc_needs = np.zeros((n_maps, MAX_PLAYERS, 3), dtype=bool)
+    reg_cap_2d = np.zeros((n_maps, MAX_PLAYERS, MAX_REGIONS, K_TESLA_TIERS, 4), dtype=np.float16)
+    reg_prefarm_y = np.zeros((n_maps, MAX_PLAYERS, MAX_REGIONS, K_PREFARM_SPOTS), dtype=np.uint8)
+    reg_prefarm_t = np.full((n_maps, MAX_PLAYERS, MAX_REGIONS, K_PREFARM_SPOTS), 255, dtype=np.uint8)
+    reg_farm_y = np.zeros((n_maps, MAX_PLAYERS, MAX_REGIONS, K_FARM_SPOTS), dtype=np.uint8)
+    reg_farm_t = np.full((n_maps, MAX_PLAYERS, MAX_REGIONS, K_FARM_SPOTS), 255, dtype=np.uint8)
+    reg_saw_y = np.zeros((n_maps, MAX_PLAYERS, MAX_REGIONS, K_SAWMILL_SPOTS), dtype=np.uint8)
+    reg_saw_t = np.full((n_maps, MAX_PLAYERS, MAX_REGIONS, K_SAWMILL_SPOTS), 255, dtype=np.uint8)
+    reg_quarry_y = np.zeros((n_maps, MAX_PLAYERS, MAX_REGIONS, K_QUARRY_SPOTS, 3), dtype=np.uint8)
+    reg_quarry_t = np.full((n_maps, MAX_PLAYERS, MAX_REGIONS, K_QUARRY_SPOTS), 255, dtype=np.uint8)
+
+    for m_i, snap in enumerate(snaps):
+        for slot in range(MAX_PLAYERS):
+            h_reg = int(cc_regions[m_i, slot])
+            if h_reg < 0 or (cc_coords[m_i, slot, 0] <= 0.1 and cc_coords[m_i, slot, 1] <= 0.1):
+                if slot > 0:
+                    cc_needs[m_i, slot] = cc_needs[m_i, 0]
+                continue
+            cc_needs[m_i, slot] = compute_cc_res_needs_tesla(
+                snap, float(cc_coords[m_i, slot, 0]), float(cc_coords[m_i, slot, 1])
+            )
+        t2d = compute_region_2d_tables(snap, reg_cent[m_i], reg_valid[m_i], cc_coords[m_i], cc_regions[m_i])
+        reg_cap_2d[m_i] = t2d["reg_cap_2d"]
+        reg_prefarm_y[m_i] = t2d["reg_prefarm_y"]
+        reg_prefarm_t[m_i] = t2d["reg_prefarm_t"]
+        reg_farm_y[m_i] = t2d["reg_farm_y"]
+        reg_farm_t[m_i] = t2d["reg_farm_t"]
+        reg_saw_y[m_i] = t2d["reg_saw_y"]
+        reg_saw_t[m_i] = t2d["reg_saw_t"]
+        reg_quarry_y[m_i] = t2d["reg_quarry_y"]
+        reg_quarry_t[m_i] = t2d["reg_quarry_t"]
+
+    with np.load(sp_path) as existing:
+        payload = {k: existing[k] for k in existing.files}
+    payload["cc_res_needs_tesla"] = cc_needs
+    payload["reg_cap_2d"] = reg_cap_2d
+    payload["reg_prefarm_y"] = reg_prefarm_y
+    payload["reg_prefarm_t"] = reg_prefarm_t
+    payload["reg_farm_y"] = reg_farm_y
+    payload["reg_farm_t"] = reg_farm_t
+    payload["reg_saw_y"] = reg_saw_y
+    payload["reg_saw_t"] = reg_saw_t
+    payload["reg_quarry_y"] = reg_quarry_y
+    payload["reg_quarry_t"] = reg_quarry_t
+    np.savez_compressed(sp_path, **payload)
+    dt = time.perf_counter() - t0
+    rates = cc_needs[:, 0, :].mean(axis=0) * 100.0
+    h_idx = np.clip(cc_regions[:, 0], 0, MAX_REGIONS - 1)
+    ar = np.arange(n_maps)
+    h_p0 = float(reg_cap_2d[ar, 0, h_idx, 0, 0].astype(np.float32).mean())
+    h_p1 = float(reg_cap_2d[ar, 0, h_idx, 1, 0].astype(np.float32).mean())
+    h_pf0 = float((reg_prefarm_t[ar, 0, h_idx] == 0).sum(axis=1).mean())
+    h_sw0 = float((reg_saw_t[ar, 0, h_idx] == 0).sum(axis=1).mean())
+    print(
+        f"[SpatialPrep] Backfilled exact 2D tables into {sp_path.name} (N={n_maps}) in {dt:.1f}s | "
+        f"cc_needs_tesla(W/S/I)={rates[0]:.1f}%/{rates[1]:.1f}%/{rates[2]:.1f}% | "
+        f"home_2x2(T0/T1)={h_p0:.1f}/{h_p1:.1f}, home_prefarm(T0)={h_pf0:.1f}, home_saw(T0)={h_sw0:.1f}",
+        flush=True,
+    )
+    return sp_path
+
+
 def build_spatial_companion(
     graphs_npz_path: str | Path,
     maps_dir: str | Path,
@@ -710,6 +1279,15 @@ def build_spatial_companion(
     cc_needs_arr = np.zeros((n_maps, MAX_PLAYERS, 3), dtype=bool)
     map_static_32 = np.zeros((n_maps, MAP_STATIC_CHANNELS, MAP_GRID_RES, MAP_GRID_RES), dtype=np.uint8)
     reg_id_32 = np.zeros((n_maps, MAP_GRID_RES, MAP_GRID_RES), dtype=np.int8)
+    reg_cap_2d = np.zeros((n_maps, MAX_PLAYERS, MAX_REGIONS, K_TESLA_TIERS, 4), dtype=np.float16)
+    reg_prefarm_y = np.zeros((n_maps, MAX_PLAYERS, MAX_REGIONS, K_PREFARM_SPOTS), dtype=np.uint8)
+    reg_prefarm_t = np.full((n_maps, MAX_PLAYERS, MAX_REGIONS, K_PREFARM_SPOTS), 255, dtype=np.uint8)
+    reg_farm_y = np.zeros((n_maps, MAX_PLAYERS, MAX_REGIONS, K_FARM_SPOTS), dtype=np.uint8)
+    reg_farm_t = np.full((n_maps, MAX_PLAYERS, MAX_REGIONS, K_FARM_SPOTS), 255, dtype=np.uint8)
+    reg_saw_y = np.zeros((n_maps, MAX_PLAYERS, MAX_REGIONS, K_SAWMILL_SPOTS), dtype=np.uint8)
+    reg_saw_t = np.full((n_maps, MAX_PLAYERS, MAX_REGIONS, K_SAWMILL_SPOTS), 255, dtype=np.uint8)
+    reg_quarry_y = np.zeros((n_maps, MAX_PLAYERS, MAX_REGIONS, K_QUARRY_SPOTS, 3), dtype=np.uint8)
+    reg_quarry_t = np.full((n_maps, MAX_PLAYERS, MAX_REGIONS, K_QUARRY_SPOTS), 255, dtype=np.uint8)
 
     for m_i, snap in enumerate(snaps):
         gn = int(snap.grid_n)
@@ -721,6 +1299,16 @@ def build_spatial_companion(
         dxy, drg = extract_doom_clusters(snap, reg_cent[m_i], reg_valid[m_i])
         doom_xy[m_i] = dxy
         doom_reg[m_i] = drg
+        t2d = compute_region_2d_tables(snap, reg_cent[m_i], reg_valid[m_i], cc_coords[m_i], cc_regions[m_i])
+        reg_cap_2d[m_i] = t2d["reg_cap_2d"]
+        reg_prefarm_y[m_i] = t2d["reg_prefarm_y"]
+        reg_prefarm_t[m_i] = t2d["reg_prefarm_t"]
+        reg_farm_y[m_i] = t2d["reg_farm_y"]
+        reg_farm_t[m_i] = t2d["reg_farm_t"]
+        reg_saw_y[m_i] = t2d["reg_saw_y"]
+        reg_saw_t[m_i] = t2d["reg_saw_t"]
+        reg_quarry_y[m_i] = t2d["reg_quarry_y"]
+        reg_quarry_t[m_i] = t2d["reg_quarry_t"]
 
         for slot in range(MAX_PLAYERS):
             h_reg = int(cc_regions[m_i, slot])
@@ -774,6 +1362,15 @@ def build_spatial_companion(
         cc_res_needs_tesla=cc_needs_arr,
         map_static_32=map_static_32,
         reg_id_32=reg_id_32,
+        reg_cap_2d=reg_cap_2d,
+        reg_prefarm_y=reg_prefarm_y,
+        reg_prefarm_t=reg_prefarm_t,
+        reg_farm_y=reg_farm_y,
+        reg_farm_t=reg_farm_t,
+        reg_saw_y=reg_saw_y,
+        reg_saw_t=reg_saw_t,
+        reg_quarry_y=reg_quarry_y,
+        reg_quarry_t=reg_quarry_t,
     )
     dt = time.perf_counter() - t0
     sz_mb = out_path.stat().st_size / (1024.0 * 1024.0)

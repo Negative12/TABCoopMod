@@ -320,9 +320,10 @@ class SpatialZombieSimTests(unittest.TestCase):
         env.squad_transit_h.zero_()
         env.reg_noise[b_ar, clr_r] = 180.0
         env.army.zero_()
-        # First 8 arenas: 20 short-range Soldiers; Last 8 arenas: 20 long-range Snipers
+        # First 8 arenas: 20 short-range Soldiers; Last 8 arenas: 20 long-range Snipers (Veteran T3 clearing squads)
         env.army[:8, 1] = 20.0
         env.army[8:, 2] = 20.0
+        env.vet_frac[:] = 1.0
 
         wait_a = torch.full((env.B,), ACT_WAIT_SAVE_GOLD, dtype=torch.long)
         env.step(wait_a, env.home_reg)
@@ -369,7 +370,7 @@ class SpatialZombieSimTests(unittest.TestCase):
         sim.wake_by_noise_2d(env, b_ar, torch.full((env.B,), 400.0), clr_r)
         self.assertTrue((sim.p_state[:, 56] == PSTATE_SLEEP_WILD).all(), "Distant Mutant at 120 cells must NOT wake!")
 
-        # Verify target-activity gating: 40 Snipers mopping 3 leftover Walkers generate far less than 380 raw noise
+        # Verify target-activity gating with exact vanilla linear Sniper noise (40 * 18.7 = 748 full blast vs ~158 mopping 3 walkers!)
         env.army.zero_()
         env.army[:, 2] = 40.0
         env.active_clear_reg.copy_(clr_r)
@@ -383,7 +384,7 @@ class SpatialZombieSimTests(unittest.TestCase):
         env.reg_noise.zero_()
         env.noise_mul[:] = 1.0
         env.step(torch.full((env.B,), ACT_WAIT_SAVE_GOLD, dtype=torch.long), env.home_reg)
-        self.assertLess(float(env.reg_noise[b_ar, clr_r].max().item()), 120.0)
+        self.assertLess(float(env.reg_noise[b_ar, clr_r].max().item()), 200.0)
 
     def test_wave1_single_corridor_no_elites_active_angle_lock_and_quiet_mutant_floor(self) -> None:
         """Wave 1-2 spawn 0% elites along announced corridor; active wave keeps wave_warn/angle locked; quiet scuffs don't wake distant Mutants."""
@@ -466,7 +467,8 @@ class SpatialZombieSimTests(unittest.TestCase):
         hr = env.home_reg
         env.next_wave_hour[:] = 9999
 
-        # 1. Market unlocks at WoodWorkshop (ft=1) + 200 pop and retroactively refunds food on 50 built Tents!
+        # 1. Market unlocks at WoodWorkshop (ft=1) + 200 pop (2 steps: TechMarket 450G -> Market 400G/30W/40S)
+        #    and retroactively refunds food on 50 built Tents!
         env.facility_tier[:] = 1
         env.colonists[:] = 210.0
         env.reg_tents[b_ar, hr] = 50.0  # 50 * 4 = 200 food used
@@ -479,10 +481,13 @@ class SpatialZombieSimTests(unittest.TestCase):
         env.workers_free[:] = 40.0
         env.energy_free[:] = 50.0
         env.step(torch.full((env.B,), ACT_BUILD_TECH_FACILITY, dtype=torch.long), hr)
+        self.assertTrue(bool(env.market_tech_done.all().item()), "Step 1 must research TechMarket (450G)!")
+        self.assertFalse(bool(env.market_built.any().item()))
+        env.step(torch.full((env.B,), ACT_BUILD_TECH_FACILITY, dtype=torch.long), hr)
         self.assertTrue(bool(env.market_built.all().item()), "Market must unlock at ft=1 & col>=200 before Foundry!")
         self.assertGreater(float(env.food_free[0].item()), 40.0, "Market completion must retroactively refund food on built Tents!")
 
-        # 2. Bank unlocks at StoneWorkshop (ft=2) + WareHouse + 400 pop BEFORE Foundry and boosts net gold!
+        # 2. Bank unlocks at StoneWorkshop (ft=2) + WareHouse + 400 pop BEFORE Foundry (TechBank 800G -> Bank 1000G) and boosts net gold!
         env.facility_tier[:] = 2
         env.warehouse_count[:] = 1.0
         env.colonists[:] = 420.0
@@ -493,6 +498,8 @@ class SpatialZombieSimTests(unittest.TestCase):
         env.energy_free[:] = 50.0
         g_pre = float(env._net_gold_8h()[0].item())
         env.step(torch.full((env.B,), ACT_BUILD_TECH_FACILITY, dtype=torch.long), hr)
+        self.assertTrue(bool(env.bank_tech_done.all().item()), "Step 1 must research TechBank (800G)!")
+        env.step(torch.full((env.B,), ACT_BUILD_TECH_FACILITY, dtype=torch.long), hr)
         self.assertTrue(bool(env.bank_built.all().item()), "Bank must unlock at ft=2 & col>=400 before Foundry!")
         self.assertEqual(int(env.facility_tier[0].item()), 2, "Bank must NOT require Foundry (ft=3)!")
         self.assertGreater(float(env._net_gold_8h()[0].item()), g_pre + 80.0, "Bank must boost housing gold income!")
@@ -500,6 +507,10 @@ class SpatialZombieSimTests(unittest.TestCase):
         # 3. Gold vein quarry via ACT_BUILD_STONE when Stone is saturated / Gold vein open
         env.reg_static[b_ar, hr, 4] = 0.0
         env.reg_static[b_ar, hr, 6] = 2.0
+        if env.spatial_sim is not None and env.spatial_sim.c_reg_quarry_y is not None:
+            env.spatial_sim.c_reg_quarry_y[env.map_idx, env.ai_slot, hr, :, 0] = 0.0
+            env.spatial_sim.c_reg_quarry_y[env.map_idx, env.ai_slot, hr, 0, 2] = 5.0
+            env.spatial_sim.c_reg_quarry_t[env.map_idx, env.ai_slot, hr, 0] = 0
         env.reg_power_cov[b_ar, hr] = 1.0
         env.stock[:, 0] = 500.0
         env.stock[:, 1] = 50.0
@@ -536,8 +547,12 @@ class SpatialZombieSimTests(unittest.TestCase):
         self.assertAlmostEqual(float(env.stock[0, 0].item()), g0 + 120.0, delta=1.0)
         # Outer crate (slot 3) must NOT be collected while its non-home region is uncontrolled!
         env.hour[:] = 60
+        out_r = (env.reg_adj[b_ar, hr] & (~env.reg_controlled)).float().argmax(dim=1)
+        sim.crate_reg[:, 3] = out_r
+        sim.crate_xy[:, 3] = env.reg_cent[b_ar, out_r]
+        sim.crate_kind[:, 3] = 0
+        sim.crate_amt[:, 3] = 120.0
         sim.crate_collected[:, 3] = False
-        out_r = sim.crate_reg[:, 3]
         self.assertTrue(bool((out_r != hr).all().item()), "Outer crate 3 must map to a non-home region!")
         env.reg_explored[b_ar, out_r] = 1.0
         env.reg_controlled[b_ar, out_r] = False
@@ -581,12 +596,16 @@ class SpatialZombieSimTests(unittest.TestCase):
         wr = adj_wild.float().argmax(dim=1)
         env.reg_ally_mine_grab[b_ar, wr, :] = 0.0
 
-        # Put Iron + Oil deposits in adjacent uncontrolled region `wr` with power & exploration
+        # Put Iron + Oil deposits in adjacent uncontrolled region `wr` with power (`reg_tesla_cnt=1`) & exploration
         env.reg_explored[b_ar, wr] = 1.0
         env.reg_power_cov[b_ar, wr] = 1.0
+        env.reg_tesla_cnt[b_ar, wr] = 1
         env.reg_dist_self[b_ar, wr] = 40.0
         env.reg_static[b_ar, wr, 5] = 2.0  # Iron
         env.reg_static[b_ar, wr, 7] = 2.0  # Oil
+        if env.spatial_sim is not None and env.spatial_sim.c_reg_quarry_y is not None:
+            env.spatial_sim.c_reg_quarry_y[env.map_idx, env.ai_slot, wr, 0, 1] = 4.0
+            env.spatial_sim.c_reg_quarry_t[env.map_idx, env.ai_slot, wr, 0] = 1
         env.reg_mutants[b_ar, wr] = 0.0
         env.reg_giants[b_ar, wr] = 0.0
         env.facility_tier[:] = 3
@@ -720,14 +739,15 @@ class SpatialZombieSimTests(unittest.TestCase):
         noise_silent_ds = run_case(1.30, n_rangers=8.0, n_soldiers=1.0)
         noise_loud_calm = run_case(1.00, n_rangers=0.0, n_soldiers=5.0)
         noise_loud_ds = run_case(1.30, n_rangers=0.0, n_soldiers=5.0)
-        # Scaled by exact 1.4x (3.5s/h): quiet Ranger frontier stays < 7.7 while loud Soldiers spike sharply!
-        self.assertLess(noise_silent_ds, 7.7, "Silent Rangers covering all open DS 1.30x flanks must stay quiet!")
+        # Exact vanilla weapon noise (`Ranger=3.4, Soldier=18.9`): 8 Rangers + 1 Soldier on DS stays quiet vs 5 loud Soldiers!
+        self.assertLess(noise_silent_ds, 16.0, "Silent Rangers covering all open DS 1.30x flanks must stay quiet!")
         self.assertGreater(noise_loud_ds, noise_loud_calm + 2.5, "Loud Soldiers on DS 1.30x open flanks must generate sharp local gunshot spike!")
         self.assertGreater(noise_loud_ds, noise_silent_ds + 4.0)
 
     def test_v14i_close_doom_early_trickle_and_over_power_penalty(self) -> None:
         """Close-in large Doom Villages (d<=46, pool>=25) emit Day 8-29 Harpy-free trickles, and redundant MillWood spam (>45+0.06*col) is penalized in econ_focus."""
         from ai_trainer.tab_ai_prep.surrogate_env import ACT_BUILD_POWER
+        from ai_trainer.tab_ai_prep.topology_preprocess import MAX_REGIONS
 
         test_npz = DATA_DIR / "real_test_graphs.npz"
         if not test_npz.exists():
@@ -759,17 +779,18 @@ class SpatialZombieSimTests(unittest.TestCase):
         env.reg_dist_self[0, adj0] = 38.0
         env.reg_doom_pool[1, adj1] = 40.0
         env.reg_dist_self[1, adj1] = 80.0
-        env.hour[:] = 188  # Stepping +4h lands on exact Day 8 (hour=192, 192 % 72 != 0 -> wait: 216 % 72 == 0 = Day 9!)
-        env.hour[:] = 212  # Stepping +4h lands on hour=216 (Day 9, 216 % 72 == 0!)
+        # Exact vanilla DoomVillage passive trickle: silent before Day 20 (`480h`), starts Day 20 every 5d (`% 120 == 0`), 0% Harpies!
+        env.hour[:] = 212
+        env.step(torch.full((2,), ACT_WAIT_SAVE_GOLD, dtype=torch.long), env.home_reg)
+        self.assertEqual(int((env.spatial_sim.p_state[:, K_WILD:] == PSTATE_ALERT_MARCH).sum().item()), 0, "Unprovoked DoomVillage must stay silent before Day 20!")
+        env.hour[:] = 476  # Stepping +4h lands on exact Day 20 (hour=480, 480 % 120 == 0!)
         env.step(torch.full((2,), ACT_WAIT_SAVE_GOLD, dtype=torch.long), env.home_reg)
         raids0 = int((env.spatial_sim.p_state[0, K_WILD:] == PSTATE_ALERT_MARCH).sum().item())
-        raids1 = int((env.spatial_sim.p_state[1, K_WILD:] == PSTATE_ALERT_MARCH).sum().item())
         harpies0 = float(env.spatial_sim.p_counts[0, K_WILD:, 5].sum().item())
-        self.assertGreater(raids0, 0, "Close-in Doom Village (d=38) should emit Day 9 scouting trickle!")
-        self.assertEqual(raids1, 0, "Distant Doom Village (d=80) must stay silent before Day 30!")
-        self.assertEqual(harpies0, 0.0, "Early close-Doom trickle must have 0% Harpies!")
+        self.assertGreater(raids0, 0, "Active DoomVillage must emit Day 20 passive trickle!")
+        self.assertEqual(harpies0, 0.0, "Vanilla DoomVillage trickle must have 0% Harpies!")
 
-        # Redundant MillWood penalty check in econ_focus_stage=2:
+        # Pure vanilla MillWood physics (zero synthetic over-power rule fine!):
         env.reset()
         env.next_wave_hour[:] = 9999
         env.spatial_sim.roam_weak_next_h[:] = 9999
@@ -781,10 +802,11 @@ class SpatialZombieSimTests(unittest.TestCase):
         env.stock[:, 0] = 1000.0
         env.stock[:, 1] = 100.0
         env.workers_free[:] = 20.0
-        env.energy_free[0] = 10.0  # Needed power -> 0 penalty
-        env.energy_free[1] = 85.0  # Redundant MillWood (> 45 + 6 = 51E) -> -0.035 penalty
+        env.energy_free[0] = 10.0
+        env.energy_free[1] = 85.0
         _, rew, _, _ = env.step(torch.full((2,), ACT_BUILD_POWER, dtype=torch.long), env.home_reg)
-        self.assertLess(float(rew[1].item()), float(rew[0].item()) - 0.02, "Redundant MillWood spam at E=85 must score lower than needed MillWood at E=10!")
+        self.assertLess(float(env.stock[1, 0].item()), 1000.0, "MillWood must deduct exact vanilla Gold cost!")
+        self.assertLess(float(env.stock[1, 1].item()), 100.0, "MillWood must deduct exact vanilla Wood cost!")
 
     def test_v14j_four_phase_parallel_arenas_and_scoring(self) -> None:
         """Verifies 4-phase parallel curriculum (D20 Econ / D50 Expand+IronOil / D70 Army+Def / D73+ FM) timing, anti-spam caps & settlement."""
@@ -1012,10 +1034,10 @@ class SpatialZombieSimTests(unittest.TestCase):
             spatial_zombie_sim=True,
         )
         obs0 = env.reset()
-        self.assertEqual(GLOBAL_FEAT_DIM, 66)
-        self.assertEqual(obs0.global_feat.shape, (4, 66))
+        self.assertEqual(GLOBAL_FEAT_DIM, 90)
+        self.assertEqual(obs0.global_feat.shape, (4, 90))
 
-        # 1. Exact vanilla 80d (`max_hours=1920`, `f_dur=0.8`) Roaming Infected Weak (39h) & Medium (480..504h) 4-edge spawns
+        # 1. Exact vanilla 80d (`max_hours=1920`, `f_dur=0.8`) Roaming Infected Weak (39h) & Medium (480..504h) 12-particle scattered spawns
         sim = env.spatial_sim
         env.max_hours[:] = 1920
         env.pop_scale[:2] = 1.0
@@ -1031,12 +1053,12 @@ class SpatialZombieSimTests(unittest.TestCase):
         w_cnt_100 = float(sim.p_counts[:2, K_WILD:, 0].sum().item()) / 2.0
         w_cnt_900 = float(sim.p_counts[2:, K_WILD:, 0].sum().item()) / 2.0
         w_slots = (sim.p_state[:, K_WILD:] == PSTATE_ALERT_MARCH).sum(dim=1)
-        self.assertTrue(bool((w_slots == 4).all().item()), "Roaming Infected Weak must spawn on all 4 edges (N/S/E/W)!")
-        self.assertGreater(w_cnt_100, 12.0)
+        self.assertTrue(bool((w_slots == 12).all().item()), "Roaming Infected Weak must scatter 12 micro-particles (3 per edge)!")
+        self.assertGreater(w_cnt_100, 10.0)
         self.assertGreater(w_cnt_900, w_cnt_100 * 1.35, "900% (pop=1.5) Roaming Weak must exceed 100% (pop=1.0)!")
         self.assertTrue(bool((sim.roam_weak_next_h == 78).all().item()), "Next Roaming Weak repeat on 80d must be +39h (78h)!")
 
-        # Roaming Infected Medium spawns 4-edge Runners at roam_med_next_h
+        # Roaming Infected Medium scatters 12 micro-particles across all 4 edges at roam_med_next_h
         sim.p_state[:] = PSTATE_DEAD
         sim.roam_weak_next_h[:] = 9999
         sim.roam_med_next_h[:] = 490
@@ -1045,8 +1067,8 @@ class SpatialZombieSimTests(unittest.TestCase):
         m_runners_100 = float(sim.p_counts[:2, K_WILD:, 1:3].sum().item()) / 2.0
         m_runners_900 = float(sim.p_counts[2:, K_WILD:, 1:3].sum().item()) / 2.0
         m_slots = (sim.p_state[:, K_WILD:] == PSTATE_ALERT_MARCH).sum(dim=1)
-        self.assertTrue(bool((m_slots == 4).all().item()), "Roaming Infected Medium must spawn on all 4 edges!")
-        self.assertGreater(m_runners_100, 20.0)
+        self.assertTrue(bool((m_slots == 12).all().item()), "Roaming Infected Medium must scatter 12 micro-particles (3 per edge)!")
+        self.assertGreater(m_runners_100, 14.0)
         self.assertGreater(m_runners_900, m_runners_100 * 1.35)
 
         # 2. Defense-readiness & perimeter-exposure obs [58..63] + fog honesty
@@ -1149,8 +1171,8 @@ class SpatialZombieSimTests(unittest.TestCase):
                     bool(obs_peace_5.action_mask[bi, ACT_GARRISON_CHOKEPOINT].item()),
                     "Peacetime garrison must be blocked with 4R+1S when open frontiers >= 4!",
                 )
-        # Wave warning unlocks full rally even with 4R+1S
-        env.next_wave_hour[:] = 40  # hrs_w_now = 16 <= 24
+        # Exact vanilla 8h wave warning unlocks full rally even with 4R+1S
+        env.next_wave_hour[:] = 30  # hrs_w_now = 6 <= 8
         obs_wave_5 = env.observe()
         self.assertTrue(bool(obs_wave_5.action_mask[:, ACT_GARRISON_CHOKEPOINT].all().item()))
         # Peacetime with 8 units unlocks garrison cleanly
@@ -1232,17 +1254,20 @@ class SpatialZombieSimTests(unittest.TestCase):
                 other_mask[hr_i] = False
                 self.assertFalse(bool(other_mask.any().item()), "Must NOT pull 1 of 4 starting Rangers to scout distant outer regions!")
 
-        # 2. Progressive clearing: 4 Rangers advance `home_cleared_r` from 14.0 -> >18.0 over 24h without any Ballista;
-        #    0 Rangers cannot expand `home_cleared_r`!
+        # 2. Pure-physics active clearing (v39): passive waiting must NOT gift free `home_cleared_r` expansion;
+        #    explicit `ACT_SCOUT_FRONTIER(home_reg)` actively pushes `home_cleared_r` outward!
         env.army[:2, 0] = 4.0
         env.army[2:, :] = 0.0
         sim.p_state[:] = PSTATE_DEAD
         sim.roam_weak_next_h[:] = 9999
         wait_a = torch.full((4,), ACT_WAIT_SAVE_GOLD, dtype=torch.long)
-        for _ in range(6):  # 24h
+        for _ in range(6):  # 24h passive wait
             env.step(wait_a, env.home_reg)
-        self.assertGreater(float(sim.home_cleared_r[:2].min().item()), 18.0, "4 Rangers must clear home perimeter past r=18 in 24h (0 Ballistas)!")
+        self.assertAlmostEqual(float(sim.home_cleared_r[:2].max().item()), 14.0, places=3, msg="Passive wait must NOT gift free home_cleared_r growth!")
         self.assertAlmostEqual(float(sim.home_cleared_r[2:].max().item()), 14.0, places=3, msg="0 troops must not advance home_cleared_r!")
+        # Issuing explicit `ACT_SCOUT_FRONTIER(home_reg)` pushes `home_cleared_r` outward cleanly!
+        env.step(torch.tensor([ACT_SCOUT_FRONTIER, ACT_SCOUT_FRONTIER, ACT_WAIT_SAVE_GOLD, ACT_WAIT_SAVE_GOLD], dtype=torch.long), env.home_reg)
+        self.assertGreater(float(sim.home_cleared_r[:2].min().item()), 15.0, "Explicit ACT_SCOUT_FRONTIER(home_reg) must advance home_cleared_r!")
 
     def test_v22_1_native_pause_resume_unlock_mill_raid_and_compat_expand(self) -> None:
         """Verifies `(E=0, Wk=0)` recovery via native `ACT_PAUSE_FACILITY` -> `ACT_BUILD_POWER` -> `ACT_RESUME_FACILITY`,
@@ -1733,6 +1758,1032 @@ class SpatialZombieSimTests(unittest.TestCase):
         self.assertAlmostEqual(float(sg[0].item()), 1.0, places=7)
         self.assertAlmostEqual(float((sg[1] ** 4).item()), float(sg[3].item()), places=6)
         self.assertAlmostEqual(float(sg[3].item()), g0, places=6)
+
+    def test_v24_7_unmarketed_overflow_and_idle_barracks_economics(self) -> None:
+        """Verifies pre-WoodWorkshop multi-Quarry overflow penalty and idle/under-economy 2nd Barracks penalty (zero mask hacks)."""
+        from ai_trainer.tab_ai_prep.surrogate_env import (
+            ACT_BUILD_MILITARY_PROD,
+            ACT_BUILD_STONE,
+        )
+
+        test_npz = DATA_DIR / "real_test_graphs.npz"
+        if not test_npz.exists():
+            self.skipTest("real_test_graphs.npz not present")
+
+        env = BatchVanillaCoopEnv(
+            test_npz,
+            batch_size=2,
+            device="cpu",
+            decision_interval_hours=4,
+            domain_rand_scale=0.0,
+            strictness_level=1.0,
+            coop_interference=False,
+            seed=20275,
+            spatial_zombie_sim=True,
+        )
+        env.set_wave_stage(3, lookahead_prob=0.0, fullmatch_prob=0.55, milestone_shaping=True, pure_outcome_rewards=False, econ_focus_stage=3)
+        env.reset()
+        env.next_wave_hour[:] = 9999
+        env.spatial_sim.roam_weak_next_h[:] = 9999
+        env.spatial_sim.roam_med_next_h[:] = 9999
+        env.spatial_sim.p_state[:] = PSTATE_DEAD
+        env.reg_doom_pool[:] = 0.0
+
+        # 1. Pure vanilla physics: building a Stone Quarry consumes exact vanilla cost (300G, 30W, 4Wk, 4E) with
+        #    ZERO artificial action-rule penalty (2nd Quarry's true cost is paid via upkeep & lost capital naturally!).
+        env.market_built[:] = False
+        env.facility_tier[:] = 0
+        env.facility_pending[:] = False
+        env.stock[:, 0] = 800.0
+        env.stock[:, 1] = 45.0
+        env.workers_free[:] = 20.0
+        env.energy_free[:] = 30.0
+        env.res_income_8h[0, 1] = 0.0
+        env.res_income_8h[1, 1] = 6.0
+        env.prev_s1_econ = env._compute_stage1_econ_score()
+        env.prev_raw_score = env._compute_rl_official_raw_score()
+        _, rew_q, _, _ = env.step(torch.full((2,), ACT_BUILD_STONE, dtype=torch.long), env.home_reg.clone())
+        self.assertAlmostEqual(float(env.stock[1, 0].item()), 500.0, delta=1.0)
+        self.assertAlmostEqual(float(env.stock[1, 1].item()), 15.0, delta=1.0)
+        self.assertAlmostEqual(float(rew_q[1].item()), float(rew_q[0].item()), delta=1e-4, msg="Zero synthetic Quarry rule penalty!")
+
+        # 2. Pure vanilla physics: 1st Barracks earns capital-lag bridge while 2nd Barracks gets ZERO duplicate
+        #    capital-lag credit (so 2nd idle Barracks scores strictly lower from pure economic reality, zero rule fine!).
+        env.stock[:, 0] = 900.0
+        env.stock[:, 1] = 45.0
+        env.stock[:, 2] = 35.0
+        env.workers_free[:] = 30.0
+        env.energy_free[:] = 30.0
+        env.barracks_count[0] = 0.0
+        env.barracks_count[1] = 1.0
+        env.train_queued[:] = 0.0
+        env.prev_s1_econ = env._compute_stage1_econ_score()
+        env.prev_raw_score = env._compute_rl_official_raw_score()
+        _, rew_r, _, _ = env.step(torch.full((2,), ACT_BUILD_MILITARY_PROD, dtype=torch.long), env.home_reg.clone())
+        self.assertLess(float(rew_r[1].item()), float(rew_r[0].item()), "2nd Barracks gets zero duplicate capital-lag credit!")
+
+        # 3. Situational 0-Barracks Ballista-First Parity: standalone `Ballista` (`ACT_FORTIFY_CHOKEPOINT`) on a home
+        # frontier choke must unlock when `inner_exp >= 0.30, inner_cov >= 0.45, def_tech >= 1` even with `0` Barracks
+        # and unexplored outer wild zombie region (`v_exp = 0.05 < 0.65`)!
+        from ai_trainer.tab_ai_prep.surrogate_env import ACT_FORTIFY_CHOKEPOINT, MAX_REGIONS
+
+        env.reset()
+        env.next_wave_hour[:] = 9999
+        env.barracks_count[:] = 0.0
+        env.facility_tier[:] = 1
+        env.def_tech[:] = 1
+        env.stock[:, 0] = 800.0
+        env.stock[:, 1] = 40.0
+        env.workers_free[:] = 15.0
+        env.energy_free[:] = 25.0
+        env.reg_explored[:] = 0.05
+        b_ar = torch.arange(env.B)
+        env.reg_explored[b_ar, env.home_reg] = 0.85
+        env.reg_power_cov[b_ar, env.home_reg] = 0.65
+        obs_bal = env.observe()
+        self.assertTrue(
+            bool(obs_bal.action_mask[:, ACT_FORTIFY_CHOKEPOINT].all().item()),
+            "Standalone Ballista must unlock on home frontier chokes with 0 Barracks and outer v_exp=0.05!",
+        )
+        self.assertTrue(
+            bool(obs_bal.target_mask[:, ACT_FORTIFY_CHOKEPOINT, MAX_REGIONS:].any(dim=1).all().item()),
+            "At least one home frontier choke target must be selectable for standalone Ballista!",
+        )
+
+        # 4. v24_10 Regression Guard:
+        #    (a) Passive 50/50 Wood/Stone/Iron pre-Market storage does NOT suffer a per-tick penalty on Wait_SaveGold;
+        #    (b) Premature pre-consumer ACT_BUILD_IRON (0 Barracks, fac < 2) scores lower than post-Barracks ACT_BUILD_IRON;
+        #    (c) Unmanned empty WatchTowerWood does NOT get fake full turret outpost score equal to a powered Ballista!
+        from ai_trainer.tab_ai_prep.surrogate_env import ACT_BUILD_IRON, ACT_WAIT_SAVE_GOLD
+
+        env.set_phase2_options(map_group_size=2)
+        env.reset()
+        env.ep_phase_cap[:] = 4
+        env.hour[:] = 240
+        env.dur_scale[:] = 1.0
+        env.army[:] = 0.0
+        env.workers_free[:] = 20.0
+        env.energy_free[:] = 30.0
+        env.food_free[:] = 30.0
+        env.reg_wood_built[torch.arange(env.B), env.home_reg] = 1.0
+        env.next_wave_hour[:] = 9999
+        env.spatial_sim.roam_weak_next_h[:] = 9999
+        env.spatial_sim.roam_med_next_h[:] = 9999
+        env.spatial_sim.p_state[:] = PSTATE_DEAD
+        env.reg_doom_pool[:] = 0.0
+        env.spatial_sim.home_cleared_r[:] = 14.0
+        env.spatial_sim.compute_progressive_safe_grid(env)
+        env.market_built[:] = False
+        env.stock[:, 0] = 500.0
+        env.res_income_8h[:, :3] = torch.tensor([[20.0, 12.0, 11.0], [20.0, 12.0, 11.0]])
+        env.stock[0, 1:4] = 10.0  # No storage overflow
+        env.stock[1, 1:4] = 50.0  # 50/50 capped pre-Market storage
+        env.settle_accum_h[:] = 6.0  # Triggers 8h settlement inside next 4h step
+        env.prev_s1_econ = env._compute_stage1_econ_score()
+        env.prev_raw_score = env._compute_rl_official_raw_score()
+        env.prev_potential = env._compute_shaping_potential()
+        _, rew_wait, _, _ = env.step(torch.full((2,), ACT_WAIT_SAVE_GOLD, dtype=torch.long), env.home_reg.clone())
+        self.assertAlmostEqual(
+            float(rew_wait[0].item()),
+            float(rew_wait[1].item()),
+            places=5,
+            msg="Healthy pre-Market 50/50 Wood/Stone/Iron storage MUST NOT incur passive per-tick penalty!",
+        )
+
+        env.stock[:, 0] = 800.0
+        env.stock[:, 1] = 45.0
+        env.workers_free[:] = 20.0
+        env.energy_free[:] = 30.0
+        env.facility_tier[:] = 0
+        env.barracks_count[0] = 1.0
+        env.barracks_count[1] = 0.0
+        env.prev_s1_econ = env._compute_stage1_econ_score()
+        env.prev_raw_score = env._compute_rl_official_raw_score()
+        _, rew_ir, _, _ = env.step(torch.full((2,), ACT_BUILD_IRON, dtype=torch.long), env.home_reg.clone())
+        # Pure vanilla Iron Quarry cost (-300G, -30W, -4Wk, -4E) with ZERO synthetic action-rule fine!
+        self.assertAlmostEqual(float(env.stock[1, 0].item()), 500.0, delta=1.0)
+        self.assertAlmostEqual(float(env.stock[1, 1].item()), 15.0, delta=1.0)
+        self.assertAlmostEqual(float(rew_ir[1].item()), float(rew_ir[0].item()), delta=1e-4)
+
+        fc_idx = int(torch.nonzero(obs_bal.target_mask[0, ACT_FORTIFY_CHOKEPOINT, MAX_REGIONS:], as_tuple=False)[0].item())
+        env.garrisoned_chk[:] = -1
+        env.chk_wt_cnt.zero_()
+        env.chk_single_dps.zero_()
+        env.chk_wt_cnt[0, fc_idx] = 1.0       # Unmanned 0-DPS WatchTowerWood on arena 0
+        sc_wt_early = float(env._compute_stage1_econ_score()[0].item())
+        env.chk_wt_cnt[0, fc_idx] = 0.0
+        env.chk_single_dps[0, fc_idx] = 3.8   # Real powered Ballista on same arena 0
+        sc_bal_early = float(env._compute_stage1_econ_score()[0].item())
+        # v29_true_econ: ZERO fake early peacetime Ballista shaping bonus (Ballista earns credit by surviving waves),
+        # while Final Swarm (`prog >= 0.80`, Phase 3) sealing still values real powered outposts over unmanned watchtowers!
+        self.assertAlmostEqual(sc_bal_early, sc_wt_early, places=4)
+        env.ep_phase_cap[:] = 3
+        env.hour[:] = (env.max_hours.float() * 0.85).long()
+        env.chk_single_dps[0, fc_idx] = 0.0
+        env.chk_wt_cnt[0, fc_idx] = 1.0
+        sc_wt_late = float(env._compute_stage1_econ_score()[0].item())
+        env.chk_wt_cnt[0, fc_idx] = 0.0
+        env.chk_single_dps[0, fc_idx] = 3.8
+        sc_bal_late = float(env._compute_stage1_econ_score()[0].item())
+        self.assertGreater(sc_bal_late, sc_wt_late)
+
+    def test_v24_11_pending_power_obs_and_early_mill_discipline(self) -> None:
+        """Verifies g[:, 23] includes in-construction Mill/PP energy, early ACT_BUILD_POWER queues 1 Mill (not 2), and 0-Sawmill surplus Mill is penalized."""
+        test_npz = DATA_DIR / "real_test_graphs.npz"
+        if not test_npz.exists():
+            self.skipTest("real_test_graphs.npz not present")
+
+        from ai_trainer.tab_ai_prep.surrogate_env import ACT_BUILD_POWER
+        from ai_trainer.tab_ai_prep.topology_preprocess import MAX_REGIONS
+
+        env = BatchVanillaCoopEnv(
+            test_npz,
+            batch_size=2,
+            device="cpu",
+            decision_interval_hours=4,
+            domain_rand_scale=0.0,
+            strictness_level=1.0,
+            coop_interference=False,
+            seed=20279,
+            spatial_zombie_sim=True,
+        )
+        env.set_wave_stage(0, lookahead_prob=0.0, fullmatch_prob=1.0, milestone_shaping=True, pure_outcome_rewards=False, econ_focus_stage=3)
+        env.set_phase2_options(map_group_size=2)
+        env.reset()
+        env.next_wave_hour[:] = 9999
+        env.spatial_sim.roam_weak_next_h[:] = 9999
+        env.spatial_sim.roam_med_next_h[:] = 9999
+        env.spatial_sim.p_state[:] = PSTATE_DEAD
+        env.reg_doom_pool[:] = 0.0
+        env.energy_mul[:] = 1.0
+        env.facility_tier[:] = 0
+        env.colonists[:] = 40.0
+        env.reg_wood_built[:] = 0.0
+        env.stock[:, 0] = 1000.0
+        env.stock[:, 1] = 50.0
+        env.workers_free[:] = 16.0
+        env.energy_free[0] = 6.0   # Genuine low energy: 0 penalty
+        env.energy_free[1] = 26.0  # Surplus energy (> 22E) pre-WoodWorkshop: mild -0.04 over_pow penalty!
+        env.prev_s1_econ = env._compute_stage1_econ_score()
+        env.prev_raw_score = env._compute_rl_official_raw_score()
+        env.prev_potential = env._compute_shaping_potential()
+
+        obs_post, rew_pow, _, _ = env.step(torch.full((2,), ACT_BUILD_POWER, dtype=torch.long), env.home_reg.clone())
+        # 1) Early low-wood game (`facility_tier == 0`, `wood_8h < 14`) MUST queue strictly 1 Mill (-20W -> 30W left)!
+        self.assertAlmostEqual(float(env.stock[0, 1].item()), 30.0, places=2)
+        self.assertAlmostEqual(float(env.stock[1, 1].item()), 30.0, places=2)
+        # 2) While MillWood is still in-construction after 4h step, g[:, 23] MUST ALREADY include +30E!
+        self.assertAlmostEqual(float(env.energy_free[0].item()), 6.0, places=2)
+        self.assertAlmostEqual(float(obs_post.global_feat[0, 23].item()), (6.0 + 30.0) / 60.0, places=4)
+        self.assertAlmostEqual(float(obs_post.global_feat[1, 23].item()), (26.0 + 30.0) / 60.0, places=4)
+        # 3) Pure vanilla MillWood physics: identical real cost with zero synthetic over-power rule fine!
+        self.assertAlmostEqual(float(rew_pow[1].item()), float(rew_pow[0].item()), places=5)
+
+        # 4) Before `TechFarms` (`econ_tech == 0`), caps to 1 Mill (-20W); once `econ_tech >= 1` and `eff_e < 20`, batches 2 Mills (-40W -> 10W, +60E pending)!
+        env.reset()
+        env.next_wave_hour[:] = 9999
+        env.spatial_sim.p_state[:] = PSTATE_DEAD
+        env.energy_mul[:] = 1.0
+        env.facility_tier[:] = 1
+        env.econ_tech[:] = 0
+        env.colonists[:] = 120.0
+        env.stock[:, 0] = 1000.0
+        env.stock[:, 1] = 50.0
+        env.workers_free[:] = 16.0
+        env.energy_free[:] = 12.0
+        env.step(torch.full((2,), ACT_BUILD_POWER, dtype=torch.long), env.home_reg.clone())
+        self.assertAlmostEqual(float(env.stock[0, 1].item()), 30.0, places=2)
+
+        env.reset()
+        env.next_wave_hour[:] = 9999
+        env.spatial_sim.p_state[:] = PSTATE_DEAD
+        env.energy_mul[:] = 1.0
+        env.facility_tier[:] = 1
+        env.econ_tech[:] = 1
+        env.reg_power_cov[:] = 0.90
+        env.colonists[:] = 160.0
+        env.stock[:, 0] = 1000.0
+        env.stock[:, 1] = 50.0
+        env.workers_free[:] = 16.0
+        env.energy_free[:] = 12.0
+        obs_mid, _, _, _ = env.step(torch.full((2,), ACT_BUILD_POWER, dtype=torch.long), env.home_reg.clone())
+        self.assertAlmostEqual(float(env.stock[0, 1].item()), 10.0, places=2)
+        self.assertAlmostEqual(float(obs_mid.global_feat[0, 23].item()), (12.0 + 60.0) / 60.0, places=4)
+
+        # 5) v25_0 Pre-breach tactical defense-pressure feedback (`g[:, 66..67]` & `C[:, :, 20]`):
+        #    Marching an alert Runner pack onto a frontier choke raises `g[:, 66]` & `C[:, chk, 20] > 0.25` BEFORE any breach (`g[:, 62] == 0`)!
+        env.reset()
+        env.next_wave_hour[:] = 9999
+        env.army[:] = torch.tensor([4.0, 1.0, 0.0, 0.0])
+        sim = env.spatial_sim
+        sim.roam_weak_next_h[:] = 9999
+        sim.roam_med_next_h[:] = 9999
+        sim.p_state[:] = PSTATE_DEAD
+        sim.p_counts.zero_()
+        sim.p_boss_kind.zero_()
+        sim.p_boss_hp.zero_()
+        sim.recent_breach_alert.zero_()
+        sim.frontline_pressure.zero_()
+        sim.attrition_pressure.zero_()
+        sim.choke_pressure.zero_()
+        b_ar = torch.arange(env.B)
+        env.reg_explored[b_ar, env.home_reg] = 1.0
+        u_e = env.chk_edges[0, :, 0].clamp(0, MAX_REGIONS - 1)
+        v_e = env.chk_edges[0, :, 1].clamp(0, MAX_REGIONS - 1)
+        fr_m = env.chk_valid[0] & (env.reg_controlled[0, u_e] ^ env.reg_controlled[0, v_e]) & (~env.reg_ally_owned[0, u_e]) & (~env.reg_ally_owned[0, v_e])
+        cc0 = env.reg_cent[0, env.home_reg[0]]
+        d_chk = torch.where(fr_m, torch.norm(env.chk_static[0, :, 1:3] - cc0.unsqueeze(0), dim=-1), torch.full((fr_m.shape[0],), 1e9))
+        c_hot = int(d_chk.argmin().item())  # Closest frontier choke (`open_rank == 0`, guaranteed guarded!)
+        c_xy = env.chk_static[0, c_hot, 1:3]
+        # Arena 0 gets an active marching pack right at frontier choke `c_hot`; Arena 1 stays calm!
+        sim.p_xy[0, K_WILD] = c_xy
+        sim.p_counts[0, K_WILD, 1] = 6.0  # 6 Runners (9.6 BTK)
+        sim.p_state[0, K_WILD] = PSTATE_ALERT_MARCH
+        sim.p_is_wave[0, K_WILD] = True
+        sim.step_hour(env, torch.ones(env.B, dtype=torch.bool))
+        obs_p = env.observe()
+        self.assertEqual(obs_p.choke_feat.shape[-1], 21)
+        self.assertAlmostEqual(float(obs_p.global_feat[0, 62].item()), 0.0, places=4)  # Zero breach yet!
+        self.assertGreater(float(obs_p.global_feat[0, 66].item()), 0.20, "Pre-breach frontline pressure g[66] must activate!")
+        self.assertAlmostEqual(float(obs_p.global_feat[1, 66].item()), 0.0, places=4)
+        self.assertGreater(float(obs_p.choke_feat[0, c_hot, 20].item()), 0.35, "Hot frontier choke C[c_hot, 20] must activate!")
+
+    def test_v25_1_shared_dirt_grass_land_ledger_and_parallel_barracks(self) -> None:
+        """Verifies v25.1 shared dirt/grass land trade-off, 3x3/Mill caps, 1-unit/Barracks training, & food_stall fix."""
+        test_npz = DATA_DIR / "real_test_graphs.npz"
+        if not test_npz.exists():
+            self.skipTest("real_test_graphs.npz not present")
+
+        from ai_trainer.tab_ai_prep.surrogate_env import (
+            ACT_BUILD_FOOD,
+            ACT_BUILD_MILITARY_PROD,
+            ACT_BUILD_POWER,
+            ACT_EXPAND_HOUSING,
+            ACT_WAIT_SAVE_GOLD,
+            Q_FACILITY,
+            UNIT_SNIPER_TRAIN_H,
+        )
+
+        env = BatchVanillaCoopEnv(
+            test_npz,
+            batch_size=2,
+            device="cpu",
+            decision_interval_hours=4,
+            domain_rand_scale=0.0,
+            strictness_level=1.0,
+            coop_interference=False,
+            seed=20291,
+            spatial_zombie_sim=True,
+        )
+        env.set_wave_stage(1, fullmatch_prob=0.0, stage1_mix_prob=1.0, milestone_shaping=True, econ_focus_stage=3)
+        env.reset()
+        env.next_wave_hour[:] = 9999
+        env.spatial_sim.p_state[:] = PSTATE_DEAD
+        b_ar = torch.arange(2)
+        hr = env.home_reg.clone()
+
+        # 1) Exact 2D Precomputed Capacity Gating (`c_reg_cap_2d` / `c_reg_farm_y` / `c_reg_prefarm_y`) — ZERO empirical scalar caps!
+        env.reg_power_cov[b_ar, hr] = 1.0
+        env.reg_safe_frac[b_ar, hr] = 1.0
+        env.reg_safe_res_frac[b_ar, hr, :] = 1.0
+        env.econ_tech[:] = 1  # TechFarms unlocked
+        env.stock[:, 0] = 2000.0
+        env.stock[:, 1] = 200.0
+        env.stock[:, 2] = 200.0
+        env.food_free[:] = 100.0
+        env.energy_free[:] = 100.0
+        env.workers_free[:] = 60.0
+
+        t2d_test = env._region_2d_caps_and_yields()
+        self.assertIsNotNone(t2d_test, "Backfilled real_test_spatial.npz must expose exact 2D `reg_cap_2d` tables!")
+        h_cap0 = float(t2d_test["house_plots"][0, hr[0]].item())
+        f_cap0 = float(t2d_test["farm_cap"][0, hr[0]].item())
+        pf_cap0 = float(t2d_test["prefarm_cap"][0, hr[0]].item())
+        # Saturating all precomputed house/large4/farm/prefarm slots cleanly closes their masks!
+        env.reg_houses[0, hr[0]] = h_cap0
+        env.reg_farms_built[0, hr[0]] = f_cap0
+        env.reg_prefarm_built[0, hr[0]] = pf_cap0
+        env.reg_food_built[0, hr[0]] = f_cap0 + pf_cap0
+        obs_c = env.observe()
+        self.assertFalse(bool(obs_c.target_mask[0, ACT_BUILD_FOOD, hr[0]].item()), "Saturating all 2D farm & prefarm slots must close ACT_BUILD_FOOD!")
+        self.assertFalse(bool(obs_c.target_mask[0, ACT_EXPAND_HOUSING, hr[0]].item()), "Saturating all 2D house plots must close ACT_EXPAND_HOUSING!")
+        self.assertFalse(bool(obs_c.target_mask[0, ACT_BUILD_MILITARY_PROD, hr[0]].item()), "Full 2D house plots leaves < 2.5 plots -> blocks 4x4 Barracks!")
+
+        # 2) Exact 1-unit-per-Barracks parallel throughput: 3 Barracks with ONLY 1 Sniper queued must train at 1.0x (NOT 3.0x)!
+        env.reset()
+        env.next_wave_hour[:] = 9999
+        env.spatial_sim.p_state[:] = PSTATE_DEAD
+        env.settle_accum_h.zero_()
+        env.barracks_count[:] = 3.0
+        env.train_queued[:] = 0.0
+        env.train_prog_h[:] = 0.0
+        env.train_queued[0, 2] = 1.0  # Arena 0: 3 Barracks, 1 Sniper queued -> rate MUST be 1.0/h!
+        env.train_queued[1, 2] = 2.0  # Arena 1: 3 Barracks, 2 Snipers queued -> rate MUST be 2.0/h!
+        h0 = int(env.hour[0].item())
+        env.step(torch.full((2,), ACT_WAIT_SAVE_GOLD, dtype=torch.long), env.home_reg.clone())
+        dh = float(int(env.hour[0].item()) - h0)
+        self.assertGreaterEqual(dh, 1.0)
+        if dh < UNIT_SNIPER_TRAIN_H * 0.5:
+            self.assertAlmostEqual(float(env.train_prog_h[0, 2].item()), dh * 1.0, places=3)
+            self.assertAlmostEqual(float(env.train_prog_h[1, 2].item()), dh * 2.0, places=3)
+
+        # 3) Pre-Farm `WoodWorkshop` (`Q_FACILITY`) in queue with `workers_free == 0 & food_free == 2 & gold >= 120` must NOT trigger -0.10 `food_stall`!
+        env.reset()
+        env.next_wave_hour[:] = 9999
+        env.spatial_sim.p_state[:] = PSTATE_DEAD
+        env.hour[:] = 48
+        env.settle_accum_h.zero_()
+        env.econ_tech[:] = 0
+        env.reg_wood_built[b_ar, env.home_reg] = 1.0
+        env.workers_free[:] = 0.0
+        env.food_free[:] = 2.0
+        env.energy_free[:] = 10.0
+        env.stock[:, 0] = 300.0
+        # Arena 0 has WoodWorkshop actively building (`Q_FACILITY`); Arena 1 is truly idle (`0` queues)!
+        env.q_rem_h[0, 0] = 10.0
+        env.q_kind[0, 0] = Q_FACILITY
+        env.prev_s1_econ = env._compute_stage1_econ_score().clone()
+        env.prev_raw_score = env._compute_rl_official_raw_score().clone()
+        _, rew_fs, _, _ = env.step(torch.full((2,), ACT_WAIT_SAVE_GOLD, dtype=torch.long), env.home_reg.clone())
+        self.assertGreater(float(rew_fs[0].item() - rew_fs[1].item()), 0.08, "Active pre-Farm WoodWorkshop build must NOT suffer -0.10 food_stall!")
+
+    def test_v25_2_asymmetric_phase_critic_and_onnx_parity(self) -> None:
+        """Verifies 4-phase asymmetric critic legacy warm-init, phase isolation, ONNX export exclusion, and 8h pause CD."""
+        import tempfile
+        from pathlib import Path
+        from ai_trainer.tab_ai_prep.model_gat import (
+            VanillaCoopGraphPolicy,
+            export_policy_to_onnx,
+            load_macro_weights_compat,
+        )
+        from ai_trainer.tab_ai_prep.surrogate_env import (
+            ACT_PAUSE_FACILITY,
+            CHOKE_FEAT_DIM,
+            GLOBAL_FEAT_DIM,
+            MAP_GRID_CHANNELS,
+            MAP_GRID_RES,
+            NUM_MACRO_ACTIONS,
+            NUM_POINTER_TARGETS,
+            REGION_FEAT_DIM,
+        )
+        from ai_trainer.tab_ai_prep.topology_preprocess import MAX_CHOKEPOINTS, MAX_REGIONS
+
+        torch.manual_seed(20292)
+        src = VanillaCoopGraphPolicy().eval()
+        # Simulate legacy checkpoint lacking phase_value_head / phase_win_head
+        legacy_sd = {k: v.clone() for k, v in src.state_dict().items() if not k.startswith("phase_")}
+        dst = VanillaCoopGraphPolicy().eval()
+        load_macro_weights_compat(dst, legacy_sd)
+
+        B = 4
+        g = torch.randn(B, GLOBAL_FEAT_DIM)
+        r = torch.randn(B, MAX_REGIONS, REGION_FEAT_DIM)
+        r[:, :, 27] = 1.0
+        c = torch.randn(B, MAX_CHOKEPOINTS, CHOKE_FEAT_DIM)
+        c[:, :, 17] = 1.0
+        e = torch.zeros(B, MAX_CHOKEPOINTS, 2, dtype=torch.long)
+        am = torch.ones(B, NUM_MACRO_ACTIONS, dtype=torch.bool)
+        tm = torch.ones(B, NUM_MACRO_ACTIONS, NUM_POINTER_TARGETS, dtype=torch.bool)
+        mg = torch.zeros(B, MAP_GRID_CHANNELS, MAP_GRID_RES, MAP_GRID_RES)
+
+        with torch.no_grad():
+            _al, _tl, v_base, ctx = dst.forward_with_ctx(g, r, c, e, am, tm, mg)
+            w_base = dst.predict_win_value_from_ctx(ctx)
+            pcap = torch.tensor([0, 1, 2, 3], dtype=torch.long)
+            vp0, wp0 = dst.predict_phase_values_from_ctx(ctx, pcap)
+            # Step-0 warm-init parity across all 4 phases!
+            self.assertLess(float((vp0 - v_base).abs().max().item()), 1e-5)
+            self.assertLess(float((wp0 - w_base).abs().max().item()), 1e-5)
+
+            # Mutating phase_value_head shifts S1/S2/S3 ONLY, leaving FullMatch (pcap==0) bit-exact!
+            dst.phase_value_head[2].bias.copy_(torch.tensor([1.0, 2.0, 3.0]))
+            vp1, _ = dst.predict_phase_values_from_ctx(ctx, pcap)
+            self.assertAlmostEqual(float(vp1[0].item()), float(v_base[0].item()), places=6)
+            self.assertGreater(abs(float(vp1[1].item()) - float(v_base[1].item())), 0.5)
+            self.assertGreater(abs(float(vp1[2].item()) - float(v_base[2].item())), 1.0)
+            self.assertGreater(abs(float(vp1[3].item()) - float(v_base[3].item())), 2.0)
+
+        # ONNX export must preserve exact 3 outputs and exclude training-only phase heads
+        with tempfile.TemporaryDirectory() as td:
+            out_onnx = Path(td) / "test_v25_2.onnx"
+            sz = export_policy_to_onnx(dst, out_onnx)
+            self.assertGreater(sz, 100_000)
+            import onnxruntime as ort
+            sess = ort.InferenceSession(str(out_onnx), providers=["CPUExecutionProvider"])
+            self.assertEqual([o.name for o in sess.get_outputs()], ["action_logits", "target_logits", "state_value"])
+            ort_out = sess.run(None, {
+                "global_feat": g[:1].numpy(),
+                "region_feat": r[:1].numpy(),
+                "choke_feat": c[:1].numpy(),
+                "choke_edges": e[:1].numpy(),
+                "action_mask": am[:1].numpy(),
+                "target_mask": tm[:1].numpy(),
+                "map_grid": mg[:1].numpy(),
+            })
+            self.assertLess(abs(float(ort_out[2][0]) - float(v_base[0].item())), 1e-4)
+
+        # Verify 8h pause toggle cooldown & capped p1 early army readiness credit
+        test_npz = DATA_DIR / "real_test_graphs.npz"
+        if test_npz.exists():
+            env = BatchVanillaCoopEnv(test_npz, batch_size=2, device="cpu", seed=20293, spatial_zombie_sim=True)
+            env.set_wave_stage(1, fullmatch_prob=0.0, stage1_mix_prob=1.0, milestone_shaping=True, econ_focus_stage=3)
+            env.reset()
+            env.next_wave_hour[:] = 9999
+            env.spatial_sim.p_state[:] = PSTATE_DEAD
+            b_ar = torch.arange(2)
+            env.reg_wood_built[b_ar, env.home_reg] = 1.0
+            env.res_income_8h[:, 0] = 12.0
+            env.pause_toggle_cd_h[:] = 0.0
+            env.step(torch.full((2,), ACT_PAUSE_FACILITY, dtype=torch.long), env.home_reg.clone())
+            self.assertAlmostEqual(float(env.pause_toggle_cd_h[0].item()), 0.0, places=3)
+
+            env.dur_scale[:] = 1.0
+            env.reg_safe_frac[:] = 0.0
+            env.army[0] = torch.tensor([4.0, 0.0, 0.0, 0.0])   # 4 Rangers -> +40 pts
+            env.army[1] = torch.tensor([8.0, 0.0, 2.0, 0.0])   # 8 Rangers + 2 Snipers -> +124 pts
+            sc_arm = env._compute_stage1_econ_score()
+            self.assertGreater(float(sc_arm[1].item()), float(sc_arm[0].item()) + 0.05)
+
+    def test_v25_3_threat_feasibility_aux_heads_dynamic_trunc_and_4runner_cascade(self) -> None:
+        """Verifies v25.3 privileged risk/feasibility aux heads (<1M params, 0 ONNX overhead), dynamic FullMatch-bootstrapped
+        truncations, contrastive threat stratification, and authentic 4-Runner tent infection cascade."""
+        import tempfile
+        from ai_trainer.tab_ai_prep.model_gat import (
+            VanillaCoopGraphPolicy,
+            count_parameters,
+            export_policy_to_onnx,
+            load_macro_weights_compat,
+        )
+        from ai_trainer.tab_ai_prep.surrogate_env import (
+            CHOKE_FEAT_DIM,
+            GLOBAL_FEAT_DIM,
+            MAP_GRID_CHANNELS,
+            MAP_GRID_RES,
+            NUM_MACRO_ACTIONS,
+            NUM_POINTER_TARGETS,
+            REGION_FEAT_DIM,
+        )
+        from ai_trainer.tab_ai_prep.topology_preprocess import MAX_CHOKEPOINTS, MAX_REGIONS
+
+        pol = VanillaCoopGraphPolicy().eval()
+        self.assertLess(count_parameters(pol), 1_050_000, "Macro policy must stay compact (~1.00M params)!")
+        # Warm-load legacy dict lacking aux_risk_head / aux_reg_feas_head
+        legacy_sd = {k: v.clone() for k, v in pol.state_dict().items() if not k.startswith("aux_")}
+        pol2 = VanillaCoopGraphPolicy().eval()
+        load_macro_weights_compat(pol2, legacy_sd)
+
+        B = 4
+        g = torch.randn(B, GLOBAL_FEAT_DIM)
+        r = torch.randn(B, MAX_REGIONS, REGION_FEAT_DIM)
+        r[:, :, 27] = 1.0
+        c = torch.randn(B, MAX_CHOKEPOINTS, CHOKE_FEAT_DIM)
+        c[:, :, 17] = 1.0
+        e = torch.zeros(B, MAX_CHOKEPOINTS, 2, dtype=torch.long)
+        am = torch.ones(B, NUM_MACRO_ACTIONS, dtype=torch.bool)
+        tm = torch.ones(B, NUM_MACRO_ACTIONS, NUM_POINTER_TARGETS, dtype=torch.bool)
+        mg = torch.zeros(B, MAP_GRID_CHANNELS, MAP_GRID_RES, MAP_GRID_RES)
+        with torch.no_grad():
+            al, tl, val, ctx, r_log, f_log = pol2.forward_with_aux(g, r, c, e, am, tm, mg)
+            self.assertEqual(r_log.shape, (B,))
+            self.assertEqual(f_log.shape, (B, MAX_REGIONS))
+        with tempfile.TemporaryDirectory() as td:
+            op = Path(td) / "test_v25_3.onnx"
+            export_policy_to_onnx(pol2, op)
+            import onnxruntime as ort
+            sess = ort.InferenceSession(str(op), providers=["CPUExecutionProvider"])
+            self.assertEqual([o.name for o in sess.get_outputs()], ["action_logits", "target_logits", "state_value"])
+
+        test_npz = DATA_DIR / "real_test_graphs.npz"
+        if not test_npz.exists():
+            return
+        env = BatchVanillaCoopEnv(test_npz, batch_size=32, device="cpu", seed=20294, strictness_level=1.0, coop_interference=False, spatial_zombie_sim=True)
+        env.set_wave_stage(3, fullmatch_prob=0.50, stage1_mix_prob=0.20, stage2_mix_prob=0.15, stage3_mix_prob=0.15, milestone_shaping=True, econ_focus_stage=3)
+        env.set_phase2_options(dynamic_trunc_bootstrap=True, contrastive_threat_mix=True)
+        env.reset()
+        # Contrastive threat mix must span both calm (~1.0) and brutal (>=1.55) pop scales AND DS noise (>=1.25)
+        self.assertGreater(float(env.pop_scale.max().item()), 1.50)
+        self.assertLess(float(env.pop_scale.min().item()), 1.15)
+        self.assertGreaterEqual(float(env.noise_mul.max().item()), 1.25)
+
+        # Dynamic truncation slices must vary across bands & settle with truncated=True (no +5.0 artificial jackpot!)
+        m1 = env.ep_phase_cap == 1
+        self.assertTrue(bool(m1.any().item()))
+        self.assertGreater(int(env.stage_clear_hour[m1].max().item()), int(env.stage_clear_hour[m1].min().item()))
+        s1_idx = torch.nonzero(m1, as_tuple=False).squeeze(-1)
+        env.next_wave_hour[:] = 99999
+        env.spatial_sim.p_state[:] = PSTATE_DEAD
+        env.spatial_sim.active_wave_remaining_btk[:] = 0.0
+        env.hour[s1_idx] = env.stage_clear_hour[s1_idx] - 1
+        _, rew_t, done_t, info_t = env.step(torch.full((32,), ACT_WAIT_SAVE_GOLD, dtype=torch.long), env.home_reg.clone())
+        self.assertTrue(bool(done_t[s1_idx].all().item()))
+        self.assertTrue(bool(info_t["truncated"][s1_idx].all().item()), "Dynamic truncated slice must emit truncated=True for V_FM bootstrap!")
+        self.assertLess(float(rew_t[s1_idx].max().item()), 1.0, "Dynamic truncated slice must NOT emit synthetic +5.0 stage jackpot!")
+
+        # Privileged region feasibility must rank a light-walker region strictly above a Mutant-guarded region
+        env.reset()
+        hr0 = int(env.home_reg[0].item())
+        valid_others = [ri for ri in range(MAX_REGIONS) if bool(env.reg_valid[0, ri].item()) and ri != hr0]
+        r_safe, r_mut = valid_others[0], valid_others[1]
+        env.reg_zombies[0, r_safe] = torch.tensor([5.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        env.reg_mutants[0, r_safe] = 0.0
+        env.reg_doom_pool[0, r_safe] = 0.0
+        env.reg_zombies[0, r_mut] = torch.tensor([20.0, 30.0, 10.0, 5.0, 0.0, 0.0])
+        env.reg_mutants[0, r_mut] = 2.0
+        env.army[0] = torch.tensor([8.0, 1.0, 0.0, 0.0])
+        feas = env.compute_privileged_region_feasibility()
+        self.assertGreater(float(feas[0, r_safe].item()), float(feas[0, r_mut].item()) + 0.15)
+
+        # v38 Unified FullMatch potential scale: under dynamic_trunc_bootstrap=True, _compute_stage1_econ_score
+        # must return IDENTICAL potential across pc=0,1,2,3 (zero 8.46x S1-vs-FM critic scale mismatch!).
+        env.ep_phase_cap[:] = 0
+        sc_fm = env._compute_stage1_econ_score().clone()
+        for pc_val in (1, 2, 3):
+            env.ep_phase_cap[:] = pc_val
+            sc_p = env._compute_stage1_econ_score()
+            self.assertLess(
+                float((sc_p - sc_fm).abs().max().item()),
+                1e-6,
+                f"dynamic_trunc_bootstrap=True must return unified FullMatch potential for pc={pc_val}!",
+            )
+
+    def test_v39_vanilla_waves_sleep_wake_and_zero_step_fines(self) -> None:
+        """Verifies Stage 2 Macro v39 physics:
+        1. Exact decompiled Vanilla W1-W9 + FinalSwarm wave sizes & W1-W4 0% elites / W5-W7 0% Harpy-Venom.
+        2. `PSTATE_SLEEP_WILD` wakes cleanly on WatchRange proximity when base sprawls into uncleared packs.
+        3. `dynamic_trunc_bootstrap=True` removes peacetime wall ban, noise>=95 retreat lock, and step rule fines.
+        """
+        from ai_trainer.tab_ai_prep.surrogate_env import (
+            ACT_FORTIFY_CHOKEPOINT,
+            ACT_RETREAT_SILENCE,
+            MAX_REGIONS,
+        )
+
+        test_npz = DATA_DIR / "real_test_graphs.npz"
+        if not test_npz.exists():
+            self.skipTest("real_test_graphs.npz not present")
+
+        env = BatchVanillaCoopEnv(
+            test_npz,
+            batch_size=4,
+            device="cpu",
+            decision_interval_hours=4,
+            domain_rand_scale=0.0,
+            strictness_level=1.0,
+            coop_interference=False,
+            seed=20299,
+            spatial_zombie_sim=True,
+        )
+        env.stage1_econ_focus = True
+        env.econ_focus_stage = 3
+        env.set_phase2_options(dynamic_trunc_bootstrap=True)
+        env.reset()
+        sim = env.spatial_sim
+        self.assertIsNotNone(sim)
+
+        # 1. Exact decompiled Vanilla W1..W9 wave counts & tier composition at pop=1.5
+        b_all = torch.arange(4)
+        env.pop_scale[:] = 1.5
+        sim.p_state[:] = PSTATE_DEAD
+        sim.p_counts[:] = 0.0
+        sim.spawn_wave_columns(env, b_all, torch.tensor([51.0, 357.0, 2050.0, 6833.0]), torch.zeros(4), torch.tensor([1, 3, 6, 9]), torch.zeros(4, dtype=torch.bool))
+        # W1 & W3 (envs 0, 1): 0% Chubby/Venom/Harpy!
+        w_elites_01 = sim.p_counts[:2, :, 3:6].sum(dim=(1, 2))
+        self.assertAlmostEqual(float(w_elites_01.max().item()), 0.0, places=4, msg="Vanilla W1-W4 must have 0% elites!")
+        # W6 & W9 Vanilla (envs 2, 3): Chubbies > 0, Harpy & Venom == 0!
+        self.assertGreater(float(sim.p_counts[2, :, 3].sum().item()), 10.0, "W6 must spawn Chubbies!")
+        self.assertAlmostEqual(float(sim.p_counts[2:4, :, 4:6].sum().item()), 0.0, places=4, msg="Vanilla W5-W9 must have 0% Harpy/Venom!")
+
+        # 2. `PSTATE_SLEEP_WILD` wakes on proximity when housing sprawls right into it
+        env.reset()
+        env.army[:] = 0.0  # Keep zero army so woken zombies survive the hour for state verification
+        env.next_wave_hour[:] = 9999
+        sim.roam_weak_next_h[:] = 9999
+        sim.p_state[:] = PSTATE_DEAD
+        sim.p_counts[:] = 0.0
+        cc_xy = env.reg_cent[b_all, env.home_reg]
+        sim.p_xy[:, 0] = cc_xy + torch.tensor([12.0, 0.0])  # Right inside WatchRange of home housing ring!
+        sim.p_counts[:, 0, 0] = 3.0
+        sim.p_state[:, 0] = PSTATE_SLEEP_WILD
+        env.reg_houses[b_all, env.home_reg] = 16.0  # house_ring_r ~ 14.3 -> d=12 <= eff_house_r + 6.5!
+        sim.step_hour(env, torch.ones(4, dtype=torch.bool))
+        self.assertTrue(bool((sim.p_state[:, 0] == PSTATE_ALERT_MARCH).all().item()), "PSTATE_SLEEP_WILD must wake when buildings encroach within WatchRange!")
+
+        # 3. `dynamic_trunc_bootstrap=True` removes `noise >= 95` retreat lock!
+        env.reset()
+        env.reg_explored.fill_(1.0)
+        env.army[:, 0] = 6.0
+        env.hour.fill_(40)
+        env.next_wave_hour.fill_(400)
+        env.active_clear_reg.fill_(1)
+        env.reg_noise.zero_()
+        obs_r = env.observe()
+        self.assertTrue(bool(obs_r.action_mask[:, ACT_RETREAT_SILENCE].all().item()), "v39 pure physics must allow retreating active squad even at noise=0!")
+
+    def test_v40_micro_surrogate_and_interior_peel(self) -> None:
+        """Verifies Plan-A MicroCombatSurrogateV2 integration (Wood triage wall coupling & breach calibration)
+        and fixes the non-wave interior defense lockout when zombies attack CC while outer walkers approach."""
+        from ai_trainer.tab_ai_prep.micro_combat_surrogate import load_micro_combat_surrogate
+
+        test_npz = DATA_DIR / "real_test_graphs.npz"
+        surr_pt = Path(__file__).resolve().parents[1] / "runs" / "exp_micro_v10b_surrogate_v2" / "micro_combat_surrogate_v2.pt"
+        if not test_npz.exists() or not surr_pt.exists():
+            self.skipTest("real_test_graphs.npz or micro_combat_surrogate_v2.pt not present")
+
+        # 1. Direct MicroCombatSurrogateV2 monotonicity:
+        #    (a) 0U vs 6 Runners -> high breach;
+        #    (b) 4R1S scramble d=32c without wood -> high breach;
+        #    (c) 4R1S scramble d=32c WITH wood -> low breach + positive triage_walls!
+        surr = load_micro_combat_surrogate(surr_pt, torch.device("cpu"))
+        x_probe = torch.tensor([
+            [0.0, 0.0, 0.0, 0.0, 0.0, 6/32, 0.0, 0.0, 0.0, 16/24, 16/24, 10/12, 10/16, 0.0, 0.0, 0.0, 1.0, 1/4, 0.0, 0.0, 0.0],
+            [4/12, 1/12, 0.0, 0.0, 0.0, 8/32, 0.0, 0.0, 0.0, 16/24, 17/24, 10/12, 10/16, 0.0, 0.0, 0.0, 1.0, 1/4, 32/38, 0.5, 0.0],
+            [4/12, 1/12, 0.0, 0.0, 0.0, 8/32, 0.0, 0.0, 0.0, 16/24, 17/24, 10/12, 10/16, 0.0, 0.0, 0.0, 1.0, 1/4, 32/38, 0.5, 1.0],
+        ], dtype=torch.float32)
+        pred = surr.predict_encounter(x_probe)
+        self.assertGreater(float(pred["p_breach"][0].item()), 0.90, "Undefended 0U vs 6 Runners must predict >90% breach!")
+        self.assertGreater(float(pred["p_breach"][1].item()), 0.85, "32c scramble without wood must predict >85% breach!")
+        self.assertLess(float(pred["p_breach"][2].item()), 0.25, "32c scramble WITH wood (triage walls) must predict <25% breach!")
+        self.assertGreater(float(pred["triage_walls"][2].item()), 0.50, "32c scramble WITH wood must predict real triage walls!")
+
+        # 2. Integrated SpatialZombieSimulator with micro_surrogate_path + interior defense peel fix:
+        #    6 home units must actively kill interior runners at d=3.3 even while outer walkers approach on non-wave edges!
+        env = BatchVanillaCoopEnv(
+            test_npz,
+            batch_size=4,
+            device="cpu",
+            decision_interval_hours=4,
+            domain_rand_scale=0.0,
+            strictness_level=1.0,
+            coop_interference=False,
+            seed=20299,
+            spatial_zombie_sim=True,
+            micro_surrogate_path=surr_pt,
+        )
+        env.reset()
+        sim = env.spatial_sim
+        self.assertIsNotNone(sim)
+        self.assertIsNotNone(sim.micro_surrogate)
+        b_ar = torch.arange(4)
+        cc_xy = env.reg_cent[b_ar, env.home_reg]
+        env.next_wave_hour[:] = 9999
+        sim.roam_weak_next_h[:] = 9999
+        sim.roam_med_next_h[:] = 9999
+        sim.p_state[:] = PSTATE_DEAD
+        sim.p_counts[:] = 0.0
+        env.army[:] = 0.0
+        env.army[:, 0] = 5.0
+        env.army[:, 1] = 1.0  # 6 home units distributed across open frontiers
+        env.stock[:, 1] = 20.0
+        # Place 4 outer walker packs (f_tot_threat >= 2.0 on every edge) AND 4 interior runners at d=3.3!
+        for k, (dx, dy) in enumerate(((16.0, 0.0), (-16.0, 0.0), (0.0, 16.0), (0.0, -16.0))):
+            sim.p_xy[:, k] = cc_xy + torch.tensor([dx, dy])
+            sim.p_counts[:, k, 0] = 6.0
+            sim.p_state[:, k] = PSTATE_ALERT_MARCH
+        sim.p_xy[:, 4] = cc_xy + torch.tensor([3.3, 0.0])
+        sim.p_counts[:, 4, 1] = 4.0
+        sim.p_state[:, 4] = PSTATE_ALERT_MARCH
+        sim.step_hour(env, torch.ones(4, dtype=torch.bool))
+        rem_int_run = float(sim.p_counts[:, 4, 1].mean().item())
+        self.assertLess(rem_int_run, 1.5, f"6 home units must peel inward and shred interior runners (remaining={rem_int_run:.2f})!")
+        self.assertTrue(bool(sim.perimeter_intruder_near.all().item()), "perimeter_intruder_near must detect zombies within base sightline!")
+
+    def test_stage_d_pure_vanilla_macro_parity(self) -> None:
+        """End-to-end Stage D pure-vanilla verification: 2D reg_cap_2d, 3-workshop parallel 20h tech, split StoneWall/Shock,
+        food colonists, AL integer energy rounding, Market food rounding, WareHouse +20% food, real 126-mayor Male/Female
+        sampling + 16-dim obs, Veteran XP + 4-dim obs, CoopBalanceManager per-event wave multipliers, Gold debt grace,
+        0h pause CD, Harpy 1-thick Stone Wall vault, and two-stage Wonder."""
+        test_npz = DATA_DIR / "real_test_graphs.npz"
+        if not test_npz.exists():
+            self.skipTest("real_test_graphs.npz not present")
+
+        from ai_trainer.tab_ai_prep.surrogate_env import (
+            ACT_BUILD_FOOD,
+            ACT_BUILD_POWER,
+            ACT_CONTRIBUTE_WONDER,
+            ACT_RESEARCH_DEFENSE_TECH,
+            ACT_RESEARCH_ECON_TECH,
+            ACT_RESEARCH_UNIT_TECH,
+            ACT_SELECT_MAYOR_LEFT,
+            ACT_WAIT_SAVE_GOLD,
+            GLOBAL_FEAT_DIM,
+        )
+        from ai_trainer.tab_ai_prep.vanilla_zxrules import (
+            FARM_COLONISTS,
+            GOLD_DEBT_FLOOR,
+            HUNTER_COLONISTS,
+            TECH_RESEARCH_HOURS,
+            WONDER_RESEARCH_HOURS,
+            load_vanilla_mayors,
+        )
+
+        self.assertEqual(GLOBAL_FEAT_DIM, 90)
+        self.assertAlmostEqual(TECH_RESEARCH_HOURS, 20.0, places=3)
+        self.assertAlmostEqual(WONDER_RESEARCH_HOURS, 40.0, places=3)
+
+        env = BatchVanillaCoopEnv(
+            test_npz,
+            batch_size=4,
+            device="cpu",
+            decision_interval_hours=4,
+            domain_rand_scale=0.0,
+            strictness_level=1.0,
+            coop_interference=False,
+            seed=20301,
+            spatial_zombie_sim=True,
+        )
+        env.reset()
+        b_ar = torch.arange(4)
+        hr = env.home_reg
+        env.next_wave_hour[:] = 9999
+        env.spatial_sim.p_state[:] = PSTATE_DEAD
+
+        # 1. Exact AL integer energy rounding (`1->1, 3->4, 4->5, 10->13`) & Market food rounding (`4->3, 8->6, 16->13`)
+        al_mul = torch.tensor([1.3, 1.0])
+        self.assertEqual(env._round_energy(1.0, al_mul).tolist(), [1.0, 1.0])
+        self.assertEqual(env._round_energy(3.0, al_mul).tolist(), [4.0, 3.0])
+        self.assertEqual(env._round_energy(4.0, al_mul).tolist(), [5.0, 4.0])
+        self.assertEqual(env._round_energy(10.0, al_mul).tolist(), [13.0, 10.0])
+        mk_f = torch.tensor([True, False])
+        self.assertEqual(env._house_food(4.0, mk_f).tolist(), [3.0, 4.0])
+        self.assertEqual(env._house_food(8.0, mk_f).tolist(), [6.0, 8.0])
+        self.assertEqual(env._house_food(16.0, mk_f).tolist(), [13.0, 16.0])
+
+        # 2. 3-Workshop parallel research queues (`ws_busy[0]=WW, [1]=SW, [2]=Foundry`) + 20.0h duration
+        env.facility_tier[:] = 3
+        env.econ_tech[:] = 0   # WW (ws 0)
+        env.def_tech[:] = 1    # SW (ws 1: TechStoneWall)
+        env.unit_tech[:] = 1   # Foundry (ws 2: TechAdvancedUnitCenter)
+        env.stock[:, 0] = 5000.0
+        env.ws_busy[:] = False
+        obs_ws = env.observe()
+        self.assertTrue(bool(obs_ws.action_mask[0, ACT_RESEARCH_ECON_TECH].item()))
+        self.assertTrue(bool(obs_ws.action_mask[0, ACT_RESEARCH_DEFENSE_TECH].item()))
+        self.assertTrue(bool(obs_ws.action_mask[0, ACT_RESEARCH_UNIT_TECH].item()))
+        # Start Econ tech on WW (ws 0) -> WW busy, while SW & Foundry remain FREE for parallel research!
+        env.step(torch.full((4,), ACT_RESEARCH_ECON_TECH, dtype=torch.long), hr)
+        self.assertTrue(bool(env.ws_busy[0, 0].item()))
+        self.assertFalse(bool(env.ws_busy[0, 1].item()))
+        self.assertFalse(bool(env.ws_busy[0, 2].item()))
+        obs_ws2 = env.observe()
+        self.assertFalse(bool(obs_ws2.action_mask[0, ACT_RESEARCH_ECON_TECH].item()), "Same workshop (WW) must be serial!")
+        self.assertTrue(bool(obs_ws2.action_mask[0, ACT_RESEARCH_DEFENSE_TECH].item()), "SW must research in parallel with WW!")
+        self.assertTrue(bool(obs_ws2.action_mask[0, ACT_RESEARCH_UNIT_TECH].item()), "Foundry must research in parallel with WW!")
+        env.step(torch.full((4,), ACT_RESEARCH_DEFENSE_TECH, dtype=torch.long), hr)
+        env.step(torch.full((4,), ACT_RESEARCH_UNIT_TECH, dtype=torch.long), hr)
+        self.assertTrue(bool(env.ws_busy[0].all().item()), "All 3 workshops must run simultaneously!")
+
+        # 3. Food colonists (+2 Hunter / +12 Farm) & WareHouse +20% food bonus
+        env.strictness = 0.0
+        env.reset()
+        env.next_wave_hour[:] = 9999
+        env.spatial_sim.p_state[:] = PSTATE_DEAD
+        env.stock[:, 0] = 2000.0
+        env.stock[:, 1] = 100.0
+        env.energy_free[:] = 40.0
+        c0 = float(env.colonists[0].item())
+        env.econ_tech[:] = 0
+        env.step(torch.full((4,), ACT_BUILD_FOOD, dtype=torch.long), hr)
+        self.assertAlmostEqual(float(env.colonists[0].item()), c0 + HUNTER_COLONISTS, places=2)
+        c1 = float(env.colonists[0].item())
+        env.econ_tech[:] = 1
+        env.reg_wh_built[b_ar, hr] = 1.0  # WareHouse boosts Farm food by +20%
+        f_pre_wh = float(env.food_free[0].item())
+        t2d_f = env._region_2d_caps_and_yields()
+        exp_fy = float(t2d_f["farm_next_y"][0, hr[0]].item()) * 1.20 if t2d_f is not None else 40.0
+        env.step(torch.full((4,), ACT_BUILD_FOOD, dtype=torch.long), hr)
+        self.assertAlmostEqual(float(env.colonists[0].item()), c1 + FARM_COLONISTS, places=2)
+        self.assertAlmostEqual(float(env.food_free[0].item()) - f_pre_wh, exp_fy, delta=1.5)
+
+        # 4. Real 126-mayor Male (Left) + Female (Right) sampling & 16-dim mayor obs `g[:, 68:84]`
+        mp = load_vanilla_mayors()
+        self.assertEqual(len(mp["all"]), 126)
+        env.mayor_pending[:] = True
+        env.mayor_stage[:] = 1
+        env._sample_mayor_pair(b_ar, torch.ones(4, dtype=torch.long))
+        for bi in range(4):
+            ml = mp["all"][int(env.mayor_left_idx[bi].item())]
+            mr = mp["all"][int(env.mayor_right_idx[bi].item())]
+            self.assertEqual(ml["gender"], 0, "Left mayor must be Male!")
+            self.assertEqual(mr["gender"], 1, "Right mayor must be Female!")
+        obs_m = env.observe()
+        self.assertGreater(float(obs_m.global_feat[:, 68:84].abs().sum().item()), 0.0)
+        env.step(torch.full((4,), ACT_SELECT_MAYOR_LEFT, dtype=torch.long), hr)
+        self.assertFalse(bool(env.mayor_pending.any().item()))
+
+        # 5. Veteran XP accrual (`Ranger=60, Thanatos=0`) & `g[:, 84:88]` obs
+        env.army[:] = 0.0
+        env.army[:, 0] = 2.0
+        env.army[:, 3] = 2.0
+        env.vet_frac[:] = 0.0
+        env.unit_xp_acc[:] = 0.0
+        env.add_combat_xp(b_ar, torch.full((4,), 100.0), env.army)
+        self.assertGreater(float(env.vet_frac[0, 0].item()), 0.99, "2 Rangers earning 135 XP must reach 100% Veteran!")
+        self.assertEqual(float(env.vet_frac[0, 3].item()), 0.0, "Mechanical Thanatos must NEVER promote to Veteran!")
+        obs_v = env.observe()
+        self.assertGreater(float(obs_v.global_feat[0, 84].item()), 0.99)
+        self.assertEqual(float(obs_v.global_feat[0, 87].item()), 0.0)
+
+        # 6. Harpy vaults 1-thick Stone Wall (`w_tier=2.0`) AND is blocked by 2-thick DoubleStone (`w_tier=3.0`)
+        env.strictness = 1.0
+        env.reset()
+        env.army[:] = 0.0
+        env.reg_controlled[:] = True
+        vc = int(torch.nonzero(env.chk_valid[0], as_tuple=False)[0].item())
+        env.chk_wall_tier[0, vc] = 2.0  # 1-thick Stone Wall
+        env.chk_wall_tier[1, vc] = 3.0  # 2-thick Double Stone Wall
+        env.chk_wall_hp[:, vc] = 10000.0
+        env.chk_wall_max_hp[:, vc] = 10000.0
+        env.reg_tents[:, :] = 10.0
+        env.reg_houses[:, :] = 10.0
+        env.colonists_infected[:] = 0.0
+        env.wave_index[:] = 7  # High elite share including Harpies
+        env._adjudicate_chokepoint_clash(
+            torch.tensor([0, 1], dtype=torch.long),
+            torch.tensor([vc, vc], dtype=torch.long),
+            torch.tensor([300.0, 300.0], dtype=torch.float32),
+            clash_hours=4.0,
+            is_mutant_rush=False,
+            is_final_swarm=False,
+            army_split_mul=torch.ones(2),
+        )
+        self.assertGreater(float(env.colonists_infected[0].item()), 0.0, "Harpies must vault 1-thick Stone Wall!")
+        self.assertAlmostEqual(float(env.colonists_infected[1].item()), 0.0, places=3, msg="2-thick Double Stone Wall must stop Harpy vault!")
+
+        # 7. Negative Gold debt allowed to -10000 with 1-tick grace (0 desertion on tick 1, ascending dismissal on tick 2!)
+        env.reset()
+        env.next_wave_hour[:] = 9999
+        env.spatial_sim.p_state[:] = PSTATE_DEAD
+        env.army[:] = 0.0
+        env.army[:, 0] = 10.0
+        env.army[:, 2] = 5.0
+        env.stock[:, 0] = 0.0
+        env.housing_gold_8h[:] = 0.0
+        env.building_upkeep_8h[:] = 500.0  # Net -300G/tick
+        env.gold_debt_turns[:] = 0
+        env.settle_accum_h[:] = 7.0
+        env.step(torch.full((4,), ACT_WAIT_SAVE_GOLD, dtype=torch.long), hr)  # Tick 1 -> debt grace!
+        self.assertLess(float(env.stock[0, 0].item()), 0.0)
+        self.assertGreaterEqual(float(env.stock[0, 0].item()), GOLD_DEBT_FLOOR)
+        self.assertEqual(float(env.army[0, 0].item()), 10.0, "1st negative-gold tick must be grace tick (0 desertion)!")
+        env.settle_accum_h[:] = 7.0
+        env.step(torch.full((4,), ACT_WAIT_SAVE_GOLD, dtype=torch.long), hr)  # Tick 2 -> dismiss cheapest (Ranger) first!
+        self.assertLess(float(env.army[0, 0].item()), 10.0, "2nd consecutive debt tick must dismiss Rangers first!")
+        self.assertEqual(float(env.army[0, 2].item()), 5.0, "Snipers must NOT be dismissed while Rangers remain!")
+
+        # 8. Two-stage Wonder (`7000G/40h` research + `7000G/200W/200S/300I/8h` build requiring storage>=200)
+        env.reset()
+        env.next_wave_hour[:] = 9999
+        env.spatial_sim.p_state[:] = PSTATE_DEAD
+        env.facility_tier[:] = 1
+        env.storage_cap[:] = 150.0
+        env.gold_cap[:] = 10000.0
+        env.stock[:, 0] = 8000.0
+        env.stock[:, 1:4] = 300.0
+        obs_w1 = env.observe()
+        self.assertTrue(bool(obs_w1.action_mask[0, ACT_CONTRIBUTE_WONDER].item()), "Stage 1 Wonder research must unlock at ft>=1 & 7000G!")
+        env.step(torch.full((4,), ACT_CONTRIBUTE_WONDER, dtype=torch.long), hr)
+        self.assertTrue(bool(env.ws_busy[0, 0].item()))
+        env.wonder_tech_done[:] = True
+        env.ws_busy[:] = False
+        env.stock[:, 0] = 8000.0
+        obs_w2_no_st = env.observe()
+        self.assertFalse(bool(obs_w2_no_st.action_mask[0, ACT_CONTRIBUTE_WONDER].item()), "Stage 2 Wonder build must require storage>=200!")
+        env.storage_cap[:] = 200.0
+        obs_w2_ok = env.observe()
+        self.assertTrue(bool(obs_w2_ok.action_mask[0, ACT_CONTRIBUTE_WONDER].item()), "Stage 2 Wonder build must unlock at storage>=200!")
+
+        # 9. Mass-conserved `wake_by_noise_2d` (zero zombie deletion above 140 BTK raid cap) + 0h Pause/Resume zero fake reward
+        from ai_trainer.tab_ai_prep.surrogate_env import ACT_PAUSE_FACILITY, ACT_RESUME_FACILITY
+        env.set_phase2_options(dynamic_trunc_bootstrap=True)
+        env.set_wave_stage(3, lookahead_prob=0.0, fullmatch_prob=0.30, milestone_shaping=True, pure_outcome_rewards=False, econ_focus_stage=3)
+        env.reset()
+        env.next_wave_hour[:] = 9999
+        hr0 = int(env.home_reg[0].item())
+        env.reg_wood_built[0, hr0] = 2.0
+        env.res_income_8h[0, 0] = 24.0
+        env.building_upkeep_8h[0] = 12.0
+        env.workers_free[0] = 20.0
+        env.energy_free[0] = 20.0
+        env.prev_s1_econ = env._compute_dtb_u()
+        _, rp, _, _ = env.step(torch.full((4,), ACT_PAUSE_FACILITY, dtype=torch.long), env.home_reg.clone())
+        _, rr, _, _ = env.step(torch.full((4,), ACT_RESUME_FACILITY, dtype=torch.long), env.home_reg.clone())
+        self.assertLess(abs(float(rp[0].item())), 1e-6, "0h ACT_PAUSE_FACILITY must yield 0.0000 fake upkeep-relief shaping!")
+        self.assertLess(abs(float(rr[0].item())), 1e-6, "0h ACT_RESUME_FACILITY must yield 0.0000 fake shaping!")
+
+        sim = env.spatial_sim
+        env.reset()
+        sim.p_state[:, K_WILD:] = PSTATE_DEAD
+        sim.p_counts[:, K_WILD:] = 0.0
+        before_wild_btk = float((sim.p_counts[0, :K_WILD] * sim.btk_w.view(1, 6)).sum().item())
+        sim.wake_by_noise_2d(env, torch.tensor([0]), torch.tensor([1600.0]), env.home_reg[:1])
+        after_wild_btk = float((sim.p_counts[0, :K_WILD] * sim.btk_w.view(1, 6)).sum().item())
+        spawned_raid_btk = float((sim.p_counts[0, K_WILD:] * sim.btk_w.view(1, 6)).sum().item())
+        self.assertAlmostEqual(
+            before_wild_btk - after_wild_btk,
+            spawned_raid_btk,
+            delta=5.0,
+            msg="wake_by_noise_2d must conserve total zombie BTK when capping raid spawns at 140 BTK!",
+        )
+
+    def test_v48e_t2d_home_wood_needs_tesla_gates_sawmill_until_tesla_built(self) -> None:
+        """Regression test: with real 2D spatial tables (`t2d is not None`), `wood_tesla_aug_prob=1.0`
+        MUST genuinely make `ACT_BUILD_WOOD` illegal at `reg_tesla_cnt==0` (`g[:,54]==1.0`) and unlock
+        `ACT_BUILD_WOOD` immediately once 1 EnergyWoodTower is built on `home_reg`!"""
+        from ai_trainer.tab_ai_prep.surrogate_env import ACT_BUILD_WOOD, ACT_EXPAND_TESLA
+
+        test_npz = DATA_DIR / "real_test_graphs.npz"
+        if not test_npz.exists():
+            self.skipTest("real_test_graphs.npz not present")
+
+        env = BatchVanillaCoopEnv(
+            test_npz,
+            batch_size=32,
+            device="cpu",
+            decision_interval_hours=4,
+            domain_rand_scale=0.0,
+            strictness_level=1.0,
+            coop_interference=False,
+            seed=20278,
+            spatial_zombie_sim=True,
+        )
+        env.set_phase2_options(dynamic_trunc_bootstrap=True, wood_tesla_aug_prob=1.0)
+        obs0 = env.reset()
+        self.assertIsNotNone(env.spatial_sim.c_reg_cap_2d, "Must exercise the real 2D `t2d` path!")
+        # Give plenty of resources so legality depends ONLY on terrain + Tesla power grid!
+        env.stock[:, 0] = 600.0
+        env.stock[:, 1] = 20.0
+        env.workers_free[:] = 10.0
+        env.energy_free[:] = 16.0
+        obs_pre = env.observe()
+        self.assertTrue(bool((obs_pre.global_feat[:, 54] > 0.5).all().item()), "g[:, 54] must be 1.0 when home_wood_needs_tesla & reg_tesla_cnt==0!")
+        self.assertFalse(bool(obs_pre.action_mask[:, ACT_BUILD_WOOD].any().item()), "ACT_BUILD_WOOD must be 0% legal when t2d active & home_wood_needs_tesla & tesla==0!")
+        self.assertTrue(bool(obs_pre.action_mask[:, ACT_EXPAND_TESLA].all().item()), "ACT_EXPAND_TESLA must be 100% legal to break the wood-lock!")
+
+        # Place 1 Tesla on home_reg -> Sawmill must unlock on maps that have tier<=1 forests (95%+ of corpus)!
+        b_ar = torch.arange(env.B)
+        env.reg_tesla_cnt[b_ar, env.home_reg] = 1
+        obs_post = env.observe()
+        unlock_rate = float(obs_post.action_mask[:, ACT_BUILD_WOOD].float().mean().item())
+        self.assertGreaterEqual(unlock_rate, 0.85, f"Building 1 Tesla must unlock ACT_BUILD_WOOD on >=85% of maps, got {unlock_rate:.2f}!")
+        # Any map that unlocked wood must now flip g[:, 54] back to 0.0
+        unlocked = obs_post.action_mask[:, ACT_BUILD_WOOD]
+        self.assertTrue(bool((obs_post.global_feat[unlocked, 54] < 0.5).all().item()), "g[:, 54] must reset to 0.0 once Sawmill spot unlocks!")
+
+        # Pure vanilla legality (no `<3` mask crutch!): at `reg_tesla_cnt==3`, extra redundant Teslas remain
+        # legally buildable (costing real 200G/10W for 0 extra capacity so PPO learns genuine restraint),
+        # and only saturate at physical 2D SameBuildingMargin capacity (`reg_tesla_cnt >= 10`)!
+        env.reg_tesla_cnt[b_ar, env.home_reg] = 3
+        obs_t3 = env.observe()
+        self.assertTrue(
+            bool(obs_t3.target_mask[b_ar, ACT_EXPAND_TESLA, env.home_reg].all().item()),
+            "At reg_tesla_cnt==3, ACT_EXPAND_TESLA must remain legally selectable so policy learns restraint without mask crutches!",
+        )
+        env.reg_tesla_cnt[b_ar, env.home_reg] = 10
+        obs_sat = env.observe()
+        self.assertFalse(
+            bool(obs_sat.target_mask[b_ar, ACT_EXPAND_TESLA, env.home_reg].any().item()),
+            "Physically full region (reg_tesla_cnt>=10) must saturate ACT_EXPAND_TESLA!",
+        )
 
 
 if __name__ == "__main__":

@@ -188,9 +188,50 @@ def _extract_single_patch(
         ok = (ox >= 0) & (ox < PATCH_SIZE) & (oy >= 0) & (oy < PATCH_SIZE)
         oil[oy[ok], ox[ok]] = 1
 
-    # Smooth zombie BTK heat in a padded 64x64 window to avoid border clipping
+    # Smooth zombie BTK heat in a padded 64x64 window + exact 1:1 single-zombie WatchRange frontier `z_spot`
+    # matching `live_placement_controller.py:1066-1075` so 1-2 leading Walkers/Runners at r=12..22c are NOT
+    # attenuated 30x-42x under `_GAUSS_9 / 1.8` between offline training patches and live gameplay!
     raw_h = _crop_with_pad(full_heat, cy, cx, PATCH_SIZE + 16, 0.0).astype(np.float32)
-    z_heat = np.tanh(_separable_blur(raw_h, _GAUSS_9)[8 : 8 + PATCH_SIZE, 8 : 8 + PATCH_SIZE] / 1.8).astype(np.float32)
+    z_dens = np.tanh(_separable_blur(raw_h, _GAUSS_9)[8 : 8 + PATCH_SIZE, 8 : 8 + PATCH_SIZE] / 1.8).astype(np.float32)
+    x0 = int(cx - PATCH_HALF)
+    y0 = int(cy - PATCH_HALF)
+    z_spot = np.zeros((PATCH_SIZE, PATCH_SIZE), dtype=np.float32)
+    yy_s, xx_s = np.mgrid[0:PATCH_SIZE, 0:PATCH_SIZE]
+    xx_sf = xx_s.astype(np.float32)
+    yy_sf = yy_s.astype(np.float32)
+    if len(snap.zombies) > 0:
+        zx_l = snap.zombies[:, 0].astype(np.float32) - float(x0)
+        zy_l = snap.zombies[:, 1].astype(np.float32) - float(y0)
+        zt_l = snap.zombies[:, 2]
+        m_z = (zx_l >= -11.0) & (zx_l <= PATCH_SIZE + 11.0) & (zy_l >= -11.0) & (zy_l <= PATCH_SIZE + 11.0)
+        if np.any(m_z):
+            zxf, zyf, ztf = zx_l[m_z], zy_l[m_z], zt_l[m_z]
+            # Vectorized chunked distance-to-nearest Walker (zt==0) and Runner/Special (zt>=1)
+            w_m = ztf == 0
+            r_m = ztf >= 1
+            if np.any(w_m):
+                d_w = np.full((PATCH_SIZE, PATCH_SIZE), 99.0, dtype=np.float32)
+                wx_a, wy_a = zxf[w_m], zyf[w_m]
+                for i0 in range(0, len(wx_a), 64):
+                    dd = np.hypot(xx_sf[None, :, :] - wx_a[i0 : i0 + 64, None, None], yy_sf[None, :, :] - wy_a[i0 : i0 + 64, None, None])
+                    d_w = np.minimum(d_w, dd.min(axis=0))
+                z_spot = np.maximum(z_spot, np.clip((7.5 - d_w) / 5.0, 0.0, 1.0) * 0.85)
+            if np.any(r_m):
+                d_r = np.full((PATCH_SIZE, PATCH_SIZE), 99.0, dtype=np.float32)
+                rx_a, ry_a = zxf[r_m], zyf[r_m]
+                for i0 in range(0, len(rx_a), 64):
+                    dd = np.hypot(xx_sf[None, :, :] - rx_a[i0 : i0 + 64, None, None], yy_sf[None, :, :] - ry_a[i0 : i0 + 64, None, None])
+                    d_r = np.minimum(d_r, dd.min(axis=0))
+                z_spot = np.maximum(z_spot, np.clip((10.0 - d_r) / 6.5, 0.0, 1.0) * 0.95)
+    for extra_pts in (snap.bosses, snap.doom_buildings):
+        if len(extra_pts) > 0:
+            ex_l = extra_pts[:, 0].astype(np.float32) - float(x0)
+            ey_l = extra_pts[:, 1].astype(np.float32) - float(y0)
+            m_e = (ex_l >= -11.0) & (ex_l <= PATCH_SIZE + 11.0) & (ey_l >= -11.0) & (ey_l <= PATCH_SIZE + 11.0)
+            if np.any(m_e):
+                dd = np.hypot(xx_sf[None, :, :] - ex_l[m_e, None, None], yy_sf[None, :, :] - ey_l[m_e, None, None]).min(axis=0)
+                z_spot = np.maximum(z_spot, np.clip((10.0 - dd) / 6.5, 0.0, 1.0) * 0.95)
+    z_heat = np.maximum(z_dens, z_spot).astype(np.float32)
 
     blk_pad = _crop_with_pad(full_blocked_choke, cy, cx, PATCH_SIZE + 10, 1) > 0
     choke_band = compute_choke_band(blk_pad, z_heat)
@@ -219,8 +260,6 @@ def _extract_single_patch(
             np.add.at(outer_dir, sec, w)
     outer_dir = np.tanh(outer_dir / 180.0).astype(np.float16)
 
-    x0 = int(cx - PATCH_HALF)
-    y0 = int(cy - PATCH_HALF)
     out_d: Dict[str, np.ndarray | int] = {
         "terrain": terrain,
         "objects": objects,

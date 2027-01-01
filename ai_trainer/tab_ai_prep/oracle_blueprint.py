@@ -1037,6 +1037,13 @@ def solve_oracle_blueprint(
     iron = objs == OBJ_IRON
     gold = objs == OBJ_GOLD
 
+    # Keep 3-cell Quarry approach halo (2x2 Quarry + BuildingMargin=1) around Stone/Iron/Gold veins
+    # free of blueprint houses, 3x3 cores, and farms so the colony never self-buries its starter Quarry face!
+    ore_keepout = np.zeros((H, W), dtype=bool)
+    ore_ys, ore_xs = np.nonzero(stone | iron | gold)
+    for oy, ox in zip(ore_ys, ore_xs):
+        ore_keepout[max(0, oy - 3) : min(H, oy + 4), max(0, ox - 3) : min(W, ox + 4)] = True
+
     # Multi-faction Voronoi territory (2-tile neutral buffer so AI never claims human ally's half)
     yy_np, xx_np = np.mgrid[0:H, 0:W]
     d_my = np.hypot(xx_np - cc_x, yy_np - cc_y).astype(np.float32)
@@ -1056,7 +1063,8 @@ def solve_oracle_blueprint(
     # GPU convolutions for exact 1x buildability, prime grass meadows, resource yields, and mountain backing
     with torch.no_grad():
         t_walk = torch.from_numpy(walk.astype(np.float32)).to(dev)
-        t_build = torch.from_numpy((walk & (~oil_keepout)).astype(np.float32)).to(dev)
+        t_build = torch.from_numpy((walk & (~oil_keepout) & (~ore_keepout)).astype(np.float32)).to(dev)
+        t_extract = torch.from_numpy((walk & (~oil_keepout)).astype(np.float32)).to(dev)
         t_grass = torch.from_numpy(grass.astype(np.float32)).to(dev)
         t_earth = torch.from_numpy(earth.astype(np.float32)).to(dev)
         t_blk = torch.from_numpy(blocked_env.astype(np.float32)).to(dev)
@@ -1090,6 +1098,8 @@ def solve_oracle_blueprint(
         ok_3x3 = (_conv_same(t_build, k3) > 8.5).cpu().numpy()
         ok_2x2 = (_conv_same(t_build, k2) > 3.5).cpu().numpy()
         ok_2x2[H - 1, :] = False; ok_2x2[:, W - 1] = False
+        ok_2x2_ext = (_conv_same(t_extract, k2) > 3.5).cpu().numpy()
+        ok_2x2_ext[H - 1, :] = False; ok_2x2_ext[:, W - 1] = False
 
         # Exact Farm yield map & contiguous prime-meadow score
         farm_cell_v = t_grass * 2.0 + t_earth * 1.0
@@ -1098,10 +1108,11 @@ def solve_oracle_blueprint(
         prime_grass_t = t_grass * ((prime_meadow - 28.0) / 36.0).clamp(0.0, 1.0)
 
         # Resource yield proxy maps for WareHouse placement
-        saw_y = _conv_same(t_tree, k_saw).clamp(0.0, 20.0) * torch.from_numpy(ok_2x2.astype(np.float32)).to(dev)
-        stone_y = (_conv_same(t_stone, k_ore) * 2.0).clamp(0.0, 14.0) * torch.from_numpy(ok_2x2.astype(np.float32)).to(dev)
-        iron_y = (_conv_same(t_iron, k_ore) * 2.0).clamp(0.0, 12.0) * torch.from_numpy(ok_2x2.astype(np.float32)).to(dev)
-        gold_y = (_conv_same(t_gold, k_ore) * 1.5).clamp(0.0, 10.0) * torch.from_numpy(ok_2x2.astype(np.float32)).to(dev)
+        t_ext2 = torch.from_numpy(ok_2x2_ext.astype(np.float32)).to(dev)
+        saw_y = _conv_same(t_tree, k_saw).clamp(0.0, 20.0) * t_ext2
+        stone_y = (_conv_same(t_stone, k_ore) * 2.0).clamp(0.0, 14.0) * t_ext2
+        iron_y = (_conv_same(t_iron, k_ore) * 2.0).clamp(0.0, 12.0) * t_ext2
+        gold_y = (_conv_same(t_gold, k_ore) * 1.5).clamp(0.0, 10.0) * t_ext2
 
         # Map-wide dynamic grass scarcity penalty (high on DS/VO/AL, mild on BR/FA — zero theme hardcoding!)
         own_walk = walk & own_zone & reachable
@@ -1301,7 +1312,7 @@ def solve_oracle_blueprint(
         return out
 
     res_dil1_b = _dilate_3x3_bool(reserved_3x3)
-    farm_claimed = claimed_city_dual | res_dil1_b | oil_keepout | blocked_env
+    farm_claimed = claimed_city_dual | res_dil1_b | oil_keepout | ore_keepout | blocked_env
     farm_avail = (~farm_claimed) & own_zone & reachable
     # Build top-left 2x2 availability & greedily pick highest-yield non-overlapping Farms
     farm_spots: List[Tuple[int, int, int]] = []

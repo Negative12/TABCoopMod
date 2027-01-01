@@ -15,6 +15,7 @@ import argparse
 from collections import Counter
 import json
 import math
+import os
 from pathlib import Path
 import socket
 import sys
@@ -96,18 +97,13 @@ from tab_ai_prep.topology_preprocess import (
     ExtractedMapGraph,
     extract_map_graph,
 )
+from tab_ai_prep.vanilla_zxrules import encode_mayor_candidate_vec, load_vanilla_mayors
 
 ECON_TECH_ORDER = [
     "ZX.Commands.TechFarms",
     "ZX.Commands.TechWoodHouse",
-    "ZX.Commands.TechMarket",
-    "ZX.Commands.TechStoneWorkshop",
-    "ZX.Commands.TechWareHouse",
-    "ZX.Commands.TechBank",
     "ZX.Commands.TechPowerPlant",
     "ZX.Commands.TechStoneHouse",
-    "ZX.Commands.TechFoundry",
-    "ZX.Commands.TechOilPlatform",
 ]
 DEF_TECH_ORDER = [
     "ZX.Commands.TechBallista",
@@ -206,6 +202,8 @@ def _cur_colony_hours(obs: Dict[str, Any]) -> float:
 
 
 class LiveOnnxAiController:
+    derule_macro: bool = False
+
     def __init__(
         self,
         client: ControlClient,
@@ -250,9 +248,12 @@ class LiveOnnxAiController:
             self._macro_onnx_stem = Path(onnx_path).stem.lower()
             self.ort_sess = ort.InferenceSession(str(onnx_path), sess_options=so, providers=["CPUExecutionProvider"])
         # v20+ models normalize unbundled `unit_tech` (`0..3`) by `/ 3.0`; legacy v12..v19 models used `/ 2.0`!
-        self._v20_unit_tech_norm: bool = any(tag in self._macro_onnx_stem for tag in ("v20", "v21", "v22", "v23", "v24", "v25"))
         # v23+ models use continuous 32x32 real-zombie-position `reg_safe_frac` in `R[:, :, 0]` & free multi-squad `R[:, :, 2]`!
-        self._v23_mode: bool = any(tag in self._macro_onnx_stem for tag in ("v23", "v24", "v25"))
+        import re as _re
+        _vm = _re.search(r"(?:^|[_-])v(\d+)", self._macro_onnx_stem)
+        _ver_num = int(_vm.group(1)) if _vm is not None else 27
+        self._v20_unit_tech_norm: bool = _ver_num >= 20
+        self._v23_mode: bool = _ver_num >= 23
 
         self.home_reg = int(max(0, graph.cc_regions[0]))
         self.home_xy = (float(graph.cc_coords[0, 0]), float(graph.cc_coords[0, 1]))
@@ -291,17 +292,28 @@ class LiveOnnxAiController:
                 wx = (gx + 0.5) * self.n_cells / 32.0
                 self.cell32_reg[gy, gx] = _nearest_region(wx, wy, self.reg_cent, self.reg_valid)
 
+        # De-ruling ablation switch (`TAB_DERULE_MACRO=1` bypasses legacy strategic Macro mask guards, keeping pure vanilla legality)
+        self.derule_macro: bool = os.environ.get("TAB_DERULE_MACRO", "0") == "1"
         # Persistent live tactical tracking
         self.picked_mayors: set[str] = set()
         self.last_mayor_time: float = 0.0
+        try:
+            self._mayor_vec_by_id: Dict[str, np.ndarray] = {
+                str(m["id"]): np.asarray(m["vec"], dtype=np.float32)
+                for m in load_vanilla_mayors()["all"]
+            }
+        except Exception:
+            self._mayor_vec_by_id = {}
         self.active_clear_reg: int = -1
         self.active_clear_squads: Dict[int, Dict[str, Any]] = {}  # v23 multi-front independent clearing squads (up to 6)
         self.garrisoned_chk: int = -1
         self.last_scout_reg: int = -1
         self.last_scout_h: float = -10.0
+        self.last_scout_reg_h: Dict[int, float] = {}
         self.last_garrison_h: float = -10.0
         self.last_clear_order_h: float = -10.0
         self.last_wall_chk_h: Dict[int, float] = {}
+        self._turret_choke_links: List[Tuple[int, float, float]] = []  # (chk_i, px, py) so inner-projected turrets always credit their target choke!
         self._unlocked_turret_tier: int = 0
         self.last_macro_h: float = -10.0
         self.failed_act_cooldown_h: Dict[int, float] = {}
@@ -310,7 +322,11 @@ class LiveOnnxAiController:
         self._retreat_until_h: float = -100.0
         self._prev_wave_active: bool = False
         self._prev_n_en_teslas: int = 0
-        self._tesla_bridge_pend_h: Dict[int, float] = {}
+        self._prev_total_teslas: int = 0
+        self._tesla_bridge_events: List[Tuple[int, float]] = []
+        self._confirmed_clear_32: np.ndarray = np.zeros((MAP_GRID_RES, MAP_GRID_RES), dtype=bool)
+        self._reg_enterable: np.ndarray = np.zeros(MAX_REGIONS, dtype=bool)
+        self._reg_enterable[self.home_reg] = True
         self._last_place_rejected_by_safety: bool = False
         self._last_housing_unaffordable: bool = False
         self._mayor_open_since_wall: Optional[float] = None
@@ -351,10 +367,19 @@ class LiveOnnxAiController:
         _hy32 = self.home_xy[1] * (float(MAP_GRID_RES) / max(1.0, float(self.n_cells)))
         self._g32_cc_beacon = np.exp(-(((_gx - _hx32) ** 2 + (_gy - _hy32) ** 2) / 4.5)).astype(np.float32)
         self._dummy_grid48 = np.zeros((1, grid_ch, 48, 48), dtype=np.float32)
-        self._dummy_cond42 = np.zeros((1, 42), dtype=np.float32)
+        cond_dim_onnx = 44
+        for inp in self.ort_sess.get_inputs():
+            if inp.name == "cond_vec" and len(inp.shape) >= 2 and isinstance(inp.shape[1], int):
+                cond_dim_onnx = int(inp.shape[1])
+                break
+        self._dummy_cond42 = np.zeros((1, cond_dim_onnx), dtype=np.float32)
         self._dummy_legal48 = np.ones((1, 48, 48), dtype=bool)
         self._last_hrs_to_wave: float = 240.0
         self._last_wave_active: bool = False
+        self._active_wave_linger_until_h: float = -100.0
+        self._latched_wave_spawn_h: float = -100.0
+        self._latched_wave_ang: Optional[float] = None
+        self._latched_wave_all_dir: bool = False
         self._recent_breach_alert: float = 0.0
         self._last_breach_h: float = 0.0
         self._prev_damage_alerts: int = 0
@@ -386,8 +411,10 @@ class LiveOnnxAiController:
             self.placer = NeuralPlacementController(placement_onnx_path)
         else:
             self.placer = None
-        if self.placer is not None and self.blueprint is not None:
-            self.placer.set_blueprint(self.blueprint)
+        if self.placer is not None:
+            self.placer.noise_mul = self.noise_mul
+            if self.blueprint is not None:
+                self.placer.set_blueprint(self.blueprint)
 
         # Standalone unlimited dynamic task-group micro (neural ONNX v2 when provided, else rule-based)
         if micro_onnx_path is not None and Path(micro_onnx_path).exists():
@@ -439,6 +466,9 @@ class LiveOnnxAiController:
         reg_cots = np.zeros(MAX_REGIONS, dtype=np.float32)
         reg_wood_b = np.zeros(MAX_REGIONS, dtype=np.float32)
         reg_food_b = np.zeros(MAX_REGIONS, dtype=np.float32)
+        reg_farms_b = np.zeros(MAX_REGIONS, dtype=np.float32)
+        reg_mills_b = np.zeros(MAX_REGIONS, dtype=np.float32)
+        reg_large3_b = np.zeros(MAX_REGIONS, dtype=np.float32)
         reg_stone_b = np.zeros(MAX_REGIONS, dtype=np.float32)
         reg_iron_b = np.zeros(MAX_REGIONS, dtype=np.float32)
         reg_oil_b = np.zeros(MAX_REGIONS, dtype=np.float32)
@@ -492,6 +522,16 @@ class LiveOnnxAiController:
                 reg_wood_b[r] += 1.0
             elif tn in ("HunterCottage", "FishermanCottage", "Farm", "AdvancedFarm"):
                 reg_food_b[r] += 1.0
+                if tn in ("Farm", "AdvancedFarm"):
+                    reg_farms_b[r] += 1.0
+            elif tn in ("MillWood", "MillIron"):
+                reg_mills_b[r] += 1.0
+            elif tn in (
+                "WoodWorkshop", "StoneWorkshop", "Foundry",
+                "Market", "Bank", "WareHouse",
+                "SoldiersCenter", "AdvancedUnitCenter", "PowerPlant",
+            ):
+                reg_large3_b[r] += 1.0
             elif tn in ("Quarry", "AdvancedQuarry"):
                 # Classify exact mineral vein under this Quarry from static terrain (`OBJ_STONE=4`, `OBJ_IRON=5`, `OBJ_GOLD=3`)
                 if self.map_objects is not None:
@@ -523,8 +563,33 @@ class LiveOnnxAiController:
                 d2 = (self.chk_static[:, 1] - x) ** 2 + (self.chk_static[:, 2] - y) ** 2
                 d2 = np.where(self.chk_valid, d2, 1e12)
                 ci = int(np.argmin(d2))
-                max_d2 = 484.0 if tn in ("WatchTowerWood", "WatchTowerStone", "Ballista", "ShockingTower", "Executor") else 196.0
+                is_tur_attr = tn in ("WatchTowerWood", "WatchTowerStone", "Ballista", "ShockingTower", "Executor")
+                max_d2 = 484.0 if is_tur_attr else 196.0
+                # Also credit any choke explicitly linked to this turret via inner-perimeter projection (`FA21` 14-Ballista fix!)
+                credit_chks: List[int] = []
                 if d2[ci] <= max_d2:
+                    credit_chks.append(ci)
+                if is_tur_attr and self._turret_choke_links:
+                    for l_ci, lx, ly in self._turret_choke_links:
+                        if 0 <= l_ci < MAX_CHOKEPOINTS and self.chk_valid[l_ci] and ((x - lx) ** 2 + (y - ly) ** 2) <= 25.0:
+                            if l_ci not in credit_chks:
+                                credit_chks.append(l_ci)
+                if is_tur_attr and not credit_chks and self.home_xy is not None:
+                    # Directional cone fallback for inner-ring turrets facing an outer frontier choke (`<= 30c`, `cos >= 0.85`)
+                    b_ang = math.atan2(y - self.home_xy[1], x - self.home_xy[0])
+                    best_dir_ci, best_dir_d2 = -1, 900.0
+                    for c_k in range(MAX_CHOKEPOINTS):
+                        if not self.chk_valid[c_k]:
+                            continue
+                        cd2 = float(d2[c_k])
+                        if cd2 > best_dir_d2:
+                            continue
+                        c_ang = math.atan2(float(self.chk_static[c_k, 2]) - self.home_xy[1], float(self.chk_static[c_k, 1]) - self.home_xy[0])
+                        if math.cos(b_ang - c_ang) >= 0.85:
+                            best_dir_ci, best_dir_d2 = c_k, cd2
+                    if best_dir_ci >= 0:
+                        credit_chks.append(best_dir_ci)
+                for ci in credit_chks:
                     if tn == "WallWood":
                         chk_wall_tier[ci] = max(chk_wall_tier[ci], 1.0)
                         chk_wall_hp[ci] += float(max(0, hp))
@@ -570,6 +635,9 @@ class LiveOnnxAiController:
             "reg_cots": reg_cots,
             "reg_wood_b": reg_wood_b,
             "reg_food_b": reg_food_b,
+            "reg_farms_b": reg_farms_b,
+            "reg_mills_b": reg_mills_b,
+            "reg_large3_b": reg_large3_b,
             "reg_stone_b": reg_stone_b,
             "reg_iron_b": reg_iron_b,
             "reg_oil_b": reg_oil_b,
@@ -620,17 +688,28 @@ class LiveOnnxAiController:
                 tesla_built_r[tr] += 1.0
             else:
                 tesla_pend_r[tr] += 1.0
-        # Credit in-flight bridging Teslas targeting region `r` (even if placed near `home_reg` border)
-        # for their exact 8.0h build duration so `Expand_TeslaGrid(t=r)` never double-spams before the bridge finishes!
+        # Credit in-flight & completed border-bridging Teslas targeting region `r` (even when `_nearest_region`
+        # assigns a border bridge tower to `home_reg`!) for 1:1 parity with `surrogate_env.py` `Q_TESLA`:
+        # - in-flight (`cur_h_cov < finish_h`): increments `tesla_pend_r[br_r] += 1.0` (blocks unpowered blind chaining!)
+        # - completed (`cur_h_cov >= finish_h`): credits `+0.45` permanent bridge coverage to `br_r`!
         cur_h_cov = _cur_colony_hours(obs)
-        for br_r, br_until in list(self._tesla_bridge_pend_h.items()):
-            if cur_h_cov < br_until and 0 <= br_r < MAX_REGIONS:
-                tesla_pend_r[br_r] = max(float(tesla_pend_r[br_r]), 1.0)
-            else:
-                self._tesla_bridge_pend_h.pop(br_r, None)
-        reg_cov = np.clip(0.45 * tesla_built_r, 0.0, 1.0)
+        total_live_tes = int((tesla_built_r + tesla_pend_r).sum())
+        if total_live_tes < self._prev_total_teslas and self._tesla_bridge_events:
+            drop_n = min(len(self._tesla_bridge_events), self._prev_total_teslas - total_live_tes)
+            if drop_n > 0:
+                self._tesla_bridge_events = self._tesla_bridge_events[:-drop_n]
+        self._prev_total_teslas = total_live_tes
+        comp_bridge_r = np.zeros(MAX_REGIONS, dtype=np.float32)
+        for br_r, br_until in self._tesla_bridge_events:
+            if 0 <= br_r < MAX_REGIONS:
+                if cur_h_cov < br_until:
+                    tesla_pend_r[br_r] += 1.0
+                elif br_r != self.home_reg:
+                    comp_bridge_r[br_r] += 1.0
+        eff_built_r = np.maximum(tesla_built_r, comp_bridge_r)
+        reg_cov = np.clip(0.45 * eff_built_r, 0.0, 1.0)
         if parsed["cc"] is not None:
-            reg_cov[self.home_reg] = min(1.0, 0.45 + 0.45 * tesla_built_r[self.home_reg])
+            reg_cov[self.home_reg] = min(1.0, 0.45 + 0.45 * eff_built_r[self.home_reg])
         reg_cov = np.maximum(reg_cov, np.where(reg_eng >= 0.06, np.clip(reg_eng * 3.0, 0.35, 1.0), 0.0))
         eff_cov = np.clip(reg_cov + 0.45 * tesla_pend_r, 0.0, 1.0)
         n_en_teslas = int(tesla_built_r.sum())
@@ -688,10 +767,72 @@ class LiveOnnxAiController:
         _gy32, _gx32 = np.meshgrid(_gl32, _gl32, indexing="ij")
         _cc_d2_32 = (_gx32 - self.home_xy[0] * scale32) ** 2 + (_gy32 - self.home_xy[1] * scale32) ** 2
         _cc_r_32 = max(1.6, 14.0 * scale32)
-        # Strictly require >=60% of an 8x8 tile genuinely explored & confirmed zombie-free (never treat 85% black-fog borders as safe!)
-        pass32 = walk32 & (exp32 >= 0.60) & z_clear_32
-        reach32 = ((_cc_d2_32 <= (_cc_r_32 * _cc_r_32)) & walk32 & (z_grid_32 < 3.0)) | (ctrl32_pre & pass32)
-        for _ in range(6):
+
+        # v25.2 Fog-Honest Active-Watch & Confirmed-Clear Sensor Gate (eliminates stale gray-fog `pass32` hallucination!):
+        # `visibleEnemies` only reports enemies inside active bright vision, so stale explored gray fog (`exp32 >= 0.60`
+        # without active sight) MUST NOT be assumed zombie-free! Track live `watched32` (CC + units + enabled buildings
+        # + powered tiles) and persistent `_confirmed_clear_32` (cleared whenever enemies appear).
+        watched32 = (_cc_d2_32 <= (max(1.8, 16.0 * scale32) ** 2)) | (eng32 >= 0.15)
+        u_dict_w = parsed["units"]
+        for u_key, r_cells in (("Ranger", 10.5), ("Sniper", 10.5), ("Soldier", 9.0), ("Heavy", 9.0)):
+            r2_t = max(0.85, r_cells * scale32) ** 2
+            for u_it in (u_dict_w.get(u_key) or []):
+                ux32, uy32 = float(u_it["x"]) * scale32, float(u_it["y"]) * scale32
+                watched32 |= ((_gx32 - ux32) ** 2 + (_gy32 - uy32) ** 2) <= r2_t
+        for b_tn, b_list in (parsed["buildings"] or {}).items():
+            r_cells = 16.0 if b_tn in ("WatchTowerWood", "WatchTowerStone") else (11.0 if b_tn in ("Ballista", "ShockingTower", "Executor") else 8.5)
+            r2_t = max(0.85, r_cells * scale32) ** 2
+            for b_it in b_list:
+                if b_it.get("enabled", False):
+                    bx32, by32 = float(b_it["x"]) * scale32, float(b_it["y"]) * scale32
+                    watched32 |= ((_gx32 - bx32) ** 2 + (_gy32 - by32) ** 2) <= r2_t
+        # Invalidate confirmed-clear whenever enemies appear in or immediately adjacent to a tile
+        self._confirmed_clear_32[z_grid_32 >= 1.5] = False
+        if np.any(z_grid_32 >= 6.0):
+            hz = z_grid_32 >= 6.0
+            hz_p = np.pad(hz, 1, mode="constant", constant_values=False)
+            hz_nb = (
+                hz_p[0:32, 0:32] | hz_p[0:32, 1:33] | hz_p[0:32, 2:34]
+                | hz_p[1:33, 0:32] | hz_p[1:33, 1:33] | hz_p[1:33, 2:34]
+                | hz_p[2:34, 0:32] | hz_p[2:34, 1:33] | hz_p[2:34, 2:34]
+            )
+            self._confirmed_clear_32[hz_nb] = False
+        self._confirmed_clear_32 |= (watched32 & (exp32 >= 0.60) & z_clear_32)
+
+        # Exact 1:1 parity with `spatial_zombie_sim.py:501` (`reg_enterable` + `enter32`):
+        # Untouched wild neighbor regions barely grazed by CC/Tesla sight MUST NOT leak `reg_safe_frac >= 0.18`
+        # on Days 1-4 before our troops genuinely enter/clear them! A non-home region unlocks when either:
+        # (a) >=45% of its walkable tiles are actively watched & confirmed zombie-free with low visible zombies, OR
+        # (b) >=2 combat units actively push/clear it (`>=22%` confirmed clear, `z_sum < 4.0`).
+        unit_pts_ent = [
+            (float(u_it["x"]), float(u_it["y"]))
+            for u_k in ("Ranger", "Soldier", "Sniper", "Heavy")
+            for u_it in (u_dict_w.get(u_k) or [])
+        ]
+        self._reg_enterable[self.home_reg] = True
+        for r in range(MAX_REGIONS):
+            if r == self.home_reg or not self.reg_valid[r]:
+                continue
+            if reg_ctrl[r]:
+                self._reg_enterable[r] = True
+                continue
+            rm_e = (self.cell32_reg == r) & walk32
+            if not np.any(rm_e):
+                continue
+            cc_frac_r = float((self._confirmed_clear_32[rm_e] & z_clear_32[rm_e]).mean())
+            if cc_frac_r >= 0.45 and z_sum[r] < 4.0 and reg_doom[r] < 0.5:
+                self._reg_enterable[r] = True
+            elif cc_frac_r >= 0.22 and z_sum[r] < 4.0 and reg_doom[r] < 0.5 and r in self.active_clear_squads:
+                rcx, rcy = float(self.reg_cent[r, 0]), float(self.reg_cent[r, 1])
+                u_in_r = sum(1 for ux_e, uy_e in unit_pts_ent if ((ux_e - rcx) ** 2 + (uy_e - rcy) ** 2) <= 144.0)
+                if u_in_r >= 2:
+                    self._reg_enterable[r] = True
+        enter32 = self._reg_enterable[self.cell32_reg]
+
+        # Require genuinely explored AND watched/powered/confirmed-clear zombie-free enterable tiles!
+        pass32 = walk32 & enter32 & (exp32 >= 0.60) & (watched32 | (eng32 >= 0.15) | self._confirmed_clear_32) & z_clear_32
+        reach32 = ((_cc_d2_32 <= (_cc_r_32 * _cc_r_32)) & walk32 & enter32 & (z_grid_32 < 3.0)) | (ctrl32_pre & pass32)
+        for _ in range(4):
             rp = np.pad(reach32, 1, mode="constant", constant_values=False)
             dil = (
                 rp[0:32, 0:32] | rp[0:32, 1:33] | rp[0:32, 2:34]
@@ -750,7 +891,8 @@ class LiveOnnxAiController:
         has_ballista_tech = _tech_active("ZX.Commands.TechBallista", "ZX.Entities.Ballista")
         has_shock_tech = _tech_active("ZX.Commands.TechShockingTower", "ZX.Entities.ShockingTower")
         has_exec_tech = _tech_active("ZX.Commands.TechExecutor", "ZX.Entities.Executor")
-        def_tech = int(has_ballista_tech) + int(has_shock_tech) + int(has_exec_tech)
+        def_tech = int(has_ballista_tech) + int(has_stone_wall) + int(has_shock_tech) + int(has_exec_tech)
+        def_tech_legacy = int(has_ballista_tech) + int(has_shock_tech) + int(has_exec_tech)
 
         if exec_techs is not None:
             has_sniper_tech = "ZX.Commands.TechSniper" in exec_techs
@@ -815,11 +957,22 @@ class LiveOnnxAiController:
         g[0, 20] = math.log1p(max(0.0, float(eco["colonists"]))) / 8.0
         g[0, 21] = float(eco["workersFree"]) / 40.0
         g[0, 22] = float(eco["foodFree"]) / 50.0
-        g[0, 23] = (float(eco["energyFree"]) / self.energy_mul) / 60.0
+        # Prune `_paused_bldg_ids` against live buildings before computing pending power & in-flight counts
+        live_b_by_id = {int(b["id"]): b for bl in b_dict.values() for b in bl if int(b["id"]) > 0}
+        for pid in list(self._paused_bldg_ids.keys()):
+            lb = live_b_by_id.get(pid)
+            if lb is None or bool(lb.get("enabled", False)):
+                self._paused_bldg_ids.pop(pid, None)
+        pend_power_e = (
+            30.0 * sum(1 for b in (b_dict.get("MillWood") or []) if (not b["enabled"]) and (int(b["id"]) not in self._paused_bldg_ids))
+            + 60.0 * sum(1 for b in (b_dict.get("MillIron") or []) if (not b["enabled"]) and (int(b["id"]) not in self._paused_bldg_ids))
+            + 160.0 * sum(1 for b in (b_dict.get("PowerPlant") or []) if (not b["enabled"]) and (int(b["id"]) not in self._paused_bldg_ids))
+        )
+        g[0, 23] = ((float(eco["energyFree"]) + pend_power_e) / self.energy_mul) / 60.0
         g[0, 24] = float(eco["storage"]) / 200.0
         g[0, 25] = fac_tier / 4.0
         g[0, 26] = econ_tech / 4.0
-        g[0, 27] = def_tech / 3.0
+        g[0, 27] = (def_tech / 4.0) if self.expected_global_dim >= 88 else (def_tech_legacy / 3.0)
         g[0, 28] = (unit_tech / 3.0) if self._v20_unit_tech_norm else min(1.0, (int(has_sniper_tech) + int(has_eng_tech)) / 2.0)
         g[0, 29] = 0.0
         g[0, 30] = rax_cnt / 5.0
@@ -832,12 +985,6 @@ class LiveOnnxAiController:
         g[0, 40] = 0.0
         g[0, 41] = 0.0
         g[0, 42] = 0.0
-        # Prune `_paused_bldg_ids` against live buildings (auto-clean destroyed or already-resumed buildings)
-        live_b_by_id = {int(b["id"]): b for bl in b_dict.values() for b in bl if int(b["id"]) > 0}
-        for pid in list(self._paused_bldg_ids.keys()):
-            lb = live_b_by_id.get(pid)
-            if lb is None or bool(lb.get("enabled", False)):
-                self._paused_bldg_ids.pop(pid, None)
         in_flight_bldgs = sum(
             1 for bl in b_dict.values() for b in bl if (not b["enabled"]) and (int(b["id"]) not in self._paused_bldg_ids)
         )
@@ -875,9 +1022,18 @@ class LiveOnnxAiController:
         if GLOBAL_FEAT_DIM >= 58:
             home_cov_live = float(reg_cov[self.home_reg]) if 0 <= self.home_reg < MAX_REGIONS else 0.45
             need_t_live = home_cov_live < 0.70
-            g[0, 54] = 1.0 if (bool(self.cc_res_needs_tesla[0]) and need_t_live) else 0.0
-            g[0, 55] = 1.0 if (bool(self.cc_res_needs_tesla[1]) and need_t_live) else 0.0
-            g[0, 56] = 1.0 if (bool(self.cc_res_needs_tesla[2]) and need_t_live) else 0.0
+            # Pure honest grid feedback (`FA21 run165` 10-day 0-Sawmill stall fix): if `FindBuildSpot` already proved
+            # the current powered grid has 0 legal tiles for a missing core extractor, truthfully flag `g[0, 54..56]=1.0`
+            # instead of relying solely on static Day-0 terrain!
+            _saw_empty_g = any(fa == ACT_BUILD_WOOD for (fa, _fr) in self.region_spot_empty.keys())
+            _stn_empty_g = any(fa == ACT_BUILD_STONE for (fa, _fr) in self.region_spot_empty.keys())
+            _irn_empty_g = any(fa == ACT_BUILD_IRON for (fa, _fr) in self.region_spot_empty.keys())
+            _no_saw_g = (len(b_dict.get("Sawmill", [])) == 0) and (float(eco.get("woodProd", 0.0)) <= 0.1)
+            _no_qry_g = (len(b_dict.get("Quarry", [])) == 0) and (float(eco.get("stoneProd", 0.0)) <= 0.1)
+            _no_irn_g = (fac_tier >= 2) and (float(eco.get("ironProd", 0.0)) <= 0.1)
+            g[0, 54] = 1.0 if ((bool(self.cc_res_needs_tesla[0]) and need_t_live) or (_no_saw_g and _saw_empty_g)) else 0.0
+            g[0, 55] = 1.0 if ((bool(self.cc_res_needs_tesla[1]) and need_t_live) or (_no_qry_g and _stn_empty_g)) else 0.0
+            g[0, 56] = 1.0 if ((bool(self.cc_res_needs_tesla[2]) and need_t_live) or (_no_irn_g and _irn_empty_g)) else 0.0
             g[0, 57] = 1.0 if (len(b_dict.get("Sawmill", [])) == 0 and float(eco["woodProd"]) <= 0.1 and float(eco["wood"]) < 25.0) else 0.0
         if GLOBAL_FEAT_DIM >= 64:
             # v20 Real-Time Defense Readiness & Perimeter Exposure Assessment (`[58..63]`, 1:1 with `surrogate_env.py`!)
@@ -935,6 +1091,43 @@ class LiveOnnxAiController:
             )
             g[0, 64] = float(np.clip(paused_wk_live / 20.0, 0.0, 3.0))
             g[0, 65] = float(np.clip(reclaim_wk_live / 20.0, 0.0, 3.0))
+        micro_press_snap = (
+            self.micro.get_defense_pressure_snapshot()
+            if hasattr(self.micro, "get_defense_pressure_snapshot")
+            else None
+        )
+        if GLOBAL_FEAT_DIM >= 68:
+            if micro_press_snap is not None:
+                g[0, 66] = float(micro_press_snap["frontline_pressure"])
+                g[0, 67] = float(micro_press_snap["attrition_pressure"])
+            else:
+                g[0, 66] = 0.0
+                g[0, 67] = 0.0
+        if GLOBAL_FEAT_DIM >= 88:
+            # Stage D pure-vanilla extensions: real offered Left/Right Mayor vectors (`[68..83]`) + Veteran fraction (`[84..87]`)
+            if obs.get("mayorWindowOpen"):
+                mc_obs = [
+                    m for m in (obs.get("mayorCandidates") or [])
+                    if m.get("active", True) and str(m.get("id")) != "CoopMayor_ZeroTransferFee" and str(m.get("id")) not in self.picked_mayors
+                ]
+                for ci_m, off_m in ((0, 68), (1, 76)):
+                    if ci_m < len(mc_obs):
+                        m_rec = mc_obs[ci_m]
+                        mid_s = str(m_rec.get("id", ""))
+                        mv = self._mayor_vec_by_id.get(mid_s)
+                        if mv is None:
+                            mv = np.asarray(encode_mayor_candidate_vec(m_rec), dtype=np.float32)
+                        g[0, off_m : off_m + 8] = mv[:8]
+            vet_ids = set(str(x) for x in (obs.get("veteranUnitIds") or []))
+            for ui_v, uk_v in enumerate(("Ranger", "Soldier", "Sniper", "Heavy")):
+                if ui_v == 3:
+                    g[0, 84 + ui_v] = 0.0
+                else:
+                    ulist_v = u_dict[uk_v]
+                    if ulist_v and vet_ids:
+                        g[0, 84 + ui_v] = float(sum(1 for u in ulist_v if str(u.get("id", "")) in vet_ids)) / float(len(ulist_v))
+                    else:
+                        g[0, 84 + ui_v] = 0.0
 
         # Build fog-honest 12-channel 32x32 spatial grid (1:1 aligned with `SpatialZombieSimulator.build_map_grid_32`!)
         map_grid = np.zeros((1, MAP_GRID_CHANNELS, MAP_GRID_RES, MAP_GRID_RES), dtype=np.float32)
@@ -984,7 +1177,7 @@ class LiveOnnxAiController:
             if ct == n_en_teslas and cur_hours < exh and fa != ACT_EXPAND_TESLA and 0 <= fr < MAX_REGIONS:
                 empty_cnt_r[fr] += 1
                 if (
-                    fa in (ACT_BUILD_TECH_FACILITY, ACT_BUILD_MILITARY_PROD)
+                    fa in (ACT_BUILD_TECH_FACILITY, ACT_BUILD_MILITARY_PROD, ACT_EXPAND_HOUSING)
                     or (fa == ACT_BUILD_WOOD and not has_any_sawmill)
                     or (fa == ACT_BUILD_STONE and not has_any_quarry)
                     or (fa == ACT_BUILD_IRON and need_iron_now)
@@ -992,9 +1185,10 @@ class LiveOnnxAiController:
                 ):
                     fac_or_res_blocked_r[fr] = True
         cur_hf_tag = -(len(b_dict.get("HunterCottage", [])) + len(b_dict.get("FishermanCottage", [])))
+        has_wood_wk_pre = len(b_dict.get("WoodWorkshop", [])) > 0
         for fr, sat_hf in self.hunter_fish_saturated.items():
             sat_tag = sat_hf[2] if len(sat_hf) >= 3 else cur_hf_tag
-            if sat_hf[0] == n_en_teslas and cur_hours < sat_hf[1] and sat_tag >= cur_hf_tag and 0 <= fr < MAX_REGIONS:
+            if n_en_teslas <= sat_hf[0] and cur_hours < sat_hf[1] and sat_tag >= cur_hf_tag and 0 <= fr < MAX_REGIONS:
                 empty_cnt_r[fr] += 1
 
         # Detect missing critical resource veins (Stone for Barracks 20S, 2nd Sawmill forest, midgame Iron)
@@ -1002,7 +1196,7 @@ class LiveOnnxAiController:
         missing_res_targets = self._find_priority_unpowered_veins(obs, parsed, exp32, eng32)
         res_needs_home_grid = np.zeros(MAX_REGIONS, dtype=bool)
         cur_day_grid = int(obs.get("colonyDay", 0))
-        max_early_tes = 4.0 if total_army < 8.0 else 14.0
+        max_early_tes = 99.0 if self.derule_macro else (4.0 if total_army < 8.0 else 14.0)
         if missing_res_targets and 0 <= self.home_reg < MAX_REGIONS and (cur_day_grid >= 6 or float(eco.get("woodProd", 0.0)) <= 0.1):
             res_needs_home_grid[self.home_reg] = bool(
                 ctrl_reg[self.home_reg]
@@ -1013,20 +1207,46 @@ class LiveOnnxAiController:
         wood_starved_grid = (
             ctrl_reg
             & (float(eco.get("woodProd", 0.0)) <= 0.1)
-            & (float(eco.get("wood", 0.0)) <= 25.0)
+            & (float(eco.get("wood", 0.0)) <= 45.0)
             & (empty_cnt_r >= 1)
             & (tesla_built_r < 8.0)
             & (tesla_pend_r < 1.0)
         )
         space_blocked_grid = (
             ctrl_reg
-            & (fac_or_res_blocked_r | ((empty_cnt_r >= 3) & (reg_eng < 0.70)))
+            & (fac_or_res_blocked_r | ((empty_cnt_r >= 3) & (reg_eng < 0.70) & (has_wood_wk_pre | (not has_any_sawmill))))
             & (tesla_built_r < max_early_tes)
             & (tesla_pend_r < 1.0)
         )
         packed_needs_grid = space_blocked_grid | wood_starved_grid | res_needs_home_grid
-        # Keep `obs_cov` honest: never spoof 0-Tesla `0.45` once >= 2 Teslas are already built!
-        obs_cov = np.where(packed_needs_grid, np.minimum(eff_cov, np.where(tesla_built_r >= 2.0, 0.72, 0.45)), eff_cov)
+        if GLOBAL_FEAT_DIM >= 90:
+            # Exact 1:1 parity with `surrogate_env.py` `g[:, 88..89]` pure-Markov powered-grid saturation cues
+            _home_eng_lt90 = float(reg_eng[self.home_reg]) < 0.90 if 0 <= self.home_reg < MAX_REGIONS else True
+            _space_full_live = bool(
+                _home_eng_lt90
+                and (
+                    (0 <= self.home_reg < MAX_REGIONS and bool(fac_or_res_blocked_r[self.home_reg]))
+                    or (0 <= self.home_reg < MAX_REGIONS and int(empty_cnt_r[self.home_reg]) >= 2)
+                )
+            )
+            _food_spot_full_live = bool(
+                _home_eng_lt90
+                and float(eco["foodFree"]) < 4.0
+                and (
+                    any(fa == ACT_BUILD_FOOD for (fa, _fr) in self.region_spot_empty.keys())
+                    or len(self.hunter_fish_saturated) > 0
+                )
+            )
+            g[0, 88] = 1.0 if _space_full_live else 0.0
+            g[0, 89] = 1.0 if _food_spot_full_live else 0.0
+        # Keep `obs_cov` honest: never spoof 0-Tesla `0.45` once >= 2 Teslas are already built; when 0 Sawmills
+        # exist and `Build_Wood` hit `region_spot_empty`, signal uncovered home grid (`0.30`) matching `surrogate_env`!
+        _unpow_wood_sig = wood_starved_grid & (tesla_built_r < 2.0)
+        obs_cov = np.where(
+            _unpow_wood_sig,
+            np.minimum(eff_cov, 0.30),
+            np.where(packed_needs_grid, np.minimum(eff_cov, np.where(tesla_built_r >= 2.0, 0.72, 0.45)), eff_cov),
+        )
 
         # Update exact vanilla LayerActivity decay (`0.5**(3.5/2.0) = 0.2973` per 3.5s colony hour, peak-hold to avoid
         # double-accumulating the already-accumulated engine `LayerActivity` grid when `dt_noi == 0`!)
@@ -1069,10 +1289,24 @@ class LiveOnnxAiController:
         R[0, :, 7] = 2.0 * vis_gate
         R[0, :, 8] = (rel_xy[:, 0] / rel_dist) * vis_gate
         R[0, :, 9] = (rel_xy[:, 1] / rel_dist) * vis_gate
+        tot_h_live = np.maximum(0.0, st[:, 1])
+        tot_f_live = np.maximum(0.0, st[:, 3])
+        g_fr_live = np.clip((st[:, 3] * 12.0) / np.maximum(24.0, st[:, 0]), 0.0, 1.0)
+        dirt_live = tot_h_live * (1.0 - g_fr_live)
+        ov_gr_live = tot_h_live * g_fr_live
+        tot_gr_eq_live = np.maximum(ov_gr_live, tot_f_live * 1.75)
+        fr_gr_live = np.maximum(0.0, tot_gr_eq_live - ov_gr_live)
+        city_u_live = parsed["reg_houses"] + 2.2 * parsed["reg_large3_b"] + 1.4 * parsed["reg_mills_b"]
+        city_on_gr_live = np.clip(city_u_live - dirt_live, 0.0, ov_gr_live)
+        farms_on_int_live = np.clip(parsed["reg_farms_b"] * 1.75 - fr_gr_live, 0.0, ov_gr_live)
+        eff_house_rem_live = np.maximum(0.0, tot_h_live - farms_on_int_live - city_u_live)
+        rem_f_grass_live = np.maximum(0.0, np.floor(np.maximum(0.0, tot_gr_eq_live - city_on_gr_live) / 1.75 + 1e-4) - parsed["reg_farms_b"])
+        eff_food_rem_live = np.minimum(np.maximum(0.0, tot_f_live - parsed["reg_food_b"]), rem_f_grass_live)
+
         R[0, :, 10] = (st[:, 0] / 400.0) * reg_exp
-        R[0, :, 11] = ((np.maximum(0.0, st[:, 1] - parsed["reg_houses"]) + 0.65 * upg_potential) / 25.0) * reg_exp
+        R[0, :, 11] = ((eff_house_rem_live + 0.65 * upg_potential) / 25.0) * reg_exp
         R[0, :, 12] = (np.maximum(0.0, st[:, 2] / 8.0 - parsed["reg_wood_b"]) / 8.0) * reg_exp
-        R[0, :, 13] = (np.maximum(0.0, st[:, 3] - parsed["reg_food_b"]) / 8.0) * reg_exp
+        R[0, :, 13] = (eff_food_rem_live / 8.0) * reg_exp
         R[0, :, 14] = (np.maximum(0.0, st[:, 4] - parsed["reg_stone_b"]) / 4.0) * reg_exp
         R[0, :, 15] = (np.maximum(0.0, st[:, 5] - parsed["reg_iron_b"]) / 4.0) * reg_exp
         R[0, :, 16] = (np.maximum(0.0, st[:, 7] - parsed["reg_oil_b"]) / 2.0) * reg_exp
@@ -1143,6 +1377,13 @@ class LiveOnnxAiController:
             C[0, :, 18] = choke_narrow_q_np
             min_uv_d_np = np.minimum(d_self[u_e], d_self[v_e])
             C[0, :, 19] = choke_narrow_q_np * (min_uv_d_np <= 58.0).astype(np.float32)
+        if CHOKE_FEAT_DIM >= 21:
+            if micro_press_snap is not None:
+                cp_live = np.asarray(micro_press_snap["choke_pressure"], dtype=np.float32)
+                n_cp = min(MAX_CHOKEPOINTS, int(cp_live.shape[0]))
+                C[0, :n_cp, 20] = cp_live[:n_cp] * c_vis[:n_cp]
+            else:
+                C[0, :, 20] = 0.0
 
         # --- Exact Native Action & Target Masks ---
         am = np.zeros((1, NUM_MACRO_ACTIONS), dtype=bool)
@@ -1185,7 +1426,10 @@ class LiveOnnxAiController:
         eng_f = float(eco["energyFree"])
 
         pow_reg = self.reg_valid & (reg_cov >= 0.25)
-        if self._v23_mode:
+        if self.derule_macro:
+            build_reg = self.reg_valid
+            gather_reg = self.reg_valid & pow_reg
+        elif self._v23_mode:
             # Progressive push-a-bit, build-a-bit region mask (real 32x32 zombie clearance!)
             build_reg = self.reg_valid & (reg_safe_frac >= 0.18)
             gather_reg = build_reg & pow_reg
@@ -1196,35 +1440,62 @@ class LiveOnnxAiController:
             else:
                 gather_reg = (ctrl_reg | (self.reg_valid & (reg_exp >= 0.45) & (z_sum < 8.0))) & pow_reg
 
-        # 1. Safe Scouting & Home-Perimeter Clearing Focus (1:1 parity with `surrogate_env.py` v22):
-        #    - Never send outer scouts during wave alert (`wave_active_now or hrs_to_wave <= 24.0`);
-        #    - Allow `home_reg` target (`ACT_SCOUT_FRONTIER(home_reg)`) when >=2 Rangers exist & priority veins need clearing!
-        no_wave_scout = (not wave_active_now) and (hrs_to_wave > 24.0)
+        # 1. Safe Scouting & Home-Perimeter Clearing Focus:
+        no_wave_scout = (not wave_active_now) and (self.derule_macro or (hrs_to_wave > 24.0))
+        bldg_alert_now = bool(getattr(self.micro, "bldg_under_atk_map", None))
+        scout_safe_now = (
+            no_wave_scout
+            if self.derule_macro
+            else (
+                no_wave_scout
+                and (not bldg_alert_now)
+                and (self._recent_breach_alert < 0.25)
+                and (float(getattr(self.micro, "frontline_pressure_ema", 0.0)) < 0.25)
+            )
+        )
         adj_exp = (self.reg_adj.astype(np.float32) @ (reg_exp >= 0.25).astype(np.float32)) > 0
         outer_scout_cand = self.reg_valid & (np.arange(MAX_REGIONS) != self.home_reg) & (reg_exp < 0.85) & adj_exp
-        scout_pool = self.micro.get_macro_squad(parsed, "scout") if no_wave_scout else []
+        scout_reg_cd_h = 6.0 if self.derule_macro else 20.0
+        for r_sc in range(MAX_REGIONS):
+            if outer_scout_cand[r_sc] and (cur_hours - self.last_scout_reg_h.get(r_sc, -1e9)) < scout_reg_cd_h:
+                outer_scout_cand[r_sc] = False
+        scout_pool = self.micro.get_macro_squad(parsed, "scout", derule_macro=self.derule_macro) if scout_safe_now else []
         rangers_now_sc = len(parsed["units"].get("Ranger") or [])
+        en_saw_cnt = sum(1 for b in (b_dict.get("Sawmill") or []) if bool(b.get("enabled")))
         pri_veins_sc = self._find_priority_unpowered_veins(obs, parsed, exp32, eng32)
-        bldg_alert_now = bool(getattr(self.micro, "bldg_under_atk_map", None))
+        need_core_veins = (en_saw_cnt < 2) or (len(b_dict.get("Quarry") or []) == 0)
         home_scout_ready = (
-            no_wave_scout
-            and (not bldg_alert_now)
-            and (rangers_now_sc >= 2)
-            and (bool(pri_veins_sc) or float(reg_exp[self.home_reg]) < 0.90)
+            scout_safe_now
+            and (rangers_now_sc >= (1 if self.derule_macro else 2))
+            and (len(scout_pool) >= 1 or need_core_veins)
+            and (bool(pri_veins_sc) or float(reg_exp[self.home_reg]) < 0.90 or self.derule_macro)
         )
+        # Exact 1:1 parity with `surrogate_env.py:2211`: never strip perimeter sentries into outer wilderness
+        # scouting until `Rangers >= clamp(n_open_chokes + 1, 4, 5)` (unless `derule_macro=True`)
+        pwr_sc_l = 1.0 if eng_f >= 0.0 else 0.0
+        is_fort_sc_l = (
+            (parsed["chk_wall_tier"] >= 0.5)
+            | (((parsed["chk_sng_dps"] + parsed["chk_aoe_dps"]) * pwr_sc_l) >= 1.5)
+            | (parsed["chk_trap_hp"] >= 200.0)
+        )
+        n_open_sc_l = int((self.chk_valid & (u_ctrl ^ v_ctrl) & (~is_fort_sc_l)).sum())
+        min_outer_scout_r_l = 1 if self.derule_macro else max(4, min(5, n_open_sc_l + 1))
         eff_scout_cand = np.zeros(MAX_REGIONS, dtype=bool)
-        if len(scout_pool) >= 1:
+        if scout_safe_now and len(scout_pool) >= 1 and rangers_now_sc >= min_outer_scout_r_l:
             eff_scout_cand |= outer_scout_cand
-        if home_scout_ready and (cur_hours - self.last_scout_h) >= 12.0:
+        home_scout_cd_h = 4.0 if self.derule_macro else 12.0
+        if home_scout_ready and (cur_hours - self.last_scout_h) >= home_scout_cd_h:
             eff_scout_cand[self.home_reg] = True
         if (cur_hours - self.last_scout_h) >= 4.0 and eff_scout_cand.any():
             am[0, ACT_SCOUT_FRONTIER] = True
             tm[0, ACT_SCOUT_FRONTIER, :MAX_REGIONS] = eff_scout_cand
 
-        # 2. Pure Game-Rule Housing (reserve 4E for the 1st Sawmill while 0 Sawmills exist & wood < 30
-        # so Tent spam cannot force a 20W MillWood wood-lock before trees are connected!)
-        zero_wood_inc = float(eco.get("woodProd", 0.0)) <= 0.1 and len(b_dict.get("Sawmill", [])) == 0
-        house_sawmill_e_lock = zero_wood_inc and (wood < 30.0) and (eng_f <= 4.0 * self.energy_mul)
+        # 2. Pure Game-Rule Housing (reserve 4E for the 1st/sole Sawmill while 0 enabled Sawmills exist & wood < 30
+        # so Tent/Hunter spam cannot force a 20W MillWood wood-lock before trees are producing!)
+        zero_wood_inc = float(eco.get("woodProd", 0.0)) <= 0.1 and en_saw_cnt == 0
+        has_paused_sawmill = any(str(pi.get("type", "")) == "Sawmill" for pi in self._paused_bldg_ids.values())
+        house_sawmill_e_lock = (not self.derule_macro) and zero_wood_inc and (wood < 30.0) and (eng_f <= 4.0 * self.energy_mul)
+        hf_sawmill_e_lock = (not self.derule_macro) and (zero_wood_inc or (has_paused_sawmill and en_saw_cnt == 0)) and (wood < 30.0) and (eng_f <= 4.0 * self.energy_mul)
         can_house = (
             len(obs.get("upgradeableHouses") or []) > 0
             or build_ready.get("ZX.Entities.TentHouse", False)
@@ -1235,12 +1506,24 @@ class LiveOnnxAiController:
             am[0, ACT_EXPAND_HOUSING] = True
             tm[0, ACT_EXPAND_HOUSING, :MAX_REGIONS] = build_reg & pow_reg
 
-        # 3. Pure Game-Rule Food (zero artificial food cap; separate Hunter/Fisherman saturation from Farm 30W readiness!)
+        # 3. Food mask (1:1 parity with `surrogate_env.py:2284-2291` `pre_farm_cap`):
+        # Before `TechFarms`, cap Hunter/Fisherman huts per region (`~2..4` in `home_reg`, `<= 2` in outer regions)
+        # with an anti-starvation escape hatch (`food_f <= 2.0`) so barren maps never starve while stopping
+        # `VO19` Day-0 6x HunterCottage sprawl (`F=+47`) into the 900% zombie wall!
         farm_ready = bool(build_ready.get("ZX.Entities.Farm", False))
-        hf_ready = bool(
+        hf_ready = (not hf_sawmill_e_lock) and bool(
             build_ready.get("ZX.Entities.HunterCottage", False)
             or build_ready.get("ZX.Entities.FishermanCottage", False)
         )
+        is_home_f = np.arange(MAX_REGIONS) == self.home_reg
+        hf_reg_max = np.where(is_home_f, 4.0, 2.0)
+        hf_reg_min = np.where(is_home_f, 2.0, 1.0)
+        pre_farm_cap_live = np.ceil(np.clip(st[:, 3], hf_reg_min, hf_reg_max) * np.maximum(eff_cov, 0.35))
+        pend_food_f = (
+            12.0 * sum(1 for bn_f in ("HunterCottage", "FishermanCottage") for b_f in (b_dict.get(bn_f) or []) if not bool(b_f.get("enabled")))
+            + 48.0 * sum(1 for b_f in (b_dict.get("Farm") or []) if not bool(b_f.get("enabled")))
+        )
+        eff_food_f = food_f + pend_food_f
         food_reg = np.zeros(MAX_REGIONS, dtype=bool)
         for r in range(MAX_REGIONS):
             if not gather_reg[r]:
@@ -1248,9 +1531,11 @@ class LiveOnnxAiController:
             if farm_ready:
                 food_reg[r] = True
             elif hf_ready:
+                if (not self.derule_macro) and ((pre_farm_cap_live[r] - float(parsed["reg_food_b"][r])) < 1.0) and (eff_food_f >= 4.0):
+                    continue
                 sat = self.hunter_fish_saturated.get(r)
                 sat_tag = sat[2] if (sat is not None and len(sat) >= 3) else cur_hf_tag
-                if sat is None or sat[0] != n_en_teslas or cur_hours >= sat[1] or sat_tag < cur_hf_tag:
+                if sat is None or n_en_teslas > sat[0] or cur_hours >= sat[1] or sat_tag < cur_hf_tag:
                     self.hunter_fish_saturated.pop(r, None)
                     food_reg[r] = True
         if food_reg.any():
@@ -1258,21 +1543,43 @@ class LiveOnnxAiController:
             tm[0, ACT_BUILD_FOOD, :MAX_REGIONS] = food_reg
 
         # 4. Pure Game-Rule Resource Extractors (Sawmill / Stone Quarry / Iron Quarry / OilPlatform)
+        # 1:1 parity with `surrogate_env.py:2330`: respect per-region `eff_wood_cap - reg_wood_b >= 1.0` so
+        # Macro never spams 5 Sawmills inside `home_reg` (`FA21` D07H22 22.2c Sawmill #5 Runner wipe fix!).
         if build_ready.get("ZX.Entities.Sawmill", False):
-            wood_reg = gather_reg & (st[:, 2] > 0)
+            is_home_w = np.arange(MAX_REGIONS) == self.home_reg
+            raw_w_cap = np.maximum(0.0, (st[:, 2] / 8.0) * np.maximum(eff_cov, 0.35))
+            home_saw_lim = np.where(eff_cov < 0.68, 2.0, np.where(eff_cov < 0.88, 3.0, 99.0))
+            eff_w_cap = np.where(is_home_w, np.minimum(raw_w_cap, home_saw_lim), raw_w_cap)
+            # Always permit Sawmill #1 if any tree exists in home_reg (`st[:, 2] > 0 & reg_wood_b == 0`)
+            wood_cap_ok = np.ones(MAX_REGIONS, dtype=bool) if self.derule_macro else (
+                ((eff_w_cap - parsed["reg_wood_b"]) >= 1.0) | ((st[:, 2] > 0) & (parsed["reg_wood_b"] < 0.5))
+            )
+            wood_reg = gather_reg & (st[:, 2] > 0) & wood_cap_ok
             if wood_reg.any():
                 am[0, ACT_BUILD_WOOD] = True
                 tm[0, ACT_BUILD_WOOD, :MAX_REGIONS] = wood_reg
         if build_ready.get("ZX.Entities.Quarry", False):
+            # Vanilla Quarry can mine Stone (`st[:, 4] > 0`) OR Gold (`st[:, 6] > 0`) veins!
             stone_reg = gather_reg & ((st[:, 4] > 0) | (st[:, 6] > 0))
             if stone_reg.any():
                 am[0, ACT_BUILD_STONE] = True
                 tm[0, ACT_BUILD_STONE, :MAX_REGIONS] = stone_reg
+            # Pure game-rule Iron consumer check (`FA 20261221` 30W wood-starvation fix):
+            # In TAB, ZERO entities/techs can spend Iron until either `SoldiersCenter` (Soldier/Sniper) or
+            # `StoneWorkshop`/`Foundry` (`fac_tier >= 2`) exists!
+            can_use_iron_rule = True if self.derule_macro else ((len(b_dict.get("SoldiersCenter", [])) > 0) or (fac_tier >= 2))
             iron_reg = gather_reg & (st[:, 5] > 0)
-            if iron_reg.any():
+            if can_use_iron_rule and iron_reg.any():
                 am[0, ACT_BUILD_IRON] = True
                 tm[0, ACT_BUILD_IRON, :MAX_REGIONS] = iron_reg
-        if build_ready.get("ZX.Entities.OilPlatform", False):
+        oil_tech_cmd = self._pick_tech_cmd(tech_cmds, ["ZX.Commands.TechOilPlatform"], exec_techs=exec_techs)
+        oil_can_unlock = (
+            has_fnd
+            and (not build_ready.get("ZX.Entities.OilPlatform", False))
+            and (oil_tech_cmd is not None)
+            and (self.derule_macro or ((stone >= 20.0) and (iron >= 20.0) and (wkr_f >= 10.0)))
+        )
+        if build_ready.get("ZX.Entities.OilPlatform", False) or oil_can_unlock:
             oil_reg = gather_reg & (st[:, 7] > 0)
             if oil_reg.any():
                 am[0, ACT_BUILD_OIL] = True
@@ -1281,25 +1588,48 @@ class LiveOnnxAiController:
         # 5. Pure Game-Rule Power Generation (MillWood / PowerPlant — when 0 Sawmills exist, reserve >=10W
         # after 20W MillWood so the colony can never wood-lock itself out of a 10W Tesla Tower to reach trees!)
         need_wood_tesla_first = bool(self.cc_res_needs_tesla[0]) and len(b_dict.get("EnergyWoodTower", [])) == 0
+        pending_mills_cnt = sum(1 for m_b in (b_dict.get("MillWood") or []) if not bool(m_b.get("enabled")))
+        eng_eff_mill = eng_f + 30.0 * float(pending_mills_cnt)
         mill_wood_lock = (
-            (not build_ready.get("ZX.Entities.PowerPlant", False))
+            (not self.derule_macro)
+            and (not build_ready.get("ZX.Entities.PowerPlant", False))
             and zero_wood_inc
             and wood < 30.0
-            and (eng_f >= 4.0 * self.energy_mul or need_wood_tesla_first)
+            and (eng_eff_mill >= 4.0 * self.energy_mul or need_wood_tesla_first)
         )
-        if (not mill_wood_lock) and (build_ready.get("ZX.Entities.MillWood", False) or build_ready.get("ZX.Entities.PowerPlant", False)) and (ctrl_reg & pow_reg).any():
+        pow_build_scope = (build_reg if self.derule_macro else ctrl_reg) & pow_reg
+        if (not mill_wood_lock) and (build_ready.get("ZX.Entities.MillWood", False) or build_ready.get("ZX.Entities.PowerPlant", False)) and pow_build_scope.any():
             am[0, ACT_BUILD_POWER] = True
-            tm[0, ACT_BUILD_POWER, :MAX_REGIONS] = ctrl_reg & pow_reg
+            tm[0, ACT_BUILD_POWER, :MAX_REGIONS] = pow_build_scope
 
         # 6. Pure Game-Rule Explicit 2D Tesla Power Grid Expansion (`ACT_EXPAND_TESLA = 26`)
-        if build_ready.get("ZX.Entities.EnergyWoodTower", False):
+        #    Anti-wood-lock parity with `mill_wood_lock` & `ww_wood_lock`: with 0 enabled Sawmills (zero wood income),
+        #    never burn the colony's remaining `< 20W` on an extra Tesla Tower when starting trees are already powered
+        #    or a bridge Tesla already exists (`DS22` 0-wood 3-Tesla soft-lock fix)!
+        n_teslas_all = len(b_dict.get("EnergyWoodTower", []))
+        _wood_spot_blk_now = zero_wood_inc and any(fa == ACT_BUILD_WOOD for (fa, _fr) in self.region_spot_empty.keys())
+        tesla_wood_lock = (not self.derule_macro) and zero_wood_inc and (wood < 20.0) and (n_teslas_all >= 1 or not (bool(self.cc_res_needs_tesla[0]) or _wood_spot_blk_now))
+        if (not tesla_wood_lock) and build_ready.get("ZX.Entities.EnergyWoodTower", False):
             has_pow_nb = (self.reg_adj.astype(np.float32) @ (eff_cov >= 0.35).astype(np.float32)) > 0
-            if self._v23_mode:
+            if self.derule_macro:
+                # Pure vanilla legality: any explored region adjacent to or containing existing power with unpowered space!
+                has_pow_nb_dr = (self.reg_adj.astype(np.float32) @ (reg_eng >= 0.05).astype(np.float32)) > 0
+                tesla_reg = (
+                    self.reg_valid
+                    & (reg_exp >= 0.05)
+                    & (tesla_pend_r < 1.0)
+                    & ((reg_eng < 0.95) | (eff_cov < 0.95) | packed_needs_grid)
+                    & ((reg_eng >= 0.05) | has_pow_nb_dr)
+                )
+            elif self._v23_mode:
                 tesla_safe = self.reg_valid & (reg_safe_frac >= 0.18)
                 tesla_cap_live = np.clip(reg_safe_frac + 0.15, 0.40, 0.95)
                 tesla_cap_live[self.home_reg] = max(float(tesla_cap_live[self.home_reg]), 0.85)
+                # Vanilla EnergyWoodTower transmits 0 energy until its 8.0h build finishes (`enabled == True`):
+                # wait for any in-flight tower targeting region `r` (`tesla_pend_r < 1.0`) to energize before chaining!
                 tesla_reg = (
                     tesla_safe
+                    & (tesla_pend_r < 1.0)
                     & ((eff_cov < tesla_cap_live) | packed_needs_grid)
                     & ((eff_cov >= 0.35) | has_pow_nb)
                 )
@@ -1310,6 +1640,7 @@ class LiveOnnxAiController:
                     tesla_safe = ctrl_reg | (self.reg_valid & (reg_exp >= 0.65) & (z_sum < 4.0))
                 tesla_reg = (
                     tesla_safe
+                    & (tesla_pend_r < 1.0)
                     & ((eff_cov < 0.95) | packed_needs_grid)
                     & ((eff_cov >= 0.35) | has_pow_nb)
                 )
@@ -1317,40 +1648,74 @@ class LiveOnnxAiController:
                 am[0, ACT_EXPAND_TESLA] = True
                 tm[0, ACT_EXPAND_TESLA, :MAX_REGIONS] = tesla_reg
 
-        # 7. Tech Facilities (WoodWorkshop -> StoneWorkshop -> Foundry -> Market -> WareHouse -> Bank)
-        next_fac = self._pick_next_facility(b_dict, build_ready)
-        ww_wood_lock = zero_wood_inc and next_fac == "ZX.Entities.WoodWorkshop" and wood < 50.0
-        if (not ww_wood_lock) and next_fac is not None and (ctrl_reg & pow_reg).any():
-            am[0, ACT_BUILD_TECH_FACILITY] = True
-            tm[0, ACT_BUILD_TECH_FACILITY, :MAX_REGIONS] = ctrl_reg & pow_reg
+        # 7. Tech Facilities (exact 1:1 parity with `surrogate_env.py:1273` `_next_facility_specs`:
+        # WoodWorkshop -> Market (200p) -> StoneWorkshop -> Bank (400p) -> WareHouse -> TechFoundry -> Foundry,
+        # bundling each facility's `Tech*` unlock inside `ACT_BUILD_TECH_FACILITY` so live never deadlocks!)
+        cur_col_f = float(eco.get("colonists", 0.0))
+        next_fac_step = self._pick_next_facility_step(
+            b_dict,
+            build_ready,
+            tech_cmds,
+            exec_techs=exec_techs,
+            colonists=cur_col_f,
+            wood=wood,
+            stone=stone,
+            wkr_f=wkr_f,
+        )
+        ww_wood_lock = (
+            (not self.derule_macro)
+            and zero_wood_inc
+            and next_fac_step is not None
+            and next_fac_step[0] == "build"
+            and next_fac_step[1] == "ZX.Entities.WoodWorkshop"
+            and wood < 50.0
+        )
+        if (not ww_wood_lock) and next_fac_step is not None:
+            if next_fac_step[0] == "tech":
+                am[0, ACT_BUILD_TECH_FACILITY] = True
+                tm[0, ACT_BUILD_TECH_FACILITY] = canon
+            elif pow_build_scope.any():
+                am[0, ACT_BUILD_TECH_FACILITY] = True
+                tm[0, ACT_BUILD_TECH_FACILITY, :MAX_REGIONS] = pow_build_scope
 
-        # 8. Research commands directly from live Workshops/Foundry
-        if self._pick_tech_cmd(tech_cmds, ECON_TECH_ORDER) is not None:
+        # 8. Research commands directly from live Workshops/Foundry (strict sequential order within each track!)
+        if self._pick_tech_cmd(tech_cmds, ECON_TECH_ORDER, exec_techs=exec_techs) is not None:
             am[0, ACT_RESEARCH_ECON_TECH] = True
             tm[0, ACT_RESEARCH_ECON_TECH] = canon
-        if self._pick_tech_cmd(tech_cmds, DEF_TECH_ORDER) is not None:
+        if self._pick_tech_cmd(tech_cmds, DEF_TECH_ORDER, exec_techs=exec_techs) is not None:
             am[0, ACT_RESEARCH_DEFENSE_TECH] = True
             tm[0, ACT_RESEARCH_DEFENSE_TECH] = canon
-        if self._pick_tech_cmd(tech_cmds, UNIT_TECH_ORDER) is not None:
+        if self._pick_tech_cmd(tech_cmds, UNIT_TECH_ORDER, exec_techs=exec_techs) is not None:
             am[0, ACT_RESEARCH_UNIT_TECH] = True
             tm[0, ACT_RESEARCH_UNIT_TECH] = canon
 
         # 9. Military Production (SoldiersCenter / AdvancedUnitCenter)
         want_eng = build_ready.get("ZX.Entities.AdvancedUnitCenter", False) and len(b_dict.get("AdvancedUnitCenter", [])) < 2
         want_rax = build_ready.get("ZX.Entities.SoldiersCenter", False) and len(b_dict.get("SoldiersCenter", [])) < 4
-        if (want_eng or want_rax) and (ctrl_reg & pow_reg).any():
+        if (want_eng or want_rax) and pow_build_scope.any():
             am[0, ACT_BUILD_MILITARY_PROD] = True
-            tm[0, ACT_BUILD_MILITARY_PROD, :MAX_REGIONS] = ctrl_reg & pow_reg
+            tm[0, ACT_BUILD_MILITARY_PROD, :MAX_REGIONS] = pow_build_scope
 
-        # 10. Vision Tower (build Lookout/Radar or auto-research TechLookoutTower when ready)
-        lookout_tech_ready = self._pick_tech_cmd(tech_cmds, ["ZX.Commands.TechLookoutTower"]) is not None
+        # 10. Vision Tower
+        lookout_tech_ready = (
+            self._pick_tech_cmd(tech_cmds, ["ZX.Commands.TechLookoutTower"], exec_techs=exec_techs) is not None
+            and (self.derule_macro or ((gold >= 600.0) and (wood >= 10.0) and (wkr_f >= 1.0)))
+        )
+        border_fog_vis = (self.reg_adj.astype(np.float32) @ (reg_exp < 0.85).astype(np.float32)) > 0
+        has_vis_reg = np.zeros(MAX_REGIONS, dtype=bool)
+        for v_bn in ("LookoutTower", "RadarTower"):
+            for vb_o in (b_dict.get(v_bn) or []):
+                vr_i = self._nearest_reg(float(vb_o["x"]), float(vb_o["y"]))
+                if 0 <= vr_i < MAX_REGIONS:
+                    has_vis_reg[vr_i] = True
+        vis_cand_live = pow_build_scope & border_fog_vis & (~has_vis_reg)
         if (
             build_ready.get("ZX.Entities.LookoutTower", False)
             or build_ready.get("ZX.Entities.RadarTower", False)
             or lookout_tech_ready
-        ) and (ctrl_reg & pow_reg).any():
+        ) and vis_cand_live.any():
             am[0, ACT_BUILD_VISION_TOWER] = True
-            tm[0, ACT_BUILD_VISION_TOWER, :MAX_REGIONS] = ctrl_reg & pow_reg
+            tm[0, ACT_BUILD_VISION_TOWER, :MAX_REGIONS] = vis_cand_live
 
         # 11. Exact Vanilla Unit Training (`vanilla_zxrules_exact.json`: Ranger=0F, Soldier=1F, Sniper=1F, Thanatos=2F+20O!)
         cur_q_obs = int(obs.get("trainQueueCount", 0))
@@ -1368,7 +1733,7 @@ class LiveOnnxAiController:
         if (
             len(eng_enabled) > 0
             and has_thanatos_tech
-            and float(eco.get("oilProd", 0.0)) >= 1.0
+            and (self.derule_macro or (float(eco.get("oilProd", 0.0)) >= 1.0))
             and wkr_f >= 1
             and food_f >= 2
             and gold >= 600
@@ -1378,20 +1743,22 @@ class LiveOnnxAiController:
             am[0, ACT_TRAIN_HEAVY_AOE] = True
             tm[0, ACT_TRAIN_HEAVY_AOE] = canon
 
-        # 12. Chokepoint Fortify & Garrison (1:1 Human Doctrine Parity with surrogate_env.py!):
-        # - Peacetime (`progress < 0.72` & non-wave flank): standalone WatchTowerWood (`120G+10W`) or standalone
-        #   perimeter Ballista/Shock/Exec (NO premature midgame walls!), capped once outpost DPS >= 3.2.
-        # - Wave-Time on official announced/red-skull flank OR Pre-Final-Swarm (`progress >= 0.72`):
-        #   early Wave 1-2 allows TrapStakes (`300G+30W`) or emergency WoodWall; mid/late seals with Wall+Turret!
+        # 12. Chokepoint Fortify & Garrison:
         touches_ctrl = u_ctrl | v_ctrl
         inner_cov = np.where(u_ctrl, eff_cov[u_e], eff_cov[v_e])
         has_sawmill_live = (len(b_dict.get("Sawmill", [])) >= 1) and (float(eco.get("woodProd", 0.0)) >= 8.0)
+        # Fixed dead-code contradiction: WatchTowerWood is Day-0 vanilla-legal (`def_tech == 0`)!
         aff_wt = (
             bool(build_ready.get("ZX.Entities.WatchTowerWood", False))
-            and has_sawmill_live
-            and (total_army >= 8.0)
-            and (gold >= 120.0)
-            and (wood >= 30.0)
+            if self.derule_macro
+            else (
+                bool(build_ready.get("ZX.Entities.WatchTowerWood", False))
+                and has_sawmill_live
+                and has_farm_tech
+                and (total_army >= 12.0)
+                and (gold >= 360.0)
+                and (wood >= 25.0)
+            )
         )
         trap_tech_avail = (hrs_to_wave >= 6.0) and any(
             t.get("cmdName") == "ZX.Commands.TechTrapStakes" and t.get("canExecute", False)
@@ -1416,6 +1783,14 @@ class LiveOnnxAiController:
             need_wg_l = np.where(cur_wt_l < 0.5, 50.0 + n_w_l * 10.0, n_w2_l * 10.0)
             need_ww_l = np.where(cur_wt_l < 0.5, 10.0 + n_w_l * 3.0, n_w2_l * 3.0)
             need_ws_l = np.zeros_like(w_span_l)
+        # Cap single-click wall resource gate at CC's 50-unit base storage (`<= 45W / 45S` when no WareHouse exists)
+        # so wide wave chokes (`span >= 17`, e.g. BR17 East `t=74` span=18.2 -> raw 55W > 50W CC cap!) are NEVER
+        # mathematically impossible to wall before WareHouse (`ai_place_wall_line` builds up to available wood)!
+        wh_cnt_w = len(b_dict.get("WareHouse") or [])
+        cap_w_wall = 45.0 + 45.0 * float(wh_cnt_w)
+        cap_s_wall = 45.0 + 45.0 * float(wh_cnt_w)
+        need_ww_l = np.minimum(need_ww_l, cap_w_wall)
+        need_ws_l = np.minimum(need_ws_l, cap_s_wall)
         aff_wall_vec = (gold >= need_wg_l) & (wood >= need_ww_l) & (stone >= need_ws_l)
         aff_early = True  # Per-choke vector `aff_wall_vec` below handles exact span affordability
         aff_bal = bool(build_ready.get("ZX.Entities.Ballista", False)) and (gold >= 500.0) and (wood >= 20.0) and (eng_f >= 3.0 * self.energy_mul) and (wkr_f >= 3.0)
@@ -1425,7 +1800,7 @@ class LiveOnnxAiController:
         # Low-wood anti-starvation guard: prevent repeated 20W Ballistas / secondary 28W wood walls from
         # wood-locking the colony's first 30W Farm, first 30W Quarry (for 20S Barracks), or first 40W WoodWorkshop!
         cur_day_num = int(obs.get("colonyDay", 0))
-        if (not wave_active_now) and hrs_to_wave > 24.0 and float(eco.get("woodProd", 0.0)) < 16.0:
+        if (not self.derule_macro) and (not wave_active_now) and hrs_to_wave > 24.0 and float(eco.get("woodProd", 0.0)) < 16.0:
             n_turrets_now = (
                 len(b_dict.get("Ballista", []))
                 + len(b_dict.get("ShockingTower", []))
@@ -1453,9 +1828,10 @@ class LiveOnnxAiController:
             self._unlocked_turret_tier = cur_turret_tier
             self.last_wall_chk_h.clear()
 
-        is_late_seal = progress >= 0.65
+        is_late_seal = True if self.derule_macro else (progress >= 0.65)
         chk_ang_all = np.arctan2(self.chk_static[:, 2] - self.home_xy[1], self.chk_static[:, 1] - self.home_xy[0])
-        if wave_active_now and (is_all_dir or wave_ang_est is not None):
+        warn_win_live = 24.0 if is_all_dir else 8.0
+        if (wave_active_now or hrs_to_wave <= warn_win_live) and (is_all_dir or wave_ang_est is not None):
             if is_all_dir:
                 is_wave_chk = np.ones(MAX_CHOKEPOINTS, dtype=bool)
             else:
@@ -1465,24 +1841,27 @@ class LiveOnnxAiController:
         needs_wall_chk = is_late_seal | is_wave_chk
 
         outpost_dps = parsed["chk_sng_dps"] + parsed["chk_aoe_dps"]
-        max_wall_tier = 3.0 if (def_tech >= 2 or has_stone_wall) else (1.5 if def_tech == 1 else 1.0)
+        max_wall_tier = 3.0 if has_stone_wall else (1.5 if has_ballista_tech else 1.0)
         turret_upg_chk_ok = (
-            ((def_tech >= 1) & (outpost_dps < 4.5) & turret_ready)
-            | ((def_tech >= 2) & (parsed["chk_aoe_dps"] < 16.8) & (aff_shk or aff_exe))
-            | ((def_tech >= 3) & (parsed["chk_aoe_dps"] < 33.6) & aff_exe)
+            (has_ballista_tech & (outpost_dps < 4.5) & turret_ready)
+            | (has_shock_tech & (parsed["chk_aoe_dps"] < 16.8) & (aff_shk or aff_exe))
+            | (has_exec_tech & (parsed["chk_aoe_dps"] < 33.6) & aff_exe)
         )
         peacetime_chk_ok = (
-            ((def_tech == 0) & (outpost_dps < 1.2) & (parsed["chk_wt_cnt"] < 1.0) & (parsed["chk_wall_tier"] < 0.5) & aff_wt)
+            ((not has_ballista_tech) & (outpost_dps < 1.2) & (parsed["chk_wt_cnt"] < 1.0) & (parsed["chk_wall_tier"] < 0.5) & aff_wt)
             | turret_upg_chk_ok
         )
-        wave_trap_chk_ok = is_wave_chk & (def_tech == 0) & aff_trap & (parsed["chk_trap_hp"] < 300.0)
+        trap_live_ok = (not has_ballista_tech) or (bool(build_ready.get("ZX.Entities.TrapStakes", False)) or (not aff_bal))
+        wave_trap_chk_ok = is_wave_chk & trap_live_ok & aff_trap & (parsed["chk_trap_hp"] < 300.0)
         wall_mode_chk_ok = (
             wave_trap_chk_ok
             | ((parsed["chk_wall_tier"] < max_wall_tier) & aff_early & aff_wall_vec)
+            | ((is_wave_chk | self.derule_macro) & turret_upg_chk_ok)
             | ((parsed["chk_wall_tier"] >= max_wall_tier) & turret_upg_chk_ok)
+            | (self.derule_macro & (parsed["chk_wt_cnt"] < 1.0) & aff_wt)
         )
         chk_aff = np.where(needs_wall_chk, wall_mode_chk_ok, peacetime_chk_ok)
-        wall_cd_ok = np.array([(cur_hours - self.last_wall_chk_h.get(ci, -100.0)) >= (4.0 if is_wave_chk[ci] else 16.0) for ci in range(MAX_CHOKEPOINTS)], dtype=bool)
+        wall_cd_ok = np.array([(cur_hours - self.last_wall_chk_h.get(ci, -100.0)) >= (4.0 if (is_wave_chk[ci] or self.derule_macro) else 16.0) for ci in range(MAX_CHOKEPOINTS)], dtype=bool)
         pow_anchors: List[Tuple[float, float, float]] = [(self.home_xy[0], self.home_xy[1], 11.5)]
         for tw in (parsed["buildings"].get("EnergyWoodTower") or []):
             if tw.get("enabled"):
@@ -1502,11 +1881,12 @@ class LiveOnnxAiController:
         # freestanding perimeter outposts (Ballista/Shock/Executor/WatchTowerWood/TrapStakes) can deploy right onto
         # the powered inner edge facing an open frontier choke (`chk_d_cc <= 38`, `inner_exp >= 0.30`, `inner_cov >= 0.45`)!
         # Handle unordered chokepoint endpoints (u, v) symmetrically so v_ctrl & ~u_ctrl chokes are never inverted!
+        can_wall = bool(build_ready.get("ZX.Entities.WallWood", False) or build_ready.get("ZX.Entities.WallStone", False))
         inner_exp = np.where(u_ctrl & ~v_ctrl, u_exp, np.where(v_ctrl & ~u_ctrl, v_exp, np.maximum(u_exp, v_exp)))
         outer_exp = np.where(u_ctrl & ~v_ctrl, v_exp, np.where(v_ctrl & ~u_ctrl, u_exp, np.minimum(u_exp, v_exp)))
         chk_outpost_ok = np.where(
             needs_wall_chk,
-            turret_ready | (is_wave_chk & (def_tech == 0) & aff_trap),
+            turret_ready | (is_wave_chk & can_wall & aff_wall_vec) | (is_wave_chk & trap_live_ok & aff_trap),
             turret_ready | aff_wt,
         )
         outpost_ready = turret_ready or aff_wt or aff_trap
@@ -1514,25 +1894,29 @@ class LiveOnnxAiController:
             (chk_powered & (inner_exp >= 0.35) & (outer_exp >= 0.20) & (inner_cov >= 0.65))
             | (chk_outpost_ok & (chk_powered | (chk_d_cc <= 38.0)) & (inner_exp >= 0.30) & (inner_cov >= 0.45))
         )
+        is_frontier_c = u_ctrl ^ v_ctrl
+        has_any_fr_c = bool((self.chk_valid & is_frontier_c).any())
+        fort_scope_c = np.where(needs_wall_chk | (not has_any_fr_c), touches_ctrl, is_frontier_c)
         fort_cand = (
             self.chk_valid
-            & touches_ctrl
+            & fort_scope_c
             & geom_fort_ok
             & wall_cd_ok
             & chk_aff
         )
-        can_wall = build_ready.get("ZX.Entities.WallWood", False) or build_ready.get("ZX.Entities.WallStone", False)
         if (can_wall or outpost_ready) and fort_cand.any():
             am[0, ACT_FORTIFY_CHOKEPOINT] = True
             tm[0, ACT_FORTIFY_CHOKEPOINT, MAX_REGIONS:] = fort_cand
 
-        is_frontier_c = u_ctrl ^ v_ctrl
         not_cur_gar = np.arange(MAX_CHOKEPOINTS) != self.garrisoned_chk
-        gar_cand = self.chk_valid & touches_ctrl & (inner_exp >= 0.30) & not_cur_gar
+        # Pure vanilla legality in `derule_macro`: NEVER forbid holding/re-rallying the currently garrisoned choke!
+        # Masking `not_cur_gar` while bypassing `gar_needed` forced `DS22` to ping-pong `t=45 (West) -> t=42 (East)`
+        # every 8 hours right as Wave 1 hit the West wall!
+        gar_cand = self.chk_valid & touches_ctrl & (inner_exp >= 0.30) & (np.ones(MAX_CHOKEPOINTS, dtype=bool) if self.derule_macro else not_cur_gar)
         # Only pull skeleton perimeter sentries into a full-army wave rally once the wave banner/skull is actually active
         # (`wave_active_now`, or `hrs_to_wave <= 10.0` with known `wave_ang_est`, or `hrs_to_wave <= 6.0`), NEVER 24h early!
         true_wave_rally = bool(wave_active_now or (hrs_to_wave <= 10.0 and wave_ang_est is not None) or hrs_to_wave <= 6.0)
-        gar_squad = self.micro.get_macro_squad(parsed, "garrison", wave_imminent=true_wave_rally)
+        gar_squad = self.micro.get_macro_squad(parsed, "garrison", wave_imminent=true_wave_rally, derule_macro=self.derule_macro)
         cur_gar_valid_fr = (0 <= self.garrisoned_chk < MAX_CHOKEPOINTS) and bool(self.chk_valid[self.garrisoned_chk] and is_frontier_c[self.garrisoned_chk])
         cur_gar_wave_ok = False
         if cur_gar_valid_fr:
@@ -1546,7 +1930,7 @@ class LiveOnnxAiController:
                 )
                 cur_gar_wave_ok = (0.5 + 0.5 * math.cos(g_ang - wave_ang_est)) >= 0.72
         gar_needed = (true_wave_rally and (not cur_gar_wave_ok)) or ((not true_wave_rally) and (self.active_clear_reg < 0) and (not cur_gar_valid_fr))
-        if gar_needed and (len(gar_squad) >= 2) and ((total_army >= 4.0) or true_wave_rally) and (cur_hours - self.last_garrison_h) >= 8.0 and gar_cand.any():
+        if (self.derule_macro or gar_needed) and (len(gar_squad) >= (1 if self.derule_macro else 2)) and (self.derule_macro or (total_army >= 4.0) or true_wave_rally) and (cur_hours - self.last_garrison_h) >= 8.0 and gar_cand.any():
             am[0, ACT_GARRISON_CHOKEPOINT] = True
             tm[0, ACT_GARRISON_CHOKEPOINT, MAX_REGIONS:] = gar_cand
 
@@ -1564,20 +1948,30 @@ class LiveOnnxAiController:
             for sr_k in self.active_clear_squads.keys():
                 if 0 <= sr_k < MAX_REGIONS:
                     in_sq_mask[sr_k] = True
-            clr_cand = (
-                self.reg_valid
-                & (reg_exp >= 0.15)
-                & ((z_sum > 0.5) | (reg_doom > 0.5))
-                & (adj_safe | (reg_safe_frac >= 0.15))
-                & (((~in_sq_mask) & can_new_f) | (in_sq_mask & can_rein_f))
-            )
-            if (not wave_active_now) and (hrs_to_wave > 24.0) and (cur_hours - self.last_clear_order_h) >= 4.0 and clr_cand.any():
+            if self.derule_macro:
+                clr_cand = (
+                    self.reg_valid
+                    & ((reg_exp >= 0.05) | adj_safe)
+                    & (((~in_sq_mask) & can_new_f) | (in_sq_mask & can_rein_f))
+                )
+                clr_time_ok = (not wave_active_now) and (cur_hours - self.last_clear_order_h) >= 4.0
+            else:
+                clr_cand = (
+                    self.reg_valid
+                    & (reg_exp >= 0.15)
+                    & ((z_sum > 0.5) | (reg_doom > 0.5))
+                    & (adj_safe | (reg_safe_frac >= 0.15))
+                    & (((~in_sq_mask) & can_new_f) | (in_sq_mask & can_rein_f))
+                )
+                clr_time_ok = (not wave_active_now) and (hrs_to_wave > 24.0) and (cur_hours - self.last_clear_order_h) >= 4.0
+            if clr_time_ok and clr_cand.any():
                 am[0, ACT_CLEAR_REGION] = True
                 tm[0, ACT_CLEAR_REGION, :MAX_REGIONS] = clr_cand
 
             has_any_sq = bool(self.active_clear_squads)
             noisy_sq = in_sq_mask & (self.reg_noi_ema >= 95.0)
-            if (cur_hours - self._last_retreat_h) >= 2.0 and has_any_sq and (noisy_sq.any() or self.reg_noi_ema.max() >= 95.0):
+            ret_cond = has_any_sq if self.derule_macro else (has_any_sq and (noisy_sq.any() or self.reg_noi_ema.max() >= 95.0))
+            if (cur_hours - self._last_retreat_h) >= 2.0 and ret_cond:
                 am[0, ACT_RETREAT_SILENCE] = True
                 tm[0, ACT_RETREAT_SILENCE, :MAX_REGIONS] = noisy_sq if noisy_sq.any() else in_sq_mask
         else:
@@ -1594,11 +1988,13 @@ class LiveOnnxAiController:
                 am[0, ACT_RETREAT_SILENCE] = True
                 tm[0, ACT_RETREAT_SILENCE, :MAX_REGIONS] = canon[:MAX_REGIONS]
 
-        # Pure Game-Rule Legality for Vanilla `ZX.Commands.PauseProduction` (30) & `ZX.Commands.ResumeProduction` (31)
-        # Exact `ZXRules.dat` `CanBeDisabled=Y` buildings ONLY: `Quarry`, `AdvancedQuarry`, `Sawmill`, `OilPlatform`!
-        if NUM_MACRO_ACTIONS > ACT_RESUME_FACILITY and (cur_hours - self._last_pause_toggle_h) >= 4.0:
+        # Pure Game-Rule Legality for Vanilla `ZX.Commands.PauseProduction` (30) & `ZX.Commands.ResumeProduction` (31) (`0h` cooldown!)
+        if NUM_MACRO_ACTIONS > ACT_RESUME_FACILITY:
             pause_reg_mask = np.zeros(MAX_REGIONS, dtype=bool)
+            block_sole_saw_pause = (not self.derule_macro) and (en_saw_cnt <= 1) and (wood < 20.0) and (wkr_f >= 4.0) and (not bool(b_dict.get("Market")))
             for ext_n in ("Quarry", "AdvancedQuarry", "Sawmill", "OilPlatform"):
+                if ext_n == "Sawmill" and block_sole_saw_pause:
+                    continue
                 for eb in (b_dict.get(ext_n) or []):
                     if bool(eb.get("enabled")):
                         er_i = self._nearest_reg(float(eb["x"]), float(eb["y"]))
@@ -1628,18 +2024,35 @@ class LiveOnnxAiController:
             + len(b_dict.get("ShockingTower", []))
             + len(b_dict.get("Executor", []))
         )
+        total_bldg_neg_tag = -sum(len(v) for v in b_dict.values())
+        n_fac_ready_tag = sum(
+            1
+            for t in ("WoodWorkshop", "Market", "StoneWorkshop", "Bank", "WareHouse", "Foundry")
+            if bool(build_ready.get("ZX.Entities." + t, False))
+        )
         cur_afford_tags = {
-            ACT_BUILD_FOOD: 1 if farm_ready else 0,
-            ACT_BUILD_POWER: 1 if bool(build_ready.get("ZX.Entities.PowerPlant", False)) else 0,
+            ACT_BUILD_FOOD: (1000 if farm_ready else 0) - (
+                len(b_dict.get("HunterCottage", []))
+                + len(b_dict.get("FishermanCottage", []))
+                + len(b_dict.get("Farm", []))
+            ),
+            ACT_BUILD_POWER: (1000 if bool(build_ready.get("ZX.Entities.PowerPlant", False)) else 0) + total_bldg_neg_tag,
             ACT_BUILD_WOOD: -len(b_dict.get("Sawmill", [])),
             ACT_BUILD_STONE: -len(b_dict.get("Quarry", [])),
             ACT_BUILD_IRON: -len(b_dict.get("Quarry", [])),
             ACT_BUILD_OIL: -len(b_dict.get("OilPlatform", [])),
-            ACT_EXPAND_HOUSING: (
-                (100 if total_army >= 10.0 else 0)
-                + 10 * n_turrets_tag
-                + (1 if len(obs.get("upgradeableHouses") or []) > 0 else 0)
+            ACT_BUILD_TECH_FACILITY: 1000 * n_fac_ready_tag + total_bldg_neg_tag,
+            ACT_BUILD_MILITARY_PROD: (
+                1000 * (1 if bool(build_ready.get("ZX.Entities.AdvancedUnitCenter", False)) else 0)
+                + total_bldg_neg_tag
             ),
+            ACT_EXPAND_HOUSING: (
+                (10000 if total_army >= 10.0 else 0)
+                + 2000 * n_turrets_tag
+                + (1000 if len(obs.get("upgradeableHouses") or []) > 0 else 0)
+                + total_bldg_neg_tag
+            ),
+            ACT_EXPAND_TESLA: (100 if total_army >= 8.0 else 0) + 10 * n_turrets_tag,
         }
         # Note: `cur_afford_tags[ACT_BUILD_WOOD] = -len(Sawmill)` already auto-invalidates if a built Sawmill
         # is destroyed (`cached_tag = -1 < cur_tag = 0`), while preserving `(ACT_BUILD_WOOD, home_reg)` masking
@@ -1683,26 +2096,87 @@ class LiveOnnxAiController:
             "_n_en_teslas": n_en_teslas,
         }
 
-    def _pick_next_facility(self, b_dict: Dict[str, List[Dict[str, Any]]], build_ready: Dict[str, bool]) -> Optional[str]:
-        order = [
-            ("ZX.Entities.WoodWorkshop", "WoodWorkshop", 1),
-            ("ZX.Entities.Market", "Market", 1),
-            ("ZX.Entities.StoneWorkshop", "StoneWorkshop", 1),
-            ("ZX.Entities.WareHouse", "WareHouse", 1),
-            ("ZX.Entities.Bank", "Bank", 1),
-            ("ZX.Entities.Foundry", "Foundry", 1),
-            ("ZX.Entities.WareHouse", "WareHouse", 2),
-        ]
-        for full_n, short_n, max_c in order:
-            if len(b_dict.get(short_n, [])) < max_c and build_ready.get(full_n, False):
-                return full_n
+    def _pick_next_facility_step(
+        self,
+        b_dict: Dict[str, List[Dict[str, Any]]],
+        build_ready: Dict[str, bool],
+        tech_cmds: List[Dict[str, Any]],
+        exec_techs: Optional[set[str]] = None,
+        colonists: float = 0.0,
+        wood: float = 0.0,
+        stone: float = 0.0,
+        wkr_f: float = 0.0,
+    ) -> Optional[Tuple[str, Any]]:
+        """Single source of truth matching `surrogate_env.py:1273` `_next_facility_specs`:
+        WoodWorkshop -> Market (200p) -> StoneWorkshop -> Bank (400p) -> WareHouse -> TechFoundry -> Foundry -> WareHouse #2.
+        Returns `("build", entity_name)` when ready to place, or `("tech", tech_cmd_dict)` when the prerequisite
+        `Tech*` unlock can be researched now, or `None` when waiting on resources / active research."""
+        has_ww = len(b_dict.get("WoodWorkshop", [])) > 0
+        has_mk = len(b_dict.get("Market", [])) > 0
+        has_sw = len(b_dict.get("StoneWorkshop", [])) > 0
+        has_bk = len(b_dict.get("Bank", [])) > 0
+        wh_cnt = len(b_dict.get("WareHouse", []))
+        has_fn = len(b_dict.get("Foundry", [])) > 0
+
+        if not has_ww:
+            return ("build", "ZX.Entities.WoodWorkshop") if build_ready.get("ZX.Entities.WoodWorkshop", False) else None
+
+        if (not has_mk) and colonists >= 200.0:
+            if build_ready.get("ZX.Entities.Market", False):
+                return ("build", "ZX.Entities.Market")
+            tc_mk = self._pick_tech_cmd(tech_cmds, ["ZX.Commands.TechMarket"], exec_techs=exec_techs)
+            if tc_mk is not None and (self.derule_macro or (wood >= 20.0 and stone >= 20.0)):
+                return ("tech", tc_mk)
+            return None
+
+        if not has_sw:
+            if build_ready.get("ZX.Entities.StoneWorkshop", False):
+                return ("build", "ZX.Entities.StoneWorkshop")
+            tc_sw = self._pick_tech_cmd(tech_cmds, ["ZX.Commands.TechStoneWorkshop"], exec_techs=exec_techs)
+            if tc_sw is not None and (self.derule_macro or (wood >= 25.0 and stone >= 25.0 and wkr_f >= 12.0)):
+                return ("tech", tc_sw)
+            return None
+
+        if (not has_bk) and colonists >= 400.0:
+            if build_ready.get("ZX.Entities.Bank", False):
+                return ("build", "ZX.Entities.Bank")
+            tc_bk = self._pick_tech_cmd(tech_cmds, ["ZX.Commands.TechBank"], exec_techs=exec_techs)
+            if tc_bk is not None and (self.derule_macro or (wood >= 30.0 and stone >= 30.0)):
+                return ("tech", tc_bk)
+            return None
+
+        if wh_cnt < 1:
+            return ("build", "ZX.Entities.WareHouse") if build_ready.get("ZX.Entities.WareHouse", False) else None
+
+        if not has_fn:
+            if build_ready.get("ZX.Entities.Foundry", False):
+                return ("build", "ZX.Entities.Foundry")
+            tc_fn = self._pick_tech_cmd(tech_cmds, ["ZX.Commands.TechFoundry"], exec_techs=exec_techs)
+            if tc_fn is not None:
+                return ("tech", tc_fn)
+            return None
+
+        if wh_cnt < 2 and build_ready.get("ZX.Entities.WareHouse", False):
+            return ("build", "ZX.Entities.WareHouse")
         return None
 
-    def _pick_tech_cmd(self, tech_cmds: List[Dict[str, Any]], priority_list: List[str]) -> Optional[Dict[str, Any]]:
-        ready = {t["cmdName"]: t for t in tech_cmds if t.get("canExecute")}
+    def _pick_tech_cmd(
+        self,
+        tech_cmds: List[Dict[str, Any]],
+        priority_list: List[str],
+        exec_techs: Optional[set[str]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        by_name = {
+            t["cmdName"]: t
+            for t in tech_cmds
+            if exec_techs is None or str(t.get("cmdName")) not in exec_techs
+        }
         for name in priority_list:
-            if name in ready:
-                return ready[name]
+            if name in by_name:
+                t = by_name[name]
+                # Never skip an unresearched prerequisite earlier in `priority_list` (e.g. 400G TechFarms)
+                # just because current Gold (e.g. 364G) only affords a later cheaper tech (350G TechWoodHouse)!
+                return t if bool(t.get("canExecute")) else None
         return None
 
     def infer_action(self, net_inputs: Dict[str, np.ndarray]) -> Tuple[int, int, float, float]:
@@ -1737,8 +2211,9 @@ class LiveOnnxAiController:
         if self.deterministic:
             act_id = int(np.argmax(a_log))
         else:
-            # Low-temperature sampling (T=0.55) prevents greedy repetition loops while preserving policy quality
-            scaled = (a_log - np.max(a_log)) / 0.55
+            # Tight low-temperature sampling (T=0.22) preserves multi-step milestone saving (40W WoodWorkshop /
+            # 500G Ballista) across 1h event wakeups while breaking exact tie loops cleanly!
+            scaled = (a_log - np.max(a_log)) / 0.22
             probs = np.exp(np.clip(scaled, -30.0, 0.0))
             probs = np.where(net_inputs["action_mask"][0, : a_log.shape[0]], probs, 0.0)
             s = probs.sum()
@@ -1768,9 +2243,12 @@ class LiveOnnxAiController:
         if extra:
             base_args.update(extra)
 
-        # Apply pure geometric enemy-clearance & inner-pocket safety envelope (zero macro override!)
+        # Apply legacy geometric enemy-clearance envelope ONLY when TAB_DERULE_PLACEMENT=0;
+        # under TAB_DERULE_PLACEMENT=1, pass pure vanilla legality (minEnemyClearance=0.0, full max_r)
+        # so SpatialPlacementUNet sees all legal cells + live zombie_heat/watched/control without a hidden C# cage!
+        derule_place_now = bool(self.placer is not None and getattr(self.placer, "derule_mode", False))
         attempts: List[Dict[str, Any]] = []
-        if self._last_parsed is not None:
+        if self._last_parsed is not None and (not derule_place_now):
             primary_safe, fallback_safe = self.micro.get_placement_safety_args(b_type, self._last_parsed, int(max_r))
             a1 = dict(base_args)
             a1.update(primary_safe)
@@ -1800,6 +2278,7 @@ class LiveOnnxAiController:
                     probe_cx = 0.50 * self.home_xy[0] + 0.50 * float(t1_m[0])
                     probe_cy = 0.50 * self.home_xy[1] + 0.50 * float(t1_m[1])
             any_rejected_by_safety = False
+            any_probe_ok = False
             for cand_args in attempts:
                 probe_args: Dict[str, Any] = {
                     "buildingType": b_type,
@@ -1812,6 +2291,8 @@ class LiveOnnxAiController:
                     if rk in cand_args:
                         probe_args[rk] = int(cand_args[rk])
                 probe = self.client.try_call("ai_local_grid_48", probe_args, timeout=6.0)
+                if probe and probe.get("ok"):
+                    any_probe_ok = True
                 if probe and probe.get("ok") and int(probe.get("legalCount", 0)) > 0:
                     guard_secs = (
                         None
@@ -1820,6 +2301,11 @@ class LiveOnnxAiController:
                             (float(s.angle), float(s.guard_r), bool(s.has_wall or s.has_tower))
                             for s in getattr(self.micro, "sectors", [])
                         ]
+                    )
+                    mp_pts = (
+                        self.micro.get_defense_pressure_snapshot().get("pressure_points")
+                        if hasattr(self.micro, "get_defense_pressure_snapshot")
+                        else None
                     )
                     pick = self.placer.select_spot(
                         probe=probe,
@@ -1830,12 +2316,27 @@ class LiveOnnxAiController:
                         days_to_win=self.days_to_win,
                         macro_ort_inputs=self._last_macro_ort_in,
                         guard_sectors=guard_secs,
+                        micro_pressure_pts=mp_pts,
                     )
                     if pick and pick.get("rejected_by_safety"):
                         any_rejected_by_safety = True
                         continue
                     if pick and pick.get("found"):
-                        for px, py in pick.get("candidates", [(pick["x"], pick["y"])]):
+                        use_handshake = (
+                            os.environ.get("TAB_PREBUILD_HANDSHAKE", "0") == "1"
+                            and hasattr(self.micro, "evaluate_build_defense_cover")
+                        )
+                        handshake_blocked_all = False
+                        cands_p = pick.get("candidates", [(pick["x"], pick["y"])])
+                        for px, py in cands_p:
+                            if use_handshake:
+                                cov_res = self.micro.evaluate_build_defense_cover(
+                                    b_type, float(px), float(py), self._last_parsed
+                                )
+                                if not cov_res.get("ok", True):
+                                    handshake_blocked_all = True
+                                    continue
+                            handshake_blocked_all = False
                             res = self.client.try_call(
                                 "place_building",
                                 {
@@ -1854,6 +2355,8 @@ class LiveOnnxAiController:
                                 self._last_parsed["buildings"].setdefault(short_tn, []).append(
                                     {"id": -1, "type": short_tn, "x": float(px), "y": float(py), "hp": 1, "enabled": False}
                                 )
+                                if hasattr(self.micro, "notify_new_building_placed"):
+                                    self.micro.notify_new_building_placed(short_tn, float(px), float(py))
                                 hit = self.placer.record_dispatched_placement(b_type, float(px), float(py))
                                 obs_now = self._last_obs or {}
                                 d_now = int(obs_now.get("colonyDay", 0))
@@ -1864,9 +2367,23 @@ class LiveOnnxAiController:
                                     d_cc = math.hypot(float(px) - self.home_xy[0], float(py) - self.home_xy[1])
                                     self.tesla_dists.append([round(d_now + h_now / 24.0, 2), round(d_cc, 2)])
                                 return True
+                        if handshake_blocked_all:
+                            any_rejected_by_safety = True
+                            continue
                         break
             if any_rejected_by_safety:
                 self._last_place_rejected_by_safety = True
+                return False
+            # Never bypass `SpatialPlacementUNet` & its fog/safety filters via raw C# `find_build_spot` when either
+            # `maxRadius <= 24` (already 100% covered by the 48x48 probe!) OR during early skeleton defense (`army < 8`,
+            # `0` turrets, `Day < 12`, preventing blind `r=25..36` HunterCottage/Sawmill placements into Runner forests!).
+            u_now_p = (self._last_parsed.get("units") or {}) if self._last_parsed else {}
+            b_now_p = (self._last_parsed.get("buildings") or {}) if self._last_parsed else {}
+            tot_u_p = sum(len(v) for v in u_now_p.values())
+            n_tur_p = sum(len(b_now_p.get(tn) or []) for tn in ("Ballista", "ShockingTower", "Executor"))
+            day_p = int((self._last_obs or {}).get("colonyDay", 0))
+            max_req_r = max((int(ca.get("maxRadius", max_r)) for ca in attempts), default=int(max_r))
+            if any_probe_ok and (max_req_r <= 24 or ((not derule_place_now) and (not self.derule_macro) and tot_u_p < 8 and n_tur_p == 0 and day_p < 12)):
                 return False
 
         for cand_args in attempts:
@@ -1888,7 +2405,12 @@ class LiveOnnxAiController:
             },
             timeout=6.0,
         )
-        return bool(res and res.get("dispatched"))
+        if bool(res and res.get("dispatched")):
+            short_tn_fb = b_type.split(".")[-1]
+            if hasattr(self.micro, "notify_new_building_placed"):
+                self.micro.notify_new_building_placed(short_tn_fb, float(spot["x"]), float(spot["y"]))
+            return True
+        return False
 
     def _find_priority_unpowered_veins(
         self,
@@ -1909,21 +2431,33 @@ class LiveOnnxAiController:
         rx_c, ry_c = ref_xy if ref_xy is not None else self.home_xy
 
         wanted_codes: List[int] = []
+        tot_units_v = sum(len(v) for v in (parsed.get("units") or {}).values())
+        n_saw_v = len(b_dict.get("Sawmill", []))
+        wood_prod_v = float(eco.get("woodProd", 0.0))
+        wood_spot_exhausted = any(fa == ACT_BUILD_WOOD for (fa, _fr) in self.region_spot_empty.keys())
         # Exact ZXMapLayerObjectType enum codes: OBJ_TREE=2, OBJ_GOLD=3, OBJ_STONE=4, OBJ_IRON=5!
-        # 1) Zero Sawmill (immediate emergency — Wood is needed before 30W Quarry / 40W Workshop!)
-        if len(b_dict.get("Sawmill", [])) == 0 and float(eco.get("woodProd", 0.0)) <= 0.1:
+        # 1) Zero Sawmill OR 1-Sawmill forest-exhausted bottleneck (Sawmill costs 0W whereas Quarry costs 30W &
+        #    WoodWorkshop costs 40W: when Macro already hit `region_spot_empty` on `ACT_BUILD_WOOD` with <12W/8h,
+        #    bridging toward explored trees first unlocks Sawmill #2 immediately!)
+        if (n_saw_v == 0 and wood_prod_v <= 0.1) or (n_saw_v < 2 and wood_prod_v < 12.0 and wood_spot_exhausted):
             wanted_codes.append(OBJ_TREE)
         # 2) Zero Quarries & <20 Stone: unlock as soon as Sawmill #1 exists (or Day >= 3) so Micro v4 proactively
         #    clears slow Walkers around the starter Stone deposit with starting 4R+1S (zero Ballista dependency!)
-        if (len(b_dict.get("Sawmill", [])) >= 1 or day >= 3) and len(b_dict.get("Quarry", [])) == 0 and float(eco.get("stoneProd", 0.0)) <= 0.1 and float(eco.get("stone", 0.0)) < 20.0:
+        if (n_saw_v >= 1 or day >= 3) and len(b_dict.get("Quarry", [])) == 0 and float(eco.get("stoneProd", 0.0)) <= 0.1 and float(eco.get("stone", 0.0)) < 20.0:
             wanted_codes.append(OBJ_STONE)
-        # 3) Second Sawmill forest from Day 8+ when woodProd < 14
-        if OBJ_TREE not in wanted_codes and day >= 8 and len(b_dict.get("Sawmill", [])) < 2 and float(eco.get("woodProd", 0.0)) < 14.0:
+        # 3) Second Sawmill forest from Day 3+ whenever woodProd < 16
+        if OBJ_TREE not in wanted_codes and day >= 3 and n_saw_v < 2 and wood_prod_v < 16.0:
             wanted_codes.append(OBJ_TREE)
         # 4) Midgame Iron for Sniper/Soldier/Foundry
         if day >= 12 and float(eco.get("ironProd", 0.0)) <= 0.1 and float(eco.get("iron", 0.0)) < 20.0:
             wanted_codes.append(OBJ_IRON)
 
+        max_vein_r2 = (26.0 ** 2) if (tot_units_v <= 6 and day < 8) else (40.0 ** 2)
+        vis_haz_pts: List[Tuple[float, float]] = []
+        if tot_units_v <= 6:
+            for ve in (obs.get("visibleEnemies") or []):
+                if len(ve) >= 3 and int(ve[0]) in (6, 7, 8):
+                    vis_haz_pts.append((float(ve[1]), float(ve[2])))
         targets: List[Tuple[float, float]] = []
         for code in wanted_codes:
             ys, xs = np.where(obj == code)
@@ -1940,14 +2474,32 @@ class LiveOnnxAiController:
             spot_exhausted = any(fa == act_for_code for (fa, _fr) in self.region_spot_empty.keys())
             if code in (OBJ_STONE, OBJ_IRON) and pow_tiles >= 4 and not spot_exhausted:
                 continue
-            vis_unpow = vis & (eng32[gys, gxs] < 0.20)
+            eng_thr = 0.65 if (code == OBJ_TREE and spot_exhausted) else 0.20
+            vis_unpow = vis & (eng32[gys, gxs] < eng_thr)
             if not np.any(vis_unpow):
                 continue
             vxs = xs[vis_unpow].astype(np.float32)
             vys = ys[vis_unpow].astype(np.float32)
+            if vis_haz_pts:
+                keep_hz = np.ones(vxs.shape[0], dtype=bool)
+                for hzx, hzy in vis_haz_pts:
+                    keep_hz &= ((vxs - hzx) ** 2 + (vys - hzy) ** 2 > (15.5 ** 2))
+                if not np.any(keep_hz):
+                    continue
+                vxs = vxs[keep_hz]
+                vys = vys[keep_hz]
+            if code == OBJ_TREE and (b_dict.get("Sawmill") or []):
+                keep_tr = np.ones(vxs.shape[0], dtype=bool)
+                for sw_b in (b_dict.get("Sawmill") or []):
+                    sx_b, sy_b = float(sw_b["x"]), float(sw_b["y"])
+                    keep_tr &= (np.maximum(np.abs(vxs - sx_b), np.abs(vys - sy_b)) > 7.5)
+                if not np.any(keep_tr):
+                    continue
+                vxs = vxs[keep_tr]
+                vys = vys[keep_tr]
             d2 = (vxs - rx_c) ** 2 + (vys - ry_c) ** 2
             best_k = int(np.argmin(d2))
-            if d2[best_k] <= (40.0 ** 2):
+            if d2[best_k] <= max_vein_r2:
                 targets.append((float(vxs[best_k]), float(vys[best_k])))
 
         # 5) Unpowered fertile meadow for Farms once TechFarms is unlocked and food is tight or Build_Food blocked!
@@ -2018,10 +2570,17 @@ class LiveOnnxAiController:
         eco_now = (self._last_obs or {}).get("economy") or {}
         day_now_t = int((self._last_obs or {}).get("colonyDay", 0))
         zero_saw_now = len(b_now_t.get("Sawmill") or []) == 0 and float(eco_now.get("woodProd", 0.0)) <= 0.1
+        n_tur_t = sum(len(b_now_t.get(tn) or []) for tn in ("Ballista", "ShockingTower", "Executor"))
         # Zero artificial Ballista <-> Stone/Tesla coupling (`09_THREE_MODEL_ARCHITECTURE_AND_TRAINING_SPEC.md` Rule 1):
-        # Starting 4R+1S controls r <= 26.0 once slow Walkers are cleared; `_try_place_near` & `Placement v22` (`ch28`)
-        # naturally verify fog & live-enemy clearance without requiring any defensive turret first!
-        max_cc_tesla_r = 42.0 if (tot_units_now >= 8 or day_now_t >= 12) else 26.0
+        # A Ring-1 Tesla at `d_cc <= 18.5` already projects `+9.0c` power out to `d_cc = 27.5c` (covering all veins in
+        # `r <= 24`) without exposing the fragile 140-HP tower itself at `d_cc = 26.3c` in Runner forests (`live_run91b` fix)!
+        max_cc_tesla_r = (
+            999.0 if self.derule_macro
+            else (
+                42.0 if (tot_units_now >= 8 or n_tur_t >= 1 or day_now_t >= 12)
+                else (21.5 if zero_saw_now else 18.5)
+            )
+        )
         min_sep2 = 36.0 if zero_saw_now else 42.25
         safety_rejects = 0
         for tx, ty in pri_veins:
@@ -2045,17 +2604,20 @@ class LiveOnnxAiController:
                     if self._last_place_rejected_by_safety:
                         safety_rejects += 1
                         if safety_rejects >= 2:
-                            return False
+                            break
+            if safety_rejects >= 2:
+                break
 
         # Anti-wood-lock guard: when 0 Sawmills exist and spending 10W would drop wood < 10W, NEVER burn the
         # colony's last 10W on a generic open-space Tesla that fails to bridge toward an explored forest!
-        if zero_saw_now and float(eco_now.get("wood", 20.0)) < 20.0 and bool(self.cc_res_needs_tesla[0]):
+        if (not self.derule_macro) and zero_saw_now and float(eco_now.get("wood", 20.0)) < 20.0 and bool(self.cc_res_needs_tesla[0]):
             return False
 
         # Priority 2: General SpatialPlacementUNet across full 48x48 window (Placement v22 ch28 natively evaluates control field!)
         if self.placer is not None:
-            tcx, tcy = self.home_xy if reg_i == self.home_reg else (rx, ry)
-            max_r_p2 = 24 if (tot_units_now >= 8 or day_now_t >= 12) else 22
+            skeleton_ring_t = (not self.derule_macro) and (tot_units_now < 8) and (n_tur_t == 0) and (day_now_t < 12)
+            tcx, tcy = self.home_xy if (reg_i == self.home_reg or skeleton_ring_t) else (rx, ry)
+            max_r_p2 = (21 if zero_saw_now else 18) if skeleton_ring_t else 24
             if self._try_place_near(cc_id, "ZX.Entities.EnergyWoodTower", tcx, tcy, max_r=max_r_p2, min_r=4):
                 return True
             if self._last_place_rejected_by_safety:
@@ -2182,14 +2744,106 @@ class LiveOnnxAiController:
                 rangers_h = [u for u in (parsed["units"].get("Ranger") or []) if int(u["id"]) not in self.micro.retreating_ids]
                 if not rangers_h:
                     return False
-                rangers_h.sort(key=lambda u: (float(u["x"]) - gx_h) ** 2 + (float(u["y"]) - gy_h) ** 2)
-                n_push_h = 2 if len(rangers_h) >= 3 else 1
-                push_u = rangers_h[:n_push_h]
+                sentry_ids_h: set[int] = (
+                    set()
+                    if self.derule_macro
+                    else (
+                        set(self.micro.get_peacetime_sector_sentry_ids(parsed))
+                        if isinstance(self.micro, NeuralTacticalMicro)
+                        else set()
+                    )
+                )
+                surplus_h = [u for u in rangers_h if int(u["id"]) not in sentry_ids_h]
+                n_push_h = min(2, len(surplus_h)) if len(surplus_h) >= 1 else 1
+                vis_fast = [
+                    (float(ve[1]), float(ve[2]))
+                    for ve in (obs.get("visibleEnemies") or [])
+                    if len(ve) >= 3 and int(ve[0]) >= 1 and int(ve[0]) != 8
+                ]
+                tot_u_home = sum(len(v) for v in (parsed.get("units") or {}).values())
+                if self.derule_macro:
+                    if not pri_h:
+                        # Aim toward nearest visible enemy outside r=8 or outward frontier from CC (never CC itself!)
+                        vis_e_h = [
+                            (float(ve[1]), float(ve[2]))
+                            for ve in (obs.get("visibleEnemies") or [])
+                            if len(ve) >= 3 and math.hypot(float(ve[1]) - hx, float(ve[2]) - hy) >= 8.0
+                        ]
+                        if vis_e_h:
+                            gx_h, gy_h = min(vis_e_h, key=lambda p: (p[0] - hx) ** 2 + (p[1] - hy) ** 2)
+                        else:
+                            ang_h = (len(self.last_scout_reg_h) * 1.1) % (2.0 * math.pi)
+                            gx_h = float(np.clip(hx + math.cos(ang_h) * 18.0, 8.0, self.n_cells - 8.0))
+                            gy_h = float(np.clip(hy + math.sin(ang_h) * 18.0, 8.0, self.n_cells - 8.0))
+                    rangers_h.sort(key=lambda u: (float(u["x"]) - gx_h) ** 2 + (float(u["y"]) - gy_h) ** 2)
+                    push_u = rangers_h[: max(1, min(2, len(rangers_h)))]
+                elif not surplus_h:
+                    # Zero surplus Rangers (`len(rangers_h) <= exposed_sectors`):
+                    # 1. On >=5-opening maps (`BR 20261216`) where open un-towered sectors ALREADY outnumber Rangers,
+                    #    never pull a Ranger off its sector after Day 1.5 (`cur_h >= 36.0`)!
+                    # 2. Once core opening veins (2 Sawmills + 1 Stone Quarry) are built, never pull a sole sentry!
+                    n_open_secs_h = sum(1 for s_h in getattr(self.micro, "sectors", []) if not s_h.has_tower)
+                    if cur_h >= 36.0 and n_open_secs_h > len(rangers_h):
+                        return False
+                    has_core_veins = (
+                        sum(1 for b_sw in (b_dict.get("Sawmill") or []) if bool(b_sw.get("enabled"))) >= 2
+                        and len(b_dict.get("Quarry") or []) >= 1
+                    )
+                    if has_core_veins or (not pri_h):
+                        return False
+                    matched_pair: Optional[Tuple[Dict[str, Any], float, float]] = None
+                    for px_h, py_h in pri_h:
+                        if any((px_h - fx) ** 2 + (py_h - fy) ** 2 <= 64.0 for fx, fy in vis_fast):
+                            continue
+                        d_gh = math.hypot(px_h - hx, py_h - hy)
+                        cx_p = hx + (px_h - hx) / max(1.0, d_gh) * min(d_gh, 18.5)
+                        cy_p = hy + (py_h - hy) / max(1.0, d_gh) * min(d_gh, 18.5)
+                        if any((cx_p - fx) ** 2 + (cy_p - fy) ** 2 <= 64.0 for fx, fy in vis_fast):
+                            continue
+                        ang_p = math.atan2(cy_p - hy, cx_p - hx)
+                        same_wedge = [
+                            u for u in rangers_h
+                            if abs(math.atan2(math.sin(math.atan2(float(u["y"]) - hy, float(u["x"]) - hx) - ang_p), math.cos(math.atan2(float(u["y"]) - hy, float(u["x"]) - hx) - ang_p))) <= 0.65
+                            and math.hypot(float(u["x"]) - cx_p, float(u["y"]) - cy_p) <= 8.0
+                        ]
+                        if same_wedge:
+                            same_wedge.sort(key=lambda u: (float(u["x"]) - cx_p) ** 2 + (float(u["y"]) - cy_p) ** 2)
+                            matched_pair = (same_wedge[0], cx_p, cy_p)
+                            break
+                    if matched_pair is None:
+                        return False
+                    push_u = [matched_pair[0]]
+                    gx_h, gy_h = matched_pair[1], matched_pair[2]
+                else:
+                    if len(rangers_h) <= 6 and tot_u_home <= 7:
+                        # Small early-game army (`<= 6` Rangers, `<= 7` total units): never send a lone surplus
+                        # Ranger `24..30c` into deep wilderness! Apply the exact same fast-zombie filter (`<= 8c`)
+                        # and `min(d_gh, 18.5)` perimeter clamp as the sentry-constrained branch.
+                        if not pri_h:
+                            return False
+                        safe_h: Optional[Tuple[float, float]] = None
+                        for px_h, py_h in pri_h:
+                            d_gh = math.hypot(px_h - hx, py_h - hy)
+                            cx_p = hx + (px_h - hx) / max(1.0, d_gh) * min(d_gh, 18.5)
+                            cy_p = hy + (py_h - hy) / max(1.0, d_gh) * min(d_gh, 18.5)
+                            if any((cx_p - fx) ** 2 + (cy_p - fy) ** 2 <= 64.0 for fx, fy in vis_fast):
+                                continue
+                            if d_gh <= 18.5 and any((px_h - fx) ** 2 + (py_h - fy) ** 2 <= 64.0 for fx, fy in vis_fast):
+                                continue
+                            safe_h = (cx_p, cy_p)
+                            break
+                        if safe_h is None:
+                            return False
+                        gx_h, gy_h = safe_h
+                    surplus_h.sort(key=lambda u: (float(u["x"]) - gx_h) ** 2 + (float(u["y"]) - gy_h) ** 2)
+                    push_u = surplus_h[:n_push_h]
                 push_ids = [int(u["id"]) for u in push_u]
                 if isinstance(self.micro, NeuralTacticalMicro):
-                    self.micro.set_unit_goals(push_ids, GOAL_CLEAR_PUSH, gx_h, gy_h, urgency=0.72, duration_s=6.0)
+                    # Fixed game-seconds vs colony-hours unit bug: 8.0 colony hours = 28.0 game-seconds (`3.5 s/h`)!
+                    self.micro.set_unit_goals(push_ids, GOAL_CLEAR_PUSH, gx_h, gy_h, urgency=0.72, duration_s=28.0)
                     self.last_scout_reg = reg_i
                     self.last_scout_h = cur_h
+                    self.last_scout_reg_h[reg_i] = cur_h
                     return True
                 near_r = push_u[0]
                 dx, dy = gx_h - float(near_r["x"]), gy_h - float(near_r["y"])
@@ -2205,26 +2859,35 @@ class LiveOnnxAiController:
                 self.micro.notify_macro_order([near_r["id"]], duration_s=2.5)
                 self.last_scout_reg = reg_i
                 self.last_scout_h = cur_h
+                self.last_scout_reg_h[reg_i] = cur_h
                 return bool(res and res.get("dispatched"))
 
-            scouts = self.micro.get_macro_squad(parsed, "scout")
+            scouts = self.micro.get_macro_squad(parsed, "scout", derule_macro=self.derule_macro)
             if not scouts:
                 return False
             scout = scouts[0]
             dx, dy = rx - scout["x"], ry - scout["y"]
             d = max(1.0, math.hypot(dx, dy))
             tot_u_scout = sum(len(v) for v in (parsed.get("units") or {}).values())
-            step = min(6.5 if tot_u_scout <= 5 else 12.0, d)
+            step = min(6.5 if tot_u_scout <= 5 else 10.0, d)
             tx = float(np.clip(scout["x"] + dx / d * step, 8.0, self.n_cells - 8.0))
             ty = float(np.clip(scout["y"] + dy / d * step, 8.0, self.n_cells - 8.0))
+            # Route outer scouting through Micro's per-unit goal (12.0 colony hours = 42.0 game-seconds)
+            if isinstance(self.micro, NeuralTacticalMicro):
+                self.micro.set_unit_goals([int(scout["id"])], GOAL_CLEAR_PUSH, tx, ty, urgency=0.68, duration_s=42.0)
+                self.last_scout_reg = reg_i
+                self.last_scout_h = cur_h
+                self.last_scout_reg_h[reg_i] = cur_h
+                return True
             res = self.client.try_call(
                 "issue_command",
                 {"type": 2, "commandName": "ZX.Commands.Attack", "ids": [scout["id"]], "x": tx, "y": ty},
                 timeout=5.0,
             )
-            self.micro.notify_macro_order([scout["id"]], duration_s=(2.0 if tot_u_scout <= 5 else 5.0))
+            self.micro.notify_macro_order([scout["id"]], duration_s=(2.0 if tot_u_scout <= 5 else 4.0))
             self.last_scout_reg = reg_i
             self.last_scout_h = cur_h
+            self.last_scout_reg_h[reg_i] = cur_h
             return bool(res and res.get("dispatched"))
 
         if act_id == ACT_EXPAND_HOUSING:
@@ -2243,7 +2906,7 @@ class LiveOnnxAiController:
             f_h = float(eco_h.get("foodFree", 0.0))
             e_h = float(eco_h.get("energyFree", 0.0))
             e_h_avail = e_h
-            if float(eco_h.get("woodProd", 0.0)) <= 0.1 and len(b_dict.get("Sawmill", [])) == 0 and w_h < 30.0:
+            if (not self.derule_macro) and float(eco_h.get("woodProd", 0.0)) <= 0.1 and len(b_dict.get("Sawmill", [])) == 0 and w_h < 30.0:
                 e_h_avail = max(0.0, e_h - 4.0 * self.energy_mul)
             # Exact vanilla_zxrules_full.json housing costs (v24 0h surgical batch: 2 Tents / 2 Cottage / 2 StoneHouse)
             housing_tiers = (
@@ -2275,35 +2938,61 @@ class LiveOnnxAiController:
             return placed_h > 0
 
         if act_id == ACT_BUILD_FOOD:
-            cx_f, cy_f = (hx, hy) if reg_i == self.home_reg else (rx, ry)
+            tot_u_f = sum(len(v) for v in u_dict.values())
+            n_tur_f = (
+                len(b_dict.get("Ballista", []))
+                + len(b_dict.get("ShockingTower", []))
+                + len(b_dict.get("Executor", []))
+            )
+            skeleton_f = (not self.derule_macro) and (tot_u_f < 8) and (int(obs.get("colonyDay", 0)) < 12) and (n_tur_f == 0)
+            cx_f, cy_f = (hx, hy) if (reg_i == self.home_reg or skeleton_f) else (rx, ry)
+            hf_max_r = 20 if skeleton_f else 28
+            min_f_fb = 1 if self.derule_macro else 4
             if build_ready.get("ZX.Entities.Farm", False):
-                if self._try_place_near(cc_id, "ZX.Entities.Farm", cx_f, cy_f, max_r=28, min_r=2, extra={"minFood": 16, "idealFood": 48}):
+                if self._try_place_near(cc_id, "ZX.Entities.Farm", cx_f, cy_f, max_r=(23 if skeleton_f else hf_max_r), min_r=2, extra={"minFood": (1 if self.derule_macro else 16), "idealFood": 48}):
                     return True
-                if self._try_place_near(cc_id, "ZX.Entities.Farm", hx, hy, max_r=34, min_r=3, extra={"minFood": 14, "idealFood": 44}):
+                if self._try_place_near(cc_id, "ZX.Entities.Farm", hx, hy, max_r=(24 if skeleton_f else 34), min_r=3, extra={"minFood": (1 if self.derule_macro else 14), "idealFood": 44}):
                     return True
             if build_ready.get("ZX.Entities.FishermanCottage", False):
-                if self._try_place_near(cc_id, "ZX.Entities.FishermanCottage", cx_f, cy_f, max_r=28, min_r=2, extra={"minFood": 10, "idealFood": 18}):
+                if self._try_place_near(cc_id, "ZX.Entities.FishermanCottage", cx_f, cy_f, max_r=hf_max_r, min_r=2, extra={"minFood": (1 if self.derule_macro else 10), "idealFood": 18}):
                     return True
             if build_ready.get("ZX.Entities.HunterCottage", False):
-                if self._try_place_near(cc_id, "ZX.Entities.HunterCottage", cx_f, cy_f, max_r=28, min_r=2, extra={"minFood": 8, "idealFood": 18}):
+                if self._try_place_near(cc_id, "ZX.Entities.HunterCottage", cx_f, cy_f, max_r=hf_max_r, min_r=2, extra={"minFood": (1 if self.derule_macro else 8), "idealFood": 18}):
+                    return True
+            # Barren biome fallback (Desolated Wasteland / Volcanic maps where inner Hunter/Fisherman tiles yield 1..7 food)
+            if build_ready.get("ZX.Entities.FishermanCottage", False):
+                if self._try_place_near(cc_id, "ZX.Entities.FishermanCottage", cx_f, cy_f, max_r=hf_max_r, min_r=2, extra={"minFood": min_f_fb, "idealFood": 14}):
+                    return True
+            if build_ready.get("ZX.Entities.HunterCottage", False):
+                if self._try_place_near(cc_id, "ZX.Entities.HunterCottage", cx_f, cy_f, max_r=hf_max_r, min_r=2, extra={"minFood": min_f_fb, "idealFood": 14}):
                     return True
             return False
 
         if act_id == ACT_BUILD_WOOD:
-            cx_w, cy_w = (hx, hy) if reg_i == self.home_reg else (rx, ry)
-            ok = self._try_place_near(cc_id, "ZX.Entities.Sawmill", cx_w, cy_w, max_r=26, min_r=2, extra={"minWood": 5})
+            tot_u_w = sum(len(v) for v in u_dict.values())
+            n_tur_w = sum(len(b_dict.get(tn, [])) for tn in ("Ballista", "ShockingTower", "Executor"))
+            skel_w = (not self.derule_macro) and (tot_u_w < 8) and (int(obs.get("colonyDay", 0)) < 12) and (n_tur_w == 0)
+            cx_w, cy_w = (hx, hy) if (reg_i == self.home_reg or skel_w) else (rx, ry)
+            ok = self._try_place_near(cc_id, "ZX.Entities.Sawmill", cx_w, cy_w, max_r=(22 if skel_w else 28), min_r=2, extra={"minWood": (1 if self.derule_macro else 5)})
             if not ok:
-                ok = self._try_place_near(cc_id, "ZX.Entities.Sawmill", cx_w, cy_w, max_r=28, min_r=2, extra={"minWood": 2})
-            if not ok and reg_i != self.home_reg:
-                ok = self._try_place_near(cc_id, "ZX.Entities.Sawmill", hx, hy, max_r=28, min_r=2, extra={"minWood": 2})
+                ok = self._try_place_near(cc_id, "ZX.Entities.Sawmill", cx_w, cy_w, max_r=(24 if skel_w else 32), min_r=2, extra={"minWood": (1 if self.derule_macro else 2)})
+            if not ok and (not skel_w):
+                ok = self._try_place_near(cc_id, "ZX.Entities.Sawmill", hx, hy, max_r=36, min_r=2, extra={"minWood": (1 if self.derule_macro else 2)})
             return ok
 
         if act_id == ACT_BUILD_STONE:
-            ok = self._try_place_near(cc_id, "ZX.Entities.Quarry", rx, ry, max_r=28, min_r=0, extra={"minStone": 2})
+            tot_u_s = sum(len(v) for v in u_dict.values())
+            n_tur_s = sum(len(b_dict.get(tn, [])) for tn in ("Ballista", "ShockingTower", "Executor"))
+            skel_s = (not self.derule_macro) and (tot_u_s < 8) and (int(obs.get("colonyDay", 0)) < 12) and (n_tur_s == 0)
+            cx_s, cy_s = (hx, hy) if (reg_i == self.home_reg or skel_s) else (rx, ry)
+            ok = self._try_place_near(cc_id, "ZX.Entities.Quarry", cx_s, cy_s, max_r=(23 if skel_s else 28), min_r=0, extra={"minStone": (1 if self.derule_macro else 2)})
             if not ok:
-                ok = self._try_place_near(cc_id, "ZX.Entities.Quarry", hx, hy, max_r=36, min_r=2, extra={"minStone": 2})
+                ok = self._try_place_near(cc_id, "ZX.Entities.Quarry", hx, hy, max_r=(24 if skel_s else 36), min_r=2, extra={"minStone": (1 if self.derule_macro else 2)})
             if not ok:
-                ok = self._try_place_near(cc_id, "ZX.Entities.Quarry", hx, hy, max_r=36, min_r=2, extra={"minStone": 1})
+                ok = self._try_place_near(cc_id, "ZX.Entities.Quarry", hx, hy, max_r=(24 if skel_s else 36), min_r=2, extra={"minStone": 1})
+            if not ok and (float(self.graph.region_static[reg_i, 6]) > 0.0 or self.derule_macro):
+                # Vanilla Gold Quarry fallback when Stone veins are saturated or Gold vein targeted
+                ok = self._try_place_near(cc_id, "ZX.Entities.Quarry", cx_s, cy_s, max_r=28, min_r=0, extra={})
             return ok
 
         if act_id == ACT_BUILD_IRON:
@@ -2317,6 +3006,22 @@ class LiveOnnxAiController:
             return ok
 
         if act_id == ACT_BUILD_OIL:
+            self._last_oil_was_tech = False
+            if not build_ready.get("ZX.Entities.OilPlatform", False):
+                self._last_oil_was_tech = True
+                ex_oil = set(str(x) for x in obs["executedTechs"]) if "executedTechs" in obs and obs["executedTechs"] is not None else None
+                tc_oil = self._pick_tech_cmd(obs.get("techCmds") or [], ["ZX.Commands.TechOilPlatform"], exec_techs=ex_oil)
+                if tc_oil is not None:
+                    r_oil = self.client.try_call(
+                        "issue_command",
+                        {"type": 1, "commandName": tc_oil["cmdName"], "ids": [int(tc_oil["buildingId"])]},
+                        timeout=6.0,
+                    )
+                    if r_oil and r_oil.get("dispatched"):
+                        self._last_tech_start_h = cur_h
+                        self.techs_researched.append(f"D{obs['colonyDay']}:TechOilPlatform")
+                        return True
+                return False
             ok = self._try_place_near(cc_id, "ZX.Entities.OilPlatform", rx, ry, max_r=30, min_r=0, extra={"minOil": 1})
             if not ok:
                 ok = self._try_place_near(cc_id, "ZX.Entities.OilPlatform", hx, hy, max_r=44, min_r=2, extra={"minOil": 1})
@@ -2329,17 +3034,29 @@ class LiveOnnxAiController:
             eco_now = obs.get("economy") or {}
             if (
                 build_ready.get("ZX.Entities.PowerPlant", False)
-                and float(eco_now.get("workersFree", 0.0)) >= 12.0
-                and float(eco_now.get("woodProd", 0.0)) >= 14.0
+                and (self.derule_macro or (float(eco_now.get("workersFree", 0.0)) >= 12.0 and float(eco_now.get("woodProd", 0.0)) >= 14.0))
             ):
                 if reg_i != self.home_reg and self._try_place_near(cc_id, "ZX.Entities.PowerPlant", rx, ry, max_r=26, min_r=2):
                     return True
                 if self._try_place_near(cc_id, "ZX.Entities.PowerPlant", hx, hy, max_r=28, min_r=4):
                     return True
+            pend_pow_now = (
+                30.0 * sum(1 for b in (b_dict.get("MillWood") or []) if (not b["enabled"]) and (int(b["id"]) not in self._paused_bldg_ids))
+                + 60.0 * sum(1 for b in (b_dict.get("MillIron") or []) if (not b["enabled"]) and (int(b["id"]) not in self._paused_bldg_ids))
+                + 160.0 * sum(1 for b in (b_dict.get("PowerPlant") or []) if (not b["enabled"]) and (int(b["id"]) not in self._paused_bldg_ids))
+            )
+            has_ww_now = any(len(b_dict.get(fn) or []) > 0 for fn in ("WoodWorkshop", "StoneWorkshop", "Foundry"))
+            ex_t_now = obs.get("executedTechs")
+            has_farm_t_now = ("ZX.Commands.TechFarms" in ex_t_now) if ex_t_now is not None else (
+                bool(build_ready.get("ZX.Entities.Farm", False)) or (len(b_dict.get("Farm") or []) > 0)
+            )
+            early_single_mill_live = (not has_farm_t_now) or ((not has_ww_now) and (float(eco_now.get("woodProd", 0.0)) < 14.0))
+            eff_e_now = float(eco_now.get("energyFree", 30.0)) + pend_pow_now
             want_mills = (
                 2
                 if (
-                    float(eco_now.get("energyFree", 30.0)) < 20.0 * self.energy_mul
+                    (not early_single_mill_live)
+                    and eff_e_now < 20.0 * self.energy_mul
                     and float(eco_now.get("gold", 0.0)) >= 600.0
                     and float(eco_now.get("wood", 0.0)) >= 40.0
                     and float(eco_now.get("workersFree", 0.0)) >= 8.0
@@ -2359,16 +3076,43 @@ class LiveOnnxAiController:
             return placed_m > 0
 
         if act_id == ACT_BUILD_TECH_FACILITY:
-            fac_type = self._pick_next_facility(b_dict, build_ready)
-            if fac_type is None:
+            self._last_fac_was_tech = False
+            eco_fac = obs.get("economy") or {}
+            ex_fac = set(str(x) for x in obs["executedTechs"]) if "executedTechs" in obs and obs["executedTechs"] is not None else None
+            fac_step = self._pick_next_facility_step(
+                b_dict,
+                build_ready,
+                obs.get("techCmds") or [],
+                exec_techs=ex_fac,
+                colonists=float(eco_fac.get("colonists", 0.0)),
+                wood=float(eco_fac.get("wood", 0.0)),
+                stone=float(eco_fac.get("stone", 0.0)),
+                wkr_f=float(eco_fac.get("workersFree", 0.0)),
+            )
+            if fac_step is None:
                 return False
+            if fac_step[0] == "tech":
+                self._last_fac_was_tech = True
+                tc_f = fac_step[1]
+                r_fac = self.client.try_call(
+                    "issue_command",
+                    {"type": 1, "commandName": tc_f["cmdName"], "ids": [int(tc_f["buildingId"])]},
+                    timeout=6.0,
+                )
+                if r_fac and r_fac.get("dispatched"):
+                    self._last_tech_start_h = cur_h
+                    self.techs_researched.append(f"D{obs['colonyDay']}:{tc_f['cmdName'].split('.')[-1]}")
+                    return True
+                return False
+            fac_type = str(fac_step[1])
             if reg_i != self.home_reg and self._try_place_near(cc_id, fac_type, rx, ry, max_r=26, min_r=2):
                 return True
             return self._try_place_near(cc_id, fac_type, hx, hy, max_r=30, min_r=4)
 
         if act_id in (ACT_RESEARCH_ECON_TECH, ACT_RESEARCH_DEFENSE_TECH, ACT_RESEARCH_UNIT_TECH):
             plist = ECON_TECH_ORDER if act_id == ACT_RESEARCH_ECON_TECH else (DEF_TECH_ORDER if act_id == ACT_RESEARCH_DEFENSE_TECH else UNIT_TECH_ORDER)
-            tc = self._pick_tech_cmd(obs.get("techCmds") or [], plist)
+            ex_set = set(str(x) for x in obs["executedTechs"]) if "executedTechs" in obs and obs["executedTechs"] is not None else None
+            tc = self._pick_tech_cmd(obs.get("techCmds") or [], plist, exec_techs=ex_set)
             if tc is None:
                 return False
             res = self.client.try_call(
@@ -2465,13 +3209,13 @@ class LiveOnnxAiController:
             )
             chk_ang = math.atan2(cy - hy, cx - hx)
             is_wave_flank = bool(
-                self._last_wave_active
+                (self._last_wave_active or self._last_hrs_to_wave <= 24.0)
                 and (
                     self._last_wave_all_dir
                     or (self._last_wave_ang is not None and (0.5 + 0.5 * math.cos(chk_ang - self._last_wave_ang)) >= 0.65)
                 )
             )
-            is_late_seal = (cur_h / max(1.0, self.max_hours)) >= 0.65
+            is_late_seal = True if self.derule_macro else ((cur_h / max(1.0, self.max_hours)) >= 0.65)
             needs_wall_here = is_late_seal or is_wave_flank
 
             anchors_r: List[Tuple[float, float, float]] = [(self.home_xy[0], self.home_xy[1], 11.0)]
@@ -2511,6 +3255,17 @@ class LiveOnnxAiController:
                         return True
                 return False
 
+            def _record_placed_turret_link(b_t: str) -> None:
+                if self._last_parsed is None:
+                    return
+                sn_t = b_t.split(".")[-1]
+                bl_t = self._last_parsed["buildings"].get(sn_t) or []
+                if bl_t:
+                    last_b = bl_t[-1]
+                    self._turret_choke_links.append((int(chk_i), float(last_b["x"]), float(last_b["y"])))
+                    if len(self._turret_choke_links) > 64:
+                        self._turret_choke_links = self._turret_choke_links[-64:]
+
             # Mode 1 — Peacetime Midgame Perimeter Outpost (NO premature cliff-to-cliff walls!):
             # Deploy standalone outer Ballista/Shock/Executor OR WatchTowerWood!
             if not needs_wall_here:
@@ -2526,22 +3281,34 @@ class LiveOnnxAiController:
                         if build_ready.get(twr_t, False):
                             if self._try_place_near(cc_id, twr_t, px_t, py_t, max_r=11, min_r=0):
                                 placed_outpost = True
+                                _record_placed_turret_link(twr_t)
                                 break
                             if self._try_place_near(cc_id, twr_t, 0.5 * (px_t + hx), 0.5 * (py_t + hy), max_r=16, min_r=5):
                                 placed_outpost = True
+                                _record_placed_turret_link(twr_t)
                                 break
                             if self._try_place_near(cc_id, twr_t, sec_x, sec_y, max_r=14, min_r=4):
                                 placed_outpost = True
+                                _record_placed_turret_link(twr_t)
                                 break
                 elif build_ready.get("ZX.Entities.WatchTowerWood", False) and float(parsed["chk_wt_cnt"][chk_i]) < 1.0:
                     placed_outpost = self._try_place_near(cc_id, "ZX.Entities.WatchTowerWood", px_t, py_t, max_r=10, min_r=0)
+                    if placed_outpost:
+                        _record_placed_turret_link("ZX.Entities.WatchTowerWood")
                 if (not placed_outpost) and d_a > a_rad + 0.5 and _try_bridge_tesla_toward_choke():
                     return True
                 self.last_wall_chk_h[chk_i] = cur_h
                 return placed_outpost
 
-            # Mode 2 — Wave 1-2 Early Emergency TrapStakes Carpet (`def_tech == 0`, no Ballista yet!):
-            if is_wave_flank and (not is_late_seal) and (not turret_ready):
+            # Mode 2 — Wave 1-2 Early Emergency TrapStakes Carpet (`def_tech == 0` OR Wave-2 TrapStakes+Ballista synergy):
+            has_hi_turret = build_ready.get("ZX.Entities.ShockingTower", False) or build_ready.get("ZX.Entities.Executor", False)
+            want_trap_mode = (
+                is_wave_flank
+                and (not is_late_seal)
+                and (float(parsed["chk_trap_hp"][chk_i]) < 300.0)
+                and ((not turret_ready) or (bool(build_ready.get("ZX.Entities.TrapStakes", False)) and (not has_hi_turret)))
+            )
+            if want_trap_mode:
                 if build_ready.get("ZX.Entities.TrapStakes", False) and float(parsed["chk_trap_hp"][chk_i]) < 300.0:
                     px_t, py_t = _project_perimeter_pt()
                     tr_res = self.client.try_call(
@@ -2574,33 +3341,37 @@ class LiveOnnxAiController:
                             return True
 
             # Mode 3 — Wave-Time Emergency Walling OR Pre-Final-Swarm (`prog >= 0.65`) Full Sealing!
+            w_cx, w_cy = cx, cy
+            can_wall_m3 = bool(build_ready.get("ZX.Entities.WallWood", False) or build_ready.get("ZX.Entities.WallStone", False))
             if d_a > a_rad + 0.5:
-                # Choke is outside current EnergyGrid: bridge an EnergyWoodTower toward the choke first so walls & turrets unlock!
-                if _try_bridge_tesla_toward_choke():
-                    return True
-                if not turret_ready:
-                    self.last_wall_chk_h[chk_i] = cur_h - 4.0
-                    return False
-                twr_x, twr_y = _project_perimeter_pt()
-                d_hc_3 = max(1.0, math.hypot(cx - hx, cy - hy))
-                sec3_x = float(np.clip(hx + ((cx - hx) / d_hc_3) * 12.5, 8.0, self.n_cells - 8.0))
-                sec3_y = float(np.clip(hy + ((cy - hy) / d_hc_3) * 12.5, 8.0, self.n_cells - 8.0))
-                placed_turret = False
-                for twr_t in ("ZX.Entities.Executor", "ZX.Entities.ShockingTower", "ZX.Entities.Ballista"):
-                    if build_ready.get(twr_t, False):
-                        if self._try_place_near(cc_id, twr_t, twr_x, twr_y, max_r=11, min_r=0):
-                            placed_turret = True
-                            break
-                        if self._try_place_near(cc_id, twr_t, 0.5 * (twr_x + hx), 0.5 * (twr_y + hy), max_r=16, min_r=5):
-                            placed_turret = True
-                            break
-                        if self._try_place_near(cc_id, twr_t, sec3_x, sec3_y, max_r=14, min_r=4):
-                            placed_turret = True
-                            break
-                self.last_wall_chk_h[chk_i] = cur_h
-                return placed_turret
+                if not is_wave_flank:
+                    # Peacetime sealing: bridge an EnergyWoodTower toward the outer choke when affordable; otherwise
+                    # fall through to powered perimeter projection when WallWood/Ballista is ready (`VO19 5/5 fail` fix!)
+                    if _try_bridge_tesla_toward_choke():
+                        return True
+                    if turret_ready:
+                        twr_x, twr_y = _project_perimeter_pt()
+                        d_hc_3 = max(1.0, math.hypot(cx - hx, cy - hy))
+                        sec3_x = float(np.clip(hx + ((cx - hx) / d_hc_3) * 12.5, 8.0, self.n_cells - 8.0))
+                        sec3_y = float(np.clip(hy + ((cy - hy) / d_hc_3) * 12.5, 8.0, self.n_cells - 8.0))
+                        for twr_t in ("ZX.Entities.Executor", "ZX.Entities.ShockingTower", "ZX.Entities.Ballista"):
+                            if build_ready.get(twr_t, False):
+                                if self._try_place_near(cc_id, twr_t, twr_x, twr_y, max_r=11, min_r=0):
+                                    self.last_wall_chk_h[chk_i] = cur_h
+                                    return True
+                                if self._try_place_near(cc_id, twr_t, 0.5 * (twr_x + hx), 0.5 * (twr_y + hy), max_r=16, min_r=5):
+                                    self.last_wall_chk_h[chk_i] = cur_h
+                                    return True
+                                if self._try_place_near(cc_id, twr_t, sec3_x, sec3_y, max_r=14, min_r=4):
+                                    self.last_wall_chk_h[chk_i] = cur_h
+                                    return True
+                    if not can_wall_m3:
+                        self.last_wall_chk_h[chk_i] = cur_h + 12.0
+                        return False
+                # Project wall/stakes onto the ALREADY-POWERED inner perimeter edge facing the choke!
+                w_cx, w_cy = _project_perimeter_pt()
 
-            dx_c, dy_c = hx - cx, hy - cy
+            dx_c, dy_c = hx - w_cx, hy - w_cy
             d_c = max(1.0, math.hypot(dx_c, dy_c))
             ux_in, uy_in = dx_c / d_c, dy_c / d_c
 
@@ -2611,7 +3382,7 @@ class LiveOnnxAiController:
             )
             w_probe = self.client.try_call(
                 "ai_local_grid_48",
-                {"buildingType": wall_t, "cx": float(cx), "cy": float(cy), "maxRadius": 14},
+                {"buildingType": wall_t, "cx": float(w_cx), "cy": float(w_cy), "maxRadius": 14},
                 timeout=6.0,
             )
             seg: Optional[Dict[str, Any]] = None
@@ -2623,9 +3394,13 @@ class LiveOnnxAiController:
                     )
                     if w_pick and w_pick.get("found"):
                         cand_pts.extend(w_pick.get("candidates") or [(float(w_pick["x"]), float(w_pick["y"]))])
-                cand_pts.append((float(cx), float(cy)))
+                cand_pts.append((float(w_cx), float(w_cy)))
+                allow_nw = bool(float(parsed["chk_wall_tier"][chk_i]) >= 0.5)
                 for px_w, py_w in cand_pts:
-                    seg = find_anchored_wall_line(w_probe, parsed, px_w, py_w, self.home_xy, min_cc_dist=9.0, min_span=2, max_span=18)
+                    seg = find_anchored_wall_line(
+                        w_probe, parsed, px_w, py_w, self.home_xy,
+                        min_cc_dist=9.0, min_span=2, max_span=18, allow_near_wall=allow_nw,
+                    )
                     if seg is not None:
                         break
 
@@ -2647,25 +3422,28 @@ class LiveOnnxAiController:
                 )
                 placed_any = bool(w_res and w_res.get("ok"))
                 if placed_any:
-                    cx, cy = float(seg["mid_x"]), float(seg["mid_y"])
-                    dx_c, dy_c = hx - cx, hy - cy
+                    w_cx, w_cy = float(seg["mid_x"]), float(seg["mid_y"])
+                    dx_c, dy_c = hx - w_cx, hy - w_cy
                     d_c = max(1.0, math.hypot(dx_c, dy_c))
                     ux_in, uy_in = dx_c / d_c, dy_c / d_c
             if not placed_any and float(parsed["chk_wall_tier"][chk_i]) < 0.5 and not turret_ready:
-                self.last_wall_chk_h[chk_i] = cur_h
+                # Longer backoff (16h total) when an open choke has no anchorable wall line (`BR16`/`BR17` 22-32x retry fix!)
+                self.last_wall_chk_h[chk_i] = cur_h + 12.0
                 return False
 
             if placed_any or float(parsed["chk_wall_tier"][chk_i]) >= 0.5 or turret_ready:
                 offset_in = 4.5 if (placed_any or float(parsed["chk_wall_tier"][chk_i]) >= 0.5) else 2.5
-                twr_x = cx + ux_in * offset_in
-                twr_y = cy + uy_in * offset_in
+                twr_x = w_cx + ux_in * offset_in
+                twr_y = w_cy + uy_in * offset_in
                 for twr_t in ("ZX.Entities.Executor", "ZX.Entities.ShockingTower", "ZX.Entities.Ballista"):
                     if build_ready.get(twr_t, False):
                         if self._try_place_near(cc_id, twr_t, twr_x, twr_y, max_r=11, min_r=0):
                             placed_any = True
+                            _record_placed_turret_link(twr_t)
                             break
                         if self._try_place_near(cc_id, twr_t, 0.5 * (twr_x + hx), 0.5 * (twr_y + hy), max_r=16, min_r=5):
                             placed_any = True
+                            _record_placed_turret_link(twr_t)
                             break
             self.last_wall_chk_h[chk_i] = cur_h
             return placed_any
@@ -2676,21 +3454,76 @@ class LiveOnnxAiController:
                 or (self._last_hrs_to_wave <= 10.0 and self._last_wave_ang is not None)
                 or self._last_hrs_to_wave <= 6.0
             )
-            squad = self.micro.get_macro_squad(parsed, "garrison", wave_imminent=wave_imm)
+            squad = self.micro.get_macro_squad(parsed, "garrison", wave_imminent=wave_imm, derule_macro=self.derule_macro)
             if not squad:
                 return False
             cx, cy = float(self.chk_static[chk_i, 1]), float(self.chk_static[chk_i, 2])
-            dx, dy = hx - cx, hy - cy
-            d = max(1.0, math.hypot(dx, dy))
-            tx = float(np.clip(cx + dx / d * 5.0, 8.0, self.n_cells - 8.0))
-            ty = float(np.clip(cy + dy / d * 5.0, 8.0, self.n_cells - 8.0))
+            gar_anchors: List[Tuple[float, float, float]] = [(hx, hy, 11.5)]
+            for tw in (parsed["buildings"].get("EnergyWoodTower") or []):
+                if tw.get("enabled"):
+                    gar_anchors.append((float(tw["x"]), float(tw["y"]), 9.5))
+            ax_g, ay_g, rad_g = min(gar_anchors, key=lambda p: (p[0] - cx) ** 2 + (p[1] - cy) ** 2)
+            d_ag = math.hypot(cx - ax_g, cy - ay_g)
+            if d_ag <= rad_g + 1.5:
+                dx, dy = hx - cx, hy - cy
+                d = max(1.0, math.hypot(dx, dy))
+                raw_tx, raw_ty = cx + dx / d * 4.5, cy + dy / d * 4.5
+            else:
+                # Choke is beyond current powered territory: rally just inside the colony's powered defense rim
+                # (aligned with Mode-2/Mode-3 perimeter wall/turret/stakes) instead of isolated open wilderness!
+                ux_g, uy_g = (cx - ax_g) / max(1.0, d_ag), (cy - ay_g) / max(1.0, d_ag)
+                rim_x = ax_g + ux_g * max(4.0, rad_g - 1.5)
+                rim_y = ay_g + uy_g * max(4.0, rad_g - 1.5)
+                dx, dy = hx - rim_x, hy - rim_y
+                d = max(1.0, math.hypot(dx, dy))
+                raw_tx, raw_ty = rim_x + dx / d * 2.5, rim_y + dy / d * 2.5
+                if math.hypot(raw_tx - hx, raw_ty - hy) < 8.0:
+                    d_hc = max(1.0, math.hypot(cx - hx, cy - hy))
+                    raw_tx = hx + (cx - hx) / d_hc * 10.0
+                    raw_ty = hy + (cy - hy) / d_hc * 10.0
+            tx = float(np.clip(raw_tx, 8.0, self.n_cells - 8.0))
+            ty = float(np.clip(raw_ty, 8.0, self.n_cells - 8.0))
+            if (not wave_imm) and (not self.derule_macro):
+                # Peacetime chokepoint garrison (`live_run91h` fix):
+                # 1. Never send the lone noisy early `SoldierRegular` (`60` noise/s) out to a peacetime outer rim
+                #    (`17c` from CC) before Snipers or >=2 Soldiers exist — his gunfire wakes entire Runner forests!
+                # 2. Slice at most half of the surplus reserve onto one peacetime chokepoint so other flanks stay reinforced!
+                n_sol_all = len(parsed["units"].get("Soldier") or [])
+                n_sni_all = len(parsed["units"].get("Sniper") or [])
+                if n_sol_all <= 1 and n_sni_all == 0:
+                    quiet_sq = [u for u in squad if str(u.get("type", "")) != "SoldierRegular" and str(u.get("type", "")) != "Soldier"]
+                    if quiet_sq:
+                        squad = quiet_sq
+                squad.sort(key=lambda u: (float(u["x"]) - tx) ** 2 + (float(u["y"]) - ty) ** 2)
+                if len(squad) >= 4:
+                    squad = squad[: max(2, (len(squad) + 1) // 2)]
             s_ids = [int(u["id"]) for u in squad]
+            if isinstance(self.micro, NeuralTacticalMicro) and getattr(self.micro, "v7_mode", False):
+                # Micro v7/v10 runs continuously at 3Hz over native atomic commands + UI-honest `wave_dir`:
+                # NEVER freeze neural Micro for 8s or hijack all units with a blind raw Attack command!
+                # Deliver Macro's garrison intent cleanly through Micro's goal observation channel.
+                if wave_imm:
+                    self.active_clear_squads.clear()
+                    self.active_clear_reg = -1
+                    self.micro.clear_unit_goals()
+                    self.micro.set_macro_goal(
+                        GOAL_GARRISON_CHOKE,
+                        tx,
+                        ty,
+                        urgency=0.95,
+                        is_wave=True,
+                    )
+                else:
+                    self.micro.set_unit_goals(s_ids, GOAL_GARRISON_CHOKE, tx, ty, urgency=0.70, duration_s=56.0)
+                self.garrisoned_chk = chk_i
+                self.last_garrison_h = cur_h
+                return True
             res = self.client.try_call(
                 "issue_command",
                 {"type": 2, "commandName": "ZX.Commands.Attack", "ids": s_ids, "x": tx, "y": ty},
                 timeout=5.0,
             )
-            self.micro.notify_macro_order(s_ids, duration_s=8.0)
+            self.micro.notify_macro_order(s_ids, duration_s=8.0 if wave_imm else 2.5)
             if isinstance(self.micro, NeuralTacticalMicro):
                 if wave_imm:
                     # Active/imminent wave: recall all clearing squads and rally the full army to the threatened choke!
@@ -2705,9 +3538,8 @@ class LiveOnnxAiController:
                         is_wave=True,
                     )
                 else:
-                    # Peacetime garrison (`live_run71e` fix!): route ONLY the surplus reserve slice `s_ids`
-                    # via `set_unit_goals` so perimeter guards stay on `GOAL_PATROL_DEFEND` across ALL flanks!
-                    self.micro.set_unit_goals(s_ids, GOAL_GARRISON_CHOKE, tx, ty, urgency=0.70, duration_s=28.0)
+                    # Peacetime garrison: 16.0 colony hours = 56.0 game-seconds (`3.5 s/h`) matching expiry!
+                    self.micro.set_unit_goals(s_ids, GOAL_GARRISON_CHOKE, tx, ty, urgency=0.70, duration_s=56.0)
             else:
                 if wave_imm:
                     self.active_clear_squads.clear()
@@ -2734,8 +3566,54 @@ class LiveOnnxAiController:
                     int(uid) for uid in (self.active_clear_squads.get(reg_i, {}).get("unit_ids") or [])
                     if int(uid) in live_by_id
                 ]
-                free_pool = [u for u in all_c if int(u["id"]) not in assigned_other and int(u["id"]) not in set(cur_same_ids)]
-                free_pool.sort(key=lambda u: (float(u["x"]) - rx) ** 2 + (float(u["y"]) - ry) ** 2)
+                sentry_ids: set[int] = set()
+                if (not self.derule_macro) and isinstance(self.micro, NeuralTacticalMicro) and (not self._last_wave_active):
+                    sentry_ids = set(self.micro.get_peacetime_sector_sentry_ids(parsed))
+                    r_cnt_cl = len(parsed["units"].get("Ranger") or [])
+                    s_list_cl = parsed["units"].get("Soldier") or []
+                    if len(all_c) <= 6 and r_cnt_cl >= 2 and len(s_list_cl) == 1:
+                        sentry_ids.add(int(s_list_cl[0]["id"]))
+                # Fixed `home_reg` centroid bug: when clearing `home_reg`, NEVER aim at CC `(hx, hy)`!
+                # Aim outward at the nearest visible enemy cluster, priority unpowered vein, or frontier ring in `home_reg`.
+                clr_rx, clr_ry = rx, ry
+                if reg_i == self.home_reg:
+                    vis_e_cl = [
+                        (float(ve[1]), float(ve[2]))
+                        for ve in (obs.get("visibleEnemies") or [])
+                        if len(ve) >= 3 and math.hypot(float(ve[1]) - hx, float(ve[2]) - hy) >= 8.0
+                    ]
+                    if vis_e_cl:
+                        clr_rx, clr_ry = min(vis_e_cl, key=lambda p: (p[0] - hx) ** 2 + (p[1] - hy) ** 2)
+                    else:
+                        pri_cl = (
+                            self._find_priority_unpowered_veins(obs, parsed, net_inputs.get("_exp32"), net_inputs.get("_eng32"))
+                            if "_exp32" in net_inputs
+                            else []
+                        )
+                        if pri_cl:
+                            clr_rx, clr_ry = pri_cl[0]
+                        else:
+                            ang_cl = (float(cur_h) * 0.35) % (2.0 * math.pi)
+                            clr_rx = float(np.clip(hx + math.cos(ang_cl) * 20.0, 8.0, self.n_cells - 8.0))
+                            clr_ry = float(np.clip(hy + math.sin(ang_cl) * 20.0, 8.0, self.n_cells - 8.0))
+                raw_free_pool = [
+                    u for u in all_c
+                    if int(u["id"]) not in assigned_other and int(u["id"]) not in set(cur_same_ids)
+                ]
+                surplus_pool = [u for u in raw_free_pool if int(u["id"]) not in sentry_ids]
+                if surplus_pool or cur_same_ids or self.active_clear_squads:
+                    free_pool = surplus_pool
+                else:
+                    # Skeleton opening (`all_c <= open_sectors`) with 0 clearing squads yet: allow at most 1 Ranger
+                    # already standing on the `(clr_rx, clr_ry)` hemisphere so opposite un-towered Tent flanks stay guarded!
+                    hemi_r = [
+                        u for u in raw_free_pool
+                        if u.get("type") == "Ranger"
+                        and ((float(u["x"]) - hx) * (clr_rx - hx) + (float(u["y"]) - hy) * (clr_ry - hy)) >= 0.0
+                    ]
+                    hemi_r.sort(key=lambda u: (float(u["x"]) - clr_rx) ** 2 + (float(u["y"]) - clr_ry) ** 2)
+                    free_pool = hemi_r[:1]
+                free_pool.sort(key=lambda u: (float(u["x"]) - clr_rx) ** 2 + (float(u["y"]) - clr_ry) ** 2)
 
                 new_ids: List[int] = []
                 if reg_i in self.active_clear_squads and cur_same_ids:
@@ -2747,8 +3625,12 @@ class LiveOnnxAiController:
                         rel_ids = [int(uid) for uid in (self.active_clear_squads.pop(smallest_r).get("unit_ids") or []) if int(uid) in live_by_id]
                         if isinstance(self.micro, NeuralTacticalMicro) and rel_ids:
                             self.micro.clear_unit_goals(rel_ids)
-                        free_pool.extend(live_by_id[uid] for uid in rel_ids if uid not in {int(u["id"]) for u in free_pool})
-                        free_pool.sort(key=lambda u: (float(u["x"]) - rx) ** 2 + (float(u["y"]) - ry) ** 2)
+                        free_pool.extend(
+                            live_by_id[uid]
+                            for uid in rel_ids
+                            if uid not in sentry_ids and uid not in {int(u["id"]) for u in free_pool}
+                        )
+                        free_pool.sort(key=lambda u: (float(u["x"]) - clr_rx) ** 2 + (float(u["y"]) - clr_ry) ** 2)
                     if len(free_pool) >= 4:
                         n_take = max(2, len(free_pool) // 2)
                         new_ids = [int(u["id"]) for u in free_pool[:n_take]]
@@ -2760,7 +3642,7 @@ class LiveOnnxAiController:
                         big_r = max(self.active_clear_squads.keys(), key=lambda r_k: len(self.active_clear_squads[r_k].get("unit_ids") or []))
                         big_ids = [int(uid) for uid in (self.active_clear_squads[big_r].get("unit_ids") or []) if int(uid) in live_by_id]
                         if len(big_ids) >= 4:
-                            big_ids.sort(key=lambda uid: (float(live_by_id[uid]["x"]) - rx) ** 2 + (float(live_by_id[uid]["y"]) - ry) ** 2)
+                            big_ids.sort(key=lambda uid: (float(live_by_id[uid]["x"]) - clr_rx) ** 2 + (float(live_by_id[uid]["y"]) - clr_ry) ** 2)
                             half_n = len(big_ids) // 2
                             new_ids = big_ids[:half_n]
                             self.active_clear_squads[big_r]["unit_ids"] = big_ids[half_n:]
@@ -2769,7 +3651,7 @@ class LiveOnnxAiController:
                 combat = [live_by_id[uid] for uid in new_ids if uid in live_by_id]
                 mx = float(np.mean([u["x"] for u in combat]))
                 my = float(np.mean([u["y"] for u in combat]))
-                dx, dy = rx - mx, ry - my
+                dx, dy = clr_rx - mx, clr_ry - my
                 d = max(1.0, math.hypot(dx, dy))
                 step = min(13.0, d)
                 tx = float(np.clip(mx + dx / d * step, 8.0, self.n_cells - 8.0))
@@ -2779,16 +3661,17 @@ class LiveOnnxAiController:
                     {"type": 2, "commandName": "ZX.Commands.Attack", "ids": new_ids, "x": tx, "y": ty},
                     timeout=5.0,
                 )
-                self.micro.notify_macro_order(new_ids, duration_s=5.0)
+                self.micro.notify_macro_order(new_ids, duration_s=2.5)
                 if isinstance(self.micro, NeuralTacticalMicro):
-                    self.micro.set_unit_goals(new_ids, GOAL_CLEAR_PUSH, tx, ty, urgency=0.70, duration_s=24.0)
+                    # Fixed seconds-vs-hours mismatch: 24.0 colony hours = 84.0 game-seconds (`3.5 s/h`) matching `expired_sq`!
+                    self.micro.set_unit_goals(new_ids, GOAL_CLEAR_PUSH, tx, ty, urgency=0.70, duration_s=84.0)
                 self.active_clear_squads[reg_i] = {"unit_ids": new_ids, "tx": tx, "ty": ty, "started_h": cur_h}
                 self.active_clear_reg = reg_i
                 self.last_clear_order_h = cur_h
                 return bool(res and res.get("dispatched"))
 
-            combat = self.micro.get_macro_squad(parsed, "clear")
-            if len(combat) < 3:
+            combat = self.micro.get_macro_squad(parsed, "clear", derule_macro=self.derule_macro)
+            if len(combat) < (1 if self.derule_macro else 3):
                 return False
             mx = float(np.mean([u["x"] for u in combat]))
             my = float(np.mean([u["y"] for u in combat]))
@@ -2805,7 +3688,7 @@ class LiveOnnxAiController:
             )
             self.micro.notify_macro_order(c_ids, duration_s=6.0)
             if isinstance(self.micro, NeuralTacticalMicro):
-                self.micro.set_unit_goals(c_ids, GOAL_CLEAR_PUSH, tx, ty, urgency=0.65, duration_s=24.0)
+                self.micro.set_unit_goals(c_ids, GOAL_CLEAR_PUSH, tx, ty, urgency=0.65, duration_s=84.0)
             self.active_clear_reg = reg_i
             self.last_clear_order_h = cur_h
             return bool(res and res.get("dispatched"))
@@ -2844,6 +3727,15 @@ class LiveOnnxAiController:
 
         if act_id == ACT_PAUSE_FACILITY:
             # Exact `ZXRules.dat` `CanBeDisabled=Y`: ONLY Quarry / AdvancedQuarry / Sawmill / OilPlatform!
+            eco_pf = obs.get("economy") or {}
+            en_saw_pf = sum(1 for b in (b_dict.get("Sawmill") or []) if bool(b.get("enabled")))
+            skip_sole_saw = (
+                (not self.derule_macro)
+                and en_saw_pf <= 1
+                and float(eco_pf.get("wood", 0.0)) < 20.0
+                and float(eco_pf.get("workersFree", 0.0)) >= 4.0
+                and (not bool(b_dict.get("Market")))
+            )
             cand_p: Optional[Tuple[Dict[str, Any], float, float, int]] = None
             ext_specs = (
                 ("Quarry", 4.0, 4.0),
@@ -2852,6 +3744,8 @@ class LiveOnnxAiController:
                 ("OilPlatform", 10.0, 30.0),
             )
             for ext_n, ewk, een in ext_specs:
+                if ext_n == "Sawmill" and skip_sole_saw:
+                    continue
                 en_ext = [
                     b for b in (b_dict.get(ext_n) or [])
                     if bool(b.get("enabled")) and int(b["id"]) > 0 and self._nearest_reg(float(b["x"]), float(b["y"])) == reg_i
@@ -2862,6 +3756,8 @@ class LiveOnnxAiController:
                     break
             if cand_p is None:
                 for ext_n, ewk, een in ext_specs:
+                    if ext_n == "Sawmill" and skip_sole_saw:
+                        continue
                     en_ext = [b for b in (b_dict.get(ext_n) or []) if bool(b.get("enabled")) and int(b["id"]) > 0]
                     if en_ext:
                         chosen_b = min(en_ext, key=lambda b: (float(b["x"]) - rx) ** 2 + (float(b["y"]) - ry) ** 2)
@@ -2937,24 +3833,70 @@ class LiveOnnxAiController:
             dx_s, dy_s = skull_xy[0] - hx_w, skull_xy[1] - hy_w
             if math.hypot(dx_s, dy_s) >= 2.0:
                 wave_ang_est = math.atan2(dy_s, dx_s)
+                self._latched_wave_ang = wave_ang_est
+            if self._latched_wave_spawn_h < cur_hours - 30.0:
+                self._latched_wave_spawn_h = cur_hours
+            self._active_wave_linger_until_h = max(self._active_wave_linger_until_h, cur_hours + 20.0)
+            self._latched_wave_all_dir = is_all_dir
         elif cd_active:
             wave_active_now = True
             hrs_to_wave = max(0.0, cd_hrs) if cd_hrs >= 0.0 else 8.0
             if (not is_all_dir) and len(ann_vec) >= 2 and math.hypot(float(ann_vec[0]), float(ann_vec[1])) > 0.1:
                 wave_ang_est = math.atan2(float(ann_vec[1]), float(ann_vec[0]))
+                self._latched_wave_ang = wave_ang_est
+            self._latched_wave_spawn_h = cur_hours + hrs_to_wave
+            self._active_wave_linger_until_h = max(self._active_wave_linger_until_h, self._latched_wave_spawn_h + 24.0)
+            self._latched_wave_all_dir = is_all_dir
         else:
-            if next_sw_day > 0:
-                hrs_to_wave = min(240.0, max(0.0, next_sw_day * 24.0 - cur_hours))
+            # UI-honest post-spawn wave combat latch: once the minimap skull icon disappears upon swarm arrival,
+            # keep `wave_active_now` & latched flank direction active until the marching swarm arrives (+12h) AND
+            # visible mobile wave zombies within 44c of CC drop < 5 (1:1 parity with `active_wave_remaining_btk > 0.5`!).
+            in_post_spawn_window = (
+                self._latched_wave_spawn_h > 0.0
+                and (self._latched_wave_spawn_h - 1.5) <= cur_hours < self._active_wave_linger_until_h
+            )
+            vis_near_w = 0
+            if in_post_spawn_window:
+                for ve in (obs.get("visibleEnemies") or []):
+                    if len(ve) >= 3 and int(ve[0]) != 8:
+                        if (float(ve[1]) - hx_w) ** 2 + (float(ve[2]) - hy_w) ** 2 <= 1936.0:
+                            vis_near_w += 1
+            if in_post_spawn_window and (cur_hours < (self._latched_wave_spawn_h + 12.0) or vis_near_w >= 5):
+                wave_active_now = True
+                hrs_to_wave = 0.0
+                wave_ang_est = self._latched_wave_ang
+                is_all_dir = self._latched_wave_all_dir
             else:
-                for wh in self.wave_hours:
-                    if wh > cur_hours:
-                        hrs_to_wave = min(240.0, wh - cur_hours)
-                        break
+                if in_post_spawn_window:
+                    self._active_wave_linger_until_h = cur_hours
+                if next_sw_day > 0:
+                    hrs_to_wave = min(240.0, max(0.0, next_sw_day * 24.0 - cur_hours))
+                else:
+                    for wh in self.wave_hours:
+                        if wh > cur_hours:
+                            hrs_to_wave = min(240.0, wh - cur_hours)
+                            break
 
         if wave_active_now and (not self._prev_wave_active):
             self.last_wall_chk_h.clear()
             self.failed_act_cooldown_h.pop(ACT_GARRISON_CHOKEPOINT, None)
             self.failed_act_cooldown_h.pop(ACT_FORTIFY_CHOKEPOINT, None)
+            # Clear stale pre-wave peacetime garrison / clear targets so Micro v7 never receives a stale
+            # opposite-flank peacetime choke contradicting the newly announced UI wave skull direction!
+            self.garrisoned_chk = -1
+            if hasattr(self, "active_clear_squads") and self.active_clear_squads is not None:
+                self.active_clear_squads.clear()
+            self.active_clear_reg = -1
+            micro_obj = getattr(self, "micro", None)
+            if isinstance(micro_obj, NeuralTacticalMicro) and getattr(micro_obj, "v7_mode", False):
+                micro_obj.clear_unit_goals()
+                micro_obj.set_macro_goal(
+                    GOAL_PATROL_DEFEND,
+                    self.home_xy[0],
+                    self.home_xy[1],
+                    urgency=0.50,
+                    is_wave=True,
+                )
         self._prev_wave_active = wave_active_now
         self._last_hrs_to_wave = hrs_to_wave
         self._last_wave_active = wave_active_now
@@ -3024,8 +3966,58 @@ class LiveOnnxAiController:
                         self.micro.notify_macro_order(assigned_ids, duration_s=4.0, now_t=now_gar_t)
 
         if isinstance(self.micro, NeuralTacticalMicro):
-            self.micro.is_wave = 1.0 if self._last_wave_active else 0.0
-            if (
+            if hasattr(self.micro, "set_wave_ui_state"):
+                self.micro.set_wave_ui_state(
+                    self._last_wave_active,
+                    self._last_wave_ang,
+                    self._last_wave_all_dir,
+                    self._last_hrs_to_wave,
+                )
+            else:
+                self.micro.is_wave = 1.0 if self._last_wave_active else 0.0
+            if getattr(self.micro, "v7_mode", False):
+                # Micro v7 consumes `wave_dir / wave_has_dir / wave_countdown` directly in `self_feat[46..49]`
+                # -> ZERO rule-based `goal_pos` wave-projection hijacking!
+                if (
+                    (not self._last_wave_active)
+                    and self._last_hrs_to_wave > 24.0
+                    and self.active_clear_reg < 0
+                    and self.garrisoned_chk < 0
+                    and cur_h >= self._retreat_until_h
+                    and self.micro.goal_type != GOAL_CLEAR_PUSH
+                ):
+                    self.micro.goal_type = GOAL_PATROL_DEFEND
+                    self.micro.goal_pos = self.home_xy
+                    self.micro.macro_urgency = 0.50
+                return self.micro.step(obs, parsed)
+            if self._last_wave_active and (self._last_wave_ang is not None) and (not self._last_wave_all_dir):
+                # UI-honest wave-skull flank alignment (`live_run91n` Wave-1 wrong-choke fix):
+                # When the official minimap red skull announces the incoming swarm vector `self._last_wave_ang`,
+                # ensure any pre-wave peacetime `unit_goals` on a DIFFERENT flank (`> 38 deg` off) are released
+                # and `goal_pos` anchors just inside our powered perimeter facing the announced swarm!
+                hx_w2, hy_w2 = self.home_xy
+                w_ang = float(self._last_wave_ang)
+                w_ux, w_uy = math.cos(w_ang), math.sin(w_ang)
+                cur_gx, cur_gy = self.micro.goal_pos
+                cur_gd = math.hypot(cur_gx - hx_w2, cur_gy - hy_w2)
+                cur_cos = ((cur_gx - hx_w2) * w_ux + (cur_gy - hy_w2) * w_uy) / max(1.0, cur_gd) if cur_gd >= 4.0 else -1.0
+                if self.micro.goal_type != GOAL_GARRISON_CHOKE or cur_cos < 0.78:
+                    best_proj = 10.5
+                    for b_list_w in (parsed.get("buildings") or {}).values():
+                        for bw in b_list_w:
+                            if not bw.get("enabled", True):
+                                continue
+                            rx_w, ry_w = float(bw["x"]) - hx_w2, float(bw["y"]) - hy_w2
+                            rd_w = math.hypot(rx_w, ry_w)
+                            if 5.0 <= rd_w <= 34.0 and (rx_w * w_ux + ry_w * w_uy) / rd_w >= 0.72:
+                                best_proj = max(best_proj, min(30.0, rd_w - 1.5))
+                    wx_r = float(np.clip(hx_w2 + w_ux * best_proj, 8.0, self.n_cells - 8.0))
+                    wy_r = float(np.clip(hy_w2 + w_uy * best_proj, 8.0, self.n_cells - 8.0))
+                    self.active_clear_squads.clear()
+                    self.active_clear_reg = -1
+                    self.micro.clear_unit_goals()
+                    self.micro.set_macro_goal(GOAL_GARRISON_CHOKE, wx_r, wy_r, urgency=0.95, is_wave=True)
+            elif (
                 (not self._last_wave_active)
                 and self._last_hrs_to_wave > 24.0
                 and self.active_clear_reg < 0
@@ -3082,8 +4074,12 @@ class LiveOnnxAiController:
         last_obs: Dict[str, Any] = {}
         step_idx = 0
         consec_obs_fail = 0
+        iter_wall_ema = 0.04
+        cur_target_speed = self.sim_speed
+        last_combat_wall = -1e9
 
         while (time.time() - t_start) < max_minutes * 60.0:
+            iter_t0 = time.perf_counter()
             obs = self.client.try_call("ai_live_obs", {}, timeout=12.0)
             if not obs or not obs.get("ok"):
                 consec_obs_fail += 1
@@ -3139,15 +4135,51 @@ class LiveOnnxAiController:
                     flush=True,
                 )
 
-            # Auto-unpause whenever no active selectable Mayor popup is waiting, and keep simulation speed steady!
+            # Auto-unpause whenever no active selectable Mayor popup is waiting, and enforce adaptive tactical speed:
+            # Keeps full turbo speed (`self.sim_speed`, up to 16x) during quiet peacetime, while throttling cleanly
+            # during active close-range combat/waves so `Micro v5_3` always receives `<= 0.25s` in-game control ticks!
             if obs.get("paused") and ((not obs.get("mayorWindowOpen")) or mayor_stuck):
                 self.client.try_call("set_paused", {"paused": False}, timeout=4.0)
-                self.client.try_call("set_game_speed", {"speed": self.sim_speed}, timeout=4.0)
-            elif not obs.get("paused") and abs(float(obs.get("gameSpeed", 1.0)) - self.sim_speed) > 0.4:
-                self.client.try_call("set_game_speed", {"speed": self.sim_speed}, timeout=4.0)
+                self.client.try_call("set_game_speed", {"speed": cur_target_speed}, timeout=4.0)
 
             # Unlimited dynamic task-group reactive micro (~0.25s cadence)
             self.run_reactive_defense_micro(obs, parsed)
+
+            _emin_b = getattr(self.micro, "_last_e_min_b_d", None)
+            _ewat = getattr(self.micro, "_last_e_wat", None)
+            _eawk = getattr(self.micro, "_last_e_awake", None)
+            if _emin_b is not None and _ewat is not None and len(_emin_b) == len(_ewat):
+                if _eawk is not None and len(_eawk) == len(_ewat):
+                    # Trigger tactical speed on any very-close enemy (<=7.5c) or AWAKE enemy approaching buildings (<=12.5c);
+                    # sleeping outer-ring zombies at 7.5-12.5c (permanent on 900% VO19 Day 0) do not lock peacetime speed.
+                    _close_vis = bool(
+                        np.any((_ewat > 0.5) & ((_emin_b <= 7.5) | ((_eawk > 0.5) & (_emin_b <= 12.5))))
+                    )
+                else:
+                    _close_vis = bool(np.any((_ewat > 0.5) & (_emin_b <= 8.5)))
+            else:
+                _close_vis = False
+            _fl_press = float(
+                getattr(self.micro, "frontline_pressure_ema", getattr(self.micro, "frontline_pressure", 0.0))
+            )
+            _combat_now = bool(
+                self._last_wave_active
+                or bool(getattr(self.micro, "bldg_under_atk_map", None))
+                or _fl_press >= 0.20
+                or _close_vis
+            )
+            if _combat_now:
+                last_combat_wall = now_wall
+            if self.sim_speed > 2.0 and (_combat_now or (now_wall - last_combat_wall) < 2.0):
+                # Cap tactical speed so `target_speed * iter_wall_ema <= 0.24s` (exact ~4 Hz Micro training cadence!)
+                max_tac = 0.24 / max(0.025, iter_wall_ema)
+                cur_target_speed = float(np.clip(max_tac, 1.0, min(self.sim_speed, 5.0)))
+            else:
+                # Peacetime ceiling still respects Micro loop responsiveness (`<= 0.45s` game-time per poll)
+                max_peace = 0.45 / max(0.025, iter_wall_ema)
+                cur_target_speed = float(np.clip(max_peace, 1.0, self.sim_speed))
+            if not obs.get("paused") and abs(float(obs.get("gameSpeed", 1.0)) - cur_target_speed) > 0.45:
+                self.client.try_call("set_game_speed", {"speed": round(cur_target_speed, 2)}, timeout=4.0)
 
             # v24 1:1 Parity with surrogate_env.py: 0h Multi-Action Burst (up to 8 commands until Wait_SaveGold)
             # + 1h Event-Driven Wakeup (max 4.0h silent wait; wakes at >=1.0h on 8h econ tick, build/tech finish,
@@ -3231,7 +4263,7 @@ class LiveOnnxAiController:
                     )
                     if ok:
                         if act_id == ACT_EXPAND_TESLA and 0 <= int(tgt_id) < MAX_REGIONS:
-                            self._tesla_bridge_pend_h[int(tgt_id)] = cur_h + 8.5
+                            self._tesla_bridge_events.append((int(tgt_id), cur_h + 8.5))
                         prev_cmd_ok = True
                         self.exec_success[act_name] += 1
                         ok_actions += 1
@@ -3247,46 +4279,113 @@ class LiveOnnxAiController:
                         n_tes_now = int(net_in.get("_n_en_teslas", 0))
                         if act_id == ACT_BUILD_FOOD and tgt_id < MAX_REGIONS and not br_now.get("ZX.Entities.Farm", False):
                             hf_tag_now = -(len(b_dict.get("HunterCottage", [])) + len(b_dict.get("FishermanCottage", [])))
-                            self.hunter_fish_saturated[int(tgt_id)] = (n_tes_now, cur_h + 24.0, hf_tag_now)
+                            self.hunter_fish_saturated[int(tgt_id)] = (n_tes_now, cur_h + 96.0, hf_tag_now)
+                            tot_u_sf = sum(len(v) for v in u_dict.values())
+                            n_tur_sf = (
+                                len(b_dict.get("Ballista", []))
+                                + len(b_dict.get("ShockingTower", []))
+                                + len(b_dict.get("Executor", []))
+                            )
+                            if (not self.derule_macro) and (int(tgt_id) == self.home_reg or (tot_u_sf < 8 and day < 12 and n_tur_sf == 0)):
+                                # `(hx, hy, max_r=25..28)` already searched the entire inner colony ring: propagate
+                                # Hunter/Fisherman saturation across inner regions (`d_cc <= 28`) until a NEW Tesla expands the grid!
+                                for rk_f in range(MAX_REGIONS):
+                                    if math.hypot(float(self.reg_cent[rk_f, 0]) - self.home_xy[0], float(self.reg_cent[rk_f, 1]) - self.home_xy[1]) <= 28.0:
+                                        self.hunter_fish_saturated[rk_f] = (n_tes_now, cur_h + 96.0, hf_tag_now)
                         elif act_id == ACT_EXPAND_HOUSING and self._last_housing_unaffordable:
                             self._last_housing_unaffordable = False
+                        elif (act_id == ACT_BUILD_TECH_FACILITY and getattr(self, "_last_fac_was_tech", False)) or (
+                            act_id == ACT_BUILD_OIL and getattr(self, "_last_oil_was_tech", False)
+                        ):
+                            self.failed_act_cooldown_h[act_id] = cur_h + 4.0
                         elif act_id in (
                             ACT_BUILD_WOOD, ACT_BUILD_STONE, ACT_BUILD_IRON, ACT_BUILD_OIL,
                             ACT_BUILD_FOOD, ACT_BUILD_POWER, ACT_BUILD_TECH_FACILITY,
                             ACT_BUILD_MILITARY_PROD, ACT_EXPAND_HOUSING,
                         ) and tgt_id < MAX_REGIONS:
+                            # Pure vanilla engine-legality caching: if the powered Tesla grid, building footprints,
+                            # and unlocked tech set have NOT changed, `FindBuildSpot` returns the exact same 0 legal
+                            # tiles. Keep cached up to 96h and auto-invalidate IMMEDIATELY when `n_en_teslas` increases,
+                            # any building is removed (`total_bldg_neg_f`), or a new building/tech unlocks!
                             n_turrets_f = (
                                 len(b_dict.get("Ballista", []))
                                 + len(b_dict.get("ShockingTower", []))
                                 + len(b_dict.get("Executor", []))
                             )
                             tot_army_f = sum(len(v) for v in u_dict.values())
+                            total_bldg_neg_f = -sum(len(v) for v in b_dict.values())
+                            n_fac_ready_f = sum(
+                                1
+                                for t in ("WoodWorkshop", "Market", "StoneWorkshop", "Bank", "WareHouse", "Foundry")
+                                if bool(br_now.get("ZX.Entities." + t, False))
+                            )
                             if act_id == ACT_BUILD_WOOD:
-                                a_tag, exp_dur = -len(b_dict.get("Sawmill", [])), 24.0
+                                a_tag, exp_dur = -len(b_dict.get("Sawmill", [])), 96.0
                             elif act_id in (ACT_BUILD_STONE, ACT_BUILD_IRON):
-                                a_tag, exp_dur = -len(b_dict.get("Quarry", [])), 24.0
+                                a_tag, exp_dur = -len(b_dict.get("Quarry", [])), 96.0
                             elif act_id == ACT_BUILD_OIL:
-                                a_tag, exp_dur = -len(b_dict.get("OilPlatform", [])), 24.0
+                                a_tag, exp_dur = -len(b_dict.get("OilPlatform", [])), 96.0
+                            elif act_id == ACT_BUILD_FOOD:
+                                a_tag = (1000 if bool(br_now.get("ZX.Entities.Farm", False)) else 0) - (
+                                    len(b_dict.get("HunterCottage", []))
+                                    + len(b_dict.get("FishermanCottage", []))
+                                    + len(b_dict.get("Farm", []))
+                                )
+                                exp_dur = 96.0
+                            elif act_id == ACT_BUILD_POWER:
+                                a_tag = (1000 if bool(br_now.get("ZX.Entities.PowerPlant", False)) else 0) + total_bldg_neg_f
+                                exp_dur = 96.0
+                            elif act_id == ACT_BUILD_TECH_FACILITY:
+                                a_tag, exp_dur = 1000 * n_fac_ready_f + total_bldg_neg_f, 96.0
+                            elif act_id == ACT_BUILD_MILITARY_PROD:
+                                a_tag = (
+                                    1000 * (1 if bool(br_now.get("ZX.Entities.AdvancedUnitCenter", False)) else 0)
+                                    + total_bldg_neg_f
+                                )
+                                exp_dur = 96.0
                             elif act_id == ACT_EXPAND_HOUSING:
                                 a_tag = (
-                                    (100 if tot_army_f >= 10 else 0)
-                                    + 10 * n_turrets_f
-                                    + (1 if len(obs.get("upgradeableHouses") or []) > 0 else 0)
+                                    (10000 if tot_army_f >= 10 else 0)
+                                    + 2000 * n_turrets_f
+                                    + (1000 if len(obs.get("upgradeableHouses") or []) > 0 else 0)
+                                    + total_bldg_neg_f
                                 )
                                 exp_dur = 24.0
                             else:
-                                a_tag = 1 if (
-                                    (act_id == ACT_BUILD_FOOD and br_now.get("ZX.Entities.Farm", False))
-                                    or (act_id == ACT_BUILD_POWER and br_now.get("ZX.Entities.PowerPlant", False))
-                                ) else 0
-                                exp_dur = 16.0
+                                a_tag, exp_dur = total_bldg_neg_f, 96.0
+                            if self._last_place_rejected_by_safety:
+                                # Neural SKIP veto (v51): short 12h region backoff so Macro pivots immediately
+                                # (e.g. Farms/Fortify/Barracks/Clear) and retries once troops advance!
+                                exp_dur = min(exp_dur, 12.0)
                             self.region_spot_empty[(act_id, int(tgt_id))] = (n_tes_now, cur_h + exp_dur, a_tag)
+                            if (not self.derule_macro) and act_id == ACT_BUILD_WOOD:
+                                # `ACT_BUILD_WOOD` already fell back to `(hx, hy, max_r=36, minWood=2)`; mark inner
+                                # regions (`d_cc <= 32`) empty until a new EnergyWoodTower (`n_en_teslas > n_tes_now`) finishes!
+                                for rk_w in range(MAX_REGIONS):
+                                    if math.hypot(float(self.reg_cent[rk_w, 0]) - self.home_xy[0], float(self.reg_cent[rk_w, 1]) - self.home_xy[1]) <= 32.0:
+                                        self.region_spot_empty[(ACT_BUILD_WOOD, rk_w)] = (n_tes_now, cur_h + exp_dur, a_tag)
                         elif act_id == ACT_EXPAND_TESLA and tgt_id < MAX_REGIONS:
-                            # Short 6.0h per-region cooldown when all Tesla spots are blocked by zombies/obstacles
-                            # (eliminates 22x consecutive retry loops on 900% VO while auto-unlocking once cleared/expanded!)
-                            self.region_spot_empty[(ACT_EXPAND_TESLA, int(tgt_id))] = (n_tes_now, cur_h + 6.0, 0)
+                            # Per-region cooldown when all legal safe Tesla spots in this region are saturated/blocked;
+                            # unlocks immediately when a new Tesla finishes, army reaches >=8, or first turret goes up!
+                            tes_tag_now = (100 if len(self.micro._collect_all_units(parsed)) >= 8 else 0) + 10 * (
+                                len(parsed["buildings"].get("Ballista", []))
+                                + len(parsed["buildings"].get("ShockingTower", []))
+                                + len(parsed["buildings"].get("Executor", []))
+                            )
+                            self.region_spot_empty[(ACT_EXPAND_TESLA, int(tgt_id))] = (n_tes_now, cur_h + (6.0 if self.derule_macro else 14.0), tes_tag_now)
+                        elif act_id == ACT_SCOUT_FRONTIER:
+                            # Apply per-region cooldown immediately on failed scout so blocked frontiers don't
+                            # retry every 4-7.5h for days while sitting at 2000G (`FA21` 4-day stall fix!).
+                            if 0 <= int(tgt_id) < MAX_REGIONS:
+                                self.last_scout_reg_h[int(tgt_id)] = cur_h
+                            if int(tgt_id) == self.home_reg:
+                                self.last_scout_h = cur_h
+                        elif act_id == ACT_FORTIFY_CHOKEPOINT:
+                            # Prevent zero-hour `Fortify_Chokepoint(ok=0)` retry spin by applying per-choke backoff!
+                            chk_f = int(tgt_id) - MAX_REGIONS
+                            if 0 <= chk_f < MAX_CHOKEPOINTS:
+                                self.last_wall_chk_h[chk_f] = max(self.last_wall_chk_h.get(chk_f, -100.0), cur_h + 12.0)
                         elif act_id in (
-                            ACT_FORTIFY_CHOKEPOINT,
                             ACT_GARRISON_CHOKEPOINT,
                             ACT_SELECT_MAYOR_LEFT,
                             ACT_SELECT_MAYOR_RIGHT,
@@ -3344,12 +4443,16 @@ class LiveOnnxAiController:
                     "gold": int(eco["gold"]),
                     "gold_8h": int(eco["goldProd"]),
                     "wood": int(eco["wood"]),
+                    "wood_8h": int(eco.get("woodProd", 0)),
                     "stone": int(eco["stone"]),
+                    "stone_8h": int(eco.get("stoneProd", 0)),
                     "iron": int(eco["iron"]),
                     "oil": int(eco["oil"]),
                     "food_free": int(eco["foodFree"]),
                     "eng_free": int(eco["energyFree"]),
                     "wkr_free": int(eco["workersFree"]),
+                    "n_saw": len(b_dict.get("Sawmill") or []),
+                    "n_tes": len(b_dict.get("EnergyWoodTower") or []),
                     "army": [len(u_dict["Ranger"]), len(u_dict["Soldier"]), len(u_dict["Sniper"]), len(u_dict["Heavy"])],
                     "explored_pct": round(exp_pct, 1),
                     "cc_hp": int(parsed["cc"]["hp"]) if parsed["cc"] else 0,
@@ -3360,13 +4463,13 @@ class LiveOnnxAiController:
                 self.timeline.append(row)
                 print(
                     f"[Day {day:02d}/{int(self.days_to_win)} {hr:02d}h | {live_tps:5.1f} TPS | {row['wall_s']:5.1f}s] "
-                    f"Col={eco['colonists']:4d} G={eco['gold']:4d}({row['gold_8h']:+4d}) W={eco['wood']:3d} S={eco['stone']:2d} I={eco['iron']:2d} "
-                    f"F={eco['foodFree']:3d} E={eco['energyFree']:3d} | Army(R/So/Sn/Hv)={row['army']} | "
+                    f"Col={eco['colonists']:4d} G={eco['gold']:4d}({row['gold_8h']:+4d}) W={eco['wood']:3d}({row['wood_8h']:+2d}) S={eco['stone']:2d}({row['stone_8h']:+2d}) I={eco['iron']:2d} "
+                    f"F={eco['foodFree']:3d} E={eco['energyFree']:3d} saw={row['n_saw']} tes={row['n_tes']} | Army(R/So/Sn/Hv)={row['army']} | "
                     f"Exp={exp_pct:4.1f}% CC={row['cc_hp']} | ONNX={act_name}({dt_ms:.2f}ms, V={val:.2f})",
                     flush=True,
                 )
 
-            # Sim-speed-adaptive micro loop sleep: uses actual measured TPS so CPU-bound runs never over-poll!
+            # Sim-speed-adaptive micro loop sleep: deduct actual TCP/inference wall time so Micro never double-sleeps!
             cur_step_wall = time.time()
             cur_step_tick = int(obs.get("tick", 0))
             dt_wall = cur_step_wall - last_step_wall
@@ -3376,8 +4479,12 @@ class LiveOnnxAiController:
                 est_live_tps = 0.7 * est_live_tps + 0.3 * inst_tps
                 last_step_wall = cur_step_wall
                 last_step_tick = cur_step_tick
-            eff_speed = max(1.0, min(self.sim_speed, est_live_tps / 30.0))
-            time.sleep(max(0.008, min(0.25, 0.25 / eff_speed)))
+            iter_wall = time.perf_counter() - iter_t0
+            iter_wall_ema = 0.75 * iter_wall_ema + 0.25 * min(0.50, iter_wall)
+            eff_speed = max(1.0, min(cur_target_speed, est_live_tps / 30.0))
+            rem_sleep = (0.22 / eff_speed) - iter_wall
+            if rem_sleep > 0.002:
+                time.sleep(min(0.22, rem_sleep))
 
         # Final panorama at match end
         if not self.no_shots:

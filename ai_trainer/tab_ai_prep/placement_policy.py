@@ -23,7 +23,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .placement_dataset import PATCH_SIZE
-from .placement_sandbox import COND_DIM, GRID_CHANNELS
+from .placement_sandbox import COND_DIM, COND_IS_DEF_IDX, GRID_CHANNELS, NUM_BLDG_TYPES, SKIP_ACTION_IDX
 
 NEG_INF_MASK = -1e9
 
@@ -106,6 +106,7 @@ class SpatialPlacementUNet(nn.Module):
         c_emb: int = 56,
         channels: Tuple[int, int, int, int] = (24, 32, 40, 56),
         n_heads: int = 4,
+        enable_skip_action: bool = False,
     ) -> None:
         super().__init__()
         self.in_channels = int(in_channels)
@@ -113,6 +114,7 @@ class SpatialPlacementUNet(nn.Module):
         self.c_emb = int(c_emb)
         self.channels = tuple(int(c) for c in channels)
         self.n_heads = int(n_heads)
+        self.enable_skip_action = bool(enable_skip_action)
         c1, c2, c3, c4 = self.channels
 
         # Condition embedding MLP (shared by all FiLM layers & critic)
@@ -141,11 +143,11 @@ class SpatialPlacementUNet(nn.Module):
         self.up1 = _UpBlock(c1, c1, c1, c_emb)
 
         # Decoupled pixel-pointer heads: concatenate raw [preview(21), zheat(17), choke(22)] +
-        # optional 5 persistent blueprint channels (23..27) + optional defended_control_field (28)!
+        # optional persistent blueprint & control/vision/pressure channels (`23..in_channels`, supporting 23/28/29/31)!
         self.has_bp_channels = self.in_channels >= 28
         self.has_ctrl_channel = self.in_channels >= 29
-        extra_ch = (5 if self.has_bp_channels else 0) + (1 if self.has_ctrl_channel else 0)
-        head_in = c1 + 3 + extra_ch
+        self.extra_raw_ch = max(0, self.in_channels - 23) if self.in_channels >= 28 else 0
+        head_in = c1 + 3 + self.extra_raw_ch
         self.econ_head = nn.Sequential(
             nn.Conv2d(head_in, 16, kernel_size=1),
             nn.GELU(),
@@ -168,6 +170,26 @@ class SpatialPlacementUNet(nn.Module):
             nn.Linear(64, 1),
         )
 
+        # Optional v51 decoupled SKIP/ABORT veto heads (`action = 2304`):
+        # Reads legal-masked decoded features (max + mean), bottleneck context, cond embedding, and
+        # 3 legal-region physical summary cues (`max_legal_ctrl`, `min_legal_zheat`, `legal_frac`).
+        if self.enable_skip_action:
+            skip_in = c1 * 2 + c4 + c_emb + 3
+            self.skip_econ_head = nn.Sequential(
+                nn.Linear(skip_in, 32),
+                nn.GELU(),
+                nn.Linear(32, 1),
+            )
+            self.skip_def_head = nn.Sequential(
+                nn.Linear(skip_in, 32),
+                nn.GELU(),
+                nn.Linear(32, 1),
+            )
+            nn.init.orthogonal_(self.skip_econ_head[-1].weight, gain=0.05)
+            nn.init.constant_(self.skip_econ_head[-1].bias, -2.5)
+            nn.init.orthogonal_(self.skip_def_head[-1].weight, gain=0.05)
+            nn.init.constant_(self.skip_def_head[-1].bias, -2.5)
+
     def forward(
         self,
         local_grid: torch.Tensor,  # [N, 23, 48, 48]
@@ -187,30 +209,63 @@ class SpatialPlacementUNet(nn.Module):
         u1 = self.up1(u2, s1, c)        # [N, c1, 48, 48]
 
         raw_cue = torch.stack([local_grid[:, 21], local_grid[:, 17], local_grid[:, 22]], dim=1)
-        if self.has_ctrl_channel:
-            hf = torch.cat([u1, raw_cue, local_grid[:, 23:29]], dim=1)
-        elif self.has_bp_channels:
-            hf = torch.cat([u1, raw_cue, local_grid[:, 23:28]], dim=1)
+        if self.extra_raw_ch > 0:
+            hf = torch.cat([u1, raw_cue, local_grid[:, 23 : 23 + self.extra_raw_ch]], dim=1)
         else:
             hf = torch.cat([u1, raw_cue], dim=1)
         econ_raw = self.econ_head(hf).reshape(-1, PATCH_SIZE * PATCH_SIZE)
         def_raw = self.defense_head(hf).reshape(-1, PATCH_SIZE * PATCH_SIZE)
 
-        # Route strictly per sample (`cond_vec[:, 30] == is_defense`) so Econ & Defense gradients stay decoupled!
-        is_def = (cond_vec[:, 30] > 0.5).unsqueeze(-1)
-        raw_logits = torch.where(is_def, def_raw, econ_raw)
+        # Route strictly per sample (`cond_vec[:, is_def_idx] == is_defense`) so Econ & Defense gradients stay decoupled!
+        # Supports both current 44-dim (`COND_IS_DEF_IDX=32`) and legacy 42-dim (`30`) checkpoints cleanly (`cond_dim - 12`).
+        # Cast logits & value to fp32 before `-1e9` masking so hardware FP16 AMP (e.g. T4 TensorCores) never overflows!
+        is_def_idx = self.cond_dim - 12
+        is_def = (cond_vec[:, is_def_idx] > 0.5).unsqueeze(-1)
+        raw_logits = torch.where(is_def, def_raw, econ_raw).float()
 
-        # Safe masked softmax support: if an entire 48x48 row has zero legal cells, keep slot 0 unmasked (zero NaN!)
+        # Safe masked softmax support: if an entire 48x48 row has zero legal cells, keep slot 0 unmasked (legacy 2304)
+        # OR route strictly to slot 2304 `SKIP_ACTION_IDX` when `enable_skip_action=True` (zero NaN!).
         flat_mask = legal_mask.reshape(-1, PATCH_SIZE * PATCH_SIZE)
         any_ok = flat_mask.any(dim=-1, keepdim=True)
-        # Keep cell 0 valid only when `~any_ok` so `log_softmax` stays finite (`step()` ignores the index when `~any_ok`)
-        safe_mask = flat_mask | (~any_ok)
-        masked_logits = torch.where(safe_mask, raw_logits, torch.full_like(raw_logits, NEG_INF_MASK))
-
-        # Critic value
         b_mean = b.mean(dim=(-2, -1))
         b_max = b.amax(dim=(-2, -1))
-        value = self.value_head(torch.cat([b_mean, b_max, c], dim=-1)).squeeze(-1)
+        if self.enable_skip_action:
+            masked_tiles = torch.where(flat_mask, raw_logits, torch.full_like(raw_logits, NEG_INF_MASK))
+            legal_f = legal_mask.float().unsqueeze(1)  # [N, 1, 48, 48]
+            legal_cnt = legal_f.sum(dim=(-2, -1)).clamp(min=1.0)  # [N, 1]
+            u1_f = u1.float()
+            u1_lmean = (u1_f * legal_f).sum(dim=(-2, -1)) / legal_cnt
+            u1_lmax_raw = torch.where(legal_mask.unsqueeze(1), u1_f, torch.full_like(u1_f, -1e4)).amax(dim=(-2, -1))
+            u1_lmax = torch.where(any_ok, u1_lmax_raw, torch.zeros_like(u1_lmax_raw))
+            if self.in_channels >= 29:
+                max_l_ctrl = torch.where(
+                    legal_mask, local_grid[:, 28].float(), torch.zeros_like(local_grid[:, 0].float())
+                ).amax(dim=(-2, -1)).unsqueeze(-1)
+            else:
+                max_l_ctrl = any_ok.float()
+            min_l_zh_raw = torch.where(
+                legal_mask, local_grid[:, 17].float(), torch.ones_like(local_grid[:, 0].float())
+            ).amin(dim=(-2, -1)).unsqueeze(-1)
+            min_l_zh = torch.where(any_ok, min_l_zh_raw, torch.ones_like(min_l_zh_raw))
+            legal_frac = (legal_f.sum(dim=(-2, -1)) / float(PATCH_SIZE * PATCH_SIZE)).clamp(0.0, 1.0)
+            skip_feat = torch.cat([u1_lmax, u1_lmean, b_mean.float(), c.float(), max_l_ctrl, min_l_zh, legal_frac], dim=-1)
+            skip_e = self.skip_econ_head(skip_feat)
+            skip_d = self.skip_def_head(skip_feat)
+            skip_raw = torch.where(is_def, skip_d, skip_e).float()
+            # Analytically decoupled hierarchical logit: `skip_logit = logsumexp(masked_tiles) + skip_raw`.
+            # In softmax: P(SKIP) = sigmoid(skip_raw) is strictly invariant to legal tile count (1 vs 1000)
+            # AND d(log P(SKIP))/d(tile_logits) == 0, keeping spatial and veto gradients cleanly separated!
+            safe_tiles = torch.where(any_ok, masked_tiles, torch.zeros_like(masked_tiles))
+            tile_lse = torch.logsumexp(safe_tiles, dim=-1, keepdim=True)
+            skip_logit = torch.where(any_ok, tile_lse + skip_raw, skip_raw)
+            masked_logits = torch.cat([masked_tiles, skip_logit], dim=-1)
+        else:
+            # Keep cell 0 valid only when `~any_ok` so `log_softmax` stays finite (`step()` ignores the index when `~any_ok`)
+            safe_mask = flat_mask | (~any_ok)
+            masked_logits = torch.where(safe_mask, raw_logits, torch.full_like(raw_logits, NEG_INF_MASK))
+
+        # Critic value
+        value = self.value_head(torch.cat([b_mean, b_max, c], dim=-1)).squeeze(-1).float()
         return masked_logits, value
 
 
@@ -230,14 +285,25 @@ class _OnnxPlacementWrapper(nn.Module):
         return self.net(local_grid, cond_vec, legal_mask)
 
 
+def greedy_placement_action(masked_logits: torch.Tensor) -> torch.Tensor:
+    """Bayes-optimal greedy decode for 2304 (tile argmax) or 2305 (SKIP iff P(SKIP) > 0.5, else tile argmax)."""
+    n_cells = PATCH_SIZE * PATCH_SIZE
+    if masked_logits.shape[-1] == n_cells + 1:
+        tile_l = masked_logits[..., :n_cells].float()
+        skip_l = masked_logits[..., n_cells].float()
+        tile_lse = torch.logsumexp(tile_l, dim=-1)
+        best_tile = tile_l.argmax(dim=-1)
+        return torch.where(skip_l > tile_lse, torch.full_like(best_tile, SKIP_ACTION_IDX), best_tile)
+    return masked_logits.float().argmax(dim=-1)
+
+
 def count_parameters(model: nn.Module) -> int:
     return sum(p.numel() for p in model.parameters() if p.requires_grad)
 
 
 def load_placement_weights_compat(model: SpatialPlacementUNet, state_dict: dict) -> list[str]:
-    """Loads a checkpoint (including legacy 23-channel `v11` checkpoints into a 28-channel model)
-    by copying existing input channels verbatim and zero-initializing any newly added channels
-    in `stem.conv.weight`, `econ_head.0.weight`, and `defense_head.0.weight`."""
+    """Loads a checkpoint (including legacy 23/28/29-ch grids and legacy 42-dim cond_vec into 44-dim)
+    by copying existing channels/columns verbatim and zero-initializing any newly added slots."""
     cur = model.state_dict()
     expanded: list[str] = []
     merged = {}
@@ -258,6 +324,31 @@ def load_placement_weights_compat(model: SpatialPlacementUNet, state_dict: dict)
             new_w[:, : v.shape[1], :, :] = v.to(dtype=tgt.dtype, device=tgt.device)
             merged[k] = new_w
             expanded.append(f"{k}: {tuple(v.shape)} -> {tuple(tgt.shape)}")
+        elif (
+            k == "cond_mlp.0.weight"
+            and v.ndim == 2
+            and tgt.ndim == 2
+            and v.shape[0] == tgt.shape[0]
+            and v.shape[1] < tgt.shape[1]
+        ):
+            # Legacy 42-dim (14 econ + 2 def + 26 tail) -> 44-dim (16 econ + 2 def + 26 tail):
+            # preserve exact old econ 0..13 AND shift tail (wall/tower/macro/scalars/outer_dir) to match new layout!
+            new_w = torch.zeros_like(tgt)
+            v_cast = v.to(dtype=tgt.dtype, device=tgt.device)
+            old_tail = 28  # 2 def + 12 macro + 6 scalars + 8 outer_dir
+            old_econ = v.shape[1] - old_tail
+            if old_econ > 0 and tgt.shape[1] >= old_tail + old_econ:
+                new_w[:, :old_econ] = v_cast[:, :old_econ]
+                new_w[:, tgt.shape[1] - old_tail :] = v_cast[:, old_econ:]
+            else:
+                new_w[:, : v.shape[1]] = v_cast
+            merged[k] = new_w
+            expanded.append(f"{k}: {tuple(v.shape)} -> {tuple(tgt.shape)}")
+    missing_skip = [k for k in cur if k not in merged and (k.startswith("skip_econ_head.") or k.startswith("skip_def_head."))]
+    if missing_skip:
+        for k in missing_skip:
+            merged[k] = cur[k]
+        expanded.append(f"skip_heads: initialized ({len(missing_skip)} tensors, bias=-2.5)")
     model.load_state_dict(merged, strict=True)
     return expanded
 
@@ -272,6 +363,7 @@ def export_placement_onnx(model: SpatialPlacementUNet, out_onnx_path: str | Path
         c_emb=model.c_emb,
         channels=model.channels,
         n_heads=model.n_heads,
+        enable_skip_action=model.enable_skip_action,
     ).cpu()
     cpu_net.load_state_dict(model.state_dict())
     cpu_net.eval()

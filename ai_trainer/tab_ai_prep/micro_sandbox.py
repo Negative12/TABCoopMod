@@ -52,7 +52,7 @@ K_ALLY = 8
 K_BLDG = 8
 
 SELF_FEAT_DIM = 38
-ENEMY_FEAT_DIM = 12
+ENEMY_FEAT_DIM = 14  # v6: +ch12(is_targeting_me), +ch13(is_targeting_bldg) strictly for watched enemies!
 ALLY_FEAT_DIM = 8
 BLDG_FEAT_DIM = 8
 
@@ -69,7 +69,7 @@ ACT_ENGAGE_ENEMY_0 = NUM_BASE_ACTIONS                      # 13..28: point at vi
 ACT_GUARD_BLDG_0 = ACT_ENGAGE_ENEMY_0 + K_ENEMY            # 29..36: guard building token m
 NUM_MICRO_ACTIONS = ACT_GUARD_BLDG_0 + K_BLDG              # 37 total actions
 
-NUM_SCENARIOS = 10
+NUM_SCENARIOS = 11
 SCENARIO_NAMES = (
     "S0_Perimeter",
     "S1_ClearNoise",
@@ -81,6 +81,7 @@ SCENARIO_NAMES = (
     "S7_PickupKite",
     "S8_PeaceExpandClear",
     "S9_PerimeterScreenAndQuarryClear",
+    "S10_LargeSwarmFreeFire",
 )
 
 # Building slot semantic kinds encoded into `b_tok[..., 5]` (zero ONNX shape change!):
@@ -133,8 +134,12 @@ class BatchMicroSandbox:
         device: str = "cuda",
         seed: int = 20261216,
         scenario_probs: Tuple[float, ...] | None = None,
+        exact_atomic_cmds: bool = False,
+        randomize_dt: bool = False,
     ) -> None:
         self.B = int(batch_size)
+        self.exact_atomic_cmds = bool(exact_atomic_cmds)
+        self.randomize_dt = bool(randomize_dt)
         self.device = torch.device(device if (device == "cuda" and torch.cuda.is_available()) else "cpu")
         self.rng = torch.Generator(device=self.device)
         self.rng.manual_seed(int(seed))
@@ -199,6 +204,7 @@ class BatchMicroSandbox:
         self.u_windup = torch.zeros((self.B, U_MAX), dtype=torch.float32, device=self.device)
         self.u_cd = torch.zeros((self.B, U_MAX), dtype=torch.float32, device=self.device)
         self.u_prio = torch.zeros((self.B, U_MAX), dtype=torch.long, device=self.device)  # 0=Nearest, 1=Strongest
+        self.u_prio_cd = torch.zeros((self.B, U_MAX), dtype=torch.long, device=self.device)
         self.u_noise = torch.zeros((self.B, U_MAX), dtype=torch.float32, device=self.device)
         self.u_last_dmg_step = torch.full((self.B, U_MAX), -100, dtype=torch.long, device=self.device)
         self.u_init_cnt = torch.ones(self.B, dtype=torch.float32, device=self.device)
@@ -243,6 +249,7 @@ class BatchMicroSandbox:
         self._last_e_vis = torch.zeros((self.B, E_MAX), dtype=torch.bool, device=self.device)
         self._last_obs_e_pos = torch.zeros((self.B, E_MAX, 2), dtype=torch.float32, device=self.device)
         self._last_obs_e_awake = torch.zeros((self.B, E_MAX), dtype=torch.bool, device=self.device)
+        self._last_b_min_ed = torch.full((self.B, K_BLDG), 999.0, dtype=torch.float32, device=self.device)
 
         # Episode telemetry accumulators
         self.ep_kills = torch.zeros(self.B, dtype=torch.float32, device=self.device)
@@ -297,6 +304,7 @@ class BatchMicroSandbox:
         self.explored_grid[idx] = False
         self.b_unwatched_steps[idx] = 20.0
         self.u_stuck_steps[idx] = 0
+        self.u_prio_cd[idx] = 0
 
         # Sample across all 9 tactical scenarios (uniform when `scen_cdf is None`)
         if self.scen_cdf is None:
@@ -412,15 +420,25 @@ class BatchMicroSandbox:
                 u_types = torch.tensor([0, 0, 0, 0, 1], dtype=torch.long, device=self.device).unsqueeze(0).expand(m, -1)
                 self._spawn_units(si, u_types, center_r=8.5, spread=3.5, base_ang=fa)
 
-                e_types = torch.zeros((m, 26), dtype=torch.long, device=self.device)
+                e_types = torch.zeros((m, 27), dtype=torch.long, device=self.device)
                 e_types[:, :6] = 0    # 6 Walkers
                 e_types[:, 6:10] = 1  # 4 Runners
                 e_types[:, 10:18] = 0
                 e_types[:, 18:24] = 1
                 e_types[:, 24:26] = 2  # 2 outer sleeping Chubbies
-                awake_m = torch.zeros((m, 26), dtype=torch.bool, device=self.device)
+                e_types[:, 26] = 5     # 1 outer black-fog Mutant (60% active on realistic high-pop survival maps!)
+                awake_m = torch.zeros((m, 27), dtype=torch.bool, device=self.device)
                 awake_m[:, :10] = True
                 self._spawn_enemies_ring(si, e_types, awake_m, awake_r=(14.5, 21.0), sleep_r=(18.5, 25.0), front_ang=fa, multi_angle=True)
+                has_mut0 = self._rand((m,)) < 0.60
+                m0_ang = fa + (self._rand((m,)) - 0.5) * 2.4
+                m0_rad = 22.5 + self._rand((m,)) * 6.5
+                self.e_pos[si, 26, 0] = (CC_POS[0] + torch.cos(m0_ang) * m0_rad).clamp(2.5, ARENA_SIZE - 2.5)
+                self.e_pos[si, 26, 1] = (CC_POS[1] + torch.sin(m0_ang) * m0_rad).clamp(2.5, ARENA_SIZE - 2.5)
+                self.e_alive[si, 26] = has_mut0
+                self.e_awake[si, 26] = False
+                self.e_explored[si, 26] = False
+                self.e_is_outer_sea[si, 26] = True
 
             elif sc == 1:
                 # Scenario 1: Frontier Push & Noise Control (3 Rangers + 2 Soldiers + 3 Snipers -> macro clear goal)
@@ -522,7 +540,7 @@ class BatchMicroSandbox:
                 u_types = torch.tensor([0, 0, 0, 0, 1], dtype=torch.long, device=self.device).unsqueeze(0).expand(m, -1)
                 self._spawn_units(si, u_types, center_r=9.5, spread=5.0, base_ang=fa + 0.55)
 
-                e_types = torch.zeros((m, 29), dtype=torch.long, device=self.device)
+                e_types = torch.zeros((m, 30), dtype=torch.long, device=self.device)
                 e_types[:, :5] = 0     # 5 creeping Walkers
                 e_types[:, 5:7] = 1    # 2 creeping Runners
                 e_types[:, 7:11] = 0   # 4 inner-ring space-blocking slow Walkers
@@ -531,10 +549,23 @@ class BatchMicroSandbox:
                 e_types[:, 21:27] = 1  # 6 outer sleeping Runners
                 e_types[:, 27:28] = 2  # 1 outer sleeping Chubby
                 e_types[:, 28:29] = 7  # 1 outer DoomVillage (explored edge landmark on one flank!)
-                awake_m = torch.zeros((m, 29), dtype=torch.bool, device=self.device)
+                e_types[:, 29:30] = 5  # 1 unexplored black-fog Mutant (55% active -> authentic early Soldier noise risk!)
+                awake_m = torch.zeros((m, 30), dtype=torch.bool, device=self.device)
                 awake_m[:, :7] = True
                 self._spawn_enemies_s4_5flank(si, e_types, awake_m, front_ang=fa)
+                has_mut4 = self._rand((m,)) < 0.55
+                m4_ang = fa - 1.35 + (self._rand((m,)) - 0.5) * 1.4
+                m4_rad = 23.0 + self._rand((m,)) * 6.5
+                self.e_pos[si, 29, 0] = (CC_POS[0] + torch.cos(m4_ang) * m4_rad).clamp(2.5, ARENA_SIZE - 2.5)
+                self.e_pos[si, 29, 1] = (CC_POS[1] + torch.sin(m4_ang) * m4_rad).clamp(2.5, ARENA_SIZE - 2.5)
+                self.e_alive[si, 29] = has_mut4
+                self.e_awake[si, 29] = False
+                self.e_explored[si, 29] = False
+                self.e_is_outer_sea[si, 29] = True
                 # Position DoomVillage on the nest flank at r=22.0..25.5 & seed its Runner spawn pool
+                s4_high_n = self._rand((m,)) < 0.45
+                self.map_noise_mul[si] = torch.where(s4_high_n, torch.full((m,), 1.30, device=self.device), torch.ones((m,), device=self.device))
+                self.map_vis_mul[si] = torch.where(s4_high_n, torch.full((m,), 1.10, device=self.device), torch.ones((m,), device=self.device))
                 dv_ang = fa + 1.25
                 dv_rad = 22.0 + self._rand((m,)) * 3.5
                 self.e_pos[si, 28, 0] = (CC_POS[0] + torch.cos(dv_ang) * dv_rad).clamp(2.5, ARENA_SIZE - 2.5)
@@ -542,30 +573,38 @@ class BatchMicroSandbox:
                 self.e_nest_pool[si, 28] = 10
                 self.e_explored[si, 28] = True
                 self.e_last_seen_pos[si, 28] = self.e_pos[si, 28]
+                if s4_high_n.any():
+                    h_si4 = si[s4_high_n]
+                    hm4 = int(h_si4.numel())
+                    hr_a4 = fa[s4_high_n, None] + torch.tensor([0.75, 0.95, -0.80, -1.05], device=self.device).unsqueeze(0)
+                    hr_d4 = 15.5 + self._rand((hm4, 4)) * 3.5
+                    self.e_pos[h_si4, 21:25, 0] = (CC_POS[0] + torch.cos(hr_a4) * hr_d4).clamp(2.5, ARENA_SIZE - 2.5)
+                    self.e_pos[h_si4, 21:25, 1] = (CC_POS[1] + torch.sin(hr_a4) * hr_d4).clamp(2.5, ARENA_SIZE - 2.5)
                 # 50% of S4 episodes open with a 12..24-step quiet perimeter-setup window before black-fog creeps arrive!
-                # Micro v4_6 Decoy-Flank Trap (50% of S4 arenas): 1 outer decoy building at r=17..20 is hit FIRST by
-                # 2 Walkers at t=6..10, while 12..24 steps later 3 fast Runners/Walkers hit the EXACT OPPOSITE side!
-                # Teaches units NEVER to stampede all 5 defenders across the base to 5v1 a lone outer decoy!
-                decoy_s4 = self._rand((m,)) < 0.50
+                # Micro v6_1 Simultaneous Dual-Flank Anti-Clump Trap (75% of S4 arenas): continuous East trickle
+                # (`t=0, 8, 18, 30`) keeps East units engaged IN-RANGE right at t=0 WHILE 4 opposite-flank Runners/Walkers
+                # strike the unguarded West/North Tents at `t=12..40` — staying clumped 5-deep on East guarantees defeat!
+                decoy_s4 = self._rand((m,)) < 0.75
                 if decoy_s4.any():
                     d_si = si[decoy_s4]
                     dm = int(d_si.numel())
                     d_fa = fa[decoy_s4]
-                    # Push sector 6 outward as a far decoy Fisherman/Hunter at r=17.5..20.5 along d_fa
-                    d_r_dec = 17.5 + self._rand((dm,)) * 3.0
+                    d_r_dec = 15.5 + self._rand((dm,)) * 3.0
                     self.b_pos[d_si, 6, 0] = (CC_POS[0] + torch.cos(d_fa) * d_r_dec).clamp(4.0, ARENA_SIZE - 4.0)
                     self.b_pos[d_si, 6, 1] = (CC_POS[1] + torch.sin(d_fa) * d_r_dec).clamp(4.0, ARENA_SIZE - 4.0)
-                    # Slots 0..1: 2 Walkers approaching decoy immediately; Slots 2..6: opposite-flank wave 14..26 steps later!
-                    self.e_pos[d_si, 0:2, 0] = (CC_POS[0] + torch.cos(d_fa[:, None] + (self._rand((dm, 2)) - 0.5) * 0.25) * (d_r_dec[:, None] + 3.5)).clamp(2.5, ARENA_SIZE - 2.5)
-                    self.e_pos[d_si, 0:2, 1] = (CC_POS[1] + torch.sin(d_fa[:, None] + (self._rand((dm, 2)) - 0.5) * 0.25) * (d_r_dec[:, None] + 3.5)).clamp(2.5, ARENA_SIZE - 2.5)
-                    self.e_awake[d_si, 0:2] = True
-                    self.e_delay_steps[d_si, 0:2] = 0
-                    opp_a = d_fa[:, None] + math.pi + (self._rand((dm, 5)) - 0.5) * 0.85
-                    opp_r = 18.5 + self._rand((dm, 5)) * 4.5
-                    self.e_pos[d_si, 2:7, 0] = (CC_POS[0] + torch.cos(opp_a) * opp_r).clamp(2.5, ARENA_SIZE - 2.5)
-                    self.e_pos[d_si, 2:7, 1] = (CC_POS[1] + torch.sin(opp_a) * opp_r).clamp(2.5, ARENA_SIZE - 2.5)
-                    self.e_awake[d_si, 2:7] = False
-                    self.e_delay_steps[d_si, 2:7] = self._randint(14, 28, (dm, 5))
+                    self.e_pos[d_si, 0:3, 0] = (CC_POS[0] + torch.cos(d_fa[:, None] + (self._rand((dm, 3)) - 0.5) * 0.28) * (d_r_dec[:, None] + 2.5)).clamp(2.5, ARENA_SIZE - 2.5)
+                    self.e_pos[d_si, 0:3, 1] = (CC_POS[1] + torch.sin(d_fa[:, None] + (self._rand((dm, 3)) - 0.5) * 0.28) * (d_r_dec[:, None] + 2.5)).clamp(2.5, ARENA_SIZE - 2.5)
+                    self.e_awake[d_si, 0] = True
+                    self.e_awake[d_si, 1:3] = False
+                    self.e_delay_steps[d_si, 0] = 0
+                    self.e_delay_steps[d_si, 1] = self._randint(8, 15, (dm,))
+                    self.e_delay_steps[d_si, 2] = self._randint(18, 30, (dm,))
+                    opp_a = d_fa[:, None] + math.pi + (self._rand((dm, 4)) - 0.5) * 0.85
+                    opp_r = 13.5 + self._rand((dm, 4)) * 3.5
+                    self.e_pos[d_si, 3:7, 0] = (CC_POS[0] + torch.cos(opp_a) * opp_r).clamp(2.5, ARENA_SIZE - 2.5)
+                    self.e_pos[d_si, 3:7, 1] = (CC_POS[1] + torch.sin(opp_a) * opp_r).clamp(2.5, ARENA_SIZE - 2.5)
+                    self.e_awake[d_si, 3:7] = False
+                    self.e_delay_steps[d_si, 3:7] = self._randint(10, 38, (dm, 4))
                 quiet_s4 = (~decoy_s4) & (self._rand((m,)) < 0.60)
                 if quiet_s4.any():
                     q_si = si[quiet_s4]
@@ -597,8 +636,8 @@ class BatchMicroSandbox:
                 u_types = torch.tensor([0, 0, 0, 0, 1], dtype=torch.long, device=self.device).unsqueeze(0).expand(m, -1)
                 self._spawn_units(si, u_types, center_r=7.5, spread=2.5, base_ang=fa)
 
-                is_safe_s5 = self._rand((m,)) < 0.50
-                is_mutant_haz = (~is_safe_s5) & (self._rand((m,)) < 0.45)
+                is_safe_s5 = self._rand((m,)) < 0.25
+                is_mutant_haz = (~is_safe_s5) & (self._rand((m,)) < 0.55)
 
                 e_types = torch.zeros((m, 26), dtype=torch.long, device=self.device)
                 e_types[:, :6] = 0     # 6 inner Walkers
@@ -622,6 +661,20 @@ class BatchMicroSandbox:
                 self.e_explored[si, 25] = True
                 self.e_last_seen_pos[si, 25] = self.e_pos[si, 25]
                 self.e_nest_pool[si, 25] = torch.where(haz_t == 7, torch.full((m,), 12, dtype=torch.long, device=self.device), torch.zeros((m,), dtype=torch.long, device=self.device))
+                # v5.4 Tight 360-deg 900% VO / DS early perimeter-pressure sub-variant (35% of S5 arenas):
+                # 16 close ring sleepers at `r=14.5..18.5c` around all 360 deg + 4 staggered approaching Runners
+                # -> teaches silent 4-Ranger 360-deg Tent screening while Soldier stays disciplined inside CC!
+                is_tight_vo = (~is_safe_s5) & (self._rand((m,)) < 0.65)
+                if is_tight_vo.any():
+                    tv_si = si[is_tight_vo]
+                    tvm = int(tv_si.numel())
+                    tv_a = torch.linspace(0.0, 2.0 * math.pi * (15.0 / 16.0), 16, device=self.device).unsqueeze(0) + (self._rand((tvm, 16)) - 0.5) * 0.30
+                    tv_r = 14.5 + self._rand((tvm, 16)) * 4.0
+                    self.e_pos[tv_si, 9:25, 0] = (CC_POS[0] + torch.cos(tv_a) * tv_r).clamp(2.5, ARENA_SIZE - 2.5)
+                    self.e_pos[tv_si, 9:25, 1] = (CC_POS[1] + torch.sin(tv_a) * tv_r).clamp(2.5, ARENA_SIZE - 2.5)
+                    self.e_awake[tv_si, 9:25] = False
+                    self.e_delay_steps[tv_si, 5:9] = self._randint(12, 48, (tvm, 4))
+                    self.e_awake[tv_si, 5:9] = False
 
             elif sc == 6:
                 # Scenario 6: Skilled Day-10 No-Barracks Wave 1 Kiting over TrapStakes OR Single Ballista!
@@ -639,7 +692,8 @@ class BatchMicroSandbox:
                 kz_y = (CC_POS[1] + f_y * kz_r).clamp(6.0, ARENA_SIZE - 6.0)
                 self.b_pos[si, 7, 0] = kz_x
                 self.b_pos[si, 7, 1] = kz_y
-                is_bal = self._rand((m,)) >= 0.50
+                # Pro 800%/900% Wave 1 doctrine: 65% pure 0-Ballista Wooden Stakes Trap kiting, 35% single Ballista!
+                is_bal = self._rand((m,)) >= 0.65
                 self.b_kind[si, 7] = torch.where(is_bal, torch.full((m,), BLDG_KIND_BALLISTA, dtype=torch.long, device=self.device), torch.full((m,), BLDG_KIND_TRAP_STAKES, dtype=torch.long, device=self.device))
                 kz_hp = torch.where(is_bal, torch.full((m,), 1000.0, device=self.device), torch.full((m,), 1500.0, device=self.device))
                 self.b_hp[si, 7] = kz_hp
@@ -796,7 +850,7 @@ class BatchMicroSandbox:
                 self.e_last_seen_pos[si, 17] = self.e_pos[si, 17]
                 self.e_nest_pool[si, 17] = torch.where(e_types[:, 17] == 7, torch.full((m,), 10, dtype=torch.long, device=self.device), torch.zeros((m,), dtype=torch.long, device=self.device))
 
-            else:
+            elif sc == 9:
                 # Scenario 9 (`S9_PerimeterScreenAndQuarryClear`, 80x80 long-horizon Micro v4_3 keystone task):
                 # 4R+1S (75%) or 5R+1S (25%) defending a sprawling 16->24 building colony across 7 angular sectors
                 # against staggered 360° roaming leakers WHILE clearing slow Walkers from a Stone/Wood Quarry pocket
@@ -834,8 +888,8 @@ class BatchMicroSandbox:
                     self.u_goal_urg[msi, :2] = 0.72
 
                 s9_th = self._randint(0, 4, (m,))
-                s9_noise = torch.tensor([1.00, 1.00, 1.00, 1.30], dtype=torch.float32, device=self.device)
-                s9_vis = torch.tensor([1.00, 1.00, 1.00, 1.10], dtype=torch.float32, device=self.device)
+                s9_noise = torch.tensor([1.00, 1.00, 1.30, 1.30], dtype=torch.float32, device=self.device)
+                s9_vis = torch.tensor([1.00, 1.00, 1.10, 1.10], dtype=torch.float32, device=self.device)
                 self.map_noise_mul[si] = s9_noise[s9_th]
                 self.map_vis_mul[si] = s9_vis[s9_th]
                 self.map_speed_mul[si] = 1.0
@@ -939,7 +993,7 @@ class BatchMicroSandbox:
                 # 22..33 outer sleepers (35% 900% VO close-proximity variant places DoomVillage & sleeping Runner pack
                 # at authentic `r = 16.5..22.5` on non-quarry flank `fa + 1.45` so early troops learn NEVER to over-extend
                 # or fire loud weapons toward close-in 900% Runner/DoomVillage flanks while clearing the safe Quarry side!)
-                is_vo900 = self._rand((m,)) < 0.35
+                is_vo900 = self._rand((m,)) < 0.45
                 dv_a9 = torch.where(
                     is_vo900,
                     fa + 1.45 + (self._rand((m,)) - 0.5) * 0.45,
@@ -975,16 +1029,106 @@ class BatchMicroSandbox:
                 self.e_explored[si, 35] = haz_exp9
                 self.e_last_seen_pos[si, 35] = self.e_pos[si, 35]
 
+            elif sc == 10:
+                # S10: Mid/Late-Game Large Mixed-Army Chokepoint Swarm Defense (12 units vs 36-zombie mixed horde + Specials!)
+                # Trains scalable swarm free-fire (`StopHold` / `AttackMove` + one-shot `SetStrongest` on Snipers)
+                # combined with Thanatos rocket AOE, surgical `FocusEnemy(eid)` on Harpies/Spitters, and kiting Venom splash!
+                self.goal_type[si] = GOAL_GARRISON_CHOKE
+                self.is_wave[si] = 1.0
+                self.macro_urgency[si] = 0.95
+                self.goal_pos[si, 0] = CC_POS[0] + torch.cos(fa) * 10.5
+                self.goal_pos[si, 1] = CC_POS[1] + torch.sin(fa) * 10.5
+
+                # Structures: slot 0 = CC, slot 1 = Front Ballista (r=12.5), slots 2..3 = dual TrapStakes killzone (r=15.0),
+                # slots 4..7 = 4 vulnerable civil houses behind the defense line (r=6.5..9.0)
+                self.b_pos[si, 1, 0] = CC_POS[0] + torch.cos(fa) * 12.5
+                self.b_pos[si, 1, 1] = CC_POS[1] + torch.sin(fa) * 12.5
+                self.b_kind[si, 1] = BLDG_KIND_BALLISTA
+                self.b_hp[si, 1] = 1000.0
+                self.b_max_hp[si, 1] = 1000.0
+
+                self.b_pos[si, 2, 0] = CC_POS[0] + torch.cos(fa - 0.16) * 15.2
+                self.b_pos[si, 2, 1] = CC_POS[1] + torch.sin(fa - 0.16) * 15.2
+                self.b_kind[si, 2] = BLDG_KIND_TRAP_STAKES
+                self.b_hp[si, 2] = 150.0
+                self.b_max_hp[si, 2] = 150.0
+
+                self.b_pos[si, 3, 0] = CC_POS[0] + torch.cos(fa + 0.16) * 15.2
+                self.b_pos[si, 3, 1] = CC_POS[1] + torch.sin(fa + 0.16) * 15.2
+                self.b_kind[si, 3] = BLDG_KIND_TRAP_STAKES
+                self.b_hp[si, 3] = 150.0
+                self.b_max_hp[si, 3] = 150.0
+
+                civ_a10 = fa.unsqueeze(1) + math.pi + torch.linspace(-1.2, 1.2, 4, device=self.device).unsqueeze(0)
+                civ_r10 = 6.5 + self._rand((m, 4)) * 2.5
+                self.b_pos[si, 4:8, 0] = (CC_POS[0] + torch.cos(civ_a10) * civ_r10).clamp(4.0, ARENA_SIZE - 4.0)
+                self.b_pos[si, 4:8, 1] = (CC_POS[1] + torch.sin(civ_a10) * civ_r10).clamp(4.0, ARENA_SIZE - 4.0)
+                self.b_kind[si, 4:8] = BLDG_KIND_CIVIL
+                self.b_hp[si, 4:8] = 60.0
+                self.b_max_hp[si, 4:8] = 60.0
+
+                # Full 12-unit mixed late-mid army: 5 Snipers + 3 Soldiers + 2 Rangers + 2 Thanatos behind killzone
+                u_types10 = torch.tensor([2, 2, 2, 2, 2, 1, 1, 1, 0, 0, 3, 3], dtype=torch.long, device=self.device).unsqueeze(0).expand(m, -1)
+                self._spawn_units(si, u_types10, center_r=10.0, spread=2.4, base_ang=fa)
+
+                # 36-zombie staggered chokepoint wave (slots 0..35; leaves 36..71 free for cascades):
+                # 14 Walkers (0) + 14 Runners (1) + 2 Chubbies (2) + 4 Spitters/Venom (3) + 2 Harpies (4)
+                e_types10 = torch.tensor(
+                    [0] * 14 + [1] * 14 + [2] * 2 + [3] * 4 + [4] * 2,
+                    dtype=torch.long,
+                    device=self.device,
+                ).unsqueeze(0).expand(m, -1)
+                self.e_type[si, :36] = e_types10
+                self.e_alive[si, :36] = True
+                self.e_awake[si, :36] = True
+                self.e_explored[si, :36] = True
+                mhp10 = self.e_specs[e_types10, 0]
+                self.e_max_hp[si, :36] = mhp10
+                self.e_hp[si, :36] = mhp10
+
+                # Surge down main chokepoint corridor (`fa +- 0.55`) from authentic wave standoff `r = 24.0..34.5c`
+                e_ang10 = fa.unsqueeze(1) + (self._rand((m, 36)) - 0.5) * 1.10
+                e_rad10 = 24.0 + self._rand((m, 36)) * 10.5
+                self.e_pos[si, :36, 0] = (CC_POS[0] + torch.cos(e_ang10) * e_rad10).clamp(2.5, ARENA_SIZE - 2.5)
+                self.e_pos[si, :36, 1] = (CC_POS[1] + torch.sin(e_ang10) * e_rad10).clamp(2.5, ARENA_SIZE - 2.5)
+                self.e_last_seen_pos[si, :36] = self.e_pos[si, :36]
+                del10 = torch.where(
+                    torch.arange(36, device=self.device).unsqueeze(0) < 16,
+                    torch.zeros((m, 36), dtype=torch.long, device=self.device),
+                    self._randint(10, 49, (m, 36)),
+                )
+                self.e_delay_steps[si, :36] = del10
+
         # Push spawned outer buildings/pickups, units, and enemies outside `obs_circles` (with extra clearance so
         # no S7 pickup crate or unit can ever spawn trapped inside an impassable rock/lake!)
         self.b_ever_spawned[idx] = self.b_alive[idx].clone()
-        self.b_pos[idx, 1:] = self._push_out_of_obstacles(self.b_pos[idx, 1:], env_idx=idx, pad=1.15)
-        self.u_pos[idx] = self._push_out_of_obstacles(self.u_pos[idx], env_idx=idx, pad=0.80)
+        self.b_pos[idx, 1:] = self._push_out_of_obstacles(self.b_pos[idx, 1:], env_idx=idx, pad=1.15, include_buildings=False)
+        self.u_pos[idx] = self._push_out_of_obstacles(self.u_pos[idx], env_idx=idx, pad=0.35, include_buildings=True)
         # Micro v4_4: Populate real 360-deg unexplored outer wilderness sleeping zombie sea (slots 40..55)
         # AFTER buildings & units are finalized so kiting outward into black fog hits real TAB zombie packs!
         self._spawn_outer_wilderness_sea(idx, scen, front_ang)
         self.e_pos[idx] = self._push_out_of_obstacles(self.e_pos[idx], env_idx=idx, pad=0.80)
         self.e_last_seen_pos[idx] = torch.where(self.e_explored[idx].unsqueeze(-1), self.e_pos[idx], self.e_last_seen_pos[idx])
+
+        # Micro v4_8: Pre-mark scouted gray-fog outer arcs (`r=15..29c`) on 55% of S2/S3/S4/S5/S9 episodes so
+        # outer sleeping packs (`e_is_outer_sea` & outer sleepers) frequently sit inside explored-but-unwatched
+        # GRAY FOG (`0.45`), teaching the policy never to treat previously-glimpsed gray fog as safe base interior (`1.0`)!
+        n_res = int(idx.numel())
+        gray_seed_m = ((scen == 2) | (scen == 3) | (scen == 4) | (scen == 5) | (scen == 9)) & (self._rand((n_res,)) < 0.55)
+        if gray_seed_m.any():
+            g_idx = idx[gray_seed_m]
+            gn = int(g_idx.numel())
+            c_xy = self.noise_cell_xy.unsqueeze(0)  # [1, 400, 2]
+            c_dx = c_xy[..., 0] - CC_POS[0]
+            c_dy = c_xy[..., 1] - CC_POS[1]
+            c_r = torch.hypot(c_dx, c_dy)
+            c_ang = torch.atan2(c_dy, c_dx)
+            scout_a = front_ang[gray_seed_m].unsqueeze(1) + (self._rand((gn, 1)) - 0.5) * 1.4
+            ang_diff = torch.remainder(c_ang - scout_a + math.pi, 2.0 * math.pi) - math.pi
+            full_ring = self._rand((gn, 1)) < 0.45
+            arc_ok = full_ring | (ang_diff.abs() <= 1.35)
+            pre_gray = (c_r >= 15.0) & (c_r <= 29.5) & arc_ok
+            self.explored_grid[g_idx] = self.explored_grid[g_idx] | pre_gray
 
         self.u_init_cnt[idx] = self.u_alive[idx].float().sum(dim=-1).clamp(min=1.0)
         self.e_init_awake_cnt[idx] = (self.e_alive[idx] & self.e_awake[idx]).float().sum(dim=-1).clamp(min=1.0)
@@ -1140,6 +1284,13 @@ class BatchMicroSandbox:
         """Populates slots `40..57` (18 real sleeping outer zombies: 6 Walkers + 11 Runners + 1 Chubby) around
         the unexplored outer perimeter ring so kiting blindly outward into black fog triggers authentic TAB
         wilderness aggro instead of hitting an empty safe arena boundary!"""
+        # S10 fills enemy slots 0..51 with a 52-zombie swarm wave -> skip outer wilderness sea on S10 completely!
+        keep_sea = scen != 10
+        if not keep_sea.any():
+            return
+        idx = idx[keep_sea]
+        scen = scen[keep_sea]
+        front_ang = front_ang[keep_sea]
         n = int(idx.numel())
         n_sea = 18
         sl0, sl1 = 40, 40 + n_sea
@@ -1197,11 +1348,13 @@ class BatchMicroSandbox:
         self.explored_grid = self.explored_grid | u_exp | b_exp
 
     def _compute_8ray_passability(self) -> torch.Tensor:
-        """Computes fog-aware normalized clearance [0..1] along 8 compass rays from each unit:
+        """Computes 3-tier fog-honest normalized clearance [0..1] along 8 compass rays from each unit:
           - Obstacle passability checked at `[2.5, 5.5, 9.0]` cells (`clear_obs_mean` in `[0..1]`);
-          - Fog-exploration lookahead checked at `[6.0, 10.5, 15.0]` cells (strictly extending beyond Ranger `Watch=8`
-            so units actually see explored base=`1.0` vs unexplored black fog=`0.30` along each compass ray!);
-          - Returns `clear_obs_mean * fog_mean` (Rock=`0.0`, Outward black fog=`~0.30..0.53`, Explored safe=`1.0`).
+          - 3-tier fog & active vision lookahead checked at `[6.0, 10.5, 15.0]` cells (extending beyond Ranger `Watch=8`):
+            * `1.00`: explored AND currently inside alive friendly unit/building `WatchRange` (bright vision);
+            * `0.45`: explored in history (`explored_grid`) but currently OUTSIDE friendly `WatchRange` (gray fog — unseen roamers/packs can hide here!);
+            * `0.30`: unexplored black fog;
+          - Returns `clear_obs_mean * fog_mean` (Rock=`0.0`, Black fog=`0.30..0.53`, Gray fog=`0.45..0.63`, Watched safe=`1.0`).
         """
         B = self.B
         obs_dists = torch.tensor([2.5, 5.5, 9.0], dtype=torch.float32, device=self.device)
@@ -1211,7 +1364,17 @@ class BatchMicroSandbox:
         orad = self.obs_circles[:, None, None, None, :, 2] + 0.6
         d_obs = torch.norm(pts.unsqueeze(-2) - oc, dim=-1)
         clear_obs = (d_obs > orad).all(dim=-1)
-        clear_mean = (in_bounds & clear_obs).float().mean(dim=-1)
+        # Micro v4_9: Solid colony buildings (CC r=1.55+0.35, civil/Ballista r=0.95+0.35; excluding walkable TrapStakes/Pickups)
+        # fold near+mid (`2.5c, 5.5c`) hits into 1 of the 3 passability slots (`1.0 -> 0.67`), preferring open streets (`1.0`)
+        # over building walls (`0.67`) while keeping dense inner housing (`0.67 >= 0.50`) strictly preferred over gray/black fog (`0.45/0.30`)!
+        b_solid = self.b_alive & ((self.b_kind == BLDG_KIND_CIVIL) | (self.b_kind == BLDG_KIND_BALLISTA))
+        b_rad_ray = torch.full((B, B_MAX), 1.30, dtype=torch.float32, device=self.device)
+        b_rad_ray[:, 0] = 1.90
+        d_bldg_01 = torch.norm(pts[:, :, :, 0:2, :].unsqueeze(-2) - self.b_pos[:, None, None, None, :, :], dim=-1)
+        clear_bldg_01 = ((d_bldg_01 > b_rad_ray[:, None, None, None, :]) | (~b_solid[:, None, None, None, :])).all(dim=-1).all(dim=-1)
+        clear_bldg = torch.ones_like(clear_obs)
+        clear_bldg[:, :, :, 0] = clear_bldg_01
+        clear_mean = (in_bounds & clear_obs & clear_bldg).float().mean(dim=-1)
 
         fog_dists = torch.tensor([6.0, 10.5, 15.0], dtype=torch.float32, device=self.device)
         fpts = self.u_pos[:, :, None, None, :] + self.dir8[None, None, :, None, :] * fog_dists[None, None, None, :, None]
@@ -1220,7 +1383,28 @@ class BatchMicroSandbox:
         gy = (fpts[..., 1].long() >> 2).clamp(0, NOISE_GRID_N - 1)
         gflat = (gy * NOISE_GRID_N + gx).reshape(B, -1)
         pt_exp = self.explored_grid.gather(1, gflat).reshape(B, U_MAX, 8, 3) & f_in_b
-        fog_mean = torch.where(pt_exp, torch.ones_like(fpts[..., 0]), torch.full_like(fpts[..., 0], 0.30)).mean(dim=-1)
+
+        # Exact live WatchRange check for each lookahead sample `[B, U_MAX*8*3, 2]`
+        fpts_flat = fpts.reshape(B, -1, 2)
+        u_vis_r = (self.f_specs[self.u_type, 9] * self.map_vis_mul[:, None] + 0.5).unsqueeze(-1)
+        b_vis_r = torch.where(
+            self.b_kind == BLDG_KIND_CIVIL,
+            torch.full_like(self.b_hp, 4.0),
+            torch.where(self.b_kind == BLDG_KIND_BALLISTA, torch.full_like(self.b_hp, 12.0), torch.zeros_like(self.b_hp)),
+        )
+        b_vis_r[:, 0] = 16.0
+        b_vis_r = (b_vis_r * self.map_vis_mul[:, None] + 0.5).unsqueeze(-1)
+        u_wat_pt = ((torch.cdist(self.u_pos, fpts_flat) <= u_vis_r) & self.u_alive.unsqueeze(-1)).any(dim=1)
+        b_wat_pt = ((torch.cdist(self.b_pos, fpts_flat) <= b_vis_r) & self.b_alive.unsqueeze(-1) & (b_vis_r > 0.6)).any(dim=1)
+        pt_watched = (u_wat_pt | b_wat_pt).reshape(B, U_MAX, 8, 3)
+
+        base_f = fpts[..., 0]
+        fog_tier = torch.where(
+            pt_exp & pt_watched,
+            torch.ones_like(base_f),
+            torch.where(pt_exp, torch.full_like(base_f, 0.45), torch.full_like(base_f, 0.30)),
+        )
+        fog_mean = fog_tier.mean(dim=-1)
         return clear_mean * fog_mean
 
     def _push_out_of_obstacles(
@@ -1228,6 +1412,7 @@ class BatchMicroSandbox:
         pos: torch.Tensor,
         env_idx: torch.Tensor | None = None,
         pad: float = 0.45,
+        include_buildings: bool = False,
     ) -> torch.Tensor:
         pos = pos.clamp(1.2, ARENA_SIZE - 1.2)
         obs_c = self.obs_circles if env_idx is None else self.obs_circles[env_idx]
@@ -1239,6 +1424,19 @@ class BatchMicroSandbox:
             inside = d < rad
             pushed = oc + (delta / d) * rad
             pos = torch.where(inside, pushed, pos)
+        if include_buildings:
+            b_pos_c = self.b_pos if env_idx is None else self.b_pos[env_idx]
+            b_al_c = self.b_alive if env_idx is None else self.b_alive[env_idx]
+            b_kd_c = self.b_kind if env_idx is None else self.b_kind[env_idx]
+            b_sol = b_al_c & ((b_kd_c == BLDG_KIND_CIVIL) | (b_kd_c == BLDG_KIND_BALLISTA))
+            for bi_c in range(B_MAX):
+                bc = b_pos_c[:, bi_c : bi_c + 1, :]
+                brad = (1.55 if bi_c == 0 else 0.95) + pad
+                delta_b = pos - bc
+                d_b = torch.norm(delta_b, dim=-1, keepdim=True).clamp(min=1e-4)
+                inside_b = (d_b < brad) & b_sol[:, bi_c : bi_c + 1].unsqueeze(-1)
+                pushed_b = bc + (delta_b / d_b) * brad
+                pos = torch.where(inside_b, pushed_b, pos)
         return pos.clamp(1.2, ARENA_SIZE - 1.2)
 
     def get_obs(self) -> Dict[str, torch.Tensor]:
@@ -1395,6 +1593,7 @@ class BatchMicroSandbox:
         # Cache pointer targets for next `step()`
         self._last_top_ei = top_ei
         self._last_e_mask = e_tok_mask
+        self._last_e_wat = e_watched
 
         # Count how many alive teammates are strictly closer to each selected enemy than self!
         u_eff_d = torch.where(self.u_alive[:, :, None], obs_ue_dist, torch.full_like(obs_ue_dist, 1e4))  # [B, U, E]
@@ -1412,6 +1611,19 @@ class BatchMicroSandbox:
         sel_e_bdist = e_min_b_d[flat_b, top_ei]
         sel_e_rel = sel_e_pos - self.u_pos[:, :, None, :]
 
+        # Micro v6 Fog-Honest Zombie Target-Lock Features (`ch12 = is_targeting_me`, `ch13 = is_targeting_bldg`):
+        # Matches `step()` exact zombie aggro priority (`pick_unit = near_u_d <= near_b_d + 2.5`) and TAB's
+        # `BData.TargetEntityRef`, strictly masked to currently watched (`e_watched`) awake mobile zombies!
+        u_d_obs_e = torch.where(self.u_alive[:, :, None], obs_ue_dist, torch.full_like(obs_ue_dist, 999.0))
+        near_u_d_obs, near_u_i_obs = u_d_obs_e.min(dim=1)  # [B, E]
+        e_pick_u_obs = near_u_d_obs <= (e_min_b_d + 2.5)
+        e_act_wat_obs = e_watched & obs_e_awake & (self.e_type != 7)
+        u_ar_obs = torch.arange(U_MAX, device=self.device)[None, :, None]
+        e_tgt_me_all = e_act_wat_obs[:, None, :] & e_pick_u_obs[:, None, :] & (near_u_i_obs[:, None, :] == u_ar_obs)
+        e_tgt_bldg_all = (e_act_wat_obs[:, None, :] & (~e_pick_u_obs[:, None, :]) & (e_min_b_d[:, None, :] < 500.0)).expand(-1, U_MAX, -1)
+        sel_e_tgt_me = torch.gather(e_tgt_me_all, 2, top_ei).float()
+        sel_e_tgt_bldg = torch.gather(e_tgt_bldg_all, 2, top_ei).float()
+
         e_tok = torch.zeros((B, U_MAX, K_ENEMY, ENEMY_FEAT_DIM), dtype=torch.float32, device=self.device)
         e_tok[..., 0] = (sel_e_rel[..., 0] / 24.0).clamp(-1.5, 1.5)
         e_tok[..., 1] = (sel_e_rel[..., 1] / 24.0).clamp(-1.5, 1.5)
@@ -1425,6 +1637,8 @@ class BatchMicroSandbox:
         e_tok[..., 9] = (sel_e_vel[..., 1] / 5.0).clamp(-1.5, 1.5)
         e_tok[..., 10] = (sel_e_bdist / 20.0).clamp(0.0, 1.5)
         e_tok[..., 11] = (sel_allies_closer / 4.0).clamp(0.0, 1.5)
+        e_tok[..., 12] = sel_e_tgt_me
+        e_tok[..., 13] = sel_e_tgt_bldg
         e_tok = e_tok * e_tok_mask.unsqueeze(-1).float()
 
         # --- 3. Top-K Nearest Alive Ally Tokens [B, U, 8, 8] ---
@@ -1514,6 +1728,7 @@ class BatchMicroSandbox:
         )
         b_kind_code[:, 0] = 1.0
         b_tok[..., 5] = b_kind_code[:, None, :].expand(-1, U_MAX, -1)
+        self._last_b_min_ed = tok_min_ed.clone()
         b_tok[..., 6] = (tok_min_ed[:, None, :] / 20.0).clamp(0.0, 1.5).expand(-1, U_MAX, -1)
         b_tok[..., 7] = (allies_guarding_b[:, None, :] / 3.0).clamp(0.0, 1.5).expand(-1, U_MAX, -1)
         b_tok = b_tok * b_tok_mask.unsqueeze(-1).float()
@@ -1610,6 +1825,15 @@ class BatchMicroSandbox:
 
         unit_rew = torch.zeros((B, U_MAX), dtype=torch.float32, device=self.device)
         team_rew = torch.zeros(B, dtype=torch.float32, device=self.device)
+        if self.randomize_dt:
+            dt_step = 0.20 + self._rand((B,)) * 0.10  # [B] in [0.20s, 0.30s], symmetric mean = 0.25s = DT!
+            u_pad_eff = float(0.35 + self._rand((1,)).item() * 0.10)
+        else:
+            dt_step = torch.full((B,), DT, dtype=torch.float32, device=self.device)
+            u_pad_eff = 0.35
+        dt_u = dt_step[:, None]      # [B, 1]
+        dt_e = dt_step[:, None]      # [B, 1]
+        dt_b = dt_step[:, None]      # [B, 1]
 
         u_speed = self.f_specs[self.u_type, 2] * self.map_speed_mul[:, None]  # Exact AL Unit.RunSpeed * 0.80
         u_range = self.f_specs[self.u_type, 3]
@@ -1623,8 +1847,13 @@ class BatchMicroSandbox:
         u_regen_fac = self.f_specs[self.u_type, 11]
 
         # 1. Target Priority Switches (Actions 10 & 11 — instant, do NOT cancel windup!)
+        # Cooldown `u_prio_cd` (16 steps = 4.0s) mirrors `live_neural_micro.py` legal-action masking 1:1
+        # (never applies negative reward penalty so Sniper `SetStrongest` logit is never globally suppressed!).
+        self.u_prio_cd = (self.u_prio_cd - 1).clamp(min=0)
         sw_strong = (actions == ACT_SET_STRONGEST) & self.u_alive
         sw_near = (actions == ACT_SET_NEAREST) & self.u_alive
+        real_prio_sw = (sw_strong & (self.u_prio == 0)) | (sw_near & (self.u_prio == 1))
+        self.u_prio_cd = torch.where(real_prio_sw, torch.full_like(self.u_prio_cd, 16), self.u_prio_cd)
         self.u_prio = torch.where(sw_strong, torch.ones_like(self.u_prio), self.u_prio)
         self.u_prio = torch.where(sw_near, torch.zeros_like(self.u_prio), self.u_prio)
 
@@ -1646,11 +1875,19 @@ class BatchMicroSandbox:
         ptr_e_slot = (actions - ACT_ENGAGE_ENEMY_0).clamp(0, K_ENEMY - 1)
         ptr_e_idx = torch.gather(self._last_top_ei, 2, ptr_e_slot.unsqueeze(-1)).squeeze(-1)  # [B, U]
         ptr_e_valid = is_ptr_e & torch.gather(self._last_e_mask, 2, ptr_e_slot.unsqueeze(-1)).squeeze(-1) & self.e_alive[b_idx_u, ptr_e_idx]
+        if self.exact_atomic_cmds and hasattr(self, "_last_e_wat"):
+            # Authentic TAB fog physics: FocusEnemy (`targetEntityId`) can ONLY lock currently watched (`is_watched==1`) enemies!
+            ptr_e_valid = ptr_e_valid & self._last_e_wat[b_idx_u, ptr_e_idx]
         ptr_e_dist = torch.gather(ue_dist, 2, ptr_e_idx.unsqueeze(-1)).squeeze(-1)
         ptr_e_in_range = ptr_e_valid & (ptr_e_dist <= u_range)
-        # Attack-move toward pointed enemy `k`: stops to shoot if pointed enemy is in range OR an awake mobile blocker is within 0.85*range
+        # In v5 `exact_atomic_cmds` mode: `ACT_ENGAGE_ENEMY_0..15` is 1:1 TAB entity-locked `TargetEntityId` focus-fire:
+        # unit walks directly toward `ptr_e_idx` IGNORING decoy blockers until `ptr_e_idx` enters `u_range`, then fires
+        # exclusively at `ptr_e_idx`! Legacy v4 mode models ground Attack-Move stopping on any awake blocker <= 0.85*range.
         awake_blocker = (ue_dist <= (u_range * 0.85).unsqueeze(-1)) & self.e_alive[:, None, :] & self.e_awake[:, None, :] & (self.e_type[:, None, :] != 7)
-        want_ptr_e_move = ptr_e_valid & (~ptr_e_in_range) & (~awake_blocker.any(dim=-1))
+        if self.exact_atomic_cmds:
+            want_ptr_e_move = ptr_e_valid & (~ptr_e_in_range)
+        else:
+            want_ptr_e_move = ptr_e_valid & (~ptr_e_in_range) & (~awake_blocker.any(dim=-1))
 
         # Building / Pickup guard pointer (1:1 parity with `live_neural_micro.py`):
         # - Slot 0 (CC): stand on the unit's own side of the 5x5 CC exterior (r=4.2) so units never stack;
@@ -1669,17 +1906,27 @@ class BatchMicroSandbox:
         cc_ring_pt = cc_t + (u_cc_vec / u_cc_n) * 4.2
         is_killzone_b = (b_sel_kind == BLDG_KIND_TRAP_STAKES) | (b_sel_kind == BLDG_KIND_BALLISTA)
         is_pickup_b = b_sel_kind == BLDG_KIND_PICKUP
+        b_sel_ua = self.b_under_atk[b_idx_u, ptr_b_slot]
+        b_sel_ed = self._last_b_min_ed[b_idx_u, ptr_b_slot]
+        civ_off_b = torch.where(
+            b_sel_ua >= 0.25,
+            torch.full_like(b_sel_ed, 0.5),
+            torch.where(b_sel_ed <= 10.5, (b_sel_ed - 6.0).clamp(0.8, 4.5), torch.full_like(b_sel_ed, 4.5)),
+        ).unsqueeze(-1)
         b_offset = torch.where(
             is_pickup_b.unsqueeze(-1),
             torch.zeros_like(b_out_n),
-            torch.where(is_killzone_b.unsqueeze(-1), torch.full_like(b_out_n, -1.8), torch.full_like(b_out_n, 4.5)),
+            torch.where(is_killzone_b.unsqueeze(-1), torch.full_like(b_out_n, -1.8), civ_off_b),
         )
         guard_pt = torch.where((ptr_b_slot == 0).unsqueeze(-1), cc_ring_pt, b_sel_pos + (b_out_vec / b_out_n) * b_offset)
         guard_pt = guard_pt.clamp(2.0, ARENA_SIZE - 2.0)
         guard_delta = guard_pt - self.u_pos
         guard_dist = torch.norm(guard_delta, dim=-1)
-        # Pickup pointer sprints straight to crate (> 0.8c) even past Walkers; building guard halts at 2.5c or awake blocker
-        want_ptr_b_move = ptr_b_valid & torch.where(is_pickup_b, guard_dist > 0.8, (guard_dist > 2.5) & (~awake_blocker.any(dim=-1)))
+        # In v5 `exact_atomic_cmds`: `ACT_GUARD_BLDG_0..7` is pure `move_units(guard_pt)` (ignores decoy blockers, stops at <=2.0c).
+        if self.exact_atomic_cmds:
+            want_ptr_b_move = ptr_b_valid & torch.where(is_pickup_b, guard_dist > 0.8, guard_dist > 2.0)
+        else:
+            want_ptr_b_move = ptr_b_valid & torch.where(is_pickup_b, guard_dist > 0.8, (guard_dist > 2.5) & (~awake_blocker.any(dim=-1)))
 
         cust_st = self._u_goal_custom.unsqueeze(-1)
         eff_u_gt_st = torch.where(cust_st, self.u_goal_type, self.goal_type[:, None].expand(-1, U_MAX))
@@ -1688,10 +1935,21 @@ class BatchMicroSandbox:
         is_dir_move = (actions >= ACT_MOVE_0) & (actions < ACT_MOVE_0 + 8)
         vis_awake_mobile = self._last_e_vis & self.e_alive & self._last_obs_e_awake & (self.e_type != 7)
         has_awake_enemy = vis_awake_mobile.any(dim=-1, keepdim=True)
-        want_atk_move = (actions == ACT_ATTACK_NEAREST) & (~in_range.any(dim=-1)) & has_awake_enemy
         goal_delta = eff_u_gp_st - self.u_pos
         goal_dist = torch.norm(goal_delta, dim=-1)
-        want_goal_move = (actions == ACT_MOVE_GOAL) & ((goal_dist > 3.5) | (~in_range.any(dim=-1)))
+        if self.exact_atomic_cmds:
+            want_atk_enemy = (actions == ACT_ATTACK_NEAREST) & (~in_range.any(dim=-1)) & has_awake_enemy
+            want_atk_push = (actions == ACT_ATTACK_NEAREST) & (~in_range.any(dim=-1)) & (~has_awake_enemy) & (eff_u_gt_st == GOAL_CLEAR_PUSH) & (goal_dist > 2.5)
+            want_atk_move = want_atk_enemy | want_atk_push
+            # Only penalize truly idle calm `AttackMove` (no enemy in range AND not moving!) — NEVER penalize shooting in range!
+            deg_atk_move = (actions == ACT_ATTACK_NEAREST) & (~want_atk_move) & (~in_range.any(dim=-1)) & self.u_alive
+            unit_rew -= torch.where(deg_atk_move, torch.full_like(unit_rew, 0.004), torch.zeros_like(unit_rew))
+            want_goal_move = (actions == ACT_MOVE_GOAL) & (goal_dist > 2.5)
+        else:
+            want_atk_enemy = (actions == ACT_ATTACK_NEAREST) & (~in_range.any(dim=-1)) & has_awake_enemy
+            want_atk_push = torch.zeros_like(want_atk_enemy)
+            want_atk_move = want_atk_enemy
+            want_goal_move = (actions == ACT_MOVE_GOAL) & ((goal_dist > 3.5) | (~in_range.any(dim=-1)))
 
         moving = (is_dir_move | want_atk_move | want_goal_move | want_ptr_e_move | want_ptr_b_move) & self.u_alive
 
@@ -1710,10 +1968,10 @@ class BatchMicroSandbox:
         near_e_idx = e_cand_d.argmin(dim=-1)
         near_e_vec = self._last_obs_e_pos[b_idx_u, near_e_idx] - self.u_pos
         near_e_norm = torch.norm(near_e_vec, dim=-1, keepdim=True).clamp(min=1e-4)
-        move_vec = torch.where(want_atk_move.unsqueeze(-1), near_e_vec / near_e_norm, move_vec)
+        move_vec = torch.where(want_atk_enemy.unsqueeze(-1), near_e_vec / near_e_norm, move_vec)
 
         goal_norm = goal_dist.unsqueeze(-1).clamp(min=1e-4)
-        move_vec = torch.where(want_goal_move.unsqueeze(-1), goal_delta / goal_norm, move_vec)
+        move_vec = torch.where((want_goal_move | want_atk_push).unsqueeze(-1), goal_delta / goal_norm, move_vec)
 
         ptr_e_vec = self._last_obs_e_pos[b_idx_u, ptr_e_idx] - self.u_pos
         ptr_e_norm = torch.norm(ptr_e_vec, dim=-1, keepdim=True).clamp(min=1e-4)
@@ -1725,7 +1983,7 @@ class BatchMicroSandbox:
         u_pos_prev = self.u_pos.clone()
         self.u_pos = torch.where(
             moving.unsqueeze(-1),
-            self._push_out_of_obstacles(self.u_pos + move_vec * (u_speed * DT).unsqueeze(-1)),
+            self._push_out_of_obstacles(self.u_pos + move_vec * (u_speed * dt_u).unsqueeze(-1), pad=u_pad_eff, include_buildings=True),
             self.u_pos,
         )
 
@@ -1740,18 +1998,87 @@ class BatchMicroSandbox:
         unit_rew -= torch.where(stuck_pen, torch.full_like(unit_rew, 0.015), torch.zeros_like(unit_rew))
 
         if (is_dir_move & self.u_alive).any():
-            # Probe 11.5 cells ahead (strictly beyond Ranger WatchRange=8) so we truly detect kiting into black fog!
+            # Probe 11.5 cells ahead (strictly beyond Ranger WatchRange=8) so we detect kiting into BOTH
+            # unexplored black fog AND unwatched gray fog outside the colony perimeter!
             probe_pt = (u_pos_prev + move_vec * 11.5).clamp(1.0, ARENA_SIZE - 1.0)
             px_g = (probe_pt[..., 0].long() >> 2).clamp(0, NOISE_GRID_N - 1)
             py_g = (probe_pt[..., 1].long() >> 2).clamp(0, NOISE_GRID_N - 1)
             p_exp = self.explored_grid.gather(1, py_g * NOISE_GRID_N + px_g)
+            u_vis_p = (self.f_specs[self.u_type, 9] * self.map_vis_mul[:, None] + 0.5).unsqueeze(-1)
+            b_vis_p = torch.where(
+                self.b_kind == BLDG_KIND_CIVIL,
+                torch.full_like(self.b_hp, 4.0),
+                torch.where(self.b_kind == BLDG_KIND_BALLISTA, torch.full_like(self.b_hp, 12.0), torch.zeros_like(self.b_hp)),
+            )
+            b_vis_p[:, 0] = 16.0
+            b_vis_p = (b_vis_p * self.map_vis_mul[:, None] + 0.5).unsqueeze(-1)
+            p_wat = (
+                ((torch.cdist(u_pos_prev, probe_pt) <= u_vis_p) & self.u_alive.unsqueeze(-1)).any(dim=1)
+                | ((torch.cdist(self.b_pos, probe_pt) <= b_vis_p) & self.b_alive.unsqueeze(-1) & (b_vis_p > 0.6)).any(dim=1)
+            )
             aw_d_pre = torch.where(
                 (e_present_step & self.e_awake & (self.e_type != 7))[:, None, :],
                 ue_dist,
                 torch.full_like(ue_dist, 999.0),
             ).min(dim=-1).values
-            kiting_into_fog = is_dir_move & self.u_alive & (~p_exp) & (aw_d_pre <= 6.5)
+            in_cc_vec = torch.tensor(CC_POS, device=self.device)[None, None, :] - u_pos_prev
+            d_cc_prev = torch.norm(in_cc_vec, dim=-1).clamp(min=1e-4)
+            in_cc_dot = (move_vec * (in_cc_vec / d_cc_prev.unsqueeze(-1))).sum(dim=-1)
+            wounded_or_pressured = (aw_d_pre <= 6.5) | (self.u_hp < 0.72 * self.u_max_hp)
+            kiting_into_fog = is_dir_move & self.u_alive & wounded_or_pressured & (
+                (~p_exp) | ((~p_wat) & (d_cc_prev >= 10.5) & (in_cc_dot < -0.15))
+            )
             self.ep_outward_kite_steps += kiting_into_fog.float().sum(dim=-1)
+            unit_rew -= torch.where(kiting_into_fog, torch.full_like(unit_rew, 0.045), torch.zeros_like(unit_rew))
+
+        # Micro v6 Safe-Distance Non-Targeted Retreat Suppression:
+        # With explicit `ch12 (is_targeting_me)` & `ch13 (is_targeting_bldg)` features, a unit that is NOT targeted by
+        # any close threat (e.g. zombie is biting a TentHouse or chasing another ally) must stand ground & burn down
+        # active targets in range instead of kiting away unnecessarily!
+        b_vuln_pre = self.b_alive & (self.b_kind != BLDG_KIND_TRAP_STAKES) & (self.b_kind != BLDG_KIND_PICKUP)
+        be_d_pre = torch.norm(self.e_pos[:, None, :, :] - self.b_pos[:, :, None, :], dim=-1)
+        e_min_b_pre = torch.where(b_vuln_pre[:, :, None], be_d_pre, torch.full_like(be_d_pre, 999.0)).min(dim=1).values
+        u_d_pre_e = torch.where(self.u_alive[:, :, None], ue_dist, torch.full_like(ue_dist, 999.0))
+        near_u_d_pre, near_u_i_pre = u_d_pre_e.min(dim=1)
+        e_pick_u_pre = near_u_d_pre <= (e_min_b_pre + 2.5)
+        u_ar_pre = torch.arange(U_MAX, device=self.device)[None, :, None]
+        e_targeting_me_pre = (
+            e_present_step[:, None, :]
+            & self.e_awake[:, None, :]
+            & (self.e_type[:, None, :] != 7)
+            & (
+                (e_pick_u_pre[:, None, :] & (near_u_i_pre[:, None, :] == u_ar_pre))
+                | (self.e_type[:, None, :] == 3)
+                | (self.e_type[:, None, :] == 5)
+                | (self.e_type[:, None, :] == 6)
+            )
+        )
+        min_tgt_me_d = torch.where(e_targeting_me_pre, ue_dist, torch.full_like(ue_dist, 999.0)).min(dim=-1).values
+        e_is_biter = e_present_step & self.e_awake & (self.e_type != 7) & ((e_min_b_pre <= 3.5) | (~e_pick_u_pre))
+        if e_is_biter.any():
+            biter_d_prev = torch.where(e_is_biter[:, None, :], ue_dist, torch.full_like(ue_dist, 999.0)).min(dim=-1).values
+            ue_dist_post = torch.norm(self.e_pos[:, None, :, :] - self.u_pos[:, :, None, :], dim=-1)
+            biter_d_post = torch.where(e_is_biter[:, None, :], ue_dist_post, torch.full_like(ue_dist_post, 999.0)).min(dim=-1).values
+            abandon_biter = (
+                is_dir_move
+                & self.u_alive
+                & (self.u_hp >= 0.35 * self.u_max_hp)
+                & (biter_d_prev <= u_range)
+                & (biter_d_post > biter_d_prev + 0.15)
+                & (min_tgt_me_d > 3.2)
+                & ((biter_d_post > u_range) | (self.u_cd <= 0.15))
+            )
+            # Micro v6_1: Also discourage holstered `MoveToDir` walking CLOSER into melee of an enemy ALREADY well
+            # inside weapon range (`<= u_range - 0.8`) while weapon is ready (fixes walking holstered into biters!).
+            walk_into_melee = (
+                self.exact_atomic_cmds
+                & is_dir_move
+                & self.u_alive
+                & (biter_d_prev <= (u_range - 0.8))
+                & (biter_d_post < biter_d_prev - 0.15)
+                & (self.u_cd <= 0.15)
+            )
+            unit_rew -= torch.where(abandon_biter | walk_into_melee, torch.full_like(unit_rew, 0.055), torch.zeros_like(unit_rew))
 
         # 2b. Ground Pickup Collection: any alive unit stepping within <= 1.5 cells collects the crate!
         pk_slots = self.b_alive & (self.b_kind == BLDG_KIND_PICKUP)
@@ -1773,11 +2100,12 @@ class BatchMicroSandbox:
         in_range = (ue_dist <= u_range.unsqueeze(-1)) & e_present_step[:, None, :]
 
         # 3. Friendly Firing (Respecting Exact Windup, Cooldown, Target Priority & Explicit Enemy Pointer!)
-        self.u_cd = (self.u_cd - DT).clamp(min=0.0)
-        # Allow a unit holding inner CC (`ACT_GUARD_BLDG_0`) to shoot ONLY awake threats (noise discipline for Soldier!)
-        hold_cc_silent = ptr_b_valid & (ptr_b_slot == 0) & (~awake_in_range.any(dim=-1))
+        self.u_cd = (self.u_cd - dt_u).clamp(min=0.0)
+        # Allow a unit holding inner CC (`ACT_GUARD_BLDG_0`) to shoot ONLY awake threats in legacy v4 mode;
+        # in v5 `exact_atomic_cmds`, stationary units follow authentic TAB `Stop` / `FocusEnemy` physics!
+        hold_cc_silent = (not self.exact_atomic_cmds) & ptr_b_valid & (ptr_b_slot == 0) & (~awake_in_range.any(dim=-1))
         can_aim = self.u_alive & (~moving) & (~hold_cc_silent) & (self.u_cd <= 0.0) & in_range.any(dim=-1)
-        self.u_windup = torch.where(can_aim, self.u_windup + DT, torch.where(moving, torch.zeros_like(self.u_windup), self.u_windup * 0.5))
+        self.u_windup = torch.where(can_aim, self.u_windup + dt_u, torch.where(moving, torch.zeros_like(self.u_windup), self.u_windup * 0.5))
         firing = can_aim & (self.u_windup >= u_wind_req)
 
         e_rank = self.e_specs[self.e_type, 6][:, None, :].expand(-1, U_MAX, -1)
@@ -1793,7 +2121,12 @@ class BatchMicroSandbox:
 
         sniper_fire = firing & (self.u_type == 2)
         self.ep_sniper_total_shots += sniper_fire.float().sum(dim=-1)
-        self.ep_sniper_strongest_shots += (sniper_fire & (self.u_prio == 1)).float().sum(dim=-1)
+        if self.exact_atomic_cmds:
+            max_rank_in_r = torch.where(in_range, e_rank, torch.full_like(e_rank, -1.0)).max(dim=-1).values
+            picked_rank = torch.gather(e_rank, 2, tgt_e.unsqueeze(-1)).squeeze(-1)
+            self.ep_sniper_strongest_shots += (sniper_fire & (picked_rank >= max_rank_in_r - 0.1)).float().sum(dim=-1)
+        else:
+            self.ep_sniper_strongest_shots += (sniper_fire & (self.u_prio == 1)).float().sum(dim=-1)
 
         e_dmg_taken = torch.zeros((B, E_MAX), dtype=torch.float32, device=self.device)
         e_hp_before = self.e_hp.clone()
@@ -1820,16 +2153,16 @@ class BatchMicroSandbox:
         e_dmg_eff = e_dmg_taken * (1.0 - e_armor)
 
         # 3b. Friendly Defensive Kill-Zones: Exact Vanilla `TrapStakes` (armor-mitigated dmg + slow) & `Ballista` (150 dmg @ 2.0s)!
-        self.b_turret_cd = (self.b_turret_cd - DT).clamp(min=0.0)
+        self.b_turret_cd = (self.b_turret_cd - dt_b).clamp(min=0.0)
         be_dist_cur = torch.norm(self.e_pos[:, None, :, :] - self.b_pos[:, :, None, :], dim=-1)  # [B, B_MAX, E]
         e_on_trap = torch.zeros((B, E_MAX), dtype=torch.bool, device=self.device)
         trap_slots = self.b_alive & (self.b_kind == BLDG_KIND_TRAP_STAKES)
         if trap_slots.any():
             in_trap = trap_slots[:, :, None] & e_present_step[:, None, :] & (be_dist_cur <= 2.6)
             e_on_trap = in_trap.any(dim=1)
-            trap_dmg = in_trap.float().sum(dim=1) * (5.0 * DT) * (1.0 - e_armor)
+            trap_dmg = in_trap.float().sum(dim=1) * (5.0 * dt_e) * (1.0 - e_armor)
             e_dmg_eff = e_dmg_eff + trap_dmg
-            trap_wear = in_trap.float().sum(dim=-1) * (1.0 * DT)
+            trap_wear = in_trap.float().sum(dim=-1) * (1.0 * dt_b)
             self.b_hp = torch.where(trap_slots, (self.b_hp - trap_wear).clamp(min=0.0), self.b_hp)
             self.b_alive = torch.where(trap_slots, self.b_hp > 0.0, self.b_alive)
             team_rew += (in_trap.float().sum(dim=(1, 2)) * 0.008).clamp(max=0.30)
@@ -1915,7 +2248,40 @@ class BatchMicroSandbox:
 
         tgt_rank = self.e_specs[self.e_type[b_idx_u, tgt_e], 6]
         wave_m = self.is_wave > 0.5
-        unit_rew += torch.where(firing, 0.05 + 0.025 * tgt_rank, torch.zeros_like(u_dmg))
+        # Micro v6 Anti-Clump Surplus-Blob Detection: when >=3 defenders stack within 6.5c on a light skirmish
+        # (`<=5` local awake zombies) while >=1 civil sector sits completely unguarded (unwatched >=12 steps or
+        # enemy approaching <=14c), suppress redundant individual shot-farm rewards so surplus units peel off!
+        _surplus_blob_u = torch.zeros_like(firing)
+        _has_unguarded_flank_u = torch.zeros_like(firing)
+        _unguarded_thr_sec = torch.zeros((B, K_BLDG - 1), dtype=torch.bool, device=self.device)
+        if self.exact_atomic_cmds:
+            _is_early_perim = ((self.scenario_id == 0) | (self.scenario_id == 4) | (self.scenario_id == 5) | (self.scenario_id == 8) | (self.scenario_id == 9))[:, None]
+            _u_al_cnt_f = self.u_alive.float().sum(dim=-1, keepdim=True)
+            _b_hit_f = (self.b_alive & (self.b_kind != BLDG_KIND_TRAP_STAKES) & (self.b_kind != BLDG_KIND_PICKUP) & (self.b_under_atk > 0.25)).any(dim=-1, keepdim=True)
+            _calm_early_sol = _is_early_perim & (~wave_m.unsqueeze(-1)) & (self.u_type == 1) & (_u_al_cnt_f <= 6.0) & (~_b_hit_f)
+            _uu_d_f = torch.norm(self.u_pos[:, :, None, :] - self.u_pos[:, None, :, :], dim=-1)
+            _allies_near_me = (((_uu_d_f <= 6.5) & self.u_alive[:, None, :]).float().sum(dim=-1) - 1.0).clamp(min=0.0)
+            _local_aw_e = ((ue_dist <= 9.5) & e_present_step[:, None, :] & self.e_awake[:, None, :] & (self.e_type[:, None, :] != 7)).float().sum(dim=-1)
+            _b_civ_f = self.b_alive[:, 1:K_BLDG] & (self.b_kind[:, 1:K_BLDG] == BLDG_KIND_CIVIL)
+            _ub_d_f = torch.norm(self.b_pos[:, None, 1:K_BLDG, :] - self.u_pos[:, :, None, :], dim=-1)
+            _sec_g_f = ((_ub_d_f <= 8.5) & self.u_alive.unsqueeze(-1)).any(dim=1)  # [B, 7]
+            _be_mob_f = torch.where((e_present_step & (self.e_type != 7))[:, None, :], be_d_pre[:, 1:K_BLDG, :], torch.full_like(be_d_pre[:, 1:K_BLDG, :], 999.0)).min(dim=-1).values
+            _unguarded_thr_sec = _b_civ_f & (~_sec_g_f) & ((_be_mob_f <= 14.0) | (self.b_under_atk[:, 1:K_BLDG] > 0.20))
+            _unguarded_any_sec = _b_civ_f & (~_sec_g_f) & ((self.b_unwatched_steps[:, 1:K_BLDG] >= 12.0) | _unguarded_thr_sec)
+            _has_unguarded_flank_u = _unguarded_any_sec.any(dim=-1, keepdim=True).expand(-1, U_MAX)
+            _surplus_blob_u = (
+                _is_early_perim
+                & (~wave_m.unsqueeze(-1))
+                & (eff_u_gt_st == GOAL_PATROL_DEFEND)
+                & self.u_alive
+                & (_allies_near_me >= 2.0)
+                & (_local_aw_e <= 5.0)
+                & _has_unguarded_flank_u
+            )
+            shot_bonus = torch.where(_calm_early_sol | _surplus_blob_u, torch.zeros_like(u_dmg), 0.05 + 0.025 * tgt_rank)
+            unit_rew += torch.where(firing, shot_bonus, torch.zeros_like(u_dmg))
+        else:
+            unit_rew += torch.where(firing, 0.05 + 0.025 * tgt_rank, torch.zeros_like(u_dmg))
         if wave_m.any():
             wm_u = wave_m.unsqueeze(-1)
             unit_rew += torch.where(wm_u & firing, 0.06 + 0.12 * splash_hits, torch.zeros_like(u_dmg))
@@ -1932,7 +2298,7 @@ class BatchMicroSandbox:
         # Micro v4_6: Gentle building-biter focus credit (prioritize threats <= 5.0c from any vulnerable structure)
         tgt_b_d = min_b_to_e[b_idx_u, tgt_e]
         has_biter_in_rng = (in_range & (min_b_to_e[:, None, :] <= 5.0) & (self.e_type[:, None, :] != 7)).any(dim=-1)
-        unit_rew += torch.where(firing & (tgt_b_d <= 5.0), torch.full_like(u_dmg, 0.08), torch.zeros_like(u_dmg))
+        unit_rew += torch.where(firing & (tgt_b_d <= 5.0) & (~_surplus_blob_u), torch.full_like(u_dmg, 0.08), torch.zeros_like(u_dmg))
         unit_rew -= torch.where(firing & has_biter_in_rng & (tgt_b_d > 7.5), torch.full_like(u_dmg, 0.04), torch.zeros_like(u_dmg))
 
         e_cc_d = torch.norm(self.e_pos - torch.tensor(CC_POS, device=self.device)[None, None, :], dim=-1)
@@ -1947,7 +2313,7 @@ class BatchMicroSandbox:
         heard_by_e = torch.zeros((B, E_MAX), dtype=torch.bool, device=self.device)
         # Exact vanilla `ZXBehaviour.cs` L1325: staggered per-zombie 240-tick (8.0s) `LayerActivity` hearing poll!
         # `CInfectionNest` (`e_type == 7`) polls every 60 IA ticks (2.0s = 8 steps, cooldown 1.0s) and is a Building (no AL/DS Zombie noise mod).
-        self.e_nest_cd = (self.e_nest_cd - DT).clamp(min=0.0)
+        self.e_nest_cd = (self.e_nest_cd - dt_e).clamp(min=0.0)
         is_nest_e = self.e_type == 7
         poll_period_e = torch.where(is_nest_e, torch.full_like(self.e_poll_phase, 8), torch.full_like(self.e_poll_phase, NOISE_POLL_STEPS))
         can_hear_poll = e_present_post & (((~self.e_awake) & (~is_nest_e)) | (is_nest_e & (self.e_nest_pool > 0)))
@@ -2048,7 +2414,7 @@ class BatchMicroSandbox:
         e_eff_spd = torch.where(e_on_trap, e_speed * 0.60, e_speed)
         e_step_v = torch.where(e_moving.unsqueeze(-1), (e_dir / e_dir_n) * e_eff_spd.unsqueeze(-1), torch.zeros_like(self.e_pos))
         self.e_vel = e_step_v
-        self.e_pos = torch.where(e_moving.unsqueeze(-1), self._push_out_of_obstacles(self.e_pos + e_step_v * DT), self.e_pos)
+        self.e_pos = torch.where(e_moving.unsqueeze(-1), self._push_out_of_obstacles(self.e_pos + e_step_v * dt_e.unsqueeze(-1)), self.e_pos)
 
         # Zombie damage to units (single melee + Boss physical cleave + Venom armor-ignoring acid splash)
         u_hp_before = self.u_hp.clone()
@@ -2058,14 +2424,14 @@ class BatchMicroSandbox:
 
         hit_u = e_in_atk & pick_unit
         hit_u_single_phys = hit_u & (~e_is_venom) & (e_spl_r <= 0.1)
-        u_dmg_phys.scatter_add_(1, near_u_i, torch.where(hit_u_single_phys, e_dps * DT, torch.zeros_like(e_dps)))
+        u_dmg_phys.scatter_add_(1, near_u_i, torch.where(hit_u_single_phys, e_dps * dt_e, torch.zeros_like(e_dps)))
 
         # Boss melee cleave (Mutant r=2.6 + Activity=200/0.5s -> 100/step; Giant r=3.5 + Activity=20/0.8s -> 6/step)
         hit_u_cleave = hit_u & (~e_is_venom) & (e_spl_r > 0.1)
         if hit_u_cleave.any():
             cu_d = torch.norm(self.u_pos[:, :, None, :] - tgt_pos_u[:, None, :, :], dim=-1)
             in_c_spl = (cu_d <= e_spl_r[:, None, :]) & hit_u_cleave[:, None, :] & self.u_alive[:, :, None]
-            u_dmg_phys += torch.where(in_c_spl, (e_dps * DT)[:, None, :], torch.zeros_like(cu_d)).sum(dim=-1)
+            u_dmg_phys += torch.where(in_c_spl, (e_dps * dt_e)[:, None, :], torch.zeros_like(cu_d)).sum(dim=-1)
         boss_swiping = e_in_atk & (~e_is_venom) & (e_spl_r > 0.1)
         if boss_swiping.any():
             # Mutant / Giant melee swipe generates authentic LayerActivity noise (whether hitting units OR buildings)!
@@ -2080,7 +2446,7 @@ class BatchMicroSandbox:
             v_center = tgt_pos_u
             vu_d = torch.norm(self.u_pos[:, :, None, :] - v_center[:, None, :, :], dim=-1)
             in_v_spl = (vu_d <= e_spl_r[:, None, :]) & hit_u_ven[:, None, :] & self.u_alive[:, :, None]
-            u_dmg_ven += torch.where(in_v_spl, (e_dps * DT)[:, None, :], torch.zeros_like(vu_d)).sum(dim=-1)
+            u_dmg_ven += torch.where(in_v_spl, (e_dps * dt_e)[:, None, :], torch.zeros_like(vu_d)).sum(dim=-1)
 
         total_u_dmg = u_dmg_phys * (1.0 - u_armor) + u_dmg_ven * u_vfac
         self.u_last_dmg_step = torch.where(total_u_dmg > 0.0, self.step_idx[:, None], self.u_last_dmg_step)
@@ -2088,7 +2454,7 @@ class BatchMicroSandbox:
         # Exact vanilla `CLife.OnUpdate`: 2.0s out-of-combat delay (`>= 8` steps) + `ceil(Life * LifeRegenFactor)` per 2.0s!
         # Ranger=0.50 HP/s, Soldier=2.50 HP/s, Sniper=0.50 HP/s, Thanatos=1.50 HP/s.
         out_of_dmg = self.u_alive & ((self.step_idx[:, None] - self.u_last_dmg_step) >= 8) & (self.u_hp < self.u_max_hp)
-        regen_add = torch.ceil(self.u_max_hp * u_regen_fac) * (DT / 2.0)
+        regen_add = torch.ceil(self.u_max_hp * u_regen_fac) * (dt_u / 2.0)
         self.u_hp = torch.where(out_of_dmg, (self.u_hp + regen_add).clamp(max=self.u_max_hp), self.u_hp)
 
         u_died_now = u_alive_before & (self.u_hp <= 0.0)
@@ -2104,7 +2470,7 @@ class BatchMicroSandbox:
         b_alive_before = self.b_alive.clone()
         b_dmg_taken = torch.zeros((B, B_MAX), dtype=torch.float32, device=self.device)
         hit_b = e_in_atk & (~pick_unit)
-        b_dmg_taken.scatter_add_(1, near_b_i, torch.where(hit_b, e_dps * DT, torch.zeros_like(e_dps)))
+        b_dmg_taken.scatter_add_(1, near_b_i, torch.where(hit_b, e_dps * dt_e, torch.zeros_like(e_dps)))
         b_dmg_taken = torch.where(b_vuln_end, b_dmg_taken, torch.zeros_like(b_dmg_taken))
         self.b_under_atk = torch.where(b_dmg_taken > 0.0, torch.ones_like(self.b_under_atk), self.b_under_atk)
         self.b_hp = (self.b_hp - b_dmg_taken).clamp(min=0.0)
@@ -2171,8 +2537,106 @@ class BatchMicroSandbox:
             clump_cnt = ((u_uu_d <= 6.0) & self.u_alive[:, None, :]).float().sum(dim=-1).max(dim=-1).values
             n_awake_mob = (self.e_alive & self.e_awake & (self.e_type != 7)).float().sum(dim=-1)
             n_blind_flanks = ((self.b_unwatched_steps[:, 1:K_BLDG] >= 16.0) & b_civil_al).float().sum(dim=-1)
-            overclumped = is_perim_sc & (self.is_wave < 0.5) & (clump_cnt >= 3.0) & (n_awake_mob <= 3.0) & (n_blind_flanks >= 2.0)
-            team_rew -= torch.where(overclumped, torch.full_like(team_rew, 0.018), torch.zeros_like(team_rew))
+            overclump_mob_cap = 8.0 if self.exact_atomic_cmds else 3.0
+            overclump_pen = 0.032 if self.exact_atomic_cmds else 0.018
+            overclumped = is_perim_sc & (self.is_wave < 0.5) & (clump_cnt >= 3.0) & (n_awake_mob <= overclump_mob_cap) & (n_blind_flanks >= 2.0)
+            team_rew -= torch.where(overclumped, torch.full_like(team_rew, overclump_pen), torch.zeros_like(team_rew))
+
+            # Micro v4_7 Individual Multi-Sector Flank Integrity & High-Noise Soldier Reserve Credit:
+            # 1) Direct per-unit penalty when a defender on `GOAL_PATROL_DEFEND` abandons open flanks to sprint >13c
+            #    across the colony toward an enemy that ALREADY has >=2 closer alive teammates!
+            # 2) Direct per-unit sole-sentry reward for holding/sweeping an otherwise unguarded civil flank during
+            #    active skirmishes, and quiet inner-reserve discipline for the loud starting Soldier on high-noise maps.
+            patrol_def_u = is_perim_sc[:, None] & (self.is_wave[:, None] < 0.5) & (eff_u_gt_st == GOAL_PATROL_DEFEND) & self.u_alive
+            has_unwatched_civ = ((~sec_watched) & b_civil_al).any(dim=-1, keepdim=True)
+            chase_tgt_idx = torch.where(want_ptr_e_move, ptr_e_idx, near_e_idx)
+            chase_d = torch.gather(obs_ue_d_step, 2, chase_tgt_idx.unsqueeze(-1)).squeeze(-1)
+            u_eff_obs_d = torch.where(self.u_alive[:, :, None], obs_ue_d_step, torch.full_like(obs_ue_d_step, 1e4))
+            tgt_allies_d = torch.gather(u_eff_obs_d, 2, chase_tgt_idx[:, None, :].expand(-1, U_MAX, -1))
+            n_closer_teammates = (tgt_allies_d < (chase_d.unsqueeze(1) - 1.0)).float().sum(dim=1)
+            cross_base_stampede = (
+                patrol_def_u
+                & (want_ptr_e_move | want_atk_move)
+                & (chase_d > 13.0)
+                & (n_closer_teammates >= 2.0)
+                & has_unwatched_civ
+            )
+            unit_rew -= torch.where(cross_base_stampede, torch.full_like(unit_rew, 0.050), torch.zeros_like(unit_rew))
+
+            sec_guard_cnt = ((ub_d_post <= 8.5) & self.u_alive.unsqueeze(-1)).float().sum(dim=1)  # [B, 7]
+            sole_sec_mask = (ub_d_post <= 8.5) & (sec_guard_cnt[:, None, :] == 1.0) & b_civil_al[:, None, :]
+            is_sole_sentry = patrol_def_u & (self.u_type == 0) & (n_awake_mob[:, None] >= 1.0) & sole_sec_mask.any(dim=-1)
+            ptr_b_civ_idx = (ptr_b_slot - 1).clamp(0, K_BLDG - 2)
+            ptr_b_to_unwatched = (
+                patrol_def_u
+                & ptr_b_valid
+                & (ptr_b_slot >= 1)
+                & torch.gather(b_civil_al & (~sec_watched), 1, ptr_b_civ_idx)
+            )
+            if self.exact_atomic_cmds:
+                ptr_b_to_thr_unw = (
+                    patrol_def_u
+                    & ptr_b_valid
+                    & (ptr_b_slot >= 1)
+                    & torch.gather(_unguarded_thr_sec, 1, ptr_b_civ_idx)
+                )
+                # Anti-farming scope (`Micro v6_2` fix): ONLY pay `MoveToBldg` peel bonus when unit is either
+                # idle (`~in_range`) OR a surplus unit peeling out of an overstacked blob (`_surplus_blob_u`),
+                # and keep per-step bonus strictly modest (`0.025 + 0.020`) so it can NEVER out-pay actual combat!
+                can_peel_u = (~in_range.any(dim=-1)) | _surplus_blob_u
+                any_unw_thr_u = _unguarded_thr_sec.any(dim=-1, keepdim=True)
+                unit_rew += torch.where(is_sole_sentry, torch.full_like(unit_rew, 0.022), torch.zeros_like(unit_rew))
+                unit_rew += torch.where(ptr_b_to_unwatched & want_ptr_b_move & can_peel_u, torch.full_like(unit_rew, 0.025), torch.zeros_like(unit_rew))
+                unit_rew += torch.where(ptr_b_to_thr_unw & want_ptr_b_move & can_peel_u, torch.full_like(unit_rew, 0.020), torch.zeros_like(unit_rew))
+                blob_pen_amt = torch.where(any_unw_thr_u, torch.full_like(unit_rew, 0.055), torch.full_like(unit_rew, 0.035))
+                unit_rew -= torch.where(_surplus_blob_u & (~ptr_b_to_unwatched), blob_pen_amt, torch.zeros_like(unit_rew))
+            else:
+                unit_rew += torch.where(is_sole_sentry | ptr_b_to_unwatched, torch.full_like(unit_rew, 0.020), torch.zeros_like(unit_rew))
+
+            u_alive_cnt = self.u_alive.float().sum(dim=-1, keepdim=True)
+            u_cc_d_post = torch.norm(self.u_pos - torch.tensor(CC_POS, device=self.device)[None, None, :], dim=-1)
+            any_b_hit_now = (self.b_alive & b_vuln_end & (self.b_under_atk > 0.25)).any(dim=-1, keepdim=True)
+            noise_sol_ok = torch.ones_like(patrol_def_u) if self.exact_atomic_cmds else (self.map_noise_mul[:, None] >= 1.20)
+            quiet_inner_soldier = (
+                patrol_def_u
+                & (self.u_type == 1)
+                & noise_sol_ok
+                & (u_alive_cnt <= 6.0)
+                & (u_cc_d_post <= 7.8)
+                & (~awake_in_range.any(dim=-1))
+                & (~any_b_hit_now)
+            )
+            quiet_sol_rew = 0.026 if self.exact_atomic_cmds else 0.014
+            unit_rew += torch.where(quiet_inner_soldier, torch.full_like(unit_rew, quiet_sol_rew), torch.zeros_like(unit_rew))
+
+        # Micro v5_1 Bitten-Building Bystander Neglect & Precision Rescue Credit (fixes FA21/BR16 StopHold/flee-while-chewed!):
+        if self.exact_atomic_cmds:
+            b_hit_m = self.b_alive & b_vuln_end & (self.b_under_atk > 0.25)  # [B, B_MAX]
+            if b_hit_m.any():
+                ub_hit_prev = torch.norm(self.b_pos[:, None, :, :] - u_pos_prev[:, :, None, :], dim=-1)
+                ub_hit_post = torch.norm(self.b_pos[:, None, :, :] - self.u_pos[:, :, None, :], dim=-1)
+                ub_hit_prev_m = torch.where(b_hit_m[:, None, :], ub_hit_prev, torch.full_like(ub_hit_prev, 1e4))
+                near_hit_b_i = ub_hit_prev_m.argmin(dim=-1)  # [B, U]
+                d_hit_prev = torch.gather(ub_hit_prev_m, 2, near_hit_b_i.unsqueeze(-1)).squeeze(-1)
+                d_hit_post = torch.gather(ub_hit_post, 2, near_hit_b_i.unsqueeze(-1)).squeeze(-1)
+                u_hp_r_now = self.u_hp / self.u_max_hp.clamp(min=1.0)
+                # Strictly penalize healthy units standing *outside* firing range (`u_range < d <= 11.5`) with nothing
+                # in range who still fail to step closer — NEVER penalize a defender already in range aiming/reloading!
+                bystander_idle = (
+                    self.u_alive
+                    & (d_hit_prev > u_range)
+                    & (d_hit_prev <= 11.5)
+                    & (~in_range.any(dim=-1))
+                    & (d_hit_post >= d_hit_prev - 0.10)
+                    & (u_hp_r_now >= 0.35)
+                )
+                unit_rew -= torch.where(bystander_idle, torch.full_like(unit_rew, 0.045), torch.zeros_like(unit_rew))
+                # Precision rescue reward for firing directly at an enemy chewing a bitten building (<= 2.8c)
+                tgt_e_pos = self.e_pos[b_idx_u, tgt_e]  # [B, U, 2]
+                tgt_to_hit_b = torch.norm(self.b_pos[:, None, :, :] - tgt_e_pos[:, :, None, :], dim=-1)
+                tgt_to_hit_b = torch.where(b_hit_m[:, None, :], tgt_to_hit_b, torch.full_like(tgt_to_hit_b, 1e4))
+                rescue_shot = firing & (tgt_to_hit_b.min(dim=-1).values <= 2.8)
+                unit_rew += torch.where(rescue_shot, torch.full_like(unit_rew, 0.060), torch.zeros_like(unit_rew))
 
         # 7. Episode Termination & Terminal Bonus
         cc_dead = ~self.b_alive[:, 0]
@@ -2224,7 +2688,16 @@ class BatchMicroSandbox:
             ),
         )
         timeout = self.step_idx >= self.ep_max_steps
-        dones = cc_dead | all_units_dead | (objective_cleared & (self.step_idx >= 12)) | timeout
+        # Anti-noise-escape guard (`v5_5`): on early noise-sensitive perimeter scenarios (`S0/S4/S5`), if loud gunfire
+        # spiked `LayerActivity >= 6`, do NOT allow early `objective_cleared` victory before 1-2 `NOISE_POLL_STEPS`
+        # cycles pass (`step_idx < 64`), so reckless Soldier gunfire genuinely faces its real Mutant/Medium wake risk!
+        noise_cloud_hot = (
+            self.exact_atomic_cmds
+            & ((self.scenario_id == 0) | (self.scenario_id == 4) | (self.scenario_id == 5))
+            & (self.layer_activity.max(dim=-1).values >= 6)
+            & (self.step_idx < 64)
+        )
+        dones = cc_dead | all_units_dead | (objective_cleared & (~noise_cloud_hot) & (self.step_idx >= 12)) | timeout
 
         # Clear victory condition (count only spawned civil/turret buildings; TrapStakes & Pickups excluded!)
         # CRITICAL: Timeout fallback applies ONLY to non-objective defense scenarios (S0/S1/S2/S3/S6) — S4/S5/S7/S8/S9

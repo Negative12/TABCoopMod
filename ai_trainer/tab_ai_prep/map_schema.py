@@ -452,19 +452,25 @@ def generate_procedural_vanilla_map(
             dmax = 500 if dtier == 3 else (150 if dtier == 2 else 40)
             dooms.append((dx_c, dy_c, dtier, dmax))
 
-    # Bosses (Mutants >= 60 scaled cells, Giants >= 66 scaled cells)
+    # Bosses (exact decompiled MapGenerator: Mutant >= 64 scaled cells, Giant >= 70 scaled cells;
+    # pop scaling buckets: <0.85 -> 0.5x, <1.15 -> 1.0x, <1.45 -> 2.0x, >=1.45 -> 3.0x)
     scale_dist = gn / 256.0
-    boss_candidates = np.argwhere(walkable & (min_cc_dist >= 58.0 * scale_dist))
-    pop_boss_scale = 1.0 if factor_pop < 1.2 else (1.5 if factor_pop >= 1.45 else 1.2)
+    pop_boss_scale = 0.5 if factor_pop < 0.85 else (1.0 if factor_pop < 1.15 else (2.0 if factor_pop < 1.45 else 3.0))
     n_mut = int(round(spec.default_mutants * pop_boss_scale * (1.0 + 0.35 * (player_count - 1))))
     n_gia = int(round(spec.default_giants * pop_boss_scale * (1.0 + 0.35 * (player_count - 1))))
     bosses = []
-    if len(boss_candidates) > 0 and (n_mut + n_gia) > 0:
-        pick = rng.choice(len(boss_candidates), size=min(len(boss_candidates), n_mut + n_gia), replace=False)
-        for bi, idx in enumerate(pick):
-            by, bx = int(boss_candidates[idx, 0]), int(boss_candidates[idx, 1])
-            bkind = BOSS_KIND_MUTANT if bi < n_mut else BOSS_KIND_GIANT
-            bosses.append((bx, by, bkind))
+    mut_cands = np.argwhere(walkable & (min_cc_dist >= 64.0 * scale_dist))
+    if len(mut_cands) > 0 and n_mut > 0:
+        pick_m = rng.choice(len(mut_cands), size=min(len(mut_cands), n_mut), replace=False)
+        for idx in pick_m:
+            by, bx = int(mut_cands[idx, 0]), int(mut_cands[idx, 1])
+            bosses.append((bx, by, BOSS_KIND_MUTANT))
+    gia_cands = np.argwhere(walkable & (min_cc_dist >= 70.0 * scale_dist))
+    if len(gia_cands) > 0 and n_gia > 0:
+        pick_g = rng.choice(len(gia_cands), size=min(len(gia_cands), n_gia), replace=False)
+        for idx in pick_g:
+            by, bx = int(gia_cands[idx, 0]), int(gia_cands[idx, 1])
+            bosses.append((bx, by, BOSS_KIND_GIANT))
 
     # 3-Ring Roaming Zombies
     z_cells = np.argwhere(walkable & (min_cc_dist >= 18.0 * scale_dist))

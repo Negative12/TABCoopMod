@@ -84,11 +84,17 @@ class SpatialZombieSimulator:
         device: torch.device,
         seed: int = 42,
         spatial_npz_path: Optional[str | Path] = None,
+        micro_surrogate_path: Optional[str | Path] = None,
     ) -> None:
         self.B = int(batch_size)
         self.device = device
         self.gen = torch.Generator(device=device)
         self.gen.manual_seed(int(seed) + 17001)
+
+        self.micro_surrogate = None
+        if micro_surrogate_path:
+            from .micro_combat_surrogate import load_micro_combat_surrogate
+            self.micro_surrogate = load_micro_combat_surrogate(micro_surrogate_path, device)
 
         sp_path = Path(spatial_npz_path) if spatial_npz_path is not None else resolve_spatial_companion_path(graphs_npz_path)
         self.has_baked_spatial = (sp_path is not None) and sp_path.exists()
@@ -112,6 +118,26 @@ class SpatialZombieSimulator:
                     )  # [N, 3, 3] = [wood, stone, iron]
                 else:
                     self.c_cc_res_needs_tesla = None
+                if "reg_cap_2d" in raw.files:
+                    self.c_reg_cap_2d: Optional[torch.Tensor] = torch.tensor(raw["reg_cap_2d"], dtype=torch.float32, device=device)
+                    self.c_reg_prefarm_y: Optional[torch.Tensor] = torch.tensor(raw["reg_prefarm_y"], dtype=torch.float32, device=device)
+                    self.c_reg_prefarm_t: Optional[torch.Tensor] = torch.tensor(raw["reg_prefarm_t"], dtype=torch.long, device=device)
+                    self.c_reg_farm_y: Optional[torch.Tensor] = torch.tensor(raw["reg_farm_y"], dtype=torch.float32, device=device)
+                    self.c_reg_farm_t: Optional[torch.Tensor] = torch.tensor(raw["reg_farm_t"], dtype=torch.long, device=device)
+                    self.c_reg_saw_y: Optional[torch.Tensor] = torch.tensor(raw["reg_saw_y"], dtype=torch.float32, device=device)
+                    self.c_reg_saw_t: Optional[torch.Tensor] = torch.tensor(raw["reg_saw_t"], dtype=torch.long, device=device)
+                    self.c_reg_quarry_y: Optional[torch.Tensor] = torch.tensor(raw["reg_quarry_y"], dtype=torch.float32, device=device)
+                    self.c_reg_quarry_t: Optional[torch.Tensor] = torch.tensor(raw["reg_quarry_t"], dtype=torch.long, device=device)
+                else:
+                    self.c_reg_cap_2d = None
+                    self.c_reg_prefarm_y = None
+                    self.c_reg_prefarm_t = None
+                    self.c_reg_farm_y = None
+                    self.c_reg_farm_t = None
+                    self.c_reg_saw_y = None
+                    self.c_reg_saw_t = None
+                    self.c_reg_quarry_y = None
+                    self.c_reg_quarry_t = None
                 if "map_static_32" in raw.files and "reg_id_32" in raw.files:
                     self.c_map_static_32: Optional[torch.Tensor] = torch.tensor(
                         raw["map_static_32"], dtype=torch.uint8, device=device
@@ -149,6 +175,15 @@ class SpatialZombieSimulator:
             self.c_doom_xy = None
             self.c_doom_reg = None
             self.c_cc_res_needs_tesla = None
+            self.c_reg_cap_2d = None
+            self.c_reg_prefarm_y = None
+            self.c_reg_prefarm_t = None
+            self.c_reg_farm_y = None
+            self.c_reg_farm_t = None
+            self.c_reg_saw_y = None
+            self.c_reg_saw_t = None
+            self.c_reg_quarry_y = None
+            self.c_reg_quarry_t = None
             self.c_map_static_32 = None
             self.c_reg_id_32 = None
             self.c_reg_walk_sum = None
@@ -189,6 +224,12 @@ class SpatialZombieSimulator:
         self.last_guarded_frontiers = torch.zeros((B,), dtype=torch.float32, device=device)
         self.last_open_width = torch.zeros((B,), dtype=torch.float32, device=device)
         self.recent_breach_alert = torch.zeros((B,), dtype=torch.float32, device=device)
+        self.perimeter_intruder_near = torch.zeros((B,), dtype=torch.bool, device=device)
+        self.last_surr_triage_walls = torch.zeros((B,), dtype=torch.float32, device=device)
+        # v25.0 Pre-breach tactical defense pressure feedback (1:1 aligned with `NeuralTacticalMicro`!)
+        self.frontline_pressure = torch.zeros((B,), dtype=torch.float32, device=device)
+        self.attrition_pressure = torch.zeros((B,), dtype=torch.float32, device=device)
+        self.choke_pressure = torch.zeros((B, MAX_CHOKEPOINTS), dtype=torch.float32, device=device)
         # v21 asymmetric primary housing-sprawl angle around CC (models real single-flank tent sprawl!)
         self.home_housing_ang = torch.zeros((B,), dtype=torch.float32, device=device)
         # v22 progressive Day 0..5 home-perimeter cleared radius (starts at authentic vanilla Day 0 `r=14.0`, NOT free `22.0`!)
@@ -243,15 +284,24 @@ class SpatialZombieSimulator:
         self.active_wave_remaining_btk[idx] = 0.0
         self.last_open_width[idx] = 0.0
         self.recent_breach_alert[idx] = 0.0
+        self.perimeter_intruder_near[idx] = False
+        self.last_surr_triage_walls[idx] = 0.0
+        self.frontline_pressure[idx] = 0.0
+        self.attrition_pressure[idx] = 0.0
+        self.choke_pressure[idx] = 0.0
         self.home_housing_ang[idx] = torch.rand((n,), generator=self.gen, device=dev) * (2.0 * math.pi) - math.pi
+        pop_hi_init = (env.pop_scale[idx] - 1.0).clamp(0.0, 1.0)
+        noi_hi_init = (env.noise_mul[idx] - 1.0).clamp(0.0, 0.5)
         self.home_cleared_r[idx] = 14.0
 
-        # Exact Vanilla `MapGenerator.cs` L890-954 `Roaming Infected Weak` & `Roaming Infected Medium` schedules
+        # Exact Vanilla `MapGenerator.cs` L890-954 `Roaming Infected Weak` & `Roaming Infected Medium` schedules:
+        # Low-pop (`factor_pop < 0.85`): Weak start=240h, rep=120h (5 reps); Med start=960h, rep=240h (5 reps)
+        # Normal/high-pop: Weak start=48h, rep=48h (10 reps); Med start=600h, rep=144h (10 reps)
         f_dur_r = (env.max_hours[idx].float() / 2400.0).clamp(0.4, 2.0)
-        low_pop_r = env.pop_scale[idx] < 0.5
-        self.roam_weak_next_h[idx] = torch.ceil(torch.where(low_pop_r, torch.full_like(f_dur_r, 144.0), torch.full_like(f_dur_r, 48.0)) * f_dur_r).long()
+        low_pop_r = env.base_pop_factor[idx] < 0.85
+        self.roam_weak_next_h[idx] = torch.ceil(torch.where(low_pop_r, torch.full_like(f_dur_r, 240.0), torch.full_like(f_dur_r, 48.0)) * f_dur_r).long()
         self.roam_weak_reps[idx] = 0
-        med_base_h = torch.ceil(torch.where(low_pop_r, torch.full_like(f_dur_r, 1008.0), torch.full_like(f_dur_r, 600.0)) * f_dur_r).long()
+        med_base_h = torch.ceil(torch.where(low_pop_r, torch.full_like(f_dur_r, 960.0), torch.full_like(f_dur_r, 600.0)) * f_dur_r).long()
         med_jitter_h = torch.randint(0, 25, (n,), generator=self.gen, device=dev)
         self.roam_med_next_h[idx] = med_base_h + med_jitter_h
         self.roam_med_reps[idx] = 0
@@ -264,14 +314,26 @@ class SpatialZombieSimulator:
             reg = self.c_init_reg[m_idx, slot]                 # [n, 160]
             st = self.c_init_state[m_idx, slot]                # [n, 160]
 
-            # Slots `0..31` (`K_INDIV_ROAM`): exact count=1 individual near-perimeter roamers (`PSTATE_ROAM_NEAR`).
-            # Slots `32..55` (near-perimeter packs of 30..100 zombies): start `PSTATE_SLEEP_WILD` like real TAB
-            # (they stand still until noise-woken, cleared, or Final Swarm; lone walkers detach from them over time!).
+            # Slots `0..31` (`K_INDIV_ROAM`): near-perimeter individual roamers (`PSTATE_ROAM_NEAR`).
+            # Exact vanilla TAB ring zoning (`vo19_day0_revealed`): inner ring (`d < 19c`) is strictly slow Walkers;
+            # on high-pop (`>= 1.35`, 900% VO) or high-noise (`>= 1.20`, DS) maps, Runners begin at outer near-ring (`d >= 19c`)!
+            cc_xy_init = env.reg_cent[idx, env.home_reg[idx]].unsqueeze(1)
+            d_cc_init = torch.norm(xy - cc_xy_init, dim=-1)
             indiv_m = (st[:, :K_INDIV_ROAM] == PSTATE_ROAM_NEAR)
             if indiv_m.any():
                 c_sub = cnt[:, :K_INDIV_ROAM]
-                c_sub = torch.where(c_sub > 0.05, torch.ones_like(c_sub), torch.zeros_like(c_sub))
-                cnt[:, :K_INDIV_ROAM] = c_sub
+                has_z_sub = c_sub.sum(dim=-1) > 0.05  # [n, 32]
+                c_flat = torch.where(c_sub > 0.05, torch.ones_like(c_sub), torch.zeros_like(c_sub))
+                hi_danger_n = ((pop_hi_init >= 0.30) | (noi_hi_init >= 0.20)).unsqueeze(1)  # [n, 1]
+                if hi_danger_n.any():
+                    p_run_n = (0.08 + 0.28 * pop_hi_init + 0.36 * noi_hi_init).clamp(0.0, 0.50).unsqueeze(1)
+                    # Deterministic stateless hash (avoids shifting shared `self.gen` RNG stream for seeded suites)
+                    s_ar_r = torch.arange(K_INDIV_ROAM, device=dev, dtype=torch.long).unsqueeze(0)
+                    h_mix = ((m_idx.unsqueeze(1) * 2654435761 + s_ar_r * 40503 + idx.unsqueeze(1) * 12289) & 0xFFFF).float() / 65536.0
+                    promote_run = hi_danger_n & indiv_m & has_z_sub & (d_cc_init[:, :K_INDIV_ROAM] >= 19.0) & (h_mix < p_run_n)
+                    c_flat[:, :, 0] = torch.where(promote_run, torch.zeros_like(c_flat[:, :, 0]), c_flat[:, :, 0])
+                    c_flat[:, :, 1] = torch.where(promote_run, torch.ones((n, K_INDIV_ROAM), device=dev), c_flat[:, :, 1])
+                cnt[:, :K_INDIV_ROAM] = c_flat
             pack_m = st[:, K_INDIV_ROAM:K_NEAR] == PSTATE_ROAM_NEAR
             if pack_m.any():
                 st[:, K_INDIV_ROAM:K_NEAR] = torch.where(
@@ -280,17 +342,15 @@ class SpatialZombieSimulator:
                     st[:, K_INDIV_ROAM:K_NEAR],
                 )
 
-            # Zero out any slot that landed on home_reg or ally_reg
+            # Preserve authentic `.tabmap.bin` near-CC wild zombies (ZERO synthetic deletion ring!).
+            # Only strip slots that physically overlap the 5x5 Command Center core (`d_cc < 4.5`) or ally CC core.
             h_reg = env.home_reg[idx].unsqueeze(1)
             a_reg = env.ally_reg[idx].unsqueeze(1)
             in_safe_r = (reg == h_reg) | (env.has_ally_cc[idx].unsqueeze(1) & (reg == a_reg))
-            # Zero out outer/boss slots inside home_reg, keep heavy `32..55` packs outside 21.0c, and keep individual
-            # slow near-perimeter Walkers (`0..K_INDIV_ROAM`) outside `14.5c` so Day 0..4 troops genuinely clear `r=14 -> 22`!
             cc_xy = env.reg_cent[idx, env.home_reg[idx]].unsqueeze(1)
             d_cc = torch.norm(xy - cc_xy, dim=-1)
             slot_ar = torch.arange(K_WILD, device=dev).unsqueeze(0)
-            min_safe_d = torch.where(slot_ar < K_INDIV_ROAM, torch.full_like(d_cc, 14.5), torch.full_like(d_cc, 21.0))
-            kill_m = (d_cc < min_safe_d) | (in_safe_r & (slot_ar >= K_NEAR))
+            kill_m = (d_cc < 4.5) | (in_safe_r & (slot_ar >= K_NEAR))
             st = torch.where(kill_m, torch.zeros_like(st), st)
             cnt = torch.where(kill_m.unsqueeze(-1), torch.zeros_like(cnt), cnt)
             boss = torch.where(kill_m, torch.zeros_like(boss), boss)
@@ -346,34 +406,13 @@ class SpatialZombieSimulator:
                 self.p_state[idx[valid_r], slot_out] = PSTATE_SLEEP_WILD
                 self.p_in_reg_pool[idx[valid_r], slot_out] = True
 
-        # Initialize 8 authentic 2D map resource crates across 3 rings (3 near 15..26, 3 mid 28..50, 2 outer 52..80)
-        cc_xy_c = env.reg_cent[idx, env.home_reg[idx]].unsqueeze(1)  # [n, 1, 2]
-        gn_c = self.env_grid_n[idx].unsqueeze(1)                      # [n, 1]
-        r_min = torch.tensor([15.0, 16.0, 18.0, 28.0, 32.0, 36.0, 52.0, 60.0], dtype=torch.float32, device=dev).unsqueeze(0)
-        r_max = torch.tensor([22.0, 24.0, 26.0, 38.0, 44.0, 50.0, 68.0, 80.0], dtype=torch.float32, device=dev).unsqueeze(0)
-        c_rad = r_min + torch.rand((n, K_CRATES), generator=self.gen, device=dev) * (r_max - r_min)
-        # Spread crates evenly around 360 deg with jitter
-        base_ang = torch.linspace(0.0, 2.0 * math.pi * ((K_CRATES - 1.0) / K_CRATES), K_CRATES, device=dev).unsqueeze(0)
-        c_ang = base_ang + torch.rand((n, 1), generator=self.gen, device=dev) * (2.0 * math.pi) + (torch.rand((n, K_CRATES), generator=self.gen, device=dev) - 0.5) * 0.55
-        cx = torch.minimum((cc_xy_c[:, :, 0] + torch.cos(c_ang) * c_rad).clamp(min=8.0), gn_c - 9.0)
-        cy = torch.minimum((cc_xy_c[:, :, 1] + torch.sin(c_ang) * c_rad).clamp(min=8.0), gn_c - 9.0)
-        c_xy = torch.stack([cx, cy], dim=-1)  # [n, 8, 2]
-        # Map each crate to its nearest valid graph region; mid/outer crates (3..7) strictly map to non-home regions
-        # so fog-of-war & regional clearing honestly gate outer resource piles!
-        rc_n = env.reg_cent[idx]  # [n, 36, 2]
-        d2_cr = ((c_xy.unsqueeze(2) - rc_n.unsqueeze(1)) ** 2).sum(dim=-1)  # [n, 8, 36]
-        valid_m = env.reg_valid[idx].unsqueeze(1).expand(n, K_CRATES, MAX_REGIONS).clone()
-        r_arange = torch.arange(MAX_REGIONS, device=dev).view(1, 1, MAX_REGIONS)
-        is_home_r = r_arange == env.home_reg[idx].view(n, 1, 1)
-        has_other = (valid_m[:, 3:, :] & (~is_home_r)).any(dim=-1, keepdim=True)
-        valid_m[:, 3:, :] = torch.where(has_other, valid_m[:, 3:, :] & (~is_home_r), valid_m[:, 3:, :])
-        d2_cr = torch.where(valid_m, d2_cr, torch.full_like(d2_cr, 1e9))
-        c_reg = d2_cr.argmin(dim=-1)  # [n, 8]
-        self.crate_xy[idx] = c_xy
-        self.crate_reg[idx] = c_reg
-        self.crate_kind[idx] = torch.tensor([0, 1, 2, 0, 1, 2, 3, 0], dtype=torch.long, device=dev).unsqueeze(0).expand(n, -1)
-        self.crate_amt[idx] = torch.tensor([120.0, 16.0, 12.0, 150.0, 20.0, 14.0, 12.0, 200.0], dtype=torch.float32, device=dev).unsqueeze(0).expand(n, -1)
-        self.crate_collected[idx] = False
+        # Pure vanilla: ZERO fabricated synthetic free resource crates (`crate_collected=True`, real map pickables
+        # are earned strictly by clearing Doom Villages 2/4/6 Pickables on destruction!).
+        self.crate_xy[idx] = 0.0
+        self.crate_reg[idx] = 0
+        self.crate_kind[idx] = 0
+        self.crate_amt[idx] = 0.0
+        self.crate_collected[idx] = True
         self.ep_crates_collected[idx] = 0.0
         self.tile_safe_32[idx] = 0.0
         self.reg_safe_frac[idx] = 0.0
@@ -407,7 +446,9 @@ class SpatialZombieSimulator:
         h_reg = env.home_reg[b_idx]  # [Ba]
         reg_ar = torch.arange(MAX_REGIONS, device=dev).unsqueeze(0)
         is_home = reg_ar == h_reg.unsqueeze(1)
-        home_unlock = ((self.home_cleared_r[b_idx] - 10.0) / 11.5).clamp(0.45, 1.0).unsqueeze(1)
+        hi_threat_u = ((env.pop_scale[b_idx] >= 1.35) | (env.noise_mul[b_idx] >= 1.20)).unsqueeze(1)
+        home_floor = torch.where(hi_threat_u, torch.full((Ba, 1), 0.35, device=dev), torch.full((Ba, 1), 0.45, device=dev))
+        home_unlock = torch.maximum(((self.home_cleared_r[b_idx] - 10.0) / 11.5).clamp(0.35, 1.0).unsqueeze(1), home_floor)
 
         if self.c_map_static_32 is None or self.c_reg_id_32 is None or self.c_reg_walk_sum is None or self.c_reg_res_sum is None:
             # Analytic fallback for synthetic test corpora without baked 32x32 rasters:
@@ -744,12 +785,8 @@ class SpatialZombieSimulator:
         fr_d = torch.norm(chk_xy[ar, hit_c] - home_xy, dim=-1).clamp(24.0, 140.0)
         gn = self.env_grid_n[wb]
 
-        # Regular periodic waves (6 columns):
-        # Authentic vanilla progression:
-        # - Wave 1: 100% single-corridor approach along `hit_ang` (0% flank split, 0% elites -> pure Walkers/Runners)
-        # - Wave 2: 92% primary + 8% tight shoulder (`+-0.28 rad`), 0% elites
-        # - Wave 3: 84% primary + 16% flank (`+-0.48 rad`), elites begin (`7%`)
-        # - Wave 4+: 72% primary + 28% multi-corridor flank (`+-0.78 rad`), full elite ramp (`14%..38%`)
+        # Exact decompiled `MapGenerator.cs` regular periodic waves (6 staggered columns along ONE announced direction,
+        # Dispersion=8 for Easy / Dispersion=20 for Hard — ZERO fabricated ±45° multi-flank splitting!):
         reg_m = ~is_final
         if reg_m.any():
             rwb = wb[reg_m]
@@ -761,51 +798,13 @@ class SpatialZombieSimulator:
             r_frd = fr_d[reg_m]
             r_gn = gn[reg_m]
 
-            flank_s = torch.where(
-                r_wi <= 1.5,
-                torch.zeros_like(r_wi),
-                torch.where(
-                    r_wi <= 2.5,
-                    torch.full_like(r_wi, 0.08 * env.strictness),
-                    torch.where(
-                        r_wi <= 3.5,
-                        torch.full_like(r_wi, 0.16 * env.strictness),
-                        torch.full_like(r_wi, 0.28 * env.strictness),
-                    ),
-                ),
-            )  # [rn]
-            prim_s = 1.0 - flank_s
-            col_shares = torch.stack(
-                [
-                    prim_s * 0.28,
-                    prim_s * 0.26,
-                    prim_s * 0.24,
-                    prim_s * 0.22,
-                    flank_s * 0.50,
-                    flank_s * 0.50,
-                ],
-                dim=1,
-            )  # [rn, 6]
-            # Wave 1 uses all 6 columns cleanly along the primary corridor (`flank_s == 0 -> cols 4..5 get small share`)
-            w1_m = (r_wi <= 1.5).unsqueeze(1)
-            w1_shares = torch.tensor([0.18, 0.18, 0.17, 0.17, 0.15, 0.15], dtype=torch.float32, device=dev).unsqueeze(0)
-            col_shares = torch.where(w1_m, w1_shares, col_shares)
-
-            flank_rad = torch.where(
-                r_wi <= 1.5,
-                torch.full_like(r_wi, 0.12),
-                torch.where(
-                    r_wi <= 2.5,
-                    torch.full_like(r_wi, 0.28),
-                    torch.where(r_wi <= 3.5, torch.full_like(r_wi, 0.48), torch.full_like(r_wi, 0.78)),
-                ),
-            )  # [rn]
-            prim_rad = torch.where(r_wi <= 1.5, torch.full_like(r_wi, 0.08), torch.full_like(r_wi, 0.14))
+            col_shares = torch.tensor([0.18, 0.18, 0.17, 0.17, 0.15, 0.15], dtype=torch.float32, device=dev).unsqueeze(0).expand(rn, 6)
+            disp_rad = torch.where(r_wi <= 4.5, torch.full_like(r_wi, 0.08), torch.full_like(r_wi, 0.18))
             ang_offs = torch.stack(
-                [-prim_rad, -prim_rad * 0.35, prim_rad * 0.35, prim_rad, -flank_rad, flank_rad],
+                [-disp_rad, -disp_rad * 0.55, -disp_rad * 0.18, disp_rad * 0.18, disp_rad * 0.55, disp_rad],
                 dim=1,
             )  # [rn, 6]
-            dist_offs = torch.tensor([24.0, 28.0, 32.0, 36.0, 30.0, 34.0], dtype=torch.float32, device=dev)
+            dist_offs = torch.tensor([22.0, 30.0, 38.0, 46.0, 54.0, 62.0], dtype=torch.float32, device=dev)
 
             slots = self._alloc_dyn_slots(rwb, 6)  # [rn, 6]
             c_ang = r_ang.unsqueeze(1) + ang_offs  # [rn, 6]
@@ -814,32 +813,47 @@ class SpatialZombieSimulator:
             sy = torch.minimum((r_hxy[:, 1:2] + torch.sin(c_ang) * spawn_r).clamp(min=6.0), (r_gn - 7.0).unsqueeze(1))
             s_xy = torch.stack([sx, sy], dim=-1)  # [rn, 6, 2]
 
-            # Authentic vanilla wave tier composition: Wave 1-2 = 0% elites (pure Walkers/Runners); Wave 3+ ramps elites
-            e_share = torch.where(r_wi <= 2.5, torch.zeros_like(r_wi), ((r_wi - 2.0) * 0.07).clamp(0.0, 0.38)).unsqueeze(1)  # [rn, 1]
-            c_btk = r_btk.unsqueeze(1) * col_shares                          # [rn, 6]
-            # Early waves (W1-W2): mostly Weak/Med runners; mid/late waves: Strong/Chubby/Venom/Harpy
-            w_runner_frac = ((r_wi - 1.0) * 0.22).clamp(0.15, 0.72).unsqueeze(1)
-            flood_b = c_btk * (1.0 - e_share)
+            # Exact decompiled `MapGenerator.cs` + `MultiWaveSwarmPatches.cs` wave composition:
+            # - W1-W4 (`Swarm Easy`): 100% 45HP Runners/Workers (0% DressedA, 0% Chubby, 0% Harpy, 0% Venom!)
+            # - W5-W9 (`Swarm Hard` Vanilla): ~52% Runners + ~35% DressedA + ~13% Chubbies (0% Harpy/Venom!)
+            # - Co-op `Balanced` W8-W9 (`r_wi >= 7.5`): excess compresses into Chubby + Venom + Harpy + Mutants!
+            c_btk = r_btk.unsqueeze(1) * col_shares  # [rn, 6]
+            is_hard_w = (r_wi >= 4.5).unsqueeze(1)   # [rn, 1]
+            is_coop_comp = (r_wi >= 7.5).unsqueeze(1) if bool(env.coop_interference) else torch.zeros_like(is_hard_w)
+            chub_sh = torch.where(is_coop_comp, 0.20, torch.where(is_hard_w, 0.13, 0.0))
+            venom_sh = torch.where(is_coop_comp, 0.08, 0.0)
+            harpy_sh = torch.where(is_coop_comp, 0.05, 0.0)
+            flood_sh = (1.0 - chub_sh - venom_sh - harpy_sh).clamp(min=0.40)
+            dressed_frac = torch.where(is_hard_w, torch.full_like(flood_sh, 0.40), torch.zeros_like(flood_sh))
+
             counts = torch.zeros((rn, 6, NUM_ZOMBIE_TIERS), dtype=torch.float32, device=dev)
-            counts[:, :, 0] = (flood_b * (1.0 - w_runner_frac)) / 1.0
-            counts[:, :, 1] = (flood_b * w_runner_frac * 0.65) / 1.6
-            counts[:, :, 2] = (flood_b * w_runner_frac * 0.35) / 1.8
-            counts[:, :, 3] = (c_btk * e_share * 0.44) / 6.0
-            counts[:, :, 4] = (c_btk * e_share * 0.30) / 3.0
-            counts[:, :, 5] = (c_btk * e_share * 0.26) / 3.0
+            counts[:, :, 1] = (c_btk * flood_sh * (1.0 - dressed_frac)) / 1.6
+            counts[:, :, 2] = (c_btk * flood_sh * dressed_frac) / 1.8
+            counts[:, :, 3] = (c_btk * chub_sh) / 6.0
+            counts[:, :, 4] = (c_btk * venom_sh) / 3.0
+            counts[:, :, 5] = (c_btk * harpy_sh) / 3.0
 
             rb_exp = rwb.unsqueeze(1).expand_as(slots)
             self.p_xy[rb_exp, slots] = s_xy
             self.p_home_xy[rb_exp, slots] = s_xy
             self.p_counts[rb_exp, slots] = counts
-            self.p_boss_kind[rb_exp, slots] = 0
-            self.p_boss_hp[rb_exp, slots] = 0.0
+            boss_k_w = torch.zeros((rn, 6), dtype=torch.uint8, device=dev)
+            boss_hp_w = torch.zeros((rn, 6), dtype=torch.float32, device=dev)
+            if bool(env.coop_interference):
+                # Co-op `Balanced` W8-W9 overflow compression spawns 1..2 Mutants on the lead wave column
+                add_mut_w = (r_wi >= 7.5) & (r_btk >= 2500.0)
+                if add_mut_w.any():
+                    n_mut_w = torch.where(r_btk[add_mut_w] >= 4800.0, 2.0, 1.0)
+                    boss_k_w[add_mut_w, 0] = BOSS_KIND_MUTANT
+                    boss_hp_w[add_mut_w, 0] = n_mut_w * MUTANT_BTK_WEIGHT
+            self.p_boss_kind[rb_exp, slots] = boss_k_w
+            self.p_boss_hp[rb_exp, slots] = boss_hp_w
             self.p_reg[rb_exp, slots] = -1
             self.p_state[rb_exp, slots] = PSTATE_WAVE_MARCH
             self.p_is_wave[rb_exp, slots] = True
             self.p_in_reg_pool[rb_exp, slots] = False
 
-        # 360-degree Final Swarm (16 wave columns around perimeter + wake ALL surviving wild map zombies!)
+        # 360-degree Final Swarm (16 staggered wave columns around perimeter + wake ALL surviving wild map zombies!)
         if is_final.any():
             fwb = wb[is_final]
             fn = fwb.numel()
@@ -849,26 +863,42 @@ class SpatialZombieSimulator:
 
             slots16 = self._alloc_dyn_slots(fwb, 16)  # [fn, 16]
             angs = torch.linspace(0.0, 2.0 * math.pi * (15.0 / 16.0), 16, device=dev).unsqueeze(0)  # [1, 16]
-            spawn_r = torch.full((fn, 16), 95.0, dtype=torch.float32, device=dev)
+            # Staggered multi-wave arrival (`75..128c` -> ~12-18h sustained Final Swarm stream!)
+            stagger_r = torch.tensor(
+                [75.0, 92.0, 110.0, 128.0, 75.0, 92.0, 110.0, 128.0, 75.0, 92.0, 110.0, 128.0, 75.0, 92.0, 110.0, 128.0],
+                dtype=torch.float32,
+                device=dev,
+            ).unsqueeze(0)
+            spawn_r = stagger_r.expand(fn, 16)
             sx = torch.minimum((f_hxy[:, 0:1] + torch.cos(angs) * spawn_r).clamp(min=8.0), (f_gn - 9.0).unsqueeze(1))
             sy = torch.minimum((f_hxy[:, 1:2] + torch.sin(angs) * spawn_r).clamp(min=8.0), (f_gn - 9.0).unsqueeze(1))
             s_xy = torch.stack([sx, sy], dim=-1)
 
+            # Exact decompiled Final Swarm composition: ~86% BTK Runners/Dressed + ~14% BTK Chubby/Venom/Harpy
             c_btk = (f_btk / 16.0).unsqueeze(1).expand(fn, 16)
             counts = torch.zeros((fn, 16, NUM_ZOMBIE_TIERS), dtype=torch.float32, device=dev)
-            counts[:, :, 0] = (c_btk * 0.14) / 1.0
-            counts[:, :, 1] = (c_btk * 0.24) / 1.6
-            counts[:, :, 2] = (c_btk * 0.24) / 1.8
-            counts[:, :, 3] = (c_btk * 0.15) / 6.0
-            counts[:, :, 4] = (c_btk * 0.12) / 3.0
-            counts[:, :, 5] = (c_btk * 0.11) / 3.0
+            counts[:, :, 1] = (c_btk * 0.52) / 1.6
+            counts[:, :, 2] = (c_btk * 0.34) / 1.8
+            counts[:, :, 3] = (c_btk * 0.06) / 6.0
+            counts[:, :, 4] = (c_btk * 0.04) / 3.0
+            counts[:, :, 5] = (c_btk * 0.04) / 3.0
 
             fb_exp = fwb.unsqueeze(1).expand_as(slots16)
             self.p_xy[fb_exp, slots16] = s_xy
             self.p_home_xy[fb_exp, slots16] = s_xy
             self.p_counts[fb_exp, slots16] = counts
-            self.p_boss_kind[fb_exp, slots16] = 0
-            self.p_boss_hp[fb_exp, slots16] = 0.0
+            f_boss_k = torch.zeros((fn, 16), dtype=torch.uint8, device=dev)
+            f_boss_hp = torch.zeros((fn, 16), dtype=torch.float32, device=dev)
+            if bool(env.coop_interference):
+                # Co-op `Balanced` Final Swarm compression adds Mutants + 1 Giant per player
+                f_boss_k[:, 0] = BOSS_KIND_GIANT
+                f_boss_hp[:, 0] = GIANT_BTK_WEIGHT
+                f_boss_k[:, 4] = BOSS_KIND_MUTANT
+                f_boss_hp[:, 4] = 2.0 * MUTANT_BTK_WEIGHT
+                f_boss_k[:, 8] = BOSS_KIND_MUTANT
+                f_boss_hp[:, 8] = 2.0 * MUTANT_BTK_WEIGHT
+            self.p_boss_kind[fb_exp, slots16] = f_boss_k
+            self.p_boss_hp[fb_exp, slots16] = f_boss_hp
             self.p_reg[fb_exp, slots16] = -1
             self.p_state[fb_exp, slots16] = PSTATE_WAVE_MARCH
             self.p_is_wave[fb_exp, slots16] = True
@@ -907,6 +937,17 @@ class SpatialZombieSimulator:
                     self.p_state[fwb, :K_WILD],
                 )
                 self.p_is_wave[fwb, :K_WILD] = self.p_is_wave[fwb, :K_WILD] | wild_alive
+
+            # Exact vanilla Final Swarm: ALL surviving Doom Villages empty their entire garrison toward CC (0% Harpies)!
+            doom_tot_f = env.reg_doom_pool[fwb].sum(dim=1)
+            has_df = doom_tot_f > 2.0
+            if has_df.any():
+                dfb = fwb[has_df]
+                d_top_r = env.reg_doom_pool[dfb].argmax(dim=1)
+                d_xy_f = env.reg_cent[dfb, d_top_r]
+                d_btk_f = (doom_tot_f[has_df] * 1.5 * torch.where(env.has_ally_cc[dfb], 0.50, 1.00)).clamp(max=2400.0)
+                env.reg_doom_pool[dfb] = 0.0
+                self.spawn_raid_particles(dfb, d_btk_f, d_xy_f, is_wave=True, harpy_share=0.0)
 
     def spawn_raid_particles(
         self,
@@ -987,53 +1028,59 @@ class SpatialZombieSimulator:
         cc_xy_n = env.reg_cent[nb, env.home_reg[nb]].unsqueeze(1)  # [n, 1, 2]
         d2_cc_p = ((pxy - cc_xy_n) ** 2).sum(dim=-1).clamp(min=25.0)  # [n, 160]
 
-        # 1. Normal wild/roaming slots:
-        #    - Individual roamers (`0..31`, count<=4): flip whole entity to `ALERT_MARCH` when noise hits;
-        #    - Large wild clusters (`32..159`, count>4): peel ONLY the realistic noise-pulled fraction
-        #      (4..22% of pack) instead of atomically waking 100+ zombies on noise=35!
-        p_roam = ((A * 22.0) / (100.0 * d2)).clamp(0.0, 0.35) * (d2 <= 2304.0).float()
+        # 1. Exact threshold-free decompiled `ZXEntity.#=zNLBMDZtSEulr` acoustic wake equation:
+        #    - Hearing radius = `WatchRange * 4` (`20..32c` for normal zombies -> `d2 <= 1024`; `48c` for Mutants -> `d2 <= 2304`)
+        #    - Probability = `A * (20 * AAF) / (100 * d²)` with ZERO artificial `A >= 50/65/80/240` floor thresholds!
+        #      Normal zombie AAF=1.0 -> `A * 20 / (100 * d²)`; Mutant AAF=10.0 -> `A * 200 / (100 * d²)`; Giant AAF=0.0!
+        p_roam = ((A * 20.0) / (100.0 * d2)).clamp(0.0, 0.95) * (d2 <= 1024.0).float()
         is_small_roam = can_wake & is_norm & (st_w == PSTATE_ROAM_NEAR)
-        p_small_wake = (p_roam * 1.25).clamp(0.0, 0.50) * is_small_roam.float()
+        p_small_wake = (1.0 - torch.pow(1.0 - p_roam, 1.5)).clamp(0.0, 0.95) * is_small_roam.float()
 
-        # Partial pack peel for sleeping wild clusters (`slots 32..159`, strict `A >= 65` threshold so tiny scuffs don't pull!)
+        # Partial pack peel for sleeping wild clusters (exact threshold-free `p_roam` per individual inside cluster,
+        # capped at realistic 3.5s walking fringe <= 12%/h with strict zombie mass conservation!)
         is_big_pack = can_wake & is_norm & (st_w == PSTATE_SLEEP_WILD) & (self.p_counts[nb, :K_WILD].sum(dim=-1) >= 4.0)
-        peel_gate = (A >= 65.0).float()
-        peel_frac = (p_roam * 0.24 * peel_gate).clamp(0.0, 0.22) * is_big_pack.float()
+        peel_frac = (p_roam * 0.12).clamp(0.0, 0.12) * is_big_pack.float()
         peeled_cnt = self.p_counts[nb, :K_WILD] * peel_frac.unsqueeze(-1)  # [n, 160, 6]
         peeled_btk_per_p = (peeled_cnt * self.btk_w.view(1, 1, 6)).sum(dim=-1)  # [n, 160]
         peeled_tot_btk = peeled_btk_per_p.sum(dim=1)  # [n]
-        has_peel = peeled_tot_btk >= 2.5
+        has_peel = peeled_tot_btk >= 1.5
         if has_peel.any():
             pb_loc = torch.nonzero(has_peel, as_tuple=False).squeeze(-1)
             pb = nb[pb_loc]
-            self.p_counts[pb, :K_WILD] = (self.p_counts[pb, :K_WILD] - peeled_cnt[pb_loc]).clamp(min=0.0)
-            # Deduct peeled zombies from their source wild regions cleanly
+            clr_m = is_clr_noise[pb_loc]
+            # Strict zombie mass conservation: cap raid-spawn peel (<=140 BTK) and cross-region clearing walking
+            # flux (<=60 BTK/h) BEFORE deducting from source wild regions so ZERO zombies vanish into thin air!
+            tot_pb = peeled_tot_btk[pb_loc].clamp(min=1e-4)
+            cap_btk = torch.where(clr_m, torch.full_like(tot_pb, 60.0), torch.full_like(tot_pb, 140.0))
+            cons_scale = (cap_btk / tot_pb).clamp(max=1.0)
+            eff_peel_cnt = peeled_cnt[pb_loc] * cons_scale.view(-1, 1, 1)
+            eff_peel_btk = peeled_tot_btk[pb_loc] * cons_scale
+
+            self.p_counts[pb, :K_WILD] = (self.p_counts[pb, :K_WILD] - eff_peel_cnt).clamp(min=0.0)
+            # Deduct strictly conserved peeled zombies from their source wild regions cleanly
             r_p = self.p_reg[pb, :K_WILD].clamp(0, MAX_REGIONS - 1)
             in_pool_p = self.p_in_reg_pool[pb, :K_WILD].float().unsqueeze(-1)
             reg_sub_p = torch.zeros((pb.numel(), MAX_REGIONS, NUM_ZOMBIE_TIERS), dtype=torch.float32, device=dev)
-            reg_sub_p.scatter_add_(1, r_p.unsqueeze(-1).expand(-1, -1, NUM_ZOMBIE_TIERS), peeled_cnt[pb_loc] * in_pool_p)
+            reg_sub_p.scatter_add_(1, r_p.unsqueeze(-1).expand(-1, -1, NUM_ZOMBIE_TIERS), eff_peel_cnt * in_pool_p)
             env.reg_zombies[pb] = (env.reg_zombies[pb] - reg_sub_p).clamp(min=0.0)
 
             # Route peeled zombies: clearing gunfire pulls them into `peak_r` frontline; base noise marches them onto CC!
-            clr_m = is_clr_noise[pb_loc]
             if clr_m.any():
                 c_pb = pb[clr_m]
                 c_pr = peak_r[pb_loc[clr_m]]
-                added_z = peeled_cnt[pb_loc[clr_m]].sum(dim=1)  # [nc, 6]
+                added_z = eff_peel_cnt[clr_m].sum(dim=1)  # [nc, 6]
                 env.reg_zombies[c_pb, c_pr] += added_z
             if (~clr_m).any():
                 h_loc = pb_loc[~clr_m]
                 h_pb = nb[h_loc]
                 lead_src = peeled_btk_per_p[h_loc].argmax(dim=1)
                 src_xy = self.p_xy[h_pb, lead_src]
-                self.spawn_raid_particles(h_pb, peeled_tot_btk[h_loc].clamp(max=140.0), src_xy, is_wave=False, harpy_share=0.05)
+                self.spawn_raid_particles(h_pb, eff_peel_btk[~clr_m], src_xy, is_wave=False, harpy_share=0.0)
 
-        # 2. Individual Mutants (`alpha=10` acoustic wake with realistic activation threshold & 60-cell acoustic cap; deaf Giants strictly 0.0!)
-        # Quiet early scuffs (`A < 50`) NEVER wake distant Mutants; close gunfire (`A>=50, d<=28`), loud combat (`A>=80, d<=50`),
-        # and massive barrages (`A>=240, d<=60`) wake Mutants realistically!
-        mut_reach = ((A >= 50.0) & (d2 <= 784.0)) | ((A >= 80.0) & (d2 <= 2500.0)) | ((A >= 240.0) & (d2 <= 3600.0))
+        # 2. Exact threshold-free Mutant acoustic wake (`WatchRange=12 -> 48c` `d2 <= 2304`, `AAF=10.0 -> A*200/(100*d²)`; deaf Giants strictly 0.0!)
+        mut_reach = d2 <= 2304.0
         p_mut_1 = ((A * 200.0) / (100.0 * d2)).clamp(0.0, 0.99) * mut_reach.float()
-        p_mut_wake = (1.0 - torch.pow(1.0 - p_mut_1, 3.0)) * (can_wake & is_mut).float()
+        p_mut_wake = (1.0 - torch.pow(1.0 - p_mut_1, 1.5)) * (can_wake & is_mut).float()
 
         u_r = torch.rand((n, K_WILD), generator=self.gen, device=dev)
         woke_w = u_r < (p_small_wake + p_mut_wake)
@@ -1099,9 +1146,9 @@ class SpatialZombieSimulator:
             has_part_mut.scatter_(1, r_sm, sm_m)
         extra_mut = (env.reg_mutants[nb] >= 0.5) & (~has_part_mut)
         if extra_mut.any():
-            mut_reach_r = ((A >= 50.0) & (d2_reg <= 784.0)) | ((A >= 80.0) & (d2_reg <= 2500.0)) | ((A >= 240.0) & (d2_reg <= 3600.0))
+            mut_reach_r = d2_reg <= 2304.0
             pm_r = ((A * 200.0) / (100.0 * d2_reg.clamp(min=16.0))).clamp(0.0, 0.99) * mut_reach_r.float()
-            P_mr = 1.0 - torch.pow(1.0 - pm_r, 3.0)
+            P_mr = 1.0 - torch.pow(1.0 - pm_r, 1.5)
             trig_r = (torch.rand(P_mr.shape, generator=self.gen, device=dev) < P_mr) & extra_mut
             if trig_r.any():
                 pulled_r = torch.minimum(env.reg_mutants[nb], trig_r.float())
@@ -1128,8 +1175,8 @@ class SpatialZombieSimulator:
                         self.p_is_wave[hb_cc, slots_m] = False
                         self.p_in_reg_pool[hb_cc, slots_m] = False
 
-        # 3. Doom Village noise spits: reinforce clearing battle if clearing triggered them, else march on CC!
-        p_nest = ((A * 70.0) / (100.0 * d2_reg)).clamp(0.0, 0.95) * (d2_reg <= 2025.0).float()
+        # 3. Doom Village noise spits (`ActAware=5.0 -> A*100/(100*d²)`, 0% Harpies/Venoms — exact `CInfectionNest`!)
+        p_nest = ((A * 100.0) / (100.0 * d2_reg.clamp(min=16.0))).clamp(0.0, 0.95) * (d2_reg <= 2025.0).float()
         P_nest = 1.0 - torch.pow(1.0 - p_nest, 1.5)
         nest_trig = (torch.rand(P_nest.shape, generator=self.gen, device=dev) < P_nest).float() * (env.reg_doom_pool[nb] > 1.0).float()
         spit = torch.minimum(env.reg_doom_pool[nb], 9.0 * nest_trig)
@@ -1143,8 +1190,8 @@ class SpatialZombieSimulator:
                 c_sb = sp_b[sp_clr]
                 c_sr = peak_r[sp_m][sp_clr]
                 c_tot = sp_tot[sp_m][sp_clr]
-                env.reg_zombies[c_sb, c_sr, 2] += 0.70 * c_tot
-                env.reg_zombies[c_sb, c_sr, 5] += 0.30 * c_tot
+                env.reg_zombies[c_sb, c_sr, 1] += 0.65 * c_tot
+                env.reg_zombies[c_sb, c_sr, 2] += 0.35 * c_tot
             if (~sp_clr).any():
                 h_sb = sp_b[~sp_clr]
                 sp_r = spit[sp_m][~sp_clr].argmax(dim=1)
@@ -1253,10 +1300,20 @@ class SpatialZombieSimulator:
         # Tier-1 skeleton guard: 1 unit per open choke (up to floor(home_avail_army))
         avail_for_guard = torch.floor(tot_arm).long()        # [B]
         got_1 = is_open & (open_rank < avail_for_guard.unsqueeze(1))
-        # Optional 2nd patrol unit per open choke when home army is large (> 16 units) and no squads clearing
-        rem_after_1 = (avail_for_guard - got_1.long().sum(dim=1)).clamp(min=0)
-        want_2 = (tot_arm >= 16.0) & (~any_sq_active)
-        got_2 = is_open & want_2.unsqueeze(1) & (open_rank < rem_after_1.unsqueeze(1))
+        # Authentic Micro v6_2 surplus reinforcement: as soon as home troops exceed 1/choke (e.g. 1st Barracks +
+        # Rangers -> tot_arm = 7..12!), spare home defenders immediately reinforce open chokes with a 2nd guard
+        # (reserving up to 2 mobile strike units once tot_arm >= 10), instead of leaving chokes at 1.0 until army >= 16!
+        used_1 = got_1.long().sum(dim=1)
+        reserve_strike = torch.where(tot_arm >= 10.0, torch.full_like(used_1, 2), torch.zeros_like(used_1))
+        # On high-noise DS maps (`noise_mul >= 1.15`), only quiet Rangers fill Tier-2 surplus patrol posts so
+        # loud Soldiers stay in quiet CC reserve (matching Micro v6_2 acoustic discipline!).
+        avail_tier2 = torch.where(
+            env.noise_mul[b_idx] >= 1.15,
+            torch.floor(arm[:, 0]).long(),
+            avail_for_guard,
+        )
+        rem_after_1 = (avail_tier2 - used_1 - reserve_strike).clamp(min=0)
+        got_2 = is_open & (open_rank < rem_after_1.unsqueeze(1))
         sentry_need_f = got_1.float() + got_2.float()        # [B, 12] in {0, 1, 2}
         sentry_tot = sentry_need_f.sum(dim=1)                # [B]
 
@@ -1425,45 +1482,48 @@ class SpatialZombieSimulator:
             + (tot_pcov - 0.90).clamp(0.0, 2.5) * 2.2
         ).clamp(8.5, 25.0)  # [Ba]
 
-        # Decay rolling colony breach/damage alert each 1h
+        # Decay rolling colony breach/damage alert & pre-breach tactical pressures each 1h
         self.recent_breach_alert[b_idx] = (self.recent_breach_alert[b_idx] * 0.75).clamp(0.0, 1.0)
+        self.perimeter_intruder_near[b_idx] = False
+        self.frontline_pressure[b_idx] = (self.frontline_pressure[b_idx] * 0.68).clamp(0.0, 1.0)
+        self.attrition_pressure[b_idx] = (self.attrition_pressure[b_idx] * 0.75).clamp(0.0, 1.0)
+        self.choke_pressure[b_idx] = (self.choke_pressure[b_idx] * 0.68).clamp(0.0, 1.0)
+        prev_u_lost_step = env.units_lost[b_idx].clone()
 
-        # v22 Progressive Home-Perimeter Slow-Walker Clearing (`14.0 -> 23.5c`):
-        # Quiet Rangers & Snipers (plus cautious Soldier assist when noise_mul <= 1.0) steadily clear slow Walkers
-        # outward when not pinned down by an active wave or breach alert (1:1 with Micro v4 S9 resource clearing!).
-        calm_perim_m = (self.active_wave_remaining_btk[b_idx] <= 0.5) & (self.recent_breach_alert[b_idx] < 0.35)
-        if calm_perim_m.any():
-            arm_b = env.army[b_idx].clamp(min=0.0)
-            sol_w = torch.where(env.noise_mul[b_idx] <= 1.05, arm_b[:, 1].clamp(max=2.0) * 0.025, torch.zeros_like(arm_b[:, 1]))
-            clr_rate = (arm_b[:, 0].clamp(max=8.0) * 0.080 + arm_b[:, 2].clamp(max=6.0) * 0.085 + sol_w) / env.pop_scale[b_idx].clamp(min=0.6)
-            new_clr_r = (self.home_cleared_r[b_idx] + torch.where(calm_perim_m, clr_rate, torch.zeros_like(clr_rate))).clamp(14.0, 23.5)
-            self.home_cleared_r[b_idx] = new_clr_r
-            # Wake any idle near-perimeter slow Walkers (`0..K_INDIV_ROAM`) overtaken by the expanding patrol perimeter!
-            ind_roam = self.p_state[b_idx, :K_INDIV_ROAM] == PSTATE_ROAM_NEAR
-            if ind_roam.any():
-                d_ind = torch.norm(self.p_xy[b_idx, :K_INDIV_ROAM] - cc_xy.unsqueeze(1), dim=-1)
-                overtaken = ind_roam & (d_ind <= new_clr_r.unsqueeze(1))
-                if overtaken.any():
-                    ov_full = torch.zeros((Ba, K_TOTAL), dtype=torch.bool, device=dev)
-                    ov_full[:, :K_INDIV_ROAM] = overtaken
-                    self._detract_from_region_pool(env, b_idx, ov_full)
-                    self.p_state[b_idx, :K_INDIV_ROAM] = torch.where(
-                        overtaken,
-                        torch.full_like(self.p_state[b_idx, :K_INDIV_ROAM], PSTATE_ALERT_MARCH),
-                        self.p_state[b_idx, :K_INDIV_ROAM],
-                    )
+        # Pure-physics active clearing only (v39): ZERO free passive hourly `home_cleared_r` expansion!
+        # `home_cleared_r` ONLY grows when the agent explicitly issues `ACT_SCOUT_FRONTIER(home_reg)` or `ACT_CLEAR_REGION`;
+        # wake any idle near-perimeter roamers (`0..K_INDIV_ROAM`) overtaken by an actively pushed perimeter!
+        cur_clr_r_h = self.home_cleared_r[b_idx]
+        ind_roam = (self.p_state[b_idx, :K_INDIV_ROAM] == PSTATE_ROAM_NEAR) & (env.hour[b_idx] >= 16).unsqueeze(1)
+        if ind_roam.any():
+            d_ind = torch.norm(self.p_xy[b_idx, :K_INDIV_ROAM] - cc_xy.unsqueeze(1), dim=-1)
+            overtaken = ind_roam & (d_ind <= cur_clr_r_h.unsqueeze(1))
+            if overtaken.any():
+                ov_full = torch.zeros((Ba, K_TOTAL), dtype=torch.bool, device=dev)
+                ov_full[:, :K_INDIV_ROAM] = overtaken
+                self._detract_from_region_pool(env, b_idx, ov_full)
+                self.p_state[b_idx, :K_INDIV_ROAM] = torch.where(
+                    overtaken,
+                    torch.full_like(self.p_state[b_idx, :K_INDIV_ROAM], PSTATE_ALERT_MARCH),
+                    self.p_state[b_idx, :K_INDIV_ROAM],
+                )
 
         # Exact Vanilla unannounced 4-edge `ZXLevelEvent` raids (`Generators = "N & S & E & W"`, `ShowCountdown = false`):
-        # 1) `Roaming Infected Weak` (48h*f_dur start/repeat, 10 reps, 4.5*pop*(1+0.1*rep) Walkers PER EDGE -> arrives ~D4.5 on 80d!)
-        # 2) `Roaming Infected Medium` (600h*f_dur+[0..24] start, 144h*f_dur repeat, 10 reps, 7.5*pop*(1+0.5*rep) Runners PER EDGE!)
+        # Scattered along 70% of each border (3 independent scattered micro-particles per edge = 12 total, NEVER 1 clumped blob!),
+        # scaled by exact `CoopBalanceManager.cs` `roam_event_mul` (`1.0x` 1P, `0.68x` 2P MF, `0.58x` 3P MF)!
         if env.strictness > 0.05:
             f_dur_b = (env.max_hours[b_idx].float() / 2400.0).clamp(0.4, 2.0)
-            low_pop_b = env.pop_scale[b_idx] < 0.5
+            low_pop_b = env.base_pop_factor[b_idx] < 0.85
             max_roam_reps = torch.where(low_pop_b, torch.full_like(self.roam_weak_reps[b_idx], 5), torch.full_like(self.roam_weak_reps[b_idx], 10))
-            edge_base_angs = torch.tensor([0.0, 0.5 * math.pi, math.pi, 1.5 * math.pi], dtype=torch.float32, device=dev)
+            # 3 scattered angles per each of the 4 borders (N/S/E/W) = 12 micro-particles spanning 70% of each edge
+            edge_base_angs12 = torch.tensor(
+                [-0.50, 0.0, 0.50, 0.5 * math.pi - 0.50, 0.5 * math.pi, 0.5 * math.pi + 0.50,
+                 math.pi - 0.50, math.pi, math.pi + 0.50, 1.5 * math.pi - 0.50, 1.5 * math.pi, 1.5 * math.pi + 0.50],
+                dtype=torch.float32,
+                device=dev,
+            )
 
-            rep_step_w_all = torch.ceil(torch.where(low_pop_b, torch.full_like(f_dur_b, 192.0), torch.full_like(f_dur_b, 48.0)) * f_dur_b).long().clamp(min=12)
-            # If hour jumped forward (e.g. snapshot restore/test), fast-forward schedule cleanly without catch-up storm
+            rep_step_w_all = torch.ceil(torch.where(low_pop_b, torch.full_like(f_dur_b, 120.0), torch.full_like(f_dur_b, 48.0)) * f_dur_b).long().clamp(min=12)
             skip_w = (env.hour[b_idx] > (self.roam_weak_next_h[b_idx] + 12)) & (self.roam_weak_reps[b_idx] < max_roam_reps)
             if skip_w.any():
                 swb = b_idx[skip_w]
@@ -1476,29 +1536,28 @@ class SpatialZombieSimulator:
                 rwb = b_idx[due_rw]
                 rn = rwb.numel()
                 rep_w = self.roam_weak_reps[rwb].float()
-                slots4 = self._alloc_dyn_slots(rwb, 4)
-                # Border-wide dispersion (`MaxCellDispersionGeneration = 0`, 70% border span along each of N/S/E/W)
-                ang4 = edge_base_angs.unsqueeze(0) + (torch.rand((rn, 4), generator=self.gen, device=dev) - 0.5) * 0.65
+                slots12 = self._alloc_dyn_slots(rwb, 12)
+                ang12 = edge_base_angs12.unsqueeze(0) + (torch.rand((rn, 12), generator=self.gen, device=dev) - 0.5) * 0.25
                 r_gn = self.env_grid_n[rwb].unsqueeze(1)
-                rad4 = torch.minimum(r_gn * 0.44, torch.full_like(r_gn, 112.0))
+                rad12 = torch.minimum(r_gn * 0.44, torch.full_like(r_gn, 112.0))
                 r_hxy = env.reg_cent[rwb, env.home_reg[rwb]]
-                sx4 = torch.minimum((r_hxy[:, 0:1] + torch.cos(ang4) * rad4).clamp(min=6.0), r_gn - 7.0)
-                sy4 = torch.minimum((r_hxy[:, 1:2] + torch.sin(ang4) * rad4).clamp(min=6.0), r_gn - 7.0)
-                # Exact `3 * (1..2)` avg 4.5 * pop * (1 + 0.1*rep) Walkers per edge + mild `ZXBehaviour.cs:458` wild snowball
-                base_w_edge = torch.round(4.5 * env.pop_scale[rwb]).clamp(min=3.0)
-                cnt_w_edge = base_w_edge * (1.0 + 0.10 * rep_w).clamp(max=21.0) * env.strictness
-                cnt4 = torch.zeros((rn, 4, NUM_ZOMBIE_TIERS), dtype=torch.float32, device=dev)
-                cnt4[:, :, 0] = cnt_w_edge.unsqueeze(1)
-                rb_e = rwb.unsqueeze(1).expand_as(slots4)
-                self.p_xy[rb_e, slots4] = torch.stack([sx4, sy4], dim=-1)
-                self.p_home_xy[rb_e, slots4] = self.p_xy[rb_e, slots4]
-                self.p_counts[rb_e, slots4] = cnt4
-                self.p_boss_kind[rb_e, slots4] = 0
-                self.p_boss_hp[rb_e, slots4] = 0.0
-                self.p_reg[rb_e, slots4] = -1
-                self.p_state[rb_e, slots4] = PSTATE_ALERT_MARCH
-                self.p_is_wave[rb_e, slots4] = False
-                self.p_in_reg_pool[rb_e, slots4] = False
+                sx12 = torch.minimum((r_hxy[:, 0:1] + torch.cos(ang12) * rad12).clamp(min=6.0), r_gn - 7.0)
+                sy12 = torch.minimum((r_hxy[:, 1:2] + torch.sin(ang12) * rad12).clamp(min=6.0), r_gn - 7.0)
+                roam_pop_w = env.pop_scale[rwb] * env.roam_event_mul[rwb]
+                base_w_edge = torch.round(4.5 * roam_pop_w).clamp(min=2.0)
+                cnt_w_part = (base_w_edge * (1.0 + 0.10 * rep_w).clamp(max=21.0) * env.strictness) / 3.0
+                cnt12 = torch.zeros((rn, 12, NUM_ZOMBIE_TIERS), dtype=torch.float32, device=dev)
+                cnt12[:, :, 0] = cnt_w_part.unsqueeze(1)
+                rb_e = rwb.unsqueeze(1).expand_as(slots12)
+                self.p_xy[rb_e, slots12] = torch.stack([sx12, sy12], dim=-1)
+                self.p_home_xy[rb_e, slots12] = self.p_xy[rb_e, slots12]
+                self.p_counts[rb_e, slots12] = cnt12
+                self.p_boss_kind[rb_e, slots12] = 0
+                self.p_boss_hp[rb_e, slots12] = 0.0
+                self.p_reg[rb_e, slots12] = -1
+                self.p_state[rb_e, slots12] = PSTATE_ALERT_MARCH
+                self.p_is_wave[rb_e, slots12] = False
+                self.p_in_reg_pool[rb_e, slots12] = False
                 self.roam_weak_next_h[rwb] = env.hour[rwb] + rep_step_w_all[due_rw]
                 self.roam_weak_reps[rwb] += 1
 
@@ -1515,42 +1574,54 @@ class SpatialZombieSimulator:
                 rmb = b_idx[due_rm]
                 rn = rmb.numel()
                 rep_m = self.roam_med_reps[rmb].float()
-                slots4 = self._alloc_dyn_slots(rmb, 4)
-                ang4 = edge_base_angs.unsqueeze(0) + (torch.rand((rn, 4), generator=self.gen, device=dev) - 0.5) * 0.65
+                slots12 = self._alloc_dyn_slots(rmb, 12)
+                ang12 = edge_base_angs12.unsqueeze(0) + (torch.rand((rn, 12), generator=self.gen, device=dev) - 0.5) * 0.25
                 r_gn = self.env_grid_n[rmb].unsqueeze(1)
-                rad4 = torch.minimum(r_gn * 0.44, torch.full_like(r_gn, 112.0))
+                rad12 = torch.minimum(r_gn * 0.44, torch.full_like(r_gn, 112.0))
                 r_hxy = env.reg_cent[rmb, env.home_reg[rmb]]
-                sx4 = torch.minimum((r_hxy[:, 0:1] + torch.cos(ang4) * rad4).clamp(min=6.0), r_gn - 7.0)
-                sy4 = torch.minimum((r_hxy[:, 1:2] + torch.sin(ang4) * rad4).clamp(min=6.0), r_gn - 7.0)
-                # Exact `5 * (1..2)` avg 7.5 * pop * (1 + 0.5*rep) Runners (80% Med/Worker, 20% DressedA) per edge!
-                base_m_edge = torch.round(7.5 * env.pop_scale[rmb]).clamp(min=5.0)
-                cnt_m_edge = base_m_edge * (1.0 + 0.50 * rep_m).clamp(max=21.0) * env.strictness
-                cnt4 = torch.zeros((rn, 4, NUM_ZOMBIE_TIERS), dtype=torch.float32, device=dev)
-                cnt4[:, :, 1] = (cnt_m_edge * 0.80).unsqueeze(1)
-                cnt4[:, :, 2] = (cnt_m_edge * 0.20).unsqueeze(1)
-                rb_e = rmb.unsqueeze(1).expand_as(slots4)
-                self.p_xy[rb_e, slots4] = torch.stack([sx4, sy4], dim=-1)
-                self.p_home_xy[rb_e, slots4] = self.p_xy[rb_e, slots4]
-                self.p_counts[rb_e, slots4] = cnt4
-                self.p_boss_kind[rb_e, slots4] = 0
-                self.p_boss_hp[rb_e, slots4] = 0.0
-                self.p_reg[rb_e, slots4] = -1
-                self.p_state[rb_e, slots4] = PSTATE_ALERT_MARCH
-                self.p_is_wave[rb_e, slots4] = False
-                self.p_in_reg_pool[rb_e, slots4] = False
+                sx12 = torch.minimum((r_hxy[:, 0:1] + torch.cos(ang12) * rad12).clamp(min=6.0), r_gn - 7.0)
+                sy12 = torch.minimum((r_hxy[:, 1:2] + torch.sin(ang12) * rad12).clamp(min=6.0), r_gn - 7.0)
+                roam_pop_m = env.pop_scale[rmb] * env.roam_event_mul[rmb]
+                base_m_edge = torch.round(7.5 * roam_pop_m).clamp(min=3.0)
+                cnt_m_part = (base_m_edge * (1.0 + 0.50 * rep_m).clamp(max=21.0) * env.strictness) / 3.0
+                cnt12 = torch.zeros((rn, 12, NUM_ZOMBIE_TIERS), dtype=torch.float32, device=dev)
+                cnt12[:, :, 1] = (cnt_m_part * 0.80).unsqueeze(1)
+                cnt12[:, :, 2] = (cnt_m_part * 0.20).unsqueeze(1)
+                rb_e = rmb.unsqueeze(1).expand_as(slots12)
+                self.p_xy[rb_e, slots12] = torch.stack([sx12, sy12], dim=-1)
+                self.p_home_xy[rb_e, slots12] = self.p_xy[rb_e, slots12]
+                self.p_counts[rb_e, slots12] = cnt12
+                self.p_boss_kind[rb_e, slots12] = 0
+                self.p_boss_hp[rb_e, slots12] = 0.0
+                self.p_reg[rb_e, slots12] = -1
+                self.p_state[rb_e, slots12] = PSTATE_ALERT_MARCH
+                self.p_is_wave[rb_e, slots12] = False
+                self.p_in_reg_pool[rb_e, slots12] = False
                 self.roam_med_next_h[rmb] = env.hour[rmb] + rep_step_m_all[due_rm]
                 self.roam_med_reps[rmb] += 1
 
-        # Precompute unit DPS constants
-        u_flood = env.unit_flood_btk_h  # [4]
-        u_elite = env.unit_elite_btk_h  # [4]
+        # Precompute per-frontier-post external region threat factor `[Ba, K_FR]` so directional over-extension
+        # toward high-density Runner/Chubby/Doom/Mutant flanks incurs proportional leak risk & pre-breach pressure!
+        u_fr_e = torch.gather(env.chk_edges[b_idx, :, 0].clamp(0, MAX_REGIONS - 1), 1, fr_chk_idx)
+        v_fr_e = torch.gather(env.chk_edges[b_idx, :, 1].clamp(0, MAX_REGIONS - 1), 1, fr_chk_idx)
+        fr_ext_reg = torch.where(u_fr_e == fr_inner_reg, v_fr_e, u_fr_e).clamp(0, MAX_REGIONS - 1)
+        z_btk_reg_all = (
+            torch.matmul(env.reg_zombies[b_idx], self.btk_w)
+            + env.reg_doom_pool[b_idx] * 1.5
+            + env.reg_mutants[b_idx] * MUTANT_BTK_WEIGHT
+            + env.reg_giants[b_idx] * GIANT_BTK_WEIGHT
+        )
+        fr_ext_btk = torch.gather(z_btk_reg_all, 1, fr_ext_reg) * fr_valid.float()  # [Ba, K_FR]
+        fr_ext_thr_mul = (0.65 + 0.55 * (torch.log1p(fr_ext_btk) / 5.0)).clamp(0.55, 1.85)  # [Ba, K_FR]
+
+        # Precompute Veteran-interpolated per-env unit DPS constants `[Ba, 4]` & noise `[Ba, 4]`!
+        u_flood, u_elite, u_noise_v = env.effective_unit_combat_specs(b_idx)  # [Ba, 4] each
         dt_h = 1.0 / float(N_SUBSTEPS_PER_HOUR)  # 0.5h
 
         for _sub in range(N_SUBSTEPS_PER_HOUR):
             st = self.p_state[b_idx]           # [Ba, 224]
             alive_m = st != PSTATE_DEAD
-            active_m = st >= PSTATE_ROAM_NEAR  # Only roamers, alerted, and waves move or fight!
-            if not active_m.any():
+            if not alive_m.any():
                 break
 
             pxy = self.p_xy[b_idx]             # [Ba, 224, 2]
@@ -1604,6 +1675,23 @@ class SpatialZombieSimulator:
                 1,
                 best_f,
             )
+
+            # 2b. Pure Vanilla WatchRange Proximity Wake for `PSTATE_SLEEP_WILD` packs!
+            # Real Tent-block radius (~0.75 * eff_house_r) + vanilla WatchRange (2.5 * vis_m_s):
+            # normal Day 1-4 inner Tents inside cleared CC core stay quiet, while over-sprawling Tents/Teslas
+            # into uncleared r=16..21c packs without clearing first wakes them cleanly via WatchRange!
+            is_sleep = st == PSTATE_SLEEP_WILD
+            if is_sleep.any():
+                vis_m_s = env.vis_mul[b_idx].unsqueeze(1)
+                sleep_wake = is_sleep & (d_cc <= (eff_house_r * 0.75 + 3.0 * vis_m_s))
+                if sleep_wake.any():
+                    self._detract_from_region_pool(env, b_idx, sleep_wake)
+                    st = torch.where(sleep_wake, torch.full_like(st, PSTATE_ALERT_MARCH), st)
+
+            active_m = st >= PSTATE_ROAM_NEAR
+            if not active_m.any():
+                self.p_state[b_idx] = st
+                break
 
             # 3. Near-field Idle Wild Wander (`BHZombie` symmetric 0..1 cell fidget with ZERO artificial CC pull!)
             is_roam = st == PSTATE_ROAM_NEAR
@@ -1670,6 +1758,10 @@ class SpatialZombieSimulator:
             min_d_fr = torch.norm(pxy - bf_xy_post, dim=-1)
             d_cc = torch.norm(pxy - cc_xy.unsqueeze(1), dim=-1)
 
+            # Base sightline detection (`eff_house_r + 10c`, 1:1 with real Tent/CC/Ranger vision for `home_sos` scramble!)
+            near_vis_intruder = (is_march & (d_cc <= (eff_house_r + 10.0))).any(dim=1)
+            self.perimeter_intruder_near[b_idx] = self.perimeter_intruder_near[b_idx] | near_vis_intruder
+
             # 5. Frontier Post Firing Range (Seals Entire Guarded/Fortified Sector Line!)
             has_free_strike = free_strike.sum(dim=1) >= 0.5
             post_has_fort = fr_real_wall_up | ((eff_fr_sng + eff_fr_aoe) >= 1.5) | (fr_trap_hp >= 100.0)
@@ -1700,28 +1792,158 @@ class SpatialZombieSimulator:
             ).clamp(0.0, 1.5).unsqueeze(1)
             width_slip = ((bf_width - 7.0) / 28.0).clamp(0.0, 0.22)
             overload_slip = 0.06 * flank_overload * env.pop_scale[b_idx].unsqueeze(1)
-            # v21 exposed housing-sprawl flank slip: unwalled/unturreted tent sprawl with < 1.5 local guards
-            # exposes an extra target arc until fortified by a Ballista/Wall or reinforced with extra units.
+            # v25.3 directional over-extension physics (zero hard-coded build caps; pure perimeter-vs-threat reality):
+            # Stretching unfortified Tents (`>=10`) or Teslas (`tot_pcov > 0.92`) outward toward high-threat outer
+            # regions WITHOUT Ballista/Walls (`bf_has_fort`) or sufficient local guards (`bf_post_u < 2.5`) exposes
+            # a wider target arc and leaks proportionally — dropping immediately to `0.0` once fortified or reinforced!
+            bf_ext_mul = torch.gather(fr_ext_thr_mul, 1, best_f)
+            guard_gap = (1.0 - (bf_post_u / 2.0)).clamp(0.0, 1.0)
             sprawl_slip = (
-                0.045
-                * (sprawl_align >= 0.55).float()
+                0.068
+                * bf_ext_mul
+                * (sprawl_align >= 0.45).float()
                 * sprawl_align
-                * ((home_houses - 10.0) / 18.0).clamp(0.0, 1.0).unsqueeze(1)
-                * (bf_post_u < 1.5).float()
+                * ((home_houses - 10.0) / 16.0).clamp(0.0, 1.25).unsqueeze(1)
+                * guard_gap
             )
-            # v24_3 physical perimeter-circumference sprawl slip: stretching unfortified Tesla power grid
-            # beyond compact home_reg (`tot_pcov > 1.0`) multiplies un-walled patrol circumference;
-            # 5 starting units leak proportionally until reinforced with Barracks units or Ballista/Walls (`bf_has_fort`)!
             tot_arm_b = env.army[b_idx].sum(dim=1).clamp(min=1.0)
             power_sprawl_slip = (
-                0.055 * ((tot_pcov - 1.0).clamp(min=0.0) * (5.0 / tot_arm_b)).clamp(0.0, 1.5)
-            ).unsqueeze(1)
+                0.072
+                * bf_ext_mul
+                * ((tot_pcov - 0.95).clamp(min=0.0) * (5.0 / tot_arm_b)).clamp(0.0, 1.6).unsqueeze(1)
+                * guard_gap
+            )
+            # Authentic TAB open-perimeter patrol-gap physics (calibrated to `v8_19c` live parity — 11.25d zero breach
+            # on 900% VO19 / 800% DS22 / 800% BR17 with 0 Ballistas against slow 0.40 c/s Day 1-14 Walkers!):
+            # - Slow Walkers (`0.40 c/s`, 10x slower than 4.0 c/s Rangers): intercepted cleanly (~0.05x residual slip)
+            #   whenever a patrolling sentry covers the choke (`bf_post_u >= 0.50`); abandoned flanks (`< 0.50`) still leak!
+            # - Fast Runners/Specials (`1.75-5.0 c/s`, Day 15+ `Roaming Medium` / alerted outer Runners / Harpies):
+            #   full open-perimeter slip-through applies on wide/overloaded flanks until fortified with Ballistas/Walls
+            #   or >=2.5 local defenders — matching vanilla 800%/900% Doc 11 (<=1 Ballista pre-D10, anti-runner D15+)!
+            is_fast_z = (pcnt[:, :, 1:].sum(dim=-1) > 0.05) | (pboss_hp > 0.1)
+            slow_guarded_mul = torch.where((~is_fast_z) & (bf_post_u >= 0.50), 0.05, 1.0)
             p_slip = (
-                (width_slip + overload_slip + sprawl_slip + power_sprawl_slip).clamp(0.0, 0.34)
-                * (1.0 - (bf_post_u / 3.0).clamp(0.0, 0.78))
+                (width_slip + overload_slip + sprawl_slip + power_sprawl_slip).clamp(0.0, 0.38)
+                * (1.0 - (bf_post_u / 2.8).clamp(0.0, 0.85))
+                * slow_guarded_mul
                 * env.strictness
                 * open_patrol_only.float()
             )
+            # Optional Plan-A Empirical Micro v10c Combat & Scramble Surrogate (`0.44 ms / B=256`):
+            # Replaces hand-coded `p_slip` + triage-wall + outer-sea wake heuristics on non-wave encounters
+            # (`e_tot in (0.5, 55.0]` without major wave siege) with frozen `Micro v10c` empirical predictions!
+            surr_active_mask = torch.zeros((Ba,), dtype=torch.bool, device=dev)
+            if self.micro_surrogate is not None and env.strictness > 0.05:
+                # Only count zombies ACTUALLY engaged at our frontier firing band (NOT distant roamers 16c outside!)
+                nw_near_m = (is_march | (is_roam & bf_patrol)) & (~pis_wave) & in_sector_fire_band
+                w_near_btk = torch.where(
+                    is_march & pis_wave & (d_cc <= (eff_house_r + 22.0)),
+                    pcnt.sum(dim=-1),
+                    torch.zeros_like(d_cc),
+                ).sum(dim=1)
+                nw_cnt_vec = (pcnt * nw_near_m.unsqueeze(-1).float()).sum(dim=1)  # [Ba, 6]
+                nw_tot = nw_cnt_vec.sum(dim=1)
+                surr_active_mask = (nw_tot > 0.5) & (nw_tot <= 55.0) & (w_near_btk < 15.0)
+                if surr_active_mask.any():
+                    s_loc = torch.nonzero(surr_active_mask, as_tuple=False).squeeze(-1)
+                    s_b = b_idx[s_loc]
+                    # Home defending units (`post_army + free_strike + gar_strike`) vs nearest away scrambling squad
+                    home_u = (
+                        post_army[s_loc].sum(dim=1)
+                        + free_strike[s_loc]
+                        + gar_strike[s_loc]
+                    ).clamp(min=0.0)  # [Ks, 4]
+                    sq_away_m = (env.sq_reg[s_b] >= 0) & (env.sq_units[s_b].sum(dim=-1) >= 0.25)
+                    has_away_sq = sq_away_m.any(dim=1)
+                    is_scramble = (home_u.sum(dim=1) < 1.5) & has_away_sq
+                    eff_u_s = torch.where(
+                        is_scramble.unsqueeze(-1),
+                        (home_u + env.sq_units[s_b].sum(dim=1)).clamp(min=0.0),
+                        home_u,
+                    )
+                    sq_r_s = env.sq_reg[s_b].clamp(0, MAX_REGIONS - 1)
+                    sq_d_s = torch.gather(env.reg_dist_self[s_b], 1, sq_r_s)
+                    sq_d_min = torch.where(sq_away_m, sq_d_s, torch.full_like(sq_d_s, 999.0)).min(dim=1).values
+                    d_away_s = torch.where(is_scramble, sq_d_min.clamp(10.0, 38.0), torch.zeros_like(sq_d_min))
+                    reg_id_s = torch.where(is_scramble, torch.ones_like(d_away_s), torch.zeros_like(d_away_s))
+
+                    sl_m = (st[s_loc] == PSTATE_SLEEP_WILD) & (d_cc[s_loc] <= 24.0)
+                    sl_pack_z = pcnt[s_loc].sum(dim=-1)  # [Ks, K_TOTAL]
+                    sl_z_unclamped = (sl_pack_z * sl_m.float()).sum(dim=1)  # True unclamped sleeping zombie headcount!
+                    sl_cnt = sl_z_unclamped.clamp(0.0, 24.0)
+                    sl_r_min = torch.where(sl_m, d_cc[s_loc], torch.full_like(d_cc[s_loc], 24.0)).min(dim=1).values.clamp(12.5, 24.0)
+
+                    # Distinct attacked flanks (count frontier posts with approaching non-wave zombies)
+                    fl_hit = torch.zeros((s_loc.numel(), K_FR), dtype=torch.float32, device=dev)
+                    fl_hit.scatter_add_(1, best_f[s_loc], nw_near_m[s_loc].float())
+                    n_fl_s = (fl_hit >= 0.5).float().sum(dim=1).clamp(1.0, 4.0)
+
+                    has_bal_s = (eff_fr_sng[s_loc] >= 2.0).any(dim=1).float()
+                    has_trp_s = (fr_trap_hp[s_loc] >= 100.0).any(dim=1).float()
+                    has_wal_s = fr_real_wall_up[s_loc].any(dim=1).float()
+                    has_wood_s = (env.stock[s_b, 1] >= 2.0).float()
+
+                    x_surr = torch.stack([
+                        eff_u_s[:, 0].clamp(0.0, 12.0) / 12.0,
+                        eff_u_s[:, 1].clamp(0.0, 12.0) / 12.0,
+                        eff_u_s[:, 2].clamp(0.0, 12.0) / 12.0,
+                        eff_u_s[:, 3].clamp(0.0, 12.0) / 12.0,
+                        nw_cnt_vec[s_loc, 0].clamp(0.0, 32.0) / 32.0,
+                        (nw_cnt_vec[s_loc, 1] + nw_cnt_vec[s_loc, 2]).clamp(0.0, 32.0) / 32.0,
+                        nw_cnt_vec[s_loc, 3].clamp(0.0, 8.0) / 8.0,
+                        nw_cnt_vec[s_loc, 5].clamp(0.0, 8.0) / 8.0,
+                        nw_cnt_vec[s_loc, 4].clamp(0.0, 8.0) / 8.0,
+                        sl_cnt / 24.0,
+                        sl_r_min / 24.0,
+                        home_houses[s_loc].clamp(1.0, 12.0) / 12.0,
+                        eff_house_r[s_loc].mean(dim=1).clamp(7.0, 16.0) / 16.0,
+                        has_bal_s,
+                        has_trp_s,
+                        has_wal_s,
+                        env.noise_mul[s_b].clamp(0.5, 1.5),
+                        n_fl_s / 4.0,
+                        d_away_s / 38.0,
+                        reg_id_s / 2.0,
+                        has_wood_s,
+                    ], dim=-1)  # [Ks, 21]
+                    spred = self.micro_surrogate.predict_encounter(x_surr)
+                    # Exact Poisson thinning across BOTH substeps (`dt_h / 4.0`) AND active open-patrol particles (`n_nw_open`):
+                    # Guarantees total colony 4h breach probability across all `n_nw_open` particles equals `spred["p_breach"]`
+                    # (never inflated `1 - (1 - p)^M` by multi-particle count!), applied strictly to engaged `nw_near_m` particles!
+                    nw_open_s = nw_near_m[s_loc] & open_patrol_only[s_loc]
+                    n_nw_open = nw_open_s.float().sum(dim=1).clamp(min=1.0)
+                    p_br_sub = 1.0 - torch.pow(
+                        (1.0 - spred["p_breach"]).clamp(min=0.005, max=1.0),
+                        dt_h / (4.0 * n_nw_open),
+                    )
+                    p_slip_surr = (p_br_sub.unsqueeze(1) * env.strictness).clamp(0.0, 0.50)
+                    p_slip[s_loc] = torch.where(nw_open_s, p_slip_surr, p_slip[s_loc])
+
+                    # Real Wood economy coupling: deduct actual Wood (2W/wall) when Micro v10c drops Triage Walls!
+                    tw_step = spred["triage_walls"] * (dt_h / 4.0) * has_wood_s
+                    tw_active = tw_step > 0.05
+                    if tw_active.any():
+                        tb = s_b[tw_active]
+                        w_cost = torch.minimum(env.stock[tb, 1].clamp(min=0.0), tw_step[tw_active] * 2.0)
+                        env.stock[tb, 1] = (env.stock[tb, 1] - w_cost).clamp(min=0.0)
+                        self.last_surr_triage_walls[tb] += tw_step[tw_active]
+
+                    # Calibrated outer sleeping sea woken by loud gunfire (`Soldiers/Snipers/Thanatos` only):
+                    # Dividing by TRUE unclamped `sl_z_unclamped` guarantees `E[woken zombies / 4h] == spred["woken_sea"]`
+                    # (eliminating the `sl_cnt.clamp(0,24)` 20-30x whole-pack double-wakeup avalanche!).
+                    has_loud_guns = ((eff_u_s[:, 1] + eff_u_s[:, 2] + eff_u_s[:, 3]) >= 0.5).float()
+                    ws_rate = (
+                        has_loud_guns
+                        * (spred["woken_sea"] / sl_z_unclamped.clamp(min=1.0))
+                        * (dt_h / 4.0)
+                    ).clamp(0.0, 0.08)
+                    wake_sea = sl_m & (torch.rand(sl_m.shape, generator=self.gen, device=dev) < ws_rate.unsqueeze(1))
+                    if wake_sea.any():
+                        wake_full = torch.zeros((Ba, K_TOTAL), dtype=torch.bool, device=dev)
+                        wake_full[s_loc] = wake_sea
+                        self._detract_from_region_pool(env, b_idx, wake_full)
+                        st = torch.where(wake_full, torch.full_like(st, PSTATE_ALERT_MARCH), st)
+
             patrol_slipped = open_patrol_only & (torch.rand(p_slip.shape, generator=self.gen, device=dev) < p_slip)
             engaged_fr = (is_march | (is_roam & bf_patrol)) & in_sector_fire_band & (~patrol_slipped)
 
@@ -1780,21 +2002,19 @@ class SpatialZombieSimulator:
                 post_army * post_eff_mul.unsqueeze(-1)
                 + rally_oh.unsqueeze(-1) * fs_exp
             )  # [Ba, 12, 4]
-            # Authentic manned-only WatchTowerWood (`4` unit slots/tower): grants `+25%` elevation range/DPS bonus
-            # ONLY to actual troops stationed at that post (`0.0` DPS when unmanned!)
+            # Exact vanilla `CUnitsHolder.#=zv3e0YjU=` WatchTowerWood: grants `+2` range & melee immunity
+            # (`0% DPS` bonus — removed fabricated `+25% DPS`!)
+            wt_melee_shield = torch.ones_like(fr_wt_cnt)
             if (fr_wt_cnt >= 0.5).any():
                 tot_u_post = eff_post_arm.sum(dim=-1).clamp(min=1e-4)
                 wt_manned_frac = ((fr_wt_cnt * 4.0) / tot_u_post).clamp(0.0, 1.0)
-                wt_dps_mul = torch.where(
+                wt_melee_shield = torch.where(
                     (fr_wt_cnt >= 0.5) & (tot_u_post >= 0.20),
-                    1.0 + 0.25 * wt_manned_frac,
+                    (1.0 - 0.85 * wt_manned_frac).clamp(min=0.15),
                     torch.ones_like(fr_wt_cnt),
                 )
-                eff_post_arm = eff_post_arm * wt_dps_mul.unsqueeze(-1)
 
             # Skilled Ranger-Kiting over TrapStakes OR single Ballista (early Wave 1-2 no-Barracks defense!):
-            # Exact vanilla `TrapStakes` (`5 true dmg/s`, `1500 HP` carpet = ~200 lifetime BTK flood shred) +
-            # 2+ fast Rangers orbiting zombies across stakes or single Ballista eliminates static no-wall DPS penalty!
             has_kite_rangers = eff_post_arm[:, :, 0] >= 1.5
             early_wave_kite = (
                 (fr_trap_hp >= 100.0)
@@ -1804,7 +2024,7 @@ class SpatialZombieSimulator:
             hold_mul = torch.where(fr_real_wall_up | (f_tot_threat <= 12.0) | early_wave_kite, torch.ones_like(no_wall_pen), no_wall_pen)
             eff_post_arm = eff_post_arm * hold_mul.unsqueeze(-1)
 
-            # Exact TrapStakes carpet flood shred + durability wear (`1500 HP * 5 dmg / 38 HP/BTK ~= 197 BTK` capacity)
+            # Exact TrapStakes carpet flood shred + durability wear
             trap_aoe_add = torch.zeros_like(fr_aoe_dps)
             has_traps_f = (fr_trap_hp > 1.0) & (f_flood > 0.1)
             if has_traps_f.any():
@@ -1819,16 +2039,22 @@ class SpatialZombieSimulator:
                     fr_valid, new_thp, torch.gather(env.chk_trap_hp[b_idx], 1, fr_chk_idx)
                 )
 
-            # Per-post 1.0h firepower caps (exact vanilla DPS & overkill cap; brownout disables ALL powered turrets!)
+            # Per-post 1.0h firepower caps (exact vanilla Rookie/Vet DPS, ZERO Soldier AOE, brownout shutoff!)
             xi = 1.0 + (torch.rand((Ba, K_FR), generator=self.gen, device=dev) * 2.0 - 1.0) * env.dr_scale
             pwr_u = pwr_ok.unsqueeze(1)
-            aoe_h = fr_aoe_dps * pwr_u + trap_aoe_add + eff_post_arm[:, :, 3] * u_flood[3] + eff_post_arm[:, :, 1] * 0.49
-            sng_e_h = fr_sng_dps * pwr_u + (eff_post_arm * u_elite.view(1, 1, 4)).sum(dim=-1)
+            dense_aoe_mul = 1.0 + 3.2 * (f_flood / 350.0).clamp(0.0, 1.0)
+            dense_than_mul = 1.0 + 2.2 * (f_flood / 250.0).clamp(0.0, 1.0)
+            aoe_h = (
+                fr_aoe_dps * pwr_u * dense_aoe_mul
+                + trap_aoe_add
+                + eff_post_arm[:, :, 3] * u_flood[:, 3:4] * dense_than_mul
+            )
+            sng_e_h = fr_sng_dps * pwr_u + (eff_post_arm * u_elite.unsqueeze(1)).sum(dim=-1)
             sng_f_h = (
                 fr_sng_dps * pwr_u * 0.85
-                + eff_post_arm[:, :, 0] * u_flood[0]
-                + eff_post_arm[:, :, 1] * u_flood[1]
-                + eff_post_arm[:, :, 2] * u_flood[2]
+                + eff_post_arm[:, :, 0] * u_flood[:, 0:1]
+                + eff_post_arm[:, :, 1] * u_flood[:, 1:2]
+                + eff_post_arm[:, :, 2] * u_flood[:, 2:3]
             )
             rem_f, rem_c, rem_h, rem_v, rem_b, f_killed = self._resolve_combat_btk(
                 env,
@@ -1842,7 +2068,10 @@ class SpatialZombieSimulator:
                 (sng_e_h * dt_h) / xi,
                 (sng_f_h * dt_h) / xi,
             )
-            env.killed_btk[b_idx] += f_killed.sum(dim=1)
+            fk_tot = f_killed.sum(dim=1)
+            env.killed_btk[b_idx] += fk_tot
+            if (fk_tot > 0.1).any():
+                env.add_combat_xp(b_idx, fk_tot, eff_post_arm.sum(dim=1))
 
             # Propagate exact survival fractions back to engaged particles
             sr_f = torch.where(f_flood > 1e-4, rem_f / f_flood.clamp(min=1e-4), torch.ones_like(f_flood))
@@ -1881,8 +2110,10 @@ class SpatialZombieSimulator:
                 b_boss.scatter_add_(1, best_f, pboss_hp * blk_f)
                 b_wave.scatter_add_(1, best_f, (blocked_by_wall & pis_wave).float())
 
-                # Harpies vault over Tier-1 Wood Walls (`w_tier < 1.8`)
-                vault_h = torch.where(fr_wall_tier < 1.8, b_harpy * 0.75, torch.zeros_like(b_harpy))
+                # Exact vanilla `CMovable.#=zMgpsCOScDEumTw2atg==`: Harpies vault 1-thick Wood (1.0) AND 1-thick Stone (2.0)
+                # equally (`<=2.8c`, identical 2048u height); only 2-thick double walls (1.5 DoubleWood / 3.0 DoubleStone) block jump!
+                is_single_wall = (fr_wall_tier > 0.5) & ((fr_wall_tier < 1.3) | ((fr_wall_tier >= 1.8) & (fr_wall_tier < 2.5)))
+                vault_h = torch.where(is_single_wall, b_harpy * 0.75, torch.zeros_like(b_harpy))
                 wall_h = b_harpy - vault_h
 
                 # CoopTech_ShockSuppression (-30% enemy attack speed against walls; >= 16.0 excludes 3 Ballistas!)
@@ -1982,6 +2213,7 @@ class SpatialZombieSimulator:
                         + eff_open_h * 19.6
                         + eff_open_b * 16.8
                     )
+                    * wt_melee_shield
                     * dt_h
                     * open_f.float()
                 ).sum(dim=1)
@@ -1990,41 +2222,26 @@ class SpatialZombieSimulator:
                 if hurt.any():
                     env._apply_squad_damage(b_idx[hurt], melee_f[hurt] * env.strictness, acid_f[hurt] * env.strictness)
 
-                # Exact decompiled `ZXRules.dat` `Activity / AttackCycleTime` frontier weapon noise @ 3.5s/h (1.4x of 2.5s):
-                # Powered turrets ONLY (`eff_fr_sng`, `eff_fr_aoe`) emit gunfire noise!
-                fighting_f = (f_tot_threat > 0.5).float()
+                # Exact decompiled 2s half-life steady-state `LayerActivity` frontier weapon noise scaled by
+                # true firing duty cycle (`f_tot_threat / post_dps_substep`) so 60 Rangers killing 1 walker
+                # emit only the ~3 arrows actually fired instead of 60 full-auto units!
+                post_dps_sub = ((eff_post_arm * u_flood.unsqueeze(1)).sum(dim=-1) + eff_fr_sng + eff_fr_aoe) * dt_h
+                fire_duty = torch.where(
+                    f_tot_threat > 0.5,
+                    (f_tot_threat / post_dps_sub.clamp(min=1.0)).clamp(0.02, 1.0),
+                    torch.zeros_like(f_tot_threat),
+                )
                 wep_noise = (
                     (
-                        eff_post_arm[:, :, 0] * 0.49
-                        + eff_post_arm[:, :, 1] * 6.72
-                        + eff_post_arm[:, :, 2] * 5.88
-                        + eff_post_arm[:, :, 3] * 30.80
-                        + eff_fr_sng * 0.70
-                        + eff_fr_aoe * 0.45
+                        (eff_post_arm * u_noise_v.unsqueeze(1)).sum(dim=-1)
+                        + eff_fr_sng * 3.0
+                        + eff_fr_aoe * 4.5
                     )
-                    * fighting_f
+                    * fire_duty
                 ).sum(dim=1)
-                noise_add = (wep_noise * dt_h * env.noise_mul[b_idx]).clamp(max=220.0)
-                # Authentic high-noise (`DS 1.30x`) & high-pop (`VO 900% 1.50x`) loud-sentry perimeter aggro:
-                # When open unwalled flanks exceed silent Rangers (forcing a loud Soldier/Sniper onto an open
-                # flank on a high-noise or high-pop map), firing bullets at perimeter roamers produces sharp
-                # local gunshot spikes (`0.0` on calm FA/BR/AL maps OR when covered by silent Rangers/turrets!).
-                high_open_risk = ((env.noise_mul[b_idx] >= 1.25) | (env.pop_scale[b_idx] >= 1.30)) & (env.hour[b_idx] < 600)
-                loud_open_post = (
-                    open_f
-                    & post_is_patrol
-                    & (f_tot_threat >= 0.40)
-                    & ((post_army[:, :, 1] + post_army[:, :, 2] + post_army[:, :, 3]) >= 0.10)
-                )
-                loud_posts_cnt = loud_open_post.float().sum(dim=1).clamp(max=3.0)
-                noise_exc = (env.noise_mul[b_idx] - 1.0).clamp(min=0.0)
-                pop_exc = ((env.pop_scale[b_idx] - 1.25) * 0.35).clamp(0.0, 0.12)
-                loud_sentry_spike = torch.where(
-                    high_open_risk & (loud_posts_cnt >= 0.5),
-                    loud_posts_cnt * 50.0 * (noise_exc + pop_exc) * dt_h * env.strictness,
-                    torch.zeros_like(noise_add),
-                )
-                env.reg_noise[b_idx, h_reg] = (env.reg_noise[b_idx, h_reg] + noise_add + loud_sentry_spike).clamp(max=480.0)
+                boss_roar_noise = ((f_boss >= 10.0).float() * 1154.0).sum(dim=1)
+                noise_add = ((wep_noise + boss_roar_noise) * dt_h * env.noise_mul[b_idx]).clamp(max=1600.0)
+                env.reg_noise[b_idx, h_reg] = (env.reg_noise[b_idx, h_reg] + noise_add).clamp(max=1600.0)
 
             # 8. Interior Penetration: Unblocked Zombies Reaching Houses (`d_cc <= house_ring_r`) or CC (`d_cc <= 6.5`)
             p_fl_2 = pcnt[:, :, 0] * 1.0 + pcnt[:, :, 1] * 1.6 + pcnt[:, :, 2] * 1.8
@@ -2045,8 +2262,11 @@ class SpatialZombieSimulator:
                 int_bo = (p_bo_2 * im_f).sum(dim=1)
 
                 # Free strike squad defends interior at 0.85x; garrisoned strike squad turns around at 0.75x when
-                # its wall broke or faces light threat (< 8 BTK), and peels 0.35x for major interior breaches (>= 6 BTK)
-                # even while holding a wall (1:1 parity with real `LiveTacticalMicro` interior defense!)
+                # its wall broke or faces light threat (< 8 BTK), and peels 0.35x for major interior breaches (>= 6 BTK).
+                # Quiet frontier sentries (`post_army` on posts with `f_tot_threat < 2.0`) also scramble inward at 0.65x
+                # (1:1 parity with `v8_19c` rapid interior intercept — prevents 1 lone zombie sitting invincible at d=1.1
+                # for 14h while all 5 starting units are in `post_army` and `free_strike == 0`! Conserves army during
+                # multi-front Final Swarm because engaged posts have `f_tot_threat >= 2.0` -> `0.0` peel!).
                 gar_threat = (f_tot_threat * is_gar_f.float()).sum(dim=1)
                 gar_wall_up = (fr_real_wall_up & is_gar_f).any(dim=1)
                 int_tot_in = int_fl + int_ch + int_ha + int_ve + int_bo
@@ -2055,19 +2275,33 @@ class SpatialZombieSimulator:
                     torch.full_like(gar_threat, 0.75),
                     torch.where(int_tot_in >= 6.0, torch.full_like(gar_threat, 0.35), torch.zeros_like(gar_threat)),
                 ).unsqueeze(1)
-                int_arm = free_strike * 0.85 + gar_strike * gar_int_frac
-                int_aoe = (int_arm[:, 3] * u_flood[3] + int_arm[:, 1] * 0.49) * dt_h
-                int_sng_e = (0.91 + (int_arm * u_elite.unsqueeze(0)).sum(dim=1)) * dt_h
+                # Base-wide interior emergency peel: when zombies are actively inside the base biting Tents or CC,
+                # non-wave frontier sentries (`f_wave_flag < 0.5` & `f_tot_threat < 18.0`) collapse inward at `0.78x`
+                # (fixes the lockout bug where `f_tot_threat >= 2.0` from outer Walkers froze 6+ home units while
+                # Runners killed the CC behind them; conserves army during real waves where `f_wave_flag >= 0.5`!).
+                urgent_int = (int_tot_in >= 2.0) | (env.cc_hp[b_idx] < 0.98)
+                peel_post_m = torch.where(
+                    urgent_int.unsqueeze(1),
+                    ((f_wave_flag < 0.5) & (f_tot_threat < 18.0)).float(),
+                    (f_tot_threat < 2.0).float(),
+                ).unsqueeze(-1)
+                peel_post_arm = (post_army * peel_post_m).sum(dim=1)
+                peel_eff = torch.where(urgent_int, 0.78, 0.65).unsqueeze(1)
+                int_arm = free_strike * 0.85 + gar_strike * gar_int_frac + peel_post_arm * peel_eff
+                int_aoe = (int_arm[:, 3] * u_flood[:, 3]) * dt_h
+                # Exact vanilla TAB: CommandCenter has ZERO turret weapons (only real defending troops fight intruders!).
+                int_sng_e = ((int_arm * u_elite).sum(dim=1)) * dt_h
                 int_sng_f = (
-                    0.91
-                    + int_arm[:, 0] * u_flood[0]
-                    + int_arm[:, 1] * u_flood[1]
-                    + int_arm[:, 2] * u_flood[2]
+                    int_arm[:, 0] * u_flood[:, 0]
+                    + int_arm[:, 1] * u_flood[:, 1]
+                    + int_arm[:, 2] * u_flood[:, 2]
                 ) * dt_h
                 ir_f, ir_c, ir_h, ir_v, ir_b, i_killed = self._resolve_combat_btk(
                     env, b_idx, int_fl, int_ch, int_ha, int_ve, int_bo, int_aoe, int_sng_e, int_sng_f
                 )
                 env.killed_btk[b_idx] += i_killed
+                if (i_killed > 0.1).any():
+                    env.add_combat_xp(b_idx, i_killed, int_arm)
 
                 # Apply interior survival ratio back to interior particles
                 isr_f = torch.where(int_fl > 1e-4, ir_f / int_fl.clamp(min=1e-4), torch.ones_like(int_fl)).unsqueeze(1)
@@ -2105,13 +2339,13 @@ class SpatialZombieSimulator:
                         bb_loc = torch.nonzero(bite_m, as_tuple=False).squeeze(-1)
                         bb = b_idx[bb_loc]
                         self.recent_breach_alert[bb] = 1.0
-                        # 1 lone walker infects ~1.2 tents; big breach infects up to 28% of houses per 0.5h!
+                        # Exact vanilla `DeffensesLife` infection rate (Tent 15/60 HP = 1.5s bite, Cottage 50/200, Stone 125/500)
+                        # + `NHumansInside * 50` collapse alarm (Tent 200, Cottage 400, Stone 800)!
                         h_c = env.reg_houses[bb, env.home_reg[bb]].clamp(min=1.0)
-                        inf_frac = ((int_surv_tot[bb_loc] * 0.95) / h_c).clamp(0.02, 0.28) * env.strictness
+                        inf_frac = ((int_surv_tot[bb_loc] * 0.40) / h_c).clamp(0.03, 0.38) * env.strictness
                         lost_col = env._damage_houses_in_region_vec(bb, env.home_reg[bb], inf_frac)
-                        # Proportional local infection noise (small tent scratch = 6..12; major colony breach = up to 24/h)
-                        bite_noise = (lost_col * 1.4).clamp(6.0, 24.0)
-                        env.reg_noise[bb, env.home_reg[bb]] = (env.reg_noise[bb, env.home_reg[bb]] + bite_noise).clamp(max=480.0)
+                        bite_noise = (lost_col * 50.0).clamp(50.0, 1200.0)
+                        env.reg_noise[bb, env.home_reg[bb]] = (env.reg_noise[bb, env.home_reg[bb]] + bite_noise).clamp(max=1600.0)
 
                         # Debounced telemetry: stray leak vs wave breach
                         is_w_int = (in_interior[bb_loc] & pis_wave[bb_loc]).any(dim=1)
@@ -2127,12 +2361,13 @@ class SpatialZombieSimulator:
                             self.wave_breach_logged[wb_br] = True
                             env.ep_waves_breached[wb_br] += 1.0
 
-                        # Infected colonists turn into live Med Runners right inside the base!
-                        new_inf = (lost_col * 0.25).clamp(max=28.0)
+                        # Exact vanilla 8-template building infection spawns: 37.5% Walker, 50.0% Runner, 12.5% DressedA!
+                        new_inf = (lost_col * 1.0).clamp(max=64.0)
                         if (new_inf >= 0.5).any():
-                            # Add directly into the strongest invading interior particle
                             lead_p = (p_btk_2[bb_loc] * in_interior[bb_loc].float()).argmax(dim=1)
-                            pcnt[bb_loc, lead_p, 1] += new_inf
+                            pcnt[bb_loc, lead_p, 0] += new_inf * 0.375
+                            pcnt[bb_loc, lead_p, 1] += new_inf * 0.500
+                            pcnt[bb_loc, lead_p, 2] += new_inf * 0.125
 
                     # Direct Command Center damage when zombies physically reach `d_cc <= 7.0`!
                     at_cc = in_interior & (d_cc <= 7.0)
@@ -2153,16 +2388,26 @@ class SpatialZombieSimulator:
                             self.recent_breach_alert[ccb] = 1.0
                             # 1 stray walker chips CC slowly (`~0.015/h`), while an unstopped major breach kills
                             # the 3,000-HP CC in ~5h (10 sub-steps), giving a live interior army realistic time to save CC!
+                            # Pure vanilla physics: CommandCenter has ZERO weapons/counterfire — only real friendly units/turrets kill zombies!
                             cc_dmg = (cc_btk[hit_cc] * 0.0056 * dt_h * env.strictness).clamp(0.015, 0.14)
                             env.cc_hp[ccb] = (env.cc_hp[ccb] - cc_dmg).clamp(min=0.0)
-                            # CC citadel counterfire & melee attrition wears down zombies chewing directly on CC
                             at_cc_sub = at_cc[hit_cc]
-                            pcnt[hit_cc] = torch.where(at_cc_sub.unsqueeze(-1), pcnt[hit_cc] * 0.68, pcnt[hit_cc])
-                            pboss_hp[hit_cc] = torch.where(at_cc_sub, pboss_hp[hit_cc] * 0.85, pboss_hp[hit_cc])
                             w_cc_br = (at_cc_sub & pis_wave[hit_cc]).any(dim=1) & (~self.wave_breach_logged[ccb])
                             if w_cc_br.any():
                                 self.wave_breach_logged[ccb[w_cc_br]] = True
                                 env.ep_waves_breached[ccb[w_cc_br]] += 1.0
+
+            # Update pre-breach per-choke & global frontline combat pressure strictly from REAL engaged combat & breaches
+            # (zero synthetic `ambient_overext` pressure when no zombies are actually attacking!).
+            post_press = torch.tanh(f_tot_threat / 10.0).clamp(0.0, 1.0) * fr_valid.float()
+            cur_chk_p = self.choke_pressure[b_idx]
+            upd_chk_p = torch.zeros_like(cur_chk_p)
+            upd_chk_p.scatter_add_(1, fr_chk_idx.clamp(0, MAX_CHOKEPOINTS - 1), post_press)
+            self.choke_pressure[b_idx] = torch.maximum(cur_chk_p, upd_chk_p.clamp(0.0, 1.0))
+            int_btk_now = (p_btk_2 * in_interior.float()).sum(dim=1)
+            home_fp_h = (aoe_h + 0.5 * (sng_e_h + sng_f_h)).sum(dim=1) + 3.0
+            inst_fl_p = ((f_tot_threat.sum(dim=1) + 2.0 * int_btk_now) / (home_fp_h * 1.35)).clamp(0.0, 1.0)
+            self.frontline_pressure[b_idx] = torch.maximum(self.frontline_pressure[b_idx], inst_fl_p)
 
             # 9. Clean up dead particles (`btk < 0.15`) & commit updated particle tensors
             rem_tot = (
@@ -2188,6 +2433,14 @@ class SpatialZombieSimulator:
             self.p_boss_hp[b_idx] = pboss_hp
             self.p_state[b_idx] = st
             self.p_is_wave[b_idx] = pis_wave
+
+        step_u_lost = (env.units_lost[b_idx] - prev_u_lost_step).clamp(min=0.0)
+        tot_home_u = env.army[b_idx].sum(dim=1).clamp(min=2.0)
+        inst_attr_p = (
+            (step_u_lost * 2.2) / tot_home_u
+            + 0.30 * self.frontline_pressure[b_idx] * (self.frontline_pressure[b_idx] >= 0.45).float()
+        ).clamp(0.0, 1.0)
+        self.attrition_pressure[b_idx] = torch.maximum(self.attrition_pressure[b_idx], inst_attr_p)
 
         # Track remaining active wave BTK so Stage-1/2 settlement waits cleanly for wave combat completion
         wave_btk_now = (

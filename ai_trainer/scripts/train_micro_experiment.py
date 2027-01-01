@@ -26,6 +26,11 @@ if str(ROOT) not in sys.path:
 
 from tab_ai_prep.micro_policy import TacticalMicroPolicyNet, export_micro_onnx
 from tab_ai_prep.micro_sandbox import (
+    ACT_ATTACK_NEAREST,
+    ACT_ENGAGE_ENEMY_0,
+    ACT_GUARD_BLDG_0,
+    ACT_SET_NEAREST,
+    ACT_SET_STRONGEST,
     ALLY_FEAT_DIM,
     BLDG_FEAT_DIM,
     ENEMY_FEAT_DIM,
@@ -190,9 +195,13 @@ def main() -> None:
     parser.add_argument("--s5-prob", type=float, default=0.14, help="Training sampling probability for S5_SoldierBurstNoise")
     parser.add_argument("--s6-prob", type=float, default=0.12, help="Training sampling probability for S6_Wave1_KiteTrapOrBallista")
     parser.add_argument("--s7-prob", type=float, default=0.11, help="Training sampling probability for S7_PickupKite")
-    parser.add_argument("--s8-prob", type=float, default=0.11, help="Training sampling probability for S8_PeaceExpandClear")
-    parser.add_argument("--s9-prob", type=float, default=0.24, help="Training sampling probability for S9_PerimeterScreenAndQuarryClear")
+    parser.add_argument("--s8-prob", type=float, default=0.09, help="Training sampling probability for S8_PeaceExpandClear")
+    parser.add_argument("--s9-prob", type=float, default=0.22, help="Training sampling probability for S9_PerimeterScreenAndQuarryClear")
+    parser.add_argument("--s10-prob", type=float, default=0.04, help="Training sampling probability for S10_LargeSwarmFreeFire")
     parser.add_argument("--init-checkpoint", type=str, default="", help="Optional .pt state_dict to warm-start from")
+    parser.add_argument("--critic-warmup", type=int, default=0, help="Updates to train ONLY critic_head before updating actor (prevents warm-start actor shock on new rewards)")
+    parser.add_argument("--kl-coef", type=float, default=0.0, help="Optional gentle KL anchor to init_checkpoint (TR-PPO stability)")
+    parser.add_argument("--exact-atomic-cmds", action="store_true", help="Micro v5 exact 1:1 native TAB atomic commands (MoveTo + entity-locked FocusEnemy + AttackMove + Stop + SetStrongest/Nearest)")
     parser.add_argument("--run-name", type=str, default="exp_micro_v4_0")
     args = parser.parse_args()
 
@@ -209,13 +218,54 @@ def main() -> None:
     s7_p = float(np.clip(args.s7_prob, 0.00, 0.35))
     s8_p = float(np.clip(args.s8_prob, 0.00, 0.35))
     s9_p = float(np.clip(args.s9_prob, 0.00, 0.45))
-    rem_p = max(0.06, 1.0 - s2_p - s3_p - s4_p - s5_p - s6_p - s7_p - s8_p - s9_p)
+    s10_p = float(np.clip(args.s10_prob, 0.00, 0.35))
+    rem_p = max(0.06, 1.0 - s2_p - s3_p - s4_p - s5_p - s6_p - s7_p - s8_p - s9_p - s10_p)
     s01_p = rem_p / 2.0
-    train_probs = (s01_p, s01_p, s2_p, s3_p, s4_p, s5_p, s6_p, s7_p, s8_p, s9_p)
-    env = BatchMicroSandbox(batch_size=args.batch_size, device=device, seed=20261223, scenario_probs=train_probs)
-    val_env = BatchMicroSandbox(batch_size=600, device=device, seed=99991, scenario_probs=None)
+    train_probs = (s01_p, s01_p, s2_p, s3_p, s4_p, s5_p, s6_p, s7_p, s8_p, s9_p, s10_p)
+    env = BatchMicroSandbox(
+        batch_size=args.batch_size,
+        device=device,
+        seed=20261223,
+        scenario_probs=train_probs,
+        exact_atomic_cmds=args.exact_atomic_cmds,
+        randomize_dt=bool(args.exact_atomic_cmds),
+    )
+    val_env = BatchMicroSandbox(batch_size=660, device=device, seed=99991, scenario_probs=None, exact_atomic_cmds=args.exact_atomic_cmds, randomize_dt=False)
+
+    def _prio_block_masks(e: BatchMicroSandbox) -> Tuple[torch.Tensor, torch.Tensor]:
+        # Keep priority actions symmetric during PPO training (avoid masking `SetStrongest` while leaving
+        # `SetNearest` unmasked after 4s, which caused entropy exploration to 3x flip Snipers back to Nearest!).
+        # Live runtime (`live_neural_micro.py` `v5_mode`) handles zero-cost calm/no-op RPC deduplication cleanly.
+        z = torch.zeros((e.B, U_MAX), dtype=torch.bool, device=e.device)
+        return z, z
+
+    def _mask_logits(
+        lg: torch.Tensor,
+        blk_str: torch.Tensor | None = None,
+        blk_nr: torch.Tensor | None = None,
+        e_mask: torch.Tensor | None = None,
+        e_tok: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if not args.exact_atomic_cmds:
+            return lg
+        out = lg.clone()
+        if blk_str is not None:
+            out[..., ACT_SET_STRONGEST] = torch.where(blk_str, torch.full_like(out[..., ACT_SET_STRONGEST], -1e4), out[..., ACT_SET_STRONGEST])
+        if blk_nr is not None:
+            out[..., ACT_SET_NEAREST] = torch.where(blk_nr, torch.full_like(out[..., ACT_SET_NEAREST], -1e4), out[..., ACT_SET_NEAREST])
+        if e_mask is not None and e_tok is not None:
+            # 1:1 fog-honest parity with live TAB: FocusEnemy (`ACT_ENGAGE_ENEMY_0..15`) cannot target empty or
+            # unwatched gray-fog (`is_watched == 0`) enemy tokens!
+            inv_e = (~e_mask) | (e_tok[..., 6] <= 0.5)
+            out[..., ACT_ENGAGE_ENEMY_0:ACT_GUARD_BLDG_0] = torch.where(
+                inv_e,
+                torch.full_like(out[..., ACT_ENGAGE_ENEMY_0:ACT_GUARD_BLDG_0], -1e4),
+                out[..., ACT_ENGAGE_ENEMY_0:ACT_GUARD_BLDG_0],
+            )
+        return out
 
     policy = TacticalMicroPolicyNet(d_model=args.d_model, n_heads=4).to(device)
+    anchor_policy: TacticalMicroPolicyNet | None = None
     if args.init_checkpoint and Path(args.init_checkpoint).exists():
         raw_sd = torch.load(args.init_checkpoint, map_location=device, weights_only=True)
         if "actor_head.weight" in raw_sd and "scalar_head.weight" not in raw_sd:
@@ -233,8 +283,29 @@ def main() -> None:
             policy.load_state_dict(cur_sd)
             print(f"[MicroExp] Migrated legacy actor_head -> geometric move_vec_head ({transferred} tensors from {args.init_checkpoint})", flush=True)
         else:
-            policy.load_state_dict(raw_sd)
-            print(f"[MicroExp] Warm-started weights from {args.init_checkpoint}", flush=True)
+            cur_sd = policy.state_dict()
+            expanded = []
+            for k, v in raw_sd.items():
+                if k not in cur_sd:
+                    continue
+                if cur_sd[k].shape == v.shape:
+                    cur_sd[k] = v
+                elif k == "enemy_enc.0.weight" and v.ndim == 2 and cur_sd[k].shape[0] == v.shape[0] and cur_sd[k].shape[1] > v.shape[1]:
+                    # Zero-init new Micro v6 enemy feature columns (`ch12=targeting_me`, `ch13=targeting_bldg`) for exact warm-start!
+                    w_new = torch.zeros_like(cur_sd[k])
+                    w_new[:, : v.shape[1]] = v
+                    cur_sd[k] = w_new
+                    expanded.append(f"{k}:{tuple(v.shape)}->{tuple(w_new.shape)}")
+            policy.load_state_dict(cur_sd)
+            exp_s = f" (expanded {', '.join(expanded)})" if expanded else ""
+            print(f"[MicroExp] Warm-started weights from {args.init_checkpoint}{exp_s}", flush=True)
+        if args.kl_coef > 0.0:
+            anchor_policy = TacticalMicroPolicyNet(d_model=args.d_model, n_heads=4).to(device)
+            anchor_policy.load_state_dict(policy.state_dict())
+            anchor_policy.eval()
+            for p_a in anchor_policy.parameters():
+                p_a.requires_grad_(False)
+            print(f"[MicroExp] Enabled TR-PPO KL anchor (kl_coef={args.kl_coef:.4f}, critic_warmup={args.critic_warmup})", flush=True)
     n_params = sum(p.numel() for p in policy.parameters())
     print(f"[MicroExp] Device={device}, Batch={args.batch_size}, Params={n_params:,}, Updates={args.updates} x H={args.horizon}", flush=True)
 
@@ -269,12 +340,13 @@ def main() -> None:
     best_eval: Dict[str, Any] = {}
     history: List[Dict[str, Any]] = []
 
-    def neural_greedy_fn(_e: BatchMicroSandbox, o: Dict[str, torch.Tensor]) -> torch.Tensor:
+    def neural_greedy_fn(e: BatchMicroSandbox, o: Dict[str, torch.Tensor]) -> torch.Tensor:
         logits, _ = policy(
             o["self_feat"], o["enemy_tokens"], o["enemy_mask"],
             o["ally_tokens"], o["ally_mask"], o["bldg_tokens"], o["bldg_mask"], o["unit_alive"],
         )
-        return logits.argmax(dim=-1)
+        blk_s, blk_n = _prio_block_masks(e)
+        return _mask_logits(logits, blk_s, blk_n, o["enemy_mask"], o["enemy_tokens"]).argmax(dim=-1)
 
     if args.init_checkpoint and Path(args.init_checkpoint).exists():
         policy.eval()
@@ -286,6 +358,9 @@ def main() -> None:
             - ev0["mean_bldgs_lost"] * 6.0
             - ev0.get("mean_outer_sea_woken", 0.0) * 0.35
         )
+        best_score = comp0
+        best_eval = dict(ev0)
+        torch.save(policy.state_dict(), run_dir / "tab_micro_best.pt")
         print(
             f"[MicroPPO   0/{args.updates}] INIT | "
             f"wr={ev0['win_rate']:.3f} ret={ev0['mean_return']:6.1f} kills={ev0['mean_kills']:4.1f} "
@@ -298,11 +373,18 @@ def main() -> None:
         )
 
     for upd in range(1, args.updates + 1):
-        # Cosine LR decay + gentle entropy annealing
-        frac = 1.0 - (upd - 1) / max(1, args.updates)
+        in_warmup = upd <= int(args.critic_warmup)
+        # Cosine LR decay + gentle entropy annealing (starts after critic warmup)
+        eff_u = max(0, upd - int(args.critic_warmup))
+        eff_tot = max(1, args.updates - int(args.critic_warmup))
+        frac = 1.0 - max(0, eff_u - 1) / eff_tot
+        cur_lr = (args.lr * 2.5) if in_warmup else (args.lr * (0.20 + 0.80 * 0.5 * (1.0 + np.cos(np.pi * (1.0 - frac)))))
         for pg in optimizer.param_groups:
-            pg["lr"] = args.lr * (0.20 + 0.80 * 0.5 * (1.0 + np.cos(np.pi * (1.0 - frac))))
-        ent_coef = args.ent_coef * (0.35 + 0.65 * frac)
+            pg["lr"] = cur_lr
+        ent_coef = args.ent_coef * (0.30 + 0.70 * frac)
+        kl_coef_cur = args.kl_coef * (0.15 + 0.85 * frac)
+        for name_p, p_t in policy.named_parameters():
+            p_t.requires_grad_(("critic_head" in name_p) if in_warmup else True)
 
         # Rollout storage on GPU (tiny ~50 MiB!)
         buf_sf = torch.empty((H, B, U_MAX, SELF_FEAT_DIM), dtype=torch.float32, device=device)
@@ -313,6 +395,8 @@ def main() -> None:
         buf_bt = torch.empty((H, B, U_MAX, K_BLDG, BLDG_FEAT_DIM), dtype=torch.float32, device=device)
         buf_bm = torch.empty((H, B, U_MAX, K_BLDG), dtype=torch.bool, device=device)
         buf_al = torch.empty((H, B, U_MAX), dtype=torch.bool, device=device)
+        buf_bstr = torch.empty((H, B, U_MAX), dtype=torch.bool, device=device)
+        buf_bnr = torch.empty((H, B, U_MAX), dtype=torch.bool, device=device)
         buf_act = torch.empty((H, B, U_MAX), dtype=torch.long, device=device)
         buf_lp = torch.empty((H, B, U_MAX), dtype=torch.float32, device=device)
         buf_val = torch.empty((H, B, U_MAX), dtype=torch.float32, device=device)
@@ -330,12 +414,15 @@ def main() -> None:
                 buf_bt[t] = obs["bldg_tokens"]
                 buf_bm[t] = obs["bldg_mask"]
                 buf_al[t] = obs["unit_alive"]
+                blk_s_t, blk_n_t = _prio_block_masks(env)
+                buf_bstr[t] = blk_s_t
+                buf_bnr[t] = blk_n_t
 
                 logits, vals = policy(
                     obs["self_feat"], obs["enemy_tokens"], obs["enemy_mask"],
                     obs["ally_tokens"], obs["ally_mask"], obs["bldg_tokens"], obs["bldg_mask"], obs["unit_alive"],
                 )
-                dist = Categorical(logits=logits)
+                dist = Categorical(logits=_mask_logits(logits, blk_s_t, blk_n_t, obs["enemy_mask"], obs["enemy_tokens"]))
                 act = dist.sample()
                 lp = dist.log_prob(act)
 
@@ -373,6 +460,8 @@ def main() -> None:
         f_bt = buf_bt.reshape(n_ar, U_MAX, K_BLDG, BLDG_FEAT_DIM)
         f_bm = buf_bm.reshape(n_ar, U_MAX, K_BLDG)
         f_al = buf_al.reshape(n_ar, U_MAX)
+        f_bstr = buf_bstr.reshape(n_ar, U_MAX)
+        f_bnr = buf_bnr.reshape(n_ar, U_MAX)
         f_act = buf_act.reshape(n_ar, U_MAX)
         f_lp = buf_lp.reshape(n_ar, U_MAX)
         f_adv = adv.reshape(n_ar, U_MAX)
@@ -392,20 +481,30 @@ def main() -> None:
             for s0 in range(0, n_ar, mb_size):
                 mb = perm[s0 : s0 + mb_size]
                 logits, vals = policy(f_sf[mb], f_et[mb], f_em[mb], f_at[mb], f_am[mb], f_bt[mb], f_bm[mb], f_al[mb])
-                dist = Categorical(logits=logits)
+                masked_lg = _mask_logits(logits, f_bstr[mb], f_bnr[mb], f_em[mb], f_et[mb])
+                dist = Categorical(logits=masked_lg)
                 new_lp = dist.log_prob(f_act[mb])
                 ent = dist.entropy()
 
                 m_f = f_al[mb].float()
                 m_sum = m_f.sum().clamp(min=1.0)
-                ratio = torch.exp((new_lp - f_lp[mb]).clamp(-5.0, 5.0))
-                surr1 = ratio * f_adv[mb]
-                surr2 = ratio.clamp(0.8, 1.2) * f_adv[mb]
-                p_loss = -(torch.min(surr1, surr2) * m_f).sum() / m_sum
                 v_loss = (((vals - f_ret[mb]) ** 2) * m_f).sum() / m_sum
-                e_loss = (ent * m_f).sum() / m_sum
-
-                loss = p_loss + 0.5 * v_loss - ent_coef * e_loss
+                if in_warmup:
+                    loss = 0.5 * v_loss
+                else:
+                    ratio = torch.exp((new_lp - f_lp[mb]).clamp(-5.0, 5.0))
+                    surr1 = ratio * f_adv[mb]
+                    surr2 = ratio.clamp(0.8, 1.2) * f_adv[mb]
+                    p_loss = -(torch.min(surr1, surr2) * m_f).sum() / m_sum
+                    e_loss = (ent * m_f).sum() / m_sum
+                    kl_loss = torch.zeros((), dtype=torch.float32, device=device)
+                    if anchor_policy is not None and kl_coef_cur > 0.0:
+                        with torch.no_grad():
+                            anc_lg, _ = anchor_policy(f_sf[mb], f_et[mb], f_em[mb], f_at[mb], f_am[mb], f_bt[mb], f_bm[mb], f_al[mb])
+                            anc_dist = Categorical(logits=_mask_logits(anc_lg, f_bstr[mb], f_bnr[mb], f_em[mb], f_et[mb]))
+                        kl_per_u = torch.distributions.kl_divergence(dist, anc_dist)
+                        kl_loss = (kl_per_u * m_f).sum() / m_sum
+                    loss = p_loss + 0.5 * v_loss - ent_coef * e_loss + kl_coef_cur * kl_loss
                 optimizer.zero_grad(set_to_none=True)
                 loss.backward()
                 nn.utils.clip_grad_norm_(policy.parameters(), 0.7)
@@ -450,6 +549,7 @@ def main() -> None:
 
     report = {
         "run_name": args.run_name,
+        "exact_atomic_cmds": bool(args.exact_atomic_cmds),
         "params": n_params,
         "onnx_path": str(onnx_out),
         "onnx_size_mb": onnx_mb,

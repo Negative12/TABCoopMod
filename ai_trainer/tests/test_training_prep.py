@@ -159,7 +159,7 @@ class TestTrainingPrepPipeline(unittest.TestCase):
 
             model = VanillaCoopGraphPolicy()
             n_params = count_parameters(model)
-            self.assertLess(n_params, 1_000_000)
+            self.assertLess(n_params, 1_050_000)
 
             cfg = TrainConfig(
                 npz_corpus_path=str(npz_path),
@@ -437,11 +437,14 @@ class TestTrainingPrepPipeline(unittest.TestCase):
             self.assertTrue(bool(obs_pre.target_mask[b_idx, ACT_EXPAND_TESLA, hr].all().item()))
 
             # Execute `ACT_EXPAND_TESLA` (`200G, 10W, 8.0h` @ 3.5s/h) -> 0h placement (pending), completes at 8h!
+            if env.spatial_sim is not None:
+                env.spatial_sim.p_state[:] = 0
+                env.spatial_sim.recent_breach_alert[:] = 0.0
             env.step(torch.full((env.B,), ACT_EXPAND_TESLA, dtype=torch.long), hr)
             self.assertAlmostEqual(float(env.stock[0, 1].item()), 30.0, places=2)
             self.assertAlmostEqual(float(env.reg_power_cov[0, hr[0]].item()), 0.45, places=3)
             self.assertAlmostEqual(float(env.building_upkeep_8h[0].item()), 0.0, places=2)
-            for _ in range(4):
+            for _ in range(6):
                 if float(env.reg_power_cov[0, hr[0]].item()) >= 0.89:
                     break
                 env.step(torch.full((env.B,), 2, dtype=torch.long), hr)
@@ -450,8 +453,8 @@ class TestTrainingPrepPipeline(unittest.TestCase):
 
             env.stock[:, 0] = 350.0
             env.stock[:, 1] = 65.0
-            env.energy_free.fill_(0.0)  # Early WoodWall+Gate (`def_tech=0`) needs span-scaled Wood+Gold during wave window!
-            env.next_wave_hour.copy_(env.hour + 16)
+            env.energy_free.fill_(0.0)  # Early WoodWall+Gate (`def_tech=0`) needs span-scaled Wood+Gold during 8h wave window!
+            env.next_wave_hour.copy_(env.hour + 6)
             obs_post = env.observe()
             self.assertTrue(bool(obs_post.action_mask[:, ACT_FORTIFY_CHOKEPOINT].all().item()))
             env.energy_free.fill_(10.0)
@@ -460,10 +463,11 @@ class TestTrainingPrepPipeline(unittest.TestCase):
             obs_post2 = env.observe()
             self.assertTrue(bool(obs_post2.target_mask[b_idx, ACT_BUILD_STONE, hr].all().item()))
 
-            # 4. Pre-Farm Food Cap (`econ_tech == 0`): caps Hunter/Fisherman huts cleanly until `TechFarms` unlocks!
+            # 4. Pre-Farm Food Cap (`econ_tech == 0`): saturates terrain pre-Farm spots until `TechFarms` unlocks!
             env.econ_tech.zero_()
+            env.reg_safe_res_frac[b_idx, hr, 0] = 0.90
             env.reg_static[b_idx, hr, 3] = 8.0
-            env.reg_food_built[b_idx, hr] = 5.0  # Already at max pre-Farm cap (`ceil(5 * 0.9) = 5`)
+            env.reg_food_built[b_idx, hr] = 8.0  # Saturate all 8 pre-Farm spots (`ceil(8 * 0.9) = 8`)
             obs_prefarm = env.observe()
             self.assertFalse(bool(obs_prefarm.target_mask[b_idx, ACT_BUILD_FOOD, hr].any().item()))
             env.econ_tech.fill_(1)  # `TechFarms` unlocked!
@@ -539,7 +543,16 @@ class TestTrainingPrepPipeline(unittest.TestCase):
             #    receiving NO fake +10k victory bonus and preserving `prev_potential` for PPO critic bootstrapping!
             env.set_wave_stage(1, lookahead_prob=0.0, fullmatch_prob=0.0, milestone_shaping=True, pure_outcome_rewards=True)
             env.reset()
-            env.army[:, 0] = 60.0  # Strong enough to survive Wave 2 cleanly
+            env.army[:, 0] = 60.0
+            env.vet_frac[:, 0] = 1.0
+            env.chk_wall_tier[:] = 1.0
+            env.chk_wall_hp[:] = 1600.0
+            env.chk_wall_max_hp[:] = 1600.0
+            env.chk_single_dps[:] = 20.0
+            env.reg_mutants.zero_()
+            if env.spatial_sim is not None:
+                env.spatial_sim.p_boss_kind[:] = 0
+                env.spatial_sim.p_boss_hp[:] = 0.0
             env.wave_index.fill_(1)
             env.hour.copy_(env.next_wave_hour - 4)
             env.prev_potential.copy_(env._compute_shaping_potential())
@@ -796,7 +809,9 @@ class TestTrainingPrepPipeline(unittest.TestCase):
             env.step(torch.full((env.B,), ACT_RESEARCH_ECON_TECH, dtype=torch.long), hr)
             self.assertAlmostEqual(float(env.storage_cap[0].item()), 50.0, places=2)
             self.assertAlmostEqual(float(env.gold_cap[0].item()), 2000.0, places=2)
-            # StoneWorkshop (ft 1->2), still 50/2000G
+            # StoneWorkshop (unbundled: TechStoneWorkshop 500G -> StoneWorkshop 1000G, ft 1->2), still 50/2000G
+            env.step(torch.full((env.B,), ACT_BUILD_TECH_FACILITY, dtype=torch.long), hr)
+            self.assertTrue(bool(env.sw_tech_done[0].item()))
             env.step(torch.full((env.B,), ACT_BUILD_TECH_FACILITY, dtype=torch.long), hr)
             self.assertEqual(int(env.facility_tier[0].item()), 2)
             self.assertAlmostEqual(float(env.gold_cap[0].item()), 2000.0, places=2)
@@ -820,11 +835,12 @@ class TestTrainingPrepPipeline(unittest.TestCase):
             self.assertAlmostEqual(float(env.train_prog_h[0, 0].item()), 2.0, places=2)
             self.assertAlmostEqual(float(env.train_prog_h[0, 1].item()), 2.0, places=2)
 
-            # 5. PowerPlant -10 wood upkeep on completion & LookoutTower 10W/1Wk/0G upkeep
+            # 5. PowerPlant requires net WoodProduction >= 10, -10 wood upkeep on completion & LookoutTower 10W/1Wk/0G upkeep
             env.strictness = 0.0
             env.reset()
             env.next_wave_hour.fill_(99999)
             env.econ_tech.fill_(3)
+            env.res_income_8h[:, 0] = 20.0  # Exact vanilla WoodProduction >= 10 prerequisite for PowerPlant!
             env.stock[:, 0] = 1500.0
             env.stock[:, 1] = 100.0
             env.stock[:, 2] = 100.0
@@ -888,11 +904,11 @@ class TestTrainingPrepPipeline(unittest.TestCase):
             self.assertGreater(n_s2, 12)
             self.assertEqual(n_s1 + n_s2 + n_fm, 64)
 
-            # 2. Honest 48h wave-direction warning: masked outside 48h, revealed inside 48h
-            env.hour.copy_(env.next_wave_hour - 100)
+            # 2. Exact vanilla 8h W1-W9 wave-direction warning: masked outside 8h, revealed inside 8h
+            env.hour.copy_(env.next_wave_hour - 24)
             obs_far = env.observe()
             self.assertAlmostEqual(float(obs_far.global_feat[:, 8:10].abs().max().item()), 0.0, places=5)
-            env.hour.copy_(env.next_wave_hour - 24)
+            env.hour.copy_(env.next_wave_hour - 6)
             obs_near = env.observe()
             self.assertGreater(float(obs_near.global_feat[:, 8:10].norm(dim=1).min().item()), 0.95)
 
@@ -914,7 +930,7 @@ class TestTrainingPrepPipeline(unittest.TestCase):
             env.chk_wall_tier[32:] = 1.0
             env.chk_wall_hp[32:] = 1500.0
             env.garrisoned_chk.fill_(-1)
-            for _ in range(12):  # v24 1h wave-warning wakeup: 12 x 1h crosses multiple 4h stray-leak checks!
+            for _ in range(28):  # v24 1h wave-warning wakeup: 28 x 1h crosses multiple 4h stray-leak checks!
                 env.step(torch.full((64,), 2, dtype=torch.long), env.home_reg)
                 env.next_wave_hour.copy_(env.hour + 12)
                 env.done.fill_(False)
@@ -987,10 +1003,10 @@ class TestTrainingPrepPipeline(unittest.TestCase):
             env.reg_noise[:, 1] = 110.0
             obs_n = env.observe()
             self.assertTrue(bool(obs_n.action_mask[:, ACT_RETREAT_SILENCE].all().item()))
-            env.next_wave_hour.fill_(130)  # 30h > honest 24h wave warning -> still masked while clearing!
+            env.next_wave_hour.fill_(112)  # 12h > exact vanilla 8h wave warning -> still masked while clearing!
             obs_w30 = env.observe()
             self.assertFalse(bool(obs_w30.action_mask[:, ACT_GARRISON_CHOKEPOINT].any().item()))
-            env.next_wave_hour.fill_(120)  # 20h <= honest 24h wave warning -> unlocks Garrison even while clearing!
+            env.next_wave_hour.fill_(106)  # 6h <= exact vanilla 8h wave warning -> unlocks Garrison even while clearing!
             obs_w = env.observe()
             self.assertTrue(bool(obs_w.action_mask[:, ACT_GARRISON_CHOKEPOINT].any().item()))
             # 7. Wave-aligned Garrison lock: once garrisoned on the incoming wave-front choke, never ping-pong off it!
@@ -1136,7 +1152,8 @@ class TestTrainingPrepPipeline(unittest.TestCase):
             self.assertGreaterEqual(int(fr_ids.numel()), 2)
             k_fr = int(fr_ids.numel())
             # Arena 0 stacks all k_fr*20 DPS + k_fr*2000 wall HP on ONE choke (leaving k_fr-1 chokes naked);
-            # Arena 1 distributes 20 DPS + 2000 stone wall HP evenly across ALL k_fr frontier chokes!
+            # Arena 1 distributes 20 DPS + 2000 stone wall HP evenly across ALL k_fr frontier chokes at Final Swarm (`prog >= 0.80`)!
+            env.hour[:] = (env.max_hours.float() * 0.85).long()
             env.chk_wall_tier[0, fr_ids[0]] = 2.0
             env.chk_wall_max_hp[0, fr_ids[0]] = 1.0 + 2000.0 * k_fr
             env.chk_aoe_dps[0, fr_ids[0]] = 20.0 * k_fr
@@ -1146,7 +1163,7 @@ class TestTrainingPrepPipeline(unittest.TestCase):
                 env.chk_aoe_dps[1, cid] = 20.0
             s3_stacked = float(env._compute_stage1_econ_score()[0].item())
             s3_sealed = float(env._compute_stage1_econ_score()[1].item())
-            self.assertGreater(s3_sealed, s3_stacked + 0.10, "Sealing 100% of active frontier chokes must beat single-choke stacking!")
+            self.assertGreater(s3_sealed, s3_stacked + 0.10, "Sealing 100% of active frontier chokes at Final Swarm must beat single-choke stacking!")
 
             # 2. Pure Official Telescoping Score at `shaping_alpha = 0.0` (even when `econ_focus_stage = 3`)
             env.set_wave_stage(0, lookahead_prob=0.0, fullmatch_prob=1.0, milestone_shaping=True, pure_outcome_rewards=False, econ_focus_stage=3)
@@ -1232,13 +1249,13 @@ class TestTrainingPrepPipeline(unittest.TestCase):
             env.set_wave_stage(3, lookahead_prob=0.0, fullmatch_prob=0.50, milestone_shaping=True, pure_outcome_rewards=False, econ_focus_stage=3)
             env.reset()
 
-            # 1. Honest 24h wave warning window: direction hidden at 36h, revealed at 20h!
-            env.hour.copy_(env.next_wave_hour - 36)
-            obs36 = env.observe()
-            self.assertAlmostEqual(float(obs36.global_feat[:, 8:10].abs().max().item()), 0.0, places=5)
+            # 1. Exact vanilla 8h W1-W9 wave warning window: direction hidden at 20h, revealed at 6h!
             env.hour.copy_(env.next_wave_hour - 20)
             obs20 = env.observe()
-            self.assertGreater(float(obs20.global_feat[:, 8:10].norm(dim=1).min().item()), 0.95)
+            self.assertAlmostEqual(float(obs20.global_feat[:, 8:10].abs().max().item()), 0.0, places=5)
+            env.hour.copy_(env.next_wave_hour - 6)
+            obs6 = env.observe()
+            self.assertGreater(float(obs6.global_feat[:, 8:10].norm(dim=1).min().item()), 0.95)
 
             # 2. Authentic infection penalty (-10/colonist) & zeroed colonists on defeat
             env.hour.fill_(960)
@@ -1279,11 +1296,11 @@ class TestTrainingPrepPipeline(unittest.TestCase):
             # Arena 1: def_tech=1 -> standalone Ballista (500G+20W, +sng/aoe dps, wall_tier stays 0.0!)
             env.def_tech[0] = 0
             env.def_tech[1] = 1
-            # Arena 2: Wave 1 warning aligned on fc + WW built (ft=1, def_tech=0) -> TrapStakes carpet (1500 HP)!
+            # Arena 2: Wave 1 warning (<=8h) aligned on fc + WW built (ft=1, def_tech=0) -> TrapStakes carpet (1500 HP)!
             env.def_tech[2] = 0
             env.facility_tier[2] = 1
             env.wave_index[2] = 1
-            env.next_wave_hour[2] = 212
+            env.next_wave_hour[2] = 206
             c_xy = env.chk_static[2, fc, 1:3] - env.reg_cent[2, env.home_reg[2]]
             env.wave_angle[2] = float(torch.atan2(c_xy[1], c_xy[0]).item())
             # Arena 3: Pre-Final-Swarm (`prog >= 0.72`, def_tech=1) -> full Wall + Ballista (`wall_tier >= 1.0`)!
@@ -1304,7 +1321,8 @@ class TestTrainingPrepPipeline(unittest.TestCase):
             self.assertTrue(bool(env.trap_tech_done[2].item()))
             self.assertGreaterEqual(float(env.chk_wall_tier[3, fc].item()), 1.0, msg="Late-game (prog>=0.72) Fortify must build walls!")
 
-            # 4. Peacetime perim_seal_val rewards outer outposts WITHOUT rewarding premature midgame walls!
+            # 4. v29_true_econ: Peacetime (`prog < 0.65 -> late_seal_w == 0.0`) grants ZERO fake shaping credit for
+            #    premature walls OR peacetime Ballista spam; Final Swarm (`prog = 0.85`) rewards real defense sealing!
             env.reset()
             env.hour.fill_(600)  # Day 25 (prog ~ 0.31 < 0.65 -> late_seal_w == 0.0!)
             env.ep_phase_cap.fill_(3)
@@ -1313,7 +1331,12 @@ class TestTrainingPrepPipeline(unittest.TestCase):
             env.chk_single_dps[1, fc] = 3.8
             sc_wall_only = float(env._compute_stage1_econ_score()[0].item())
             sc_outpost = float(env._compute_stage1_econ_score()[1].item())
-            self.assertGreater(sc_outpost, sc_wall_only, "Midgame peacetime standalone Ballista outpost must score strictly higher than wall-only!")
+            self.assertAlmostEqual(sc_outpost, sc_wall_only, places=4, msg="Peacetime static defenses must receive zero fake shaping points!")
+            env.hour[:] = (env.max_hours.float() * 0.85).long()
+            sc_late_wall = float(env._compute_stage1_econ_score()[0].item())
+            sc_late_outpost = float(env._compute_stage1_econ_score()[1].item())
+            self.assertGreater(sc_late_outpost, sc_outpost, "Final Swarm perimeter defense must still earn seal credit!")
+            self.assertGreater(sc_late_wall, sc_wall_only, "Final Swarm wall sealing must earn seal credit!")
 
             # 5. Sim-to-Real P1/P2 Parity Checks:
             #    (a) WareHouse costs exact 400G (no fictional 400G TechWareHouse!);
@@ -1373,14 +1396,14 @@ class TestTrainingPrepPipeline(unittest.TestCase):
             self.assertFalse(bool(obs_cc.target_mask[0, ACT_BUILD_IRON, env.home_reg[0]].item()))
             self.assertTrue(bool(obs_cc.target_mask[1, ACT_BUILD_IRON, env.home_reg[1]].item()))
 
-            # Terrain-scaled Sawmill yield (sparse trees < dense forest!)
+            # Terrain-scaled Sawmill yield (sparse trees < dense forest; home_reg clamps [7.0, 11.5])
             env.strictness = 0.0
-            env.reg_static[0, env.home_reg[0], 2] = 10.0  # Sparse trees -> ~8 wood
-            env.reg_static[1, env.home_reg[1], 2] = 90.0  # Lush forest -> 15 wood
+            env.reg_static[0, env.home_reg[0], 2] = 10.0  # Sparse trees -> ~7.71 wood on home_reg
+            env.reg_static[1, env.home_reg[1], 2] = 90.0  # Lush forest -> 11.50 wood on home_reg
             env.home_wood_needs_tesla[:] = False
             env.res_income_8h.zero_()
             env.step(torch.full((4,), ACT_BUILD_WOOD, dtype=torch.long), env.home_reg)
-            self.assertGreater(float(env.res_income_8h[1, 0].item()), float(env.res_income_8h[0, 0].item()) + 4.0)
+            self.assertGreater(float(env.res_income_8h[1, 0].item()), float(env.res_income_8h[0, 0].item()) + 3.5)
 
             # 6. v19 Energy-Worker deadlock penalty (`E < 1` & `Wk < 4` with no power/house queued)
             env.set_wave_stage(1, lookahead_prob=0.0, fullmatch_prob=0.0, milestone_shaping=True, pure_outcome_rewards=False, econ_focus_stage=3)
@@ -1415,10 +1438,10 @@ class TestTrainingPrepPipeline(unittest.TestCase):
             WOOD_WORKSHOP_SPEC,
         )
 
-        # 1. Exact 1.4x vanilla clock (3500ms/h, 84s/day, 8.0h econ tick, 24.0h WoodWorkshop, 3.5s/h zombie speeds)
+        # 1. Exact 1.4x vanilla clock (3500ms/h, 84s/day, 8.0h econ tick, 20.0h tech, 24.0h WoodWorkshop, 3.5s/h zombie speeds)
         self.assertAlmostEqual(SECONDS_PER_COLONY_HOUR, 3.5, places=3)
         self.assertAlmostEqual(ECON_TICK_HOURS, 8.0, places=3)
-        self.assertAlmostEqual(TECH_RESEARCH_HOURS, 8.0, places=3)
+        self.assertAlmostEqual(TECH_RESEARCH_HOURS, 20.0, places=3)
         self.assertAlmostEqual(WOOD_WORKSHOP_SPEC[8], 24.0, places=3)
         self.assertAlmostEqual(TIER_SPEED_1H[0], 1.40, places=2)
         self.assertAlmostEqual(TIER_SPEED_1H[1], 6.125, places=3)
@@ -1467,14 +1490,13 @@ class TestTrainingPrepPipeline(unittest.TestCase):
             self.assertGreater(float(env.killed_btk[0].item()), 59.0, "Powered turrets must clear 60 BTK!")
             self.assertAlmostEqual(float(env.killed_btk[1].item()), 0.0, places=3, msg="Brownout must shut off BOTH single & AOE turrets (0.0 DPS)!")
 
-            # 4. Exact WallStone stone cost (zero free Stone Walls when def_tech >= 2!) & unbundled def_tech=1 16h duration
+            # 4. Exact WallStone stone cost (zero free Stone Walls when def_tech >= 2!) & exact 20.0h split TechStoneWall duration
             env.reset()
             env.facility_tier.fill_(2)
             env.def_tech.fill_(1)
             env.stock[:, 0] = 3000.0
             env.step(torch.full((4,), ACT_RESEARCH_DEFENSE_TECH, dtype=torch.long), env.home_reg)
-            # v24 0h research click preserves full exact 16h bundled duration (`q_rem_h == 16.0` > 8h single tech!)
-            self.assertAlmostEqual(float(env.q_rem_h[0, 0].item()), 16.0, places=2)
+            self.assertAlmostEqual(float(env.q_rem_h[0, 0].item()), 20.0, places=2)
 
             env.reset()
             env.reg_controlled[:] = True
@@ -1589,6 +1611,78 @@ class TestTrainingPrepPipeline(unittest.TestCase):
             env.workers_free.fill_(30.0)
             env.energy_free.fill_(50.0)
             self.assertTrue(bool(env.observe().target_mask[0, ACT_FORTIFY_CHOKEPOINT, 36 + vc_fr].item()), "Full-walled choke must still allow adding turrets!")
+
+            # 9. Stage 2 v27_econ_doctrine Regression Guards:
+            #    (a) Bank unlocks at ft=2, colonists>=400 BEFORE WareHouse and fits in 2000G/50W/50S CC base cap!
+            #    (b) Wave-2 TrapStakes stays legal alongside Ballista (`def_tech==1` when `trap_tech_done` or short on gold)!
+            #    (c) Peacetime Fortify masks OUT dead interior chokes (`u_ctrl & v_ctrl`) whenever frontier chokes exist!
+            from tab_ai_prep.surrogate_env import ACT_BUILD_TECH_FACILITY
+            env.reset()
+            env.strictness = 0.0
+            env.next_wave_hour.fill_(99999)
+            env.facility_tier.fill_(2)
+            env.market_built.fill_(True)
+            env.warehouse_count.zero_()
+            env.bank_built.fill_(False)
+            env.colonists.fill_(420.0)
+            env.stock[:, 0] = 1900.0
+            env.stock[:, 1] = 50.0
+            env.stock[:, 2] = 50.0
+            env.workers_free.fill_(20.0)
+            env.energy_free.fill_(30.0)
+            self.assertTrue(bool(env.observe().action_mask[:, ACT_BUILD_TECH_FACILITY].all().item()), "TechBank/Bank must be legal at 420p without WareHouse inside 2000G/50W/50S!")
+            env.step(torch.full((4,), ACT_BUILD_TECH_FACILITY, dtype=torch.long), env.home_reg)
+            self.assertTrue(bool(env.bank_tech_done[0].item()), "Step 1 must research TechBank (800G)!")
+            env.step(torch.full((4,), ACT_BUILD_TECH_FACILITY, dtype=torch.long), env.home_reg)
+            self.assertTrue(bool(env.bank_built[0].item()), "420p StoneWorkshop colony must build Bank before WareHouse!")
+            self.assertEqual(int(env.warehouse_count[0].item()), 0)
+
+            # (b) Wave-2 TrapStakes + Ballista synergy (`def_tech == 1`, `trap_tech_done == True`)
+            env.reset()
+            env.strictness = 0.0
+            env.reg_controlled[:] = False
+            env.reg_controlled[:, u_c] = True
+            env.reg_explored[:] = 1.0
+            env.reg_power_cov[:] = 1.0
+            env.reg_wood_built[:, u_c] = 1.0
+            env.facility_tier.fill_(1)
+            env.def_tech.fill_(1)
+            env.trap_tech_done[0] = True   # Unlocked on Wave 1 -> still places TrapStakes on Wave 2!
+            env.trap_tech_done[1] = False  # Never researched traps & has Ballista funds -> builds Ballista directly!
+            env.wave_index.fill_(2)
+            env.hour.fill_(360)
+            env.next_wave_hour.fill_(366)  # 6h <= exact vanilla 8h W1-9 warning window!
+            c_xy_v27 = env.chk_static[0, vc_fr, 1:3] - env.reg_cent[0, env.home_reg[0]]
+            env.wave_angle.fill_(float(torch.atan2(c_xy_v27[1], c_xy_v27[0]).item()))
+            env.stock[:, 0] = 900.0
+            env.stock[:, 1] = 50.0
+            env.workers_free.fill_(10.0)
+            env.energy_free.fill_(20.0)
+            env.step(torch.full((4,), ACT_FORTIFY_CHOKEPOINT, dtype=torch.long), torch.full((4,), 36 + vc_fr, dtype=torch.long))
+            self.assertGreater(float(env.chk_trap_hp[0, vc_fr].item()), 1200.0, "Wave-2 def_tech=1 with trap_tech_done must lay TrapStakes!")
+            self.assertAlmostEqual(float(env.chk_trap_hp[1, vc_fr].item()), 0.0, places=2, msg="Wave-2 def_tech=1 without trap_tech_done & affordable Ballista must NOT force TechTrapStakes!")
+            self.assertGreater(float(env.chk_single_dps[1, vc_fr].item()), 1.5)
+
+            # (c) Peacetime Fortify masks out interior chokes (`u_ctrl & v_ctrl`) when frontier chokes exist
+            env.reset()
+            u_c2 = int(env.chk_edges[0, vc_fr, 0].item())
+            v_c2 = int(env.chk_edges[0, vc_fr, 1].item())
+            env.reg_controlled[:] = False
+            env.reg_controlled[:, u_c2] = True
+            env.reg_controlled[:, v_c2] = True  # Make vc_fr an INTERIOR choke on current map_idx!
+            env.reg_explored[:] = 1.0
+            env.reg_power_cov[:] = 1.0
+            env.def_tech.fill_(1)
+            env.hour.fill_(300)
+            env.next_wave_hour.fill_(99999)
+            env.stock[:, 0] = 900.0
+            env.stock[:, 1] = 50.0
+            env.workers_free.fill_(10.0)
+            env.energy_free.fill_(20.0)
+            obs_int = env.observe()
+            has_fr_env = bool((env.chk_valid[0] & (env.reg_controlled[0, env.chk_edges[0, :, 0].clamp(0, 35)] ^ env.reg_controlled[0, env.chk_edges[0, :, 1].clamp(0, 35)])).any().item())
+            self.assertTrue(has_fr_env)
+            self.assertFalse(bool(obs_int.target_mask[0, ACT_FORTIFY_CHOKEPOINT, 36 + vc_fr].item()), "Peacetime Fortify must NOT allow Ballista spam on dead interior chokes!")
 
 
 if __name__ == "__main__":

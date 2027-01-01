@@ -61,9 +61,11 @@ class TrainConfig:
     ent_coef: float = 0.015
     macro_kl_coef: float = 0.0     # Masked forward-KL anchor KL(pi_ref || pi_new) vs init policy (annealed to 15%)
     kl_anchor_after_wakeup: bool = False  # If True, capture KL ref AFTER upd-0 wakeup and anchor all actions (except a9 Power)
+    kl_uniform: bool = False       # If True, apply uniform symmetric KL across ALL legal actions (zero hand-picked exemptions)
     wake_collapsed_logits: bool = False  # One-time upd-0 on-policy bias wake-up for collapsed late-game tech/clear logits
     macro_wake_bias: str = ""            # Optional custom "act_id:delta,..." shifts (overrides default wake_shifts when non-empty)
     freeze_base_macro_actions: bool = False  # Freeze GAT/CNN trunk + base actions 0..29 so only newly added rows 30..31 & critic train
+    terrain_adapter_only: bool = False   # Freeze Transformer trunk & action_head; train only R[32..33], C[18..19], 8x8 spatial bridges & pointer readout
     action_eps_start: float = 0.0  # Keep 0.0 (off-policy eps biases standard clipped PPO); retained for API compat
     vf_coef: float = 0.50
     max_grad_norm: float = 1.0
@@ -103,6 +105,14 @@ class TrainConfig:
     map_group_size: int = 1            # Per-map parallel group size G (e.g. 4) for intra-seed baseline
     group_adv_coef: float = 0.0        # Weight [0..0.6] of per-(map, phase) relative advantage baseline subtraction
     dual_win_critic_coef: float = 0.0  # Weight [0..0.6] of auxiliary survival/win critic V_win advantage blend
+    # v25.3 Threat & Expansion-Feasibility Teaching Extensions (0 hard-coded rules, 0 ONNX overhead!)
+    dynamic_trunc_bootstrap: bool = False  # Randomize S1/S2/S3 truncations & bootstrap cleanly from unified FullMatch V_FM
+    phase_horizon_jitter: bool = False     # Jitter S1/S2/S3 stop days (D14..26/D42..56/D62..72) while keeping 4-Phase Critic
+    contrastive_threat_mix: bool = False   # Stratify each batch across calm Pop=1.0, elevated, DS high-noise & 900% Pop=1.8
+    wood_tesla_aug_prob: float = 0.0       # Pure data-sampling balance for 0-Sawmill needs-Tesla opening exposure
+    aux_risk_coef: float = 0.0             # Training-only BCE weight for 12h breach-risk prediction head
+    aux_feas_coef: float = 0.0             # Training-only BCE weight for privileged per-region expansion feasibility head
+    micro_surrogate_path: str = ""         # Optional distilled MicroCombatSurrogateV2 checkpoint for empirical perimeter defense
 
 
 def run_training_pipeline(cfg: TrainConfig) -> Dict[str, object]:
@@ -126,6 +136,7 @@ def run_training_pipeline(cfg: TrainConfig) -> Dict[str, object]:
         encroachment_scale=cfg.encroachment_scale,
         teammate_pool=fcp_pool,
         seed=cfg.seed,
+        micro_surrogate_path=cfg.micro_surrogate_path or None,
     )
     # Dedicated validation environment (never resets training `env` progress mid-episode!)
     val_env = BatchVanillaCoopEnv(
@@ -137,13 +148,15 @@ def run_training_pipeline(cfg: TrainConfig) -> Dict[str, object]:
         encroachment_scale=cfg.encroachment_scale,
         teammate_pool=fcp_pool,
         seed=cfg.seed + 99991,
+        micro_surrogate_path=cfg.micro_surrogate_path or None,
     )
     env.shaping_gamma = float(cfg.gamma)
     val_env.shaping_gamma = float(cfg.gamma)
     if env.spatial_sim is not None:
         print(
             f"[SpatialSim v14] Active: baked={env.spatial_sim.has_baked_spatial}, "
-            f"flow_res={env.spatial_sim.flow_res}x{env.spatial_sim.flow_res}, B={cfg.env_batch_size}",
+            f"flow_res={env.spatial_sim.flow_res}x{env.spatial_sim.flow_res}, B={cfg.env_batch_size}, "
+            f"micro_surrogate={env.spatial_sim.micro_surrogate is not None}",
             flush=True,
         )
     policy = VanillaCoopGraphPolicy().to(dev)
@@ -165,11 +178,15 @@ def run_training_pipeline(cfg: TrainConfig) -> Dict[str, object]:
             for rp in ref_policy.parameters():
                 rp.requires_grad_(False)
         if cfg.reset_critic_on_init:
-            for head_mod in (policy.value_head, policy.win_value_head):
+            for head_mod in (policy.value_head, policy.win_value_head, policy.phase_value_head, policy.phase_win_head):
                 for m in head_mod.modules():
                     if isinstance(m, nn.Linear):
                         nn.init.orthogonal_(m.weight, gain=1.0)
                         nn.init.zeros_(m.bias)
+            if cfg.phase_horizon_jitter and cfg.econ_focus_stage >= 3:
+                with torch.no_grad():
+                    policy.value_head[-1].bias.fill_(1.8)
+                    policy.phase_value_head[-1].bias.copy_(torch.tensor([4.5, 2.8, 2.2], device=dev))
         if cfg.bc_rewarm_on_init:
             for m in policy.action_head.modules():
                 if isinstance(m, nn.Linear):
@@ -206,10 +223,15 @@ def run_training_pipeline(cfg: TrainConfig) -> Dict[str, object]:
                 env.set_curriculum_difficulty(0.85, strictness=cfg.strictness_start)
                 p_obs = env.reset()
                 captured_h: List[torch.Tensor] = []
+                captured_gs: List[torch.Tensor] = []
                 def _cap_hook(_mod, inp, _out):
                     captured_h.append(inp[0].detach().float())
+                def _cap_gs_hook(_mod, inp, _out):
+                    captured_gs.append(inp[0].detach().float())
                 hk = policy.action_head[-1].register_forward_hook(_cap_hook)
+                hk_gs = policy.global_action_skip[-1].register_forward_hook(_cap_gs_hook)
                 samples_h: Dict[int, List[torch.Tensor]] = {a_i: [] for a_i in target_gaps}
+                samples_gs: Dict[int, List[torch.Tensor]] = {a_i: [] for a_i in target_gaps}
                 samples_top: Dict[int, List[torch.Tensor]] = {a_i: [] for a_i in target_gaps}
                 samples_old_l: Dict[int, List[torch.Tensor]] = {a_i: [] for a_i in target_gaps}
                 samples_old_p: Dict[int, List[torch.Tensor]] = {a_i: [] for a_i in target_gaps}
@@ -217,18 +239,21 @@ def run_training_pipeline(cfg: TrainConfig) -> Dict[str, object]:
                 with torch.no_grad():
                     for _ps in range(120):
                         captured_h.clear()
+                        captured_gs.clear()
                         al_p, tl_p, _ = policy(
                             p_obs.global_feat, p_obs.region_feat, p_obs.choke_feat,
-                            p_obs.choke_edges, p_obs.action_mask, p_obs.target_mask,
+                            p_obs.choke_edges, p_obs.action_mask, p_obs.target_mask, p_obs.map_grid,
                         )
                         al_f = al_p.float()
                         h_f = captured_h[-1]
+                        gs_f = captured_gs[-1]
                         probs_f = torch.softmax(al_f, dim=-1)
                         top_f = al_f.max(dim=-1).values
                         for a_i in target_gaps:
                             m_a = p_obs.action_mask[:, a_i]
                             if m_a.any() and sum(x.shape[0] for x in samples_h[a_i]) < 2048:
                                 samples_h[a_i].append(h_f[m_a][:256])
+                                samples_gs[a_i].append(gs_f[m_a][:256])
                                 samples_top[a_i].append(top_f[m_a][:256])
                                 samples_old_l[a_i].append(al_f[m_a, a_i][:256])
                                 samples_old_p[a_i].append(probs_f[m_a, a_i][:256])
@@ -244,31 +269,38 @@ def run_training_pipeline(cfg: TrainConfig) -> Dict[str, object]:
                         env.reg_explored.clamp_(min=0.40)
                         p_obs2 = env.observe()
                         captured_h.clear()
+                        captured_gs.clear()
                         al_p, _, _ = policy(
                             p_obs2.global_feat, p_obs2.region_feat, p_obs2.choke_feat,
-                            p_obs2.choke_edges, p_obs2.action_mask, p_obs2.target_mask,
+                            p_obs2.choke_edges, p_obs2.action_mask, p_obs2.target_mask, p_obs2.map_grid,
                         )
                         al_f = al_p.float()
                         h_f = captured_h[-1]
+                        gs_f = captured_gs[-1]
                         probs_f = torch.softmax(al_f, dim=-1)
                         top_f = al_f.max(dim=-1).values
                         for a_i in target_gaps:
                             m_a = p_obs2.action_mask[:, a_i]
                             if m_a.any() and sum(x.shape[0] for x in samples_h[a_i]) < 32:
                                 samples_h[a_i].append(h_f[m_a])
+                                samples_gs[a_i].append(gs_f[m_a])
                                 samples_top[a_i].append(top_f[m_a])
                                 samples_old_l[a_i].append(al_f[m_a, a_i])
                                 samples_old_p[a_i].append(probs_f[m_a, a_i])
                 hk.remove()
+                hk_gs.remove()
                 policy.train()
                 w_mat = policy.action_head[-1].weight
                 b_vec = policy.action_head[-1].bias
+                sw_mat = policy.global_action_skip[-1].weight
+                sb_vec = policy.global_action_skip[-1].bias
                 cal_log: List[str] = []
                 with torch.no_grad():
                     for a_i, t_gap in target_gaps.items():
                         if not samples_h[a_i]:
                             continue
                         hh = torch.cat(samples_h[a_i], dim=0)
+                        gg = torch.cat(samples_gs[a_i], dim=0)
                         tt = torch.cat(samples_top[a_i], dim=0)
                         ol = torch.cat(samples_old_l[a_i], dim=0)
                         op = torch.cat(samples_old_p[a_i], dim=0)
@@ -277,7 +309,9 @@ def run_training_pipeline(cfg: TrainConfig) -> Dict[str, object]:
                         if old_gap > t_gap + 1.0:
                             w_mat[a_i].mul_(0.20)
                             b_vec[a_i].zero_()
-                            new_l0 = hh @ w_mat[a_i].float()
+                            sw_mat[a_i].mul_(0.20)
+                            sb_vec[a_i].zero_()
+                            new_l0 = hh @ w_mat[a_i].float() + gg @ sw_mat[a_i].float()
                             new_gap0 = float((tt - new_l0).mean().item())
                             b_vec[a_i].fill_(new_gap0 - t_gap)
                             new_l1 = new_l0 + b_vec[a_i].float()
@@ -343,16 +377,34 @@ def run_training_pipeline(cfg: TrainConfig) -> Dict[str, object]:
             torch.cuda.empty_cache()
 
     # --- Phase 2: 3-Stage Curriculum Masked PPO (with Cosine LR & Best Checkpoint Tracking) ---
-    use_bf16 = (dev.type == "cuda") and torch.cuda.is_bf16_supported()
+    use_bf16 = (dev.type == "cuda") and (torch.cuda.get_device_capability(dev)[0] >= 8) and torch.cuda.is_bf16_supported()
     critic_params = [
         p for n, p in policy.named_parameters()
-        if n.startswith("value_head.") or n.startswith("win_value_head.")
+        if (
+            n.startswith("value_head.")
+            or n.startswith("win_value_head.")
+            or n.startswith("phase_value_head.")
+            or n.startswith("phase_win_head.")
+            or n.startswith("aux_risk_head.")
+            or n.startswith("aux_reg_feas_head.")
+        )
     ]
     head_ext_params = [
         p for n, p in policy.named_parameters()
         if n.startswith("action_head.2.") or n.startswith("action_query_proj.") or n.startswith("global_action_skip.")
     ]
+    def _is_terrain_adapter_param(p_name: str) -> bool:
+        return (
+            p_name in ("region_proj.0.weight", "choke_proj.0.weight", "spatial_tok_gate")
+            or p_name.startswith("spatial_encoder.")
+            or p_name.startswith("region_spatial_proj.")
+            or p_name.startswith("choke_spatial_proj.")
+            or p_name.startswith("action_query_proj.")
+            or p_name.startswith("target_key_proj.")
+        )
+
     orig_base_slices = None
+    orig_terrain_slices = None
     if cfg.freeze_base_macro_actions and NUM_MACRO_ACTIONS > 30:
         pd_freeze = policy.ptr_dim
         orig_base_slices = (
@@ -376,8 +428,53 @@ def run_training_pipeline(cfg: TrainConfig) -> Dict[str, object]:
             f"(lr={cfg.ppo_lr:.2e}) + critic (lr={min(float(cfg.ppo_lr), 3.0e-4):.2e})",
             flush=True,
         )
+    elif cfg.terrain_adapter_only and REGION_FEAT_DIM >= 34 and CHOKE_FEAT_DIM >= 20:
+        orig_terrain_slices = (
+            policy.region_proj[0].weight.detach()[:, :32].clone(),
+            policy.region_proj[0].bias.detach().clone(),
+            policy.choke_proj[0].weight.detach()[:, :18].clone(),
+            policy.choke_proj[0].bias.detach().clone(),
+        )
+        terr_fast_params = [
+            p for n, p in policy.named_parameters()
+            if (
+                n in ("region_proj.0.weight", "choke_proj.0.weight")
+                or n.startswith("spatial_encoder.")
+                or n.startswith("region_spatial_proj.")
+                or n.startswith("choke_spatial_proj.")
+            )
+        ]
+        terr_gate_params = [policy.spatial_tok_gate]
+        terr_ptr_params = [
+            p for n, p in policy.named_parameters()
+            if n.startswith("action_query_proj.") or n.startswith("target_key_proj.")
+        ]
+        ppo_opt = torch.optim.AdamW(
+            [
+                {"params": terr_fast_params, "lr": cfg.ppo_lr, "weight_decay": 0.0},
+                {"params": terr_gate_params, "lr": cfg.ppo_lr * 4.0, "weight_decay": 0.0},
+                {"params": terr_ptr_params, "lr": cfg.ppo_lr * 0.10, "weight_decay": 0.0},
+                {"params": critic_params, "lr": min(float(cfg.ppo_lr), 2.0e-4), "weight_decay": 1e-2},
+            ],
+            eps=1e-5,
+        )
+        ppo_grad_params = terr_fast_params + terr_gate_params + terr_ptr_params + critic_params
+        print(
+            f"[TerrainAdapterOnly] Frozen Transformer trunk & action_head; training R[32..33]/C[18..19]/8x8-CNN "
+            f"(lr={cfg.ppo_lr:.2e}, gate_lr={cfg.ppo_lr*4.0:.2e}, ptr_lr={cfg.ppo_lr*0.10:.2e})",
+            flush=True,
+        )
     else:
-        ppo_opt = torch.optim.AdamW(policy.parameters(), lr=cfg.ppo_lr, eps=1e-5)
+        critic_id_set = {id(p) for p in critic_params}
+        actor_params = [p for p in policy.parameters() if id(p) not in critic_id_set]
+        critic_track_lr = max(float(cfg.ppo_lr), min(2.0e-4, float(cfg.ppo_lr) * 4.0))
+        ppo_opt = torch.optim.AdamW(
+            [
+                {"params": actor_params, "lr": cfg.ppo_lr},
+                {"params": critic_params, "lr": critic_track_lr},
+            ],
+            eps=1e-5,
+        )
         ppo_grad_params = list(policy.parameters())
     critic_opt = (
         torch.optim.AdamW(critic_params, lr=float(cfg.critic_warmup_lr), eps=1e-5, weight_decay=0.0 if cfg.freeze_base_macro_actions else 1e-2)
@@ -461,10 +558,11 @@ def run_training_pipeline(cfg: TrainConfig) -> Dict[str, object]:
         e3 = ev["stage3"]  # type: ignore[index]
         ef = ev["fullmatch"]  # type: ignore[index]
         return (
-            f"S1(D20: wr={e1['win_rate']:.2f} col={e1['mean_colonists_end']:.0f} rax={e1.get('mean_barracks',0):.2f} sl={e1['soft_lock_rate']*100:.1f}%) | "
-            f"S2(D50: wr={e2['win_rate']:.2f} cr={e2.get('mean_ctrl_reg',1):.1f} i/o={e2.get('mean_iron_8h',0):.0f}/{e2.get('mean_oil_8h',0):.0f} fac={e2['mean_fac_tier']:.1f} sc={e2['mean_s1_econ']:.2f}) | "
-            f"S3(D70: wr={e3['win_rate']:.2f} Sn/Hv={e3.get('mean_snipers',0):.0f}/{e3.get('mean_heavy',0):.1f} arm={e3['mean_army']:.0f} wl={e3['wave_walled_rate']*100:.0f}% sc={e3['mean_s1_econ']:.2f}) | "
-            f"FM(wr={ef['win_rate']:.2f} sr={ef['mean_survival_ratio']:.2f} pk={ef['mean_peak_colonists']:.0f} cr={ef.get('mean_ctrl_reg',1):.1f} i/o={ef.get('mean_iron_8h',0):.0f}/{ef.get('mean_oil_8h',0):.0f} hv={ef['winners_mean_heavy_aoe']:.1f})"
+            f"S1(D10:c={e1.get('d10_col',0):.0f}/g={e1.get('d10_g8h',0):.0f}/ww={e1.get('d10_ww',0):.2f}/et={e1.get('d10_et',0):.2f}/tur={e1.get('d10_tur',0):.2f} | "
+            f"D20: wr={e1['win_rate']:.2f} col={e1['mean_colonists_end']:.0f} eg={e1['mean_econ_g8h']:.0f} mk/bk={e1.get('mean_market',0):.2f}/{e1.get('mean_bank',0):.2f} tur={e1.get('mean_turrets',0):.1f} rax={e1.get('mean_barracks',0):.2f} sl={e1['soft_lock_rate']*100:.1f}%) | "
+            f"S2(D50: wr={e2['win_rate']:.2f} col={e2['mean_colonists_end']:.0f} eg={e2['mean_econ_g8h']:.0f} bk={e2.get('mean_bank',0):.2f} cr={e2.get('mean_ctrl_reg',1):.1f} i/o={e2.get('mean_iron_8h',0):.0f}/{e2.get('mean_oil_8h',0):.0f} sc={e2['mean_s1_econ']:.2f}) | "
+            f"S3(D70: wr={e3['win_rate']:.2f} Sn/Hv={e3.get('mean_snipers',0):.0f}/{e3.get('mean_heavy',0):.1f} arm={e3['mean_army']:.0f} tur={e3.get('mean_turrets',0):.1f} wl={e3['wave_walled_rate']*100:.0f}% sc={e3['mean_s1_econ']:.2f}) | "
+            f"FM(wr={ef['win_rate']:.2f} sr={ef['mean_survival_ratio']:.2f} pk={ef['mean_peak_colonists']:.0f} eg={ef['mean_econ_g8h']:.0f} bk={ef.get('mean_bank',0):.2f} cr={ef.get('mean_ctrl_reg',1):.1f} hv={ef['winners_mean_heavy_aoe']:.1f})"
         )
 
     def _fmt_s12(ev: Dict[str, object]) -> str:
@@ -502,7 +600,7 @@ def run_training_pipeline(cfg: TrainConfig) -> Dict[str, object]:
             val_env.set_curriculum_difficulty(0.95, strictness=cfg.strictness_end)
             eval_after_bc = evaluate_policy(policy, val_env, episodes_batches=1, difficulty=0.95)
         init_score = eval_after_bc["composite_rank_score"]
-        best_score = init_score
+        best_score = -1.0 if orig_terrain_slices is not None else init_score
         torch.save(
             {"state_dict": best_state, "config": asdict(cfg), "eval": eval_after_bc, "update": 0, "wave_stage": econ_st if is_econ_focus else 0},
             out_dir / "tab_teammate_vanilla.pt",
@@ -530,21 +628,27 @@ def run_training_pipeline(cfg: TrainConfig) -> Dict[str, object]:
             )
 
     # Conditional KL keep-mask:
-    # - `kl_anchor_after_wakeup=True`: anchor ALL actions (incl. 30..31 Pause/Resume!) gently to post-wakeup basin
-    #   (only a9 Power free for over-power trim), preventing Pause/Resume entropy inflation on 0h/1h clock!
+    # - `kl_anchor_after_wakeup=True`: anchor opening/econ stability while leaving Iron (`7`), EconTech (`11`),
+    #   DefTech (`12`), UnitTech (`13`), Sniper (`20`), Fortify (`22`), ClearRegion (`24`), and Pause/Resume (`30, 31`)
+    #   FREE so PPO can prioritize TechFarms before Ballistas, clear outer grass, unlock Snipers & recover deadlocks!
     # - default (`False`): anchor early-econ opening ratios while leaving expansion, Iron/Oil, Power trim, mid/late tech, Snipers, Heavy & Tesla 100% free!
     kl_keep_mask = torch.ones(NUM_MACRO_ACTIONS, dtype=torch.bool, device=dev)
-    if cfg.kl_anchor_after_wakeup:
-        kl_keep_mask[9] = False
+    if cfg.kl_uniform:
         if ref_policy is not None:
-            print(f"[MacroKL] Post-wakeup full-basin KL enabled (kl_coef={cfg.macro_kl_coef:.4f} -> {cfg.macro_kl_coef*0.15:.4f}, free_acts=[9])", flush=True)
+            print(f"[MacroKL] Uniform symmetric KL across ALL {NUM_MACRO_ACTIONS} actions (kl_coef={cfg.macro_kl_coef:.4f} -> {cfg.macro_kl_coef*0.50:.4f})", flush=True)
+    elif cfg.kl_anchor_after_wakeup:
+        for free_act in (0, 7, 11, 12, 13, 17, 18, 20, 22, 24, 26, 30, 31):
+            if free_act < NUM_MACRO_ACTIONS:
+                kl_keep_mask[free_act] = False
+        if ref_policy is not None:
+            print(f"[MacroKL] Post-wakeup KL enabled (kl_coef={cfg.macro_kl_coef:.4f} -> {cfg.macro_kl_coef*0.55:.4f}, free_acts=[0,7,11,12,13,17,18,20,22,24,26,30,31])", flush=True)
     else:
         if NUM_MACRO_ACTIONS > 30:
             kl_keep_mask[30:] = False
-        for free_act in (2, 7, 8, 9, 10, 12, 13, 17, 18, 19, 20, 21, 24, 26):
+        for free_act in (2, 7, 8, 9, 10, 11, 12, 13, 17, 18, 19, 20, 21, 24, 26):
             kl_keep_mask[free_act] = False
         if ref_policy is not None:
-            print(f"[MacroKL] Frozen pre-wakeup conditional early-econ KL enabled (kl_coef={cfg.macro_kl_coef:.4f} -> {cfg.macro_kl_coef*0.15:.4f}, free_acts=[2,7,8,9,10,12,13,17,18,19,20,21,24,26,30,31])", flush=True)
+            print(f"[MacroKL] Frozen pre-wakeup conditional early-econ KL enabled (kl_coef={cfg.macro_kl_coef:.4f} -> {cfg.macro_kl_coef*0.15:.4f}, free_acts=[2,7,8,9,10,11,12,13,17,18,19,20,21,24,26,30,31])", flush=True)
 
     ppo_history: List[Dict[str, float]] = []
     cur_wave_stage = econ_st if is_econ_focus else (max(1, min(3, int(cfg.wave_start_stage))) if cfg.wave_curriculum else 0)
@@ -633,11 +737,60 @@ def run_training_pipeline(cfg: TrainConfig) -> Dict[str, object]:
         midgame_fork_prob=cfg.midgame_fork_prob,
         map_group_size=cfg.map_group_size,
         midgame_fork_min_hour=cfg.midgame_fork_min_hour,
+        dynamic_trunc_bootstrap=cfg.dynamic_trunc_bootstrap,
+        phase_horizon_jitter=cfg.phase_horizon_jitter,
+        contrastive_threat_mix=cfg.contrastive_threat_mix,
+        wood_tesla_aug_prob=cfg.wood_tesla_aug_prob,
     )
-    env.set_curriculum_difficulty(0.85 if (has_init and not cfg.bc_rewarm_on_init) else 0.60, strictness=cfg.strictness_start)
+    env.set_curriculum_difficulty(0.95 if (cfg.dynamic_trunc_bootstrap and cfg.contrastive_threat_mix) else (0.85 if (has_init and not cfg.bc_rewarm_on_init) else 0.60), strictness=cfg.strictness_start)
     obs = env.reset()
+    # Stationary FullMatch Arena Staggering: when training 100% FullMatch (`wave_fullmatch_prob >= 0.80`) with
+    # `critic_warmup_updates > 0`, desynchronize the B arenas into 4 equal age cohorts (`0 / 1 / 2 / 3 x stag_len`
+    # steps) BEFORE CriticWarmup 1 so Critic immediately observes the true stationary Day 0..Day 80+ return
+    # distribution (eliminating the 5.7x non-stationary V/Ret bootstrap drift across PPO updates 5..16!).
+    if float(cfg.wave_fullmatch_prob) >= 0.80 and cfg.critic_warmup_updates > 0 and (not cfg.freeze_base_macro_actions) and B >= 16:
+        t_stag = time.perf_counter()
+        stag_len = min(H, 240)
+        policy.eval()
+        with torch.no_grad():
+            for seg_k in range(3):
+                for _st in range(stag_len):
+                    sa, stg, _, _ = policy.act_batch(obs, deterministic=False)
+                    obs, _sr, s_done, _si = env.step(sa, stg)
+                    if s_done.any():
+                        obs = env.reset(s_done)
+                # Reset the later cohorts so surviving cohorts sit at 3x / 2x / 1x / 0x `stag_len`
+                cut_b = ((seg_k + 1) * B) // 4
+                rst_m = torch.arange(B, device=dev) >= cut_b
+                obs = env.reset(rst_m)
+        policy.train()
+        print(
+            f"[StationaryStagger] Desynchronized {B} FullMatch arenas (3 x {stag_len} steps in "
+            f"{time.perf_counter()-t_stag:.1f}s): mean_h={float(env.hour.float().mean().item()):.0f}, "
+            f"p90_h={float(torch.quantile(env.hour.float(), 0.90).item()):.0f}, max_h={int(env.hour.max().item())}",
+            flush=True,
+        )
     total_env_steps = 0
     use_dual_win = float(cfg.dual_win_critic_coef) > 0.0
+    # Under `dynamic_trunc_bootstrap=True`, ALL truncated slices share ONE unified FullMatch Critic (`V_FM` / `V_win_FM`)
+    # so D14..D74 truncations bootstrap cleanly into exact 80-day colony value instead of isolated phase horizons!
+    use_phase_critic = (econ_st >= 3) and (not cfg.dynamic_trunc_bootstrap)
+    use_aux_risk = float(cfg.aux_risk_coef) > 0.0
+    use_aux_feas = float(cfg.aux_feas_coef) > 0.0
+    use_aux = use_aux_risk or use_aux_feas
+    if use_phase_critic:
+        print(
+            f"[AsymmetricPhaseCritic] Enabled 4-phase privileged critic (FM/S1/S2/S3) + per-phase advantage normalization "
+            f"(horizon_jitter={cfg.phase_horizon_jitter}, contrastive_threat={cfg.contrastive_threat_mix}, "
+            f"aux_risk={cfg.aux_risk_coef:.2f}, aux_feas={cfg.aux_feas_coef:.2f})",
+            flush=True,
+        )
+    elif cfg.dynamic_trunc_bootstrap:
+        print(
+            f"[DynamicTruncBootstrap] Unified FullMatch Critic V_FM across randomized S1..S3 truncations "
+            f"(contrastive_threat={cfg.contrastive_threat_mix}, aux_risk={cfg.aux_risk_coef:.2f}, aux_feas={cfg.aux_feas_coef:.2f})",
+            flush=True,
+        )
     if (
         cfg.shaping_alpha_start < 0.999
         or cfg.shaping_alpha_end < 0.999
@@ -673,9 +826,13 @@ def run_training_pipeline(cfg: TrainConfig) -> Dict[str, object]:
     b_trunc_val = torch.zeros((H, B), dtype=torch.float32, device=dev)
     b_map = torch.empty((H, B), dtype=torch.long, device=dev)
     b_pcap = torch.empty((H, B), dtype=torch.long, device=dev)
+    b_hour = torch.empty((H, B), dtype=torch.long, device=dev)
     b_wval = torch.zeros((H, B), dtype=torch.float32, device=dev) if use_dual_win else None
     b_wrew = torch.zeros((H, B), dtype=torch.float32, device=dev) if use_dual_win else None
     b_wtrunc_val = torch.zeros((H, B), dtype=torch.float32, device=dev) if use_dual_win else None
+    b_breach_ev = torch.zeros((H, B), dtype=torch.float32, device=dev) if use_aux_risk else None
+    b_reg_feas = torch.zeros((H, B, 36), dtype=torch.float32, device=dev) if use_aux_feas else None
+    b_reg_val = torch.zeros((H, B, 36), dtype=torch.float32, device=dev) if use_aux_feas else None
 
     for upd in range(cfg.ppo_updates):
         if fcp_pool is not None and upd > 0 and (upd % 12) == 0:
@@ -683,7 +840,13 @@ def run_training_pipeline(cfg: TrainConfig) -> Dict[str, object]:
 
         in_critic_warmup = upd < cfg.critic_warmup_updates
         for name, p in policy.named_parameters():
-            is_crit_p = name.startswith("value_head.") or (use_dual_win and name.startswith("win_value_head."))
+            is_crit_p = (
+                name.startswith("value_head.")
+                or (use_phase_critic and name.startswith("phase_value_head."))
+                or (use_dual_win and (name.startswith("win_value_head.") or (use_phase_critic and name.startswith("phase_win_head."))))
+                or (use_aux_risk and name.startswith("aux_risk_head."))
+                or (use_aux_feas and name.startswith("aux_reg_feas_head."))
+            )
             if in_critic_warmup:
                 p.requires_grad = is_crit_p
             elif orig_base_slices is not None:
@@ -693,6 +856,8 @@ def run_training_pipeline(cfg: TrainConfig) -> Dict[str, object]:
                     or name.startswith("action_query_proj.")
                     or name.startswith("global_action_skip.")
                 )
+            elif orig_terrain_slices is not None:
+                p.requires_grad = is_crit_p or _is_terrain_adapter_param(name)
             else:
                 p.requires_grad = True
 
@@ -702,28 +867,42 @@ def run_training_pipeline(cfg: TrainConfig) -> Dict[str, object]:
         cur_alpha = float(cfg.shaping_alpha_start) + (float(cfg.shaping_alpha_end) - float(cfg.shaping_alpha_start)) * alpha_frac
         env.set_phase2_options(shaping_alpha=cur_alpha)
         cur_strict = cfg.strictness_start + (cfg.strictness_end - cfg.strictness_start) * min(1.0, frac / 0.35)
-        if has_init and (not cfg.bc_rewarm_on_init) and cfg.strictness_start >= 0.99:
-            if econ_st in (2, 3) and (fm_p_econ >= 0.55 or cfg.stage1_mix_prob <= 0.01):
+        if cfg.dynamic_trunc_bootstrap:
+            # v39c Observable Threat Curriculum: when `contrastive_threat_mix=True`, every batch already stratifies
+            # observable `pop_scale` (`1.0 .. 1.8`) & `noise_mul` (`1.0 .. 1.3`) visible in `global_feat`, so keep
+            # `difficulty_scale` steady (`0.95 -> 1.00`) to avoid hidden non-stationarity & V-bootstrap inflation!
+            if cfg.contrastive_threat_mix:
+                diff_raw = 0.95 if frac < 0.70 else 1.00
+            else:
+                diff_raw = 0.75 if frac < 0.30 else (0.90 if frac < 0.70 else 1.00)
+            diff = min(float(cfg.max_train_diff), diff_raw)
+        elif has_init and (not cfg.bc_rewarm_on_init) and cfg.strictness_start >= 0.99:
+            if econ_st == 3 or (econ_st == 2 and (fm_p_econ >= 0.45 or cfg.stage1_mix_prob <= 0.01)):
                 # Smooth non-oscillating difficulty progression capped at `cfg.max_train_diff`
-                diff_raw = 0.85 if frac < 0.15 else (0.95 if frac < 0.40 else (1.05 if frac < 0.70 else 1.15))
+                # (Fixes `fm_p_econ=0.35 < 0.45` silently falling into `upd % 5` sawtooth `0.55 <-> 1.00`!)
+                if cfg.contrastive_threat_mix:
+                    diff_raw = 0.90 if frac < 0.25 else (0.95 if frac < 0.60 else 1.00)
+                else:
+                    diff_raw = 0.85 if frac < 0.15 else (0.95 if frac < 0.40 else (1.05 if frac < 0.70 else 1.15))
                 diff = min(float(cfg.max_train_diff), diff_raw)
             elif econ_st == 1:
                 # Smooth monotonic Stage-1 transfer ramp onto v14 2D spatial physics (`0.75 -> 1.00`, zero critic oscillation)
-                diff = 0.75 if frac < 0.25 else (0.88 if frac < 0.55 else (0.95 if frac < 0.80 else 1.00))
+                diff = min(float(cfg.max_train_diff), 0.75 if frac < 0.25 else (0.88 if frac < 0.55 else (0.95 if frac < 0.80 else 1.00)))
             elif econ_st == 2 and cfg.stage1_mix_prob > 0.01:
                 # Smooth monotonic Stage-1+2 transfer ramp (ideal for adapting legacy checkpoints to v14 2D spatial physics)
-                diff = 0.70 if frac < 0.25 else (0.85 if frac < 0.55 else (0.95 if frac < 0.80 else 1.00))
+                diff = min(float(cfg.max_train_diff), 0.70 if frac < 0.25 else (0.85 if frac < 0.55 else (0.95 if frac < 0.80 else 1.00)))
             else:
-                # Pure continuation mode: continuously mix Standard / Hard / Extreme tiers without stalling early epochs
+                # Pure continuation mode: continuously mix Standard / Hard / Extreme tiers capped by `max_train_diff`
                 slot5 = upd % 5
-                diff = 0.55 if slot5 == 0 else (0.85 if slot5 in (1, 2) else 1.15)
+                diff_raw = 0.55 if slot5 == 0 else (0.85 if slot5 in (1, 2) else 1.15)
+                diff = min(float(cfg.max_train_diff), diff_raw)
         else:
             if frac < 0.20:
-                diff = 0.55
+                diff = min(float(cfg.max_train_diff), 0.55)
             elif frac < 0.60:
-                diff = 0.85
+                diff = min(float(cfg.max_train_diff), 0.85)
             else:
-                diff = 1.15 if (upd % 3 != 0) else 0.65
+                diff = min(float(cfg.max_train_diff), 1.15 if (upd % 3 != 0) else 0.65)
         env.set_curriculum_difficulty(diff, strictness=cur_strict)
 
         b_trunc.zero_()
@@ -737,7 +916,8 @@ def run_training_pipeline(cfg: TrainConfig) -> Dict[str, object]:
                 b_wtrunc_val.zero_()
 
         cur_ent = float(cfg.ent_coef) * (0.25 + 0.75 * (1.0 - frac))
-        cur_kl = float(cfg.macro_kl_coef) * (0.15 + 0.85 * (1.0 - frac)) if ref_policy is not None else 0.0
+        kl_min_ratio = 0.50 if cfg.kl_uniform else (0.55 if cfg.kl_anchor_after_wakeup else 0.15)
+        cur_kl = float(cfg.macro_kl_coef) * (kl_min_ratio + (1.0 - kl_min_ratio) * (1.0 - frac)) if ref_policy is not None else 0.0
         cur_eps = (
             float(cfg.action_eps_start) * (0.10 + 0.90 * (1.0 - frac))
             if (cfg.action_eps_start > 0.0 and not in_critic_warmup)
@@ -755,17 +935,26 @@ def run_training_pipeline(cfg: TrainConfig) -> Dict[str, object]:
             b_tm[t] = obs.target_mask
             b_map[t] = env.map_idx
             b_pcap[t] = env.ep_phase_cap
+            b_hour[t] = env.hour
+            if use_aux_feas and b_reg_feas is not None and b_reg_val is not None:
+                b_reg_feas[t] = env.compute_privileged_region_feasibility()
+                b_reg_val[t] = env.reg_valid.float()
             if obs.map_grid is not None:
                 b_grid[t] = (obs.map_grid.clamp(0.0, 1.0) * 255.0).to(torch.uint8)
             else:
                 b_grid[t].zero_()
 
             with torch.no_grad(), torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=use_bf16):
-                if cur_eps > 0.0 or use_dual_win:
+                if cur_eps > 0.0 or use_dual_win or use_phase_critic:
                     al, tl, val, ctx_t = policy.forward_with_ctx(
                         obs.global_feat, obs.region_feat, obs.choke_feat, obs.choke_edges, obs.action_mask, obs.target_mask, obs.map_grid
                     )
-                    if use_dual_win and b_wval is not None:
+                    if use_phase_critic:
+                        val_p, wval_p = policy.predict_phase_values_from_ctx(ctx_t, env.ep_phase_cap)
+                        val = val_p
+                        if use_dual_win and b_wval is not None:
+                            b_wval[t] = wval_p.float()
+                    elif use_dual_win and b_wval is not None:
                         b_wval[t] = policy.predict_win_value_from_ctx(ctx_t).float()
                     if cur_eps > 0.0:
                         p_pi = torch.softmax(al.float(), dim=-1)
@@ -796,6 +985,9 @@ def run_training_pipeline(cfg: TrainConfig) -> Dict[str, object]:
             b_dh[t] = (env.hour - prev_h_roll).float().clamp(min=0.0)
             b_rew[t] = rew
             b_done[t] = done.float()
+            if use_aux_risk and b_breach_ev is not None:
+                be_t = info.get("breach_event")
+                b_breach_ev[t] = be_t.float() if be_t is not None else 0.0
             total_env_steps += B
             if info["done_count"] > 0:
                 wins_this_rollout.append(info["win_rate"])
@@ -808,7 +1000,20 @@ def run_training_pipeline(cfg: TrainConfig) -> Dict[str, object]:
                 t_idx = torch.nonzero(trunc, as_tuple=False).squeeze(-1)
                 t_mg = obs.map_grid[t_idx] if obs.map_grid is not None else None
                 with torch.no_grad(), torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=use_bf16):
-                    if use_dual_win and b_wtrunc_val is not None:
+                    if use_phase_critic:
+                        _, _, _, t_ctx = policy.forward_with_ctx(
+                            obs.global_feat[t_idx],
+                            obs.region_feat[t_idx],
+                            obs.choke_feat[t_idx],
+                            obs.choke_edges[t_idx],
+                            obs.action_mask[t_idx],
+                            obs.target_mask[t_idx],
+                            t_mg,
+                        )
+                        tv, twv = policy.predict_phase_values_from_ctx(t_ctx, env.ep_phase_cap[t_idx])
+                        if use_dual_win and b_wtrunc_val is not None:
+                            b_wtrunc_val[t, t_idx] = twv.float()
+                    elif use_dual_win and b_wtrunc_val is not None:
                         _, _, tv, twv = policy.forward_dual_values(
                             obs.global_feat[t_idx],
                             obs.region_feat[t_idx],
@@ -835,7 +1040,20 @@ def run_training_pipeline(cfg: TrainConfig) -> Dict[str, object]:
                 obs = env.reset(done)
 
         with torch.no_grad():
-            if use_dual_win:
+            if use_phase_critic:
+                _, _, _, n_ctx = policy.forward_with_ctx(
+                    obs.global_feat,
+                    obs.region_feat,
+                    obs.choke_feat,
+                    obs.choke_edges,
+                    obs.action_mask,
+                    obs.target_mask,
+                    obs.map_grid,
+                )
+                nv_p, nwv_p = policy.predict_phase_values_from_ctx(n_ctx, env.ep_phase_cap)
+                next_val = nv_p.float()
+                next_wval = nwv_p.float() if use_dual_win else None
+            elif use_dual_win:
                 _, _, next_val, next_wval = policy.forward_dual_values(
                     obs.global_feat,
                     obs.region_feat,
@@ -917,6 +1135,30 @@ def run_training_pipeline(cfg: TrainConfig) -> Dict[str, object]:
                     wb_mean = wb_sum / b_cnt.clamp(min=1.0)
                     wadv = (flat_wa - g_coef * has_peer * wb_mean[b_key]).reshape(H, B)
 
+        # Compute exact forward-12h real breach/leak/defeat labels `[H, B]` (masking right-censored rollout tail!)
+        f_breach_12h = None
+        f_breach_valid = None
+        if use_aux_risk and b_breach_ev is not None:
+            b_br12 = torch.zeros((H, B), dtype=torch.float32, device=dev)
+            b_brv = torch.zeros((H, B), dtype=torch.float32, device=dev)
+            hrs_to_br = torch.full((B,), 1e6, dtype=torch.float32, device=dev)
+            hrs_to_tail = torch.zeros((B,), dtype=torch.float32, device=dev)
+            seen_done = torch.zeros((B,), dtype=torch.bool, device=dev)
+            for t in reversed(range(H)):
+                d_t = b_done[t] > 0.5
+                hrs_to_br = torch.where(d_t, torch.full_like(hrs_to_br, 1e6), hrs_to_br)
+                hrs_to_tail = torch.where(d_t, torch.zeros_like(hrs_to_tail), hrs_to_tail)
+                seen_done = seen_done | d_t
+                ev_t = b_breach_ev[t] > 0.5
+                hrs_to_br = torch.where(ev_t, torch.zeros_like(hrs_to_br), hrs_to_br + b_dh[t])
+                hrs_to_tail = hrs_to_tail + b_dh[t]
+                b_br12[t] = (hrs_to_br <= 12.0).float()
+                b_brv[t] = ((hrs_to_br <= 12.0) | (hrs_to_tail >= 12.0) | seen_done).float()
+            f_breach_12h = b_br12.reshape(H * B)
+            f_breach_valid = b_brv.reshape(H * B)
+        f_reg_feas = b_reg_feas.reshape(H * B, 36) if (use_aux_feas and b_reg_feas is not None) else None
+        f_reg_val = b_reg_val.reshape(H * B, 36) if (use_aux_feas and b_reg_val is not None) else None
+
         # Flatten [H * B]
         N = H * B
         f_g = b_g.reshape(N, GLOBAL_FEAT_DIM)
@@ -929,29 +1171,88 @@ def run_training_pipeline(cfg: TrainConfig) -> Dict[str, object]:
         f_act = b_act.reshape(N)
         f_tgt = b_tgt.reshape(N)
         f_old_logp = b_logp.reshape(N)
+        f_pcap = b_pcap.reshape(N)
+        f_hour = b_hour.reshape(N)
+        f_dh = b_dh.reshape(N)
         f_adv = adv.reshape(N)
-        f_adv = (f_adv - f_adv.mean()) / (f_adv.std() + 1e-8)
+        if use_phase_critic:
+            # Per-phase advantage standardization: keeps each phase (FM/S1/S2/S3) zero-mean unit-variance
+            # so dense S1 D0-D20 rewards cannot distort FM/S2/S3 advantage scale or sign!
+            f_adv_norm = torch.empty_like(f_adv)
+            g_mean = f_adv.mean()
+            g_std = f_adv.std() + 1e-8
+            for pc_i in range(4):
+                pm = f_pcap == pc_i
+                n_pm = int(pm.sum().item())
+                if n_pm >= 32:
+                    sub_a = f_adv[pm]
+                    f_adv_norm[pm] = (sub_a - sub_a.mean()) / (sub_a.std() + 1e-8)
+                elif n_pm > 0:
+                    f_adv_norm[pm] = (f_adv[pm] - g_mean) / g_std
+            f_adv = f_adv_norm
+        else:
+            # Unbiased state-conditioned hour-bucket baseline centering (`E_a[b(s) grad log pi(a|s)] == 0`):
+            # Prevents any residual TD lag between Day 0..15 openings and Day 40..80 late-game states from
+            # shifting all opening actions negative and rewarding late-game Wait_SaveGold!
+            h_edges = (0, 120, 240, 480, 720, 1200, 999999)
+            f_adv_c = f_adv.clone()
+            for hi in range(len(h_edges) - 1):
+                hm = (f_hour >= h_edges[hi]) & (f_hour < h_edges[hi + 1])
+                if int(hm.sum().item()) >= 64:
+                    f_adv_c[hm] = f_adv_c[hm] - f_adv_c[hm].mean()
+            f_adv = (f_adv_c - f_adv_c.mean()) / (f_adv_c.std() + 1e-8)
         f_ret = ret.reshape(N)
         f_wret = wret.reshape(N) if wret is not None else None
-        if use_dual_win and wadv is not None:
+        has_real_wins = (b_wrew is not None) and (float(b_wrew.sum().item()) >= 1.0)
+        if use_dual_win and wadv is not None and has_real_wins:
             f_wadv = wadv.reshape(N)
-            w_std = float(f_wadv.std().item())
-            if w_std > 1e-6:
-                f_wadv_n = (f_wadv - f_wadv.mean()) / (w_std + 1e-8)
-                wc = float(min(0.80, max(0.0, cfg.dual_win_critic_coef)))
-                f_adv = (1.0 - wc) * f_adv + wc * f_wadv_n
-                f_adv = (f_adv - f_adv.mean()) / (f_adv.std() + 1e-8)
+            wc = float(min(0.80, max(0.0, cfg.dual_win_critic_coef)))
+            if use_phase_critic:
+                f_wadv_n = torch.zeros_like(f_wadv)
+                any_w_sig = False
+                for pc_i in range(4):
+                    pm = f_pcap == pc_i
+                    if int(pm.sum().item()) >= 32:
+                        sub_w = f_wadv[pm]
+                        sw_std = float(sub_w.std().item())
+                        if sw_std > 1e-4:
+                            f_wadv_n[pm] = (sub_w - sub_w.mean()) / (sw_std + 1e-8)
+                            any_w_sig = True
+                if any_w_sig:
+                    f_adv = (1.0 - wc) * f_adv + wc * f_wadv_n
+                    f_adv = (f_adv - f_adv.mean()) / (f_adv.std() + 1e-8)
+            else:
+                w_std = float(f_wadv.std().item())
+                if w_std > 1e-6:
+                    f_wadv_n = (f_wadv - f_wadv.mean()) / (w_std + 1e-8)
+                    f_adv = (1.0 - wc) * f_adv + wc * f_wadv_n
+                    f_adv = (f_adv - f_adv.mean()) / (f_adv.std() + 1e-8)
 
         pg_loss_val = 0.0
         vf_loss_val = 0.0
+        aux_r_loss_val = 0.0
+        aux_f_loss_val = 0.0
         ev_roll = 1.0 - float(((ret - b_val).var() / (ret.var() + 1e-8)).item())
+        ev_phase_str = ""
+        if use_phase_critic:
+            ev_parts: List[str] = []
+            for pc_i, pc_nm in ((0, "FM"), (1, "S1"), (2, "S2"), (3, "S3")):
+                pm = f_pcap == pc_i
+                if int(pm.sum().item()) >= 32:
+                    r_p = f_ret[pm]
+                    v_p = b_val.reshape(N)[pm]
+                    ev_p = 1.0 - float(((r_p - v_p).var() / (r_p.var() + 1e-8)).item())
+                    ev_parts.append(f"{pc_nm}:{ev_p:.2f}")
+            if ev_parts:
+                ev_phase_str = f" [{','.join(ev_parts)}]"
         val_mean_roll = float(b_val.mean().item())
+        ret_mean_roll = float(ret.mean().item())
         wait_pct_roll = float((b_act == 2).float().mean().item()) * 100.0
         ep_kls: List[float] = []
         ep_clips: List[float] = []
         ep_ents: List[float] = []
         use_kl = (cur_kl > 0.0) and (ref_policy is not None) and (not in_critic_warmup)
-        n_ppo_ep = 3 if in_critic_warmup else int(cfg.ppo_epochs)
+        n_ppo_ep = 6 if in_critic_warmup else int(cfg.ppo_epochs)
         mb_sz_eff = min(2048, int(cfg.ppo_minibatch_size)) if in_critic_warmup else int(cfg.ppo_minibatch_size)
         # Micro-batch gradient accumulation cap (1024 samples per forward/backward chunk):
         # 100% mathematically identical gradient to mb_sz_eff=4096 while cutting peak activation VRAM by 4x (-2.4 GB),
@@ -970,6 +1271,8 @@ def run_training_pipeline(cfg: TrainConfig) -> Dict[str, object]:
                 active_opt.zero_grad(set_to_none=True)
                 mb_pg_acc = 0.0
                 mb_vf_acc = 0.0
+                mb_ar_acc = 0.0
+                mb_af_acc = 0.0
                 mb_ak_acc = 0.0
                 mb_cl_acc = 0.0
                 mb_en_acc = 0.0
@@ -977,9 +1280,27 @@ def run_training_pipeline(cfg: TrainConfig) -> Dict[str, object]:
                     mb = mb_full[sub_off : sub_off + micro_cap]
                     sub_w = float(mb.numel()) / float(mb_n)
                     mb_grid = f_grid[mb].float() * (1.0 / 255.0)
-                    if use_kl or use_dual_win:
+                    mb_risk_logit = None
+                    mb_feas_logit = None
+                    if use_kl or use_dual_win or use_phase_critic or use_aux:
                         with torch.amp.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=use_bf16):
-                            if use_dual_win:
+                            if use_aux:
+                                act_logits, tgt_logits, raw_val_a, mb_ctx, mb_risk_logit, mb_feas_logit = policy.forward_with_aux(
+                                    f_g[mb], f_r[mb], f_c[mb], f_e[mb], f_am[mb], f_tm[mb], mb_grid
+                                )
+                                if use_phase_critic:
+                                    new_val, new_wval_p = policy.predict_phase_values_from_ctx(mb_ctx, f_pcap[mb])
+                                    new_wval = new_wval_p if use_dual_win else None
+                                else:
+                                    new_val = raw_val_a
+                                    new_wval = policy.predict_win_value_from_ctx(mb_ctx) if use_dual_win else None
+                            elif use_phase_critic:
+                                act_logits, tgt_logits, _, mb_ctx = policy.forward_with_ctx(
+                                    f_g[mb], f_r[mb], f_c[mb], f_e[mb], f_am[mb], f_tm[mb], mb_grid
+                                )
+                                new_val, new_wval_p = policy.predict_phase_values_from_ctx(mb_ctx, f_pcap[mb])
+                                new_wval = new_wval_p if use_dual_win else None
+                            elif use_dual_win:
                                 act_logits, tgt_logits, new_val, new_wval = policy.forward_dual_values(
                                     f_g[mb], f_r[mb], f_c[mb], f_e[mb], f_am[mb], f_tm[mb], mb_grid
                                 )
@@ -990,11 +1311,12 @@ def run_training_pipeline(cfg: TrainConfig) -> Dict[str, object]:
                                 new_wval = None
                             if use_kl:
                                 with torch.no_grad():
-                                    ref_act_logits, _, _ = ref_policy(
+                                    ref_act_logits, ref_tgt_logits, _ = ref_policy(
                                         f_g[mb], f_r[mb], f_c[mb], f_e[mb], f_am[mb], f_tm[mb], mb_grid
                                     )
                             else:
                                 ref_act_logits = None
+                                ref_tgt_logits = None
                         mb_am = f_am[mb]
                         b_mb = torch.arange(mb.numel(), device=dev)
                         act_logp_all = F.log_softmax(act_logits.float(), dim=-1)
@@ -1020,6 +1342,19 @@ def run_training_pipeline(cfg: TrainConfig) -> Dict[str, object]:
                                 kl_loss = kl_row[kl_valid_row].mean()
                             else:
                                 kl_loss = None
+                            # Also anchor conditional spatial pointer distribution p(target | s, a) so new
+                            # region/chokepoint features refine targeting smoothly without unpenalized pointer drift!
+                            if ref_tgt_logits is not None:
+                                chosen_ref_tl = ref_tgt_logits[b_mb, f_act[mb]].float()
+                                tgt_valid_row = chosen_tm.sum(dim=-1) >= 2
+                                if tgt_valid_row.any():
+                                    neg_inf_t = torch.full_like(chosen_tl, -1e9)
+                                    t_new = F.log_softmax(torch.where(chosen_tm, chosen_tl, neg_inf_t), dim=-1)
+                                    t_ref = F.log_softmax(torch.where(chosen_tm, chosen_ref_tl, neg_inf_t), dim=-1)
+                                    t_ref_p = torch.where(chosen_tm, t_ref.exp(), torch.zeros_like(t_ref))
+                                    kl_t_row = torch.where(chosen_tm, t_ref_p * (t_ref - t_new), torch.zeros_like(t_ref)).sum(dim=-1).clamp(min=0.0)
+                                    kl_tgt = kl_t_row[tgt_valid_row].mean()
+                                    kl_loss = (kl_loss + 0.5 * kl_tgt) if kl_loss is not None else (0.5 * kl_tgt)
                         else:
                             kl_loss = None
                     else:
@@ -1040,16 +1375,34 @@ def run_training_pipeline(cfg: TrainConfig) -> Dict[str, object]:
                     vf_loss = 0.5 * F.mse_loss(new_val, f_ret[mb])
                     if use_dual_win and new_wval is not None and f_wret is not None:
                         vf_loss = vf_loss + 0.5 * F.mse_loss(new_wval.float(), f_wret[mb])
+                    aux_r_loss = torch.zeros((), dtype=torch.float32, device=dev)
+                    if use_aux_risk and mb_risk_logit is not None and f_breach_12h is not None and f_breach_valid is not None:
+                        bv_m = f_breach_valid[mb]
+                        bv_sum = bv_m.sum().clamp(min=1.0)
+                        per_r = F.binary_cross_entropy_with_logits(mb_risk_logit.float(), f_breach_12h[mb], reduction="none")
+                        aux_r_loss = (per_r * bv_m).sum() / bv_sum
+                    aux_f_loss = torch.zeros((), dtype=torch.float32, device=dev)
+                    if use_aux_feas and mb_feas_logit is not None and f_reg_feas is not None and f_reg_val is not None:
+                        rv_m = f_reg_val[mb]
+                        rv_sum = rv_m.sum().clamp(min=1.0)
+                        per_f = F.binary_cross_entropy_with_logits(mb_feas_logit.float(), f_reg_feas[mb], reduction="none")
+                        aux_f_loss = (per_f * rv_m).sum() / rv_sum
+                    aux_tot = float(cfg.aux_risk_coef) * aux_r_loss + float(cfg.aux_feas_coef) * aux_f_loss
                     if in_critic_warmup:
-                        loss = cfg.vf_coef * vf_loss
+                        loss = cfg.vf_coef * vf_loss + aux_tot
                     else:
-                        loss = pg_loss + cfg.vf_coef * vf_loss - cur_ent * ent.mean()
+                        # Semi-MDP time-proportional entropy weighting: prevents 0h reversible toggles (e.g. vanilla 0h
+                        # Pause/Resume_Facility or redundant Scout/Clear clicks) from multiplying entropy harvest 8x/hour!
+                        ent_w = (f_dh[mb] / 4.0).clamp(min=0.25, max=1.0)
+                        loss = pg_loss + cfg.vf_coef * vf_loss + aux_tot - cur_ent * (ent * ent_w).mean()
                         if kl_loss is not None:
                             loss = loss + cur_kl * kl_loss
                     (loss * sub_w).backward()
                     with torch.no_grad():
                         mb_pg_acc += float(pg_loss.item()) * sub_w
                         mb_vf_acc += float(vf_loss.item()) * sub_w
+                        mb_ar_acc += float(aux_r_loss.item()) * sub_w
+                        mb_af_acc += float(aux_f_loss.item()) * sub_w
                         mb_ak_acc += float(((ratio - 1.0) - (new_logp - f_old_logp[mb])).mean().item()) * sub_w
                         mb_cl_acc += float(((ratio - 1.0).abs() > cfg.clip_coef).float().mean().item()) * sub_w
                         mb_en_acc += float(ent.mean().item()) * sub_w
@@ -1068,6 +1421,11 @@ def run_training_pipeline(cfg: TrainConfig) -> Dict[str, object]:
                         policy.global_action_skip[2].weight.grad[:30].zero_()
                     if policy.global_action_skip[2].bias.grad is not None:
                         policy.global_action_skip[2].bias.grad[:30].zero_()
+                if orig_terrain_slices is not None and not use_c_opt:
+                    if policy.region_proj[0].weight.grad is not None:
+                        policy.region_proj[0].weight.grad[:, :32].zero_()
+                    if policy.choke_proj[0].weight.grad is not None:
+                        policy.choke_proj[0].weight.grad[:, :18].zero_()
                 nn.utils.clip_grad_norm_(critic_params if use_c_opt else ppo_grad_params, cfg.max_grad_norm)
                 active_opt.step()
                 if orig_base_slices is not None and not use_c_opt:
@@ -1079,9 +1437,17 @@ def run_training_pipeline(cfg: TrainConfig) -> Dict[str, object]:
                         policy.action_query_proj.bias.data[: 30 * pd_f].copy_(orig_base_slices[3])
                         policy.global_action_skip[2].weight.data[:30].copy_(orig_base_slices[4])
                         policy.global_action_skip[2].bias.data[:30].copy_(orig_base_slices[5])
+                if orig_terrain_slices is not None and not use_c_opt:
+                    with torch.no_grad():
+                        policy.region_proj[0].weight.data[:, :32].copy_(orig_terrain_slices[0])
+                        policy.region_proj[0].bias.data.copy_(orig_terrain_slices[1])
+                        policy.choke_proj[0].weight.data[:, :18].copy_(orig_terrain_slices[2])
+                        policy.choke_proj[0].bias.data.copy_(orig_terrain_slices[3])
 
                 pg_loss_val = mb_pg_acc
                 vf_loss_val = mb_vf_acc
+                aux_r_loss_val = mb_ar_acc
+                aux_f_loss_val = mb_af_acc
                 this_ep_kls.append(mb_ak_acc)
                 ep_kls.append(mb_ak_acc)
                 ep_clips.append(mb_cl_acc)
@@ -1091,17 +1457,35 @@ def run_training_pipeline(cfg: TrainConfig) -> Dict[str, object]:
 
         if not (in_critic_warmup and critic_opt is not None):
             lr_sched.step()
-        if in_critic_warmup and (upd == cfg.critic_warmup_updates - 1 or (upd + 1) % 4 == 0):
+        if in_critic_warmup:
             c_lr_show = float(cfg.critic_warmup_lr) if critic_opt is not None else float(cfg.ppo_lr)
-            print(f"[CriticWarmup {upd+1}/{cfg.critic_warmup_updates}] V={val_mean_roll:.3f} EV={ev_roll:.3f} vf_loss={vf_loss_val:.4f} (lr={c_lr_show:.1e}, elapsed={time.perf_counter()-t0:.1f}s)", flush=True)
-        elif (not in_critic_warmup) and ((upd + 1) % 4 == 0):
+            print(
+                f"[CriticWarmup {upd+1}/{cfg.critic_warmup_updates}] V={val_mean_roll:.3f} Ret={ret_mean_roll:.3f} "
+                f"gap={ret_mean_roll - val_mean_roll:+.3f} EV={ev_roll:.3f}{ev_phase_str} vf_loss={vf_loss_val:.4f} "
+                f"(lr={c_lr_show:.1e}, elapsed={time.perf_counter()-t0:.1f}s)",
+                flush=True,
+            )
+        elif (not in_critic_warmup) and ((upd + 1) % 4 == 0 or upd == cfg.critic_warmup_updates):
             m_kl = sum(ep_kls) / max(1, len(ep_kls))
             m_cl = sum(ep_clips) / max(1, len(ep_clips))
             m_en = sum(ep_ents) / max(1, len(ep_ents))
+            terr_note = ""
+            if orig_terrain_slices is not None:
+                with torch.no_grad():
+                    g0 = float(policy.spatial_tok_gate[0].item())
+                    g1 = float(policy.spatial_tok_gate[1].item())
+                    nr = float(policy.region_proj[0].weight[:, 32:34].norm().item())
+                    nc = float(policy.choke_proj[0].weight[:, 18:20].norm().item())
+                terr_note = f" gate=[{g0:.4f},{g1:.4f}] ||Wr32||={nr:.3f} ||Wc18||={nc:.3f}"
+            aux_note = ""
+            if use_aux:
+                pos_r = float(f_breach_12h.mean().item()) * 100.0 if f_breach_12h is not None else 0.0
+                aux_note = f" auxR={aux_r_loss_val:.3f}({pos_r:.1f}%) auxF={aux_f_loss_val:.3f}"
             print(
-                f"  [PPO {upd+1}/{cfg.ppo_updates} diag] V={val_mean_roll:.3f} EV={ev_roll:.3f} "
+                f"  [PPO {upd+1}/{cfg.ppo_updates} diag] V={val_mean_roll:.3f} Ret={ret_mean_roll:.3f} "
+                f"gap={ret_mean_roll - val_mean_roll:+.3f} EV={ev_roll:.3f}{ev_phase_str} "
                 f"Wait%={wait_pct_roll:.1f}% kl={m_kl:.5f} clip={m_cl*100:.1f}% "
-                f"ent={m_en:.3f} vf={vf_loss_val:.4f} (elapsed={time.perf_counter()-t0:.1f}s)",
+                f"ent={m_en:.3f} vf={vf_loss_val:.4f}{aux_note}{terr_note} (elapsed={time.perf_counter()-t0:.1f}s)",
                 flush=True,
             )
         policy.train()
@@ -1114,7 +1498,7 @@ def run_training_pipeline(cfg: TrainConfig) -> Dict[str, object]:
                 else (max(12, cfg.ppo_updates // 16) if cfg.wave_curriculum else (max(15, cfg.ppo_updates // 11) if cfg.ppo_updates >= 60 else max(8, cfg.ppo_updates // 4)))
             )
         )
-        if (upd + 1) % val_every == 0 or upd == cfg.ppo_updates - 1:
+        if (not in_critic_warmup) and ((upd + 1) % val_every == 0 or upd == cfg.ppo_updates - 1):
             if dev.type == "cuda":
                 torch.cuda.empty_cache()
             for name, p in policy.named_parameters():
@@ -1126,6 +1510,9 @@ def run_training_pipeline(cfg: TrainConfig) -> Dict[str, object]:
                         or name.startswith("action_query_proj.")
                         or name.startswith("global_action_skip.")
                     )
+                elif orig_terrain_slices is not None:
+                    is_crit_p = name.startswith("value_head.") or (use_dual_win and name.startswith("win_value_head."))
+                    p.requires_grad = is_crit_p or _is_terrain_adapter_param(name)
                 else:
                     p.requires_grad = True
             stage_note = ""
@@ -1185,7 +1572,7 @@ def run_training_pipeline(cfg: TrainConfig) -> Dict[str, object]:
                 val_env.set_curriculum_difficulty(0.95, strictness=cfg.strictness_end)
                 ck_eval = evaluate_policy(policy, val_env, episodes_batches=1, difficulty=0.95)
             policy.train()
-            is_best = ck_eval["composite_rank_score"] >= best_score
+            is_best = (not in_critic_warmup) and (ck_eval["composite_rank_score"] >= best_score)
             if is_best:
                 best_score = ck_eval["composite_rank_score"]
                 best_state = {k: v.detach().cpu().clone() for k, v in policy.state_dict().items()}
@@ -1299,7 +1686,7 @@ def evaluate_policy(
     policy.eval()
     env.set_curriculum_difficulty(difficulty)
     dev = env.device
-    use_bf16 = (dev.type == "cuda") and torch.cuda.is_bf16_supported()
+    use_bf16 = (dev.type == "cuda") and (torch.cuda.get_device_capability(dev)[0] >= 8) and torch.cuda.is_bf16_supported()
 
     total_done = 0
     total_won = 0
@@ -1318,6 +1705,9 @@ def evaluate_policy(
     i8_list: List[float] = []
     o8_list: List[float] = []
     fac_list: List[float] = []
+    mk_list: List[float] = []
+    bk_list: List[float] = []
+    tur_list: List[float] = []
     et_list: List[float] = []
     dt_list: List[float] = []
     ut_list: List[float] = []
@@ -1334,11 +1724,22 @@ def evaluate_policy(
     ww_sum = 0.0
     wg_sum = 0.0
     wb_sum = 0.0
+    d10_col_list: List[float] = []
+    d10_g8h_list: List[float] = []
+    d10_tur_list: List[float] = []
+    d10_ww_list: List[float] = []
+    d10_et_list: List[float] = []
     max_steps = max(1800, int(3600 // env.dt_decision) + 5)
 
     for _ in range(episodes_batches):
         obs = env.reset()
         finished = torch.zeros(env.B, dtype=torch.bool, device=dev)
+        d10_cap = torch.zeros(env.B, dtype=torch.bool, device=dev)
+        d10_col_acc = torch.zeros(env.B, dtype=torch.float32, device=dev)
+        d10_g8h_acc = torch.zeros(env.B, dtype=torch.float32, device=dev)
+        d10_tur_acc = torch.zeros(env.B, dtype=torch.float32, device=dev)
+        d10_ww_acc = torch.zeros(env.B, dtype=torch.float32, device=dev)
+        d10_et_acc = torch.zeros(env.B, dtype=torch.float32, device=dev)
         won_acc = torch.zeros(env.B, dtype=torch.bool, device=dev)
         sl_acc = torch.zeros(env.B, dtype=torch.bool, device=dev)
         sr_acc = torch.zeros(env.B, dtype=torch.float32, device=dev)
@@ -1358,6 +1759,9 @@ def evaluate_policy(
         ww_acc = torch.zeros(env.B, dtype=torch.float32, device=dev)
         wg_acc = torch.zeros(env.B, dtype=torch.float32, device=dev)
         fac_acc = torch.zeros(env.B, dtype=torch.float32, device=dev)
+        mk_acc = torch.zeros(env.B, dtype=torch.float32, device=dev)
+        bk_acc = torch.zeros(env.B, dtype=torch.float32, device=dev)
+        tur_acc = torch.zeros(env.B, dtype=torch.float32, device=dev)
         et_acc = torch.zeros(env.B, dtype=torch.float32, device=dev)
         dt_acc = torch.zeros(env.B, dtype=torch.float32, device=dev)
         ut_acc = torch.zeros(env.B, dtype=torch.float32, device=dev)
@@ -1392,21 +1796,34 @@ def evaluate_policy(
 
             prev_h_ev = env.hour.clone()
             obs, _rew, done, _info = env.step(act_id, tgt_id)
-            h_adv_ev = env.hour > prev_h_ev
+            dh_ev = (env.hour - prev_h_ev).clamp(min=0)
+            h_adv_ev = dh_ev > 0
             q_act_ev = env.q_rem_h > 0.0
             has_w_q_ev = (q_act_ev & (env.q_kind == Q_WOOD)).any(dim=1)
             has_p_q_ev = (q_act_ev & (env.q_kind == Q_POWER)).any(dim=1)
             has_f_q_ev = (q_act_ev & (env.q_kind == Q_FOOD)).any(dim=1)
             has_h_q_ev = (q_act_ev & (env.q_kind == Q_HOUSING)).any(dim=1)
-            wood_sl = (env.reg_wood_built.sum(dim=1) < 0.5) & (~has_w_q_ev) & (~has_p_q_ev) & (env.stock[:, 1] < 20.0) & (env.energy_free < 4.0 * env.energy_mul)
-            food_sl = (env.hour >= 24) & (env.workers_free < 1.0) & (env.food_free < 4.0) & (env.stock[:, 0] >= 120.0) & (~has_f_q_ev) & (~has_h_q_ev)
+            has_t_q_ev = (q_act_ev & (env.q_kind == 16)).any(dim=1)  # Q_TESLA = 16
+            has_fac_q_ev = (q_act_ev & (env.q_kind == 8)).any(dim=1)  # Q_FACILITY = 8
+            has_et_q_ev = (q_act_ev & (env.q_kind == 9)).any(dim=1)   # Q_ECON_TECH = 9
+            prog_food_ev = has_f_q_ev | has_h_q_ev | has_p_q_ev | has_t_q_ev | ((env.econ_tech == 0) & (has_fac_q_ev | has_et_q_ev))
+            wood_sl = (env.reg_wood_built.sum(dim=1) < 0.5) & (~has_w_q_ev) & (~has_p_q_ev) & (~has_t_q_ev) & (env.stock[:, 1] < 20.0) & (env.energy_free < 4.0 * env.energy_mul)
+            food_sl = (env.hour >= 24) & (env.workers_free < 1.0) & (env.food_free < 4.0) & (env.stock[:, 0] >= 120.0) & (~prog_food_ev)
             ew_sl = (env.hour >= 24) & (env.energy_free < 1.0 * env.energy_mul) & (env.workers_free < 4.0) & (~has_p_q_ev) & (~has_h_q_ev)
             cur_sl = (~finished) & (~done) & (wood_sl | food_sl | ew_sl)
-            if "sl_streak" not in locals():
-                sl_streak = torch.zeros(env.B, dtype=torch.long, device=dev)
-            sl_streak = torch.where(h_adv_ev, torch.where(cur_sl, sl_streak + 1, torch.zeros_like(sl_streak)), sl_streak)
-            # Persistent soft-lock (`>= 2` consecutive time-advancing ticks) measured across ALL evaluation suites
-            sl_acc |= sl_streak >= 2
+            if "sl_hours" not in locals():
+                sl_hours = torch.zeros(env.B, dtype=torch.long, device=dev)
+            sl_hours = torch.where(h_adv_ev, torch.where(cur_sl, sl_hours + dh_ev, torch.zeros_like(sl_hours)), sl_hours)
+            # Persistent soft-lock (`>= 12` consecutive deadlocked game hours = 1.5 econ ticks without recovery!)
+            sl_acc |= sl_hours >= 12
+            hit_d10 = (~d10_cap) & (~finished) & ((env.hour >= 240) | done)
+            if hit_d10.any():
+                d10_cap |= hit_d10
+                d10_col_acc[hit_d10] = env.colonists[hit_d10]
+                d10_g8h_acc[hit_d10] = env._econ_gold_8h()[hit_d10]
+                d10_tur_acc[hit_d10] = ((env.chk_single_dps[hit_d10] + env.chk_aoe_dps[hit_d10]) >= 1.5).float().sum(dim=1)
+                d10_ww_acc[hit_d10] = (env.facility_tier[hit_d10] >= 1).float()
+                d10_et_acc[hit_d10] = env.econ_tech[hit_d10].float()
             newly = done & (~finished)
             if newly.any():
                 finished |= newly
@@ -1428,6 +1845,9 @@ def evaluate_policy(
                 ww_acc[newly] = env.ep_waves_walled[newly]
                 wg_acc[newly] = env.ep_waves_garrisoned[newly]
                 fac_acc[newly] = env.facility_tier[newly].float()
+                mk_acc[newly] = env.market_built[newly].float()
+                bk_acc[newly] = env.bank_built[newly].float()
+                tur_acc[newly] = ((env.chk_single_dps[newly] + env.chk_aoe_dps[newly]) >= 1.5).float().sum(dim=1)
                 et_acc[newly] = env.econ_tech[newly].float()
                 dt_acc[newly] = env.def_tech[newly].float()
                 ut_acc[newly] = env.unit_tech[newly].float()
@@ -1461,6 +1881,9 @@ def evaluate_policy(
             wg_sum += float(wg_acc[finished].sum().item())
             wb_sum += float(br_acc[finished].sum().item())
             fac_list.append(float(fac_acc[finished].mean().item()))
+            mk_list.append(float(mk_acc[finished].mean().item()))
+            bk_list.append(float(bk_acc[finished].mean().item()))
+            tur_list.append(float(tur_acc[finished].mean().item()))
             et_list.append(float(et_acc[finished].mean().item()))
             dt_list.append(float(dt_acc[finished].mean().item()))
             ut_list.append(float(ut_acc[finished].mean().item()))
@@ -1475,6 +1898,12 @@ def evaluate_policy(
         if won_acc.any():
             win_cols.append(float(col_acc[won_acc].mean().item()))
             win_hv.append(float(hv_acc[won_acc].mean().item()))
+        if d10_cap.any():
+            d10_col_list.append(float(d10_col_acc[d10_cap].mean().item()))
+            d10_g8h_list.append(float(d10_g8h_acc[d10_cap].mean().item()))
+            d10_tur_list.append(float(d10_tur_acc[d10_cap].mean().item()))
+            d10_ww_list.append(float(d10_ww_acc[d10_cap].mean().item()))
+            d10_et_list.append(float(d10_et_acc[d10_cap].mean().item()))
 
     wr = total_won / max(1, total_done)
     msr = float(sum(surv_ratios) / max(1, len(surv_ratios)))
@@ -1494,6 +1923,9 @@ def evaluate_policy(
     wg_rate = wg_sum / max(1.0, wf_sum)
     wc_rate = max(0.0, (wf_sum - wb_sum) / max(1.0, wf_sum))
     mfac = float(sum(fac_list) / max(1, len(fac_list)))
+    mmk = float(sum(mk_list) / max(1, len(mk_list)))
+    mbk = float(sum(bk_list) / max(1, len(bk_list)))
+    mtur = float(sum(tur_list) / max(1, len(tur_list)))
     met = float(sum(et_list) / max(1, len(et_list)))
     mdt = float(sum(dt_list) / max(1, len(dt_list)))
     mut = float(sum(ut_list) / max(1, len(ut_list)))
@@ -1522,6 +1954,9 @@ def evaluate_policy(
         "mean_iron_8h": round(mi8, 1),
         "mean_oil_8h": round(mo8, 1),
         "mean_fac_tier": round(mfac, 2),
+        "mean_market": round(mmk, 3),
+        "mean_bank": round(mbk, 3),
+        "mean_turrets": round(mtur, 2),
         "mean_econ_tech": round(met, 2),
         "mean_def_tech": round(mdt, 2),
         "mean_unit_tech": round(mut, 2),
@@ -1541,5 +1976,10 @@ def evaluate_policy(
         "winners_mean_heavy_aoe": round(whv, 2),
         "mean_ally_saves": round(msav, 2),
         "mean_ally_revivals": round(mrev, 2),
+        "d10_col": round(float(sum(d10_col_list) / max(1, len(d10_col_list))), 1) if d10_col_list else 0.0,
+        "d10_g8h": round(float(sum(d10_g8h_list) / max(1, len(d10_g8h_list))), 1) if d10_g8h_list else 0.0,
+        "d10_tur": round(float(sum(d10_tur_list) / max(1, len(d10_tur_list))), 2) if d10_tur_list else 0.0,
+        "d10_ww": round(float(sum(d10_ww_list) / max(1, len(d10_ww_list))), 2) if d10_ww_list else 0.0,
+        "d10_et": round(float(sum(d10_et_list) / max(1, len(d10_et_list))), 2) if d10_et_list else 0.0,
         "composite_rank_score": comp,
     }
