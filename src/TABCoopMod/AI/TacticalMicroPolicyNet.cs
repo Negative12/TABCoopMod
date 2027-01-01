@@ -10,8 +10,9 @@ using TABCoopMod.Core;
 namespace TABCoopMod.AI
 {
     /// <summary>
-    /// Zero-dependency pure C# float32 inference engine for Micro v9b (<c>MicroV7PolicyNet</c> pure-physics
-    /// architecture, <c>triage_head</c> stripped for Tactical Adjutant unit-micro assist).
+    /// Zero-dependency pure C# float32 inference engine for Micro v10g (<c>MicroV7PolicyNet</c> pure-physics
+    /// marginal-noise architecture, <c>triage_head</c> stripped for Tactical Adjutant unit-micro assist;
+    /// forward-compatible with 55-dim v11+ weights).
     ///
     /// Evaluates dynamic-N decentralized unit observations:
     ///   - <c>self_feat [52]</c> (16-ray passability, per-unit deconflicted alert, UI-honest wave cues, next-shot wake risk)
@@ -28,6 +29,7 @@ namespace TABCoopMod.AI
     public sealed class TacticalMicroPolicyNet
     {
         public const int SelfFeatDim = 52;
+        public const int SelfFeatDim55 = 55;
         public const int KEnemy = 16;
         public const int EnemyFeatDim = 14;
         public const int KAlly = 8;
@@ -86,7 +88,7 @@ namespace TABCoopMod.AI
             0.35f, 0.40f, 0.55f, 0.70f, 0.90f, 1.10f, 1.35f, 1.60f, 1.85f, 2.10f, 2.35f, 2.50f
         };
 
-        public const string EmbeddedResourceName = "TABCoopMod.Resources.tab_exp_micro_v9b.tbm";
+        public const string EmbeddedResourceName = "TABCoopMod.Resources.tab_exp_micro_v10g.tbm";
 
         static TacticalMicroPolicyNet()
         {
@@ -287,13 +289,22 @@ namespace TABCoopMod.AI
 
         public int ParameterCount { get; }
         public uint BinaryFormatVersion { get; }
+        public int SelfFeatureDim { get; }
+        public bool SupportsVanilla55 => SelfFeatureDim >= SelfFeatDim55;
 
         private TacticalMicroPolicyNet(Dictionary<string, (int[] Shape, float[] Data)> tensors, int paramCount, uint formatVersion)
         {
             ParameterCount = paramCount;
             BinaryFormatVersion = formatVersion;
 
-            _selfEnc0 = GetLinear(tensors, "self_enc.0", DModel, SelfFeatDim);
+            int selfInDim = tensors.TryGetValue("self_enc.0.weight", out var sw) && sw.Shape.Length == 2
+                ? sw.Shape[1]
+                : SelfFeatDim;
+            if (selfInDim != SelfFeatDim && selfInDim != SelfFeatDim55)
+                throw new InvalidDataException($"Unsupported micro policy self_feat dim={selfInDim} (expected 52 or 55).");
+            SelfFeatureDim = selfInDim;
+
+            _selfEnc0 = GetLinear(tensors, "self_enc.0", DModel, selfInDim);
             _selfEnc1 = GetLayerNorm(tensors, "self_enc.1", DModel);
             _selfEnc3 = GetLinear(tensors, "self_enc.3", DModel, DModel);
             _selfEnc4 = GetLayerNorm(tensors, "self_enc.4", DModel);
@@ -420,8 +431,9 @@ namespace TABCoopMod.AI
                     totalParams += elems;
                 }
 
-                ModLogger.Info($"[TacticalMicroPolicyNet] Loaded Micro v9b neural policy (fmt=TBM4 v{version}, d={dModel}, {count} tensors, {totalParams} params).");
-                return new TacticalMicroPolicyNet(dict, totalParams, version);
+                var net = new TacticalMicroPolicyNet(dict, totalParams, version);
+                ModLogger.Info($"[TacticalMicroPolicyNet] Loaded Micro v10g neural policy (fmt=TBM4 v{version}, d={dModel}, sf={net.SelfFeatureDim}, {count} tensors, {totalParams} params).");
+                return net;
             }
         }
 
@@ -777,7 +789,7 @@ namespace TABCoopMod.AI
             for (int i = 0; i < numUnits; i++)
             {
                 EvaluateUnitAllOutputs(
-                    selfFeat, i * SelfFeatDim,
+                    selfFeat, i * SelfFeatureDim,
                     enemyTokens, i * KEnemy * EnemyFeatDim,
                     enemyMask, i * KEnemy,
                     allyTokens, i * KAlly * AllyFeatDim,

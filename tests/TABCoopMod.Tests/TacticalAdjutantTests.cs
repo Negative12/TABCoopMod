@@ -18,21 +18,23 @@ namespace TABCoopMod.Tests
             string dir = AppDomain.CurrentDomain.BaseDirectory;
             for (int depth = 0; depth < 7 && !string.IsNullOrEmpty(dir); depth++)
             {
-                string cand = Path.Combine(dir, "tests", "TABCoopMod.Tests", "Fixtures", "micro_v9_golden.bin");
+                string cand = Path.Combine(dir, "tests", "TABCoopMod.Tests", "Fixtures", "micro_v10g_golden.bin");
                 if (File.Exists(cand)) return cand;
-                string candLocal = Path.Combine(dir, "Fixtures", "micro_v9_golden.bin");
+                string candLocal = Path.Combine(dir, "Fixtures", "micro_v10g_golden.bin");
                 if (File.Exists(candLocal)) return candLocal;
                 dir = Path.GetDirectoryName(dir);
             }
-            throw new FileNotFoundException("Could not locate Fixtures/micro_v9_golden.bin");
+            throw new FileNotFoundException("Could not locate Fixtures/micro_v10g_golden.bin");
         }
 
         [Fact]
-        public void TacticalMicroPolicyNet_V9bPurePhysicsWeights_MatchOnnxRuntimeGoldenOutputs()
+        public void TacticalMicroPolicyNet_V10gMarginalCqbWeights_MatchOnnxRuntimeGoldenOutputs()
         {
             TacticalMicroPolicyNet net = TacticalMicroPolicyNet.Default;
             Assert.NotNull(net);
             Assert.Equal(4u, net.BinaryFormatVersion);
+            Assert.Equal(52, net.SelfFeatureDim);
+            Assert.False(net.SupportsVanilla55);
             Assert.Equal(823412, net.ParameterCount);
 
             byte[] raw = File.ReadAllBytes(FindGoldenFixturePath());
@@ -338,7 +340,7 @@ namespace TABCoopMod.Tests
         }
 
         [Fact]
-        public void ComputeNextShotWakeRisk_EncodesVanillaHearingAndDeafGiant()
+        public void ComputeNextShotWakeRisk_EncodesMarginalVanillaHearingAndDeafGiant()
         {
             // 1. Deaf Giant (EType=6) & already-awake Runner produce 0 wake risk
             var safeEnemies = new List<TacticalAdjutantManager.EnemyObsItem>
@@ -349,7 +351,7 @@ namespace TABCoopMod.Tests
             float riskSafe = TacticalAdjutantManager.ComputeNextShotWakeRisk(50f, 50f, 15f, 10f, 1.0f, safeEnemies);
             Assert.Equal(0f, riskSafe);
 
-            // 2. Sleeping Mutant (EType=5, risk_w=5.0, alpha=10.0) at 16c creates high Sniper wake risk vs quiet Ranger
+            // 2. Sleeping Mutant (EType=5, risk_w=5.0, alpha=10.0) at 16c: Sniper > Ranger, Desert > Temperate
             var mutantOnly = new List<TacticalAdjutantManager.EnemyObsItem>
             {
                 new TacticalAdjutantManager.EnemyObsItem { X = 66f, Y = 50f, EType = 5, Awake = false }
@@ -360,6 +362,82 @@ namespace TABCoopMod.Tests
             Assert.True(rangerRisk > 0f);
             Assert.True(sniperRisk > rangerRisk);
             Assert.True(desertRisk > sniperRisk);
+
+            // 3. Marginal wake delta under loud ambient building-bite siren:
+            // When ambient noise already saturates p_cur=1.0 for a nearby Runner (d=5c, alpha=3, coef=0.024 -> la>=42 => p_cur=1.0),
+            // a silent Ranger firing (+1) has ZERO marginal wake delta instead of being scared into fleeing!
+            var nearRunner = new List<TacticalAdjutantManager.EnemyObsItem>
+            {
+                new TacticalAdjutantManager.EnemyObsItem { X = 55f, Y = 50f, EType = 1, Awake = false }
+            };
+            float marginalUnderSiren = TacticalAdjutantManager.ComputeNextShotWakeRisk(50f, 50f, 50f, 1f, 1.0f, nearRunner);
+            Assert.Equal(0f, marginalUnderSiren);
+
+            // 4. Exact vanilla DoomVillage ActivityAwareness = 5.0 (d=10c, laCur=0, shotAct=10 -> p_next=0.10, riskW=5.0 -> exp=0.50 -> ln(1+2)/2.5)
+            var doomOnly = new List<TacticalAdjutantManager.EnemyObsItem>
+            {
+                new TacticalAdjutantManager.EnemyObsItem { X = 60f, Y = 50f, EType = 7, Awake = false }
+            };
+            float doomRisk = TacticalAdjutantManager.ComputeNextShotWakeRisk(50f, 50f, 0f, 10f, 1.3f, doomOnly);
+            float expectedDoom = (float)(Math.Log(1.0 + 0.50 * 4.0) / 2.5);
+            Assert.InRange(doomRisk, expectedDoom - 1e-4f, expectedDoom + 1e-4f);
+        }
+
+        [Fact]
+        public void ComputeBldgPathDetour_RoutesAroundMountainRidgeAndSkipsBfsWhenOpen()
+        {
+            const int N = 128;
+            var bPos = new PointF(70f, 64f);
+            var units = new[] { new PointF(58f, 64f), new PointF(74f, 64f) };
+            var cache = new Dictionary<int, TacticalAdjutantManager.CachedBldgPathField>();
+
+            // 1. Open terrain: straight-line ray passes -> returns false with exact Euclidean distance & zero cache entries
+            bool blkOpen = TacticalAdjutantManager.ComputeBldgPathDetour(
+                bPos, units, N, (x, y) => true, 1000L, cache,
+                out float[] openDists, out PointF[] openDirs, out bool[] openBlk);
+            Assert.False(blkOpen);
+            Assert.Empty(cache);
+            Assert.InRange(openDists[0], 11.99f, 12.01f);
+            Assert.InRange(openDirs[0].X, 0.99f, 1.01f);
+            Assert.False(openBlk[0]);
+
+            // 2. Vertical mountain ridge at x=64, y=58..69 blocking unit 0 (58,64) from building (70,64),
+            //    while unit 1 (74,64) has a clear line of sight on the East side of the ridge!
+            bool IsPassable(int x, int y) => !(x == 64 && y >= 58 && y <= 69);
+
+            bool blkRidge = TacticalAdjutantManager.ComputeBldgPathDetour(
+                bPos, units, N, IsPassable, 1000L, cache,
+                out float[] ridgeDists, out PointF[] ridgeDirs, out bool[] ridgeBlk);
+            Assert.True(blkRidge);
+            Assert.Single(cache);
+            Assert.True(ridgeBlk[0]);
+            Assert.False(ridgeBlk[1]);
+            Assert.True(ridgeDists[0] > 15.0f, $"Expected around-ridge path distance > 15c (vs 12c Euclidean), got {ridgeDists[0]:F2}");
+            Assert.True(Math.Abs(ridgeDirs[0].Y) > 0.30f, $"Expected detour heading around ridge tip (|dy| > 0.30), got ({ridgeDirs[0].X:F2}, {ridgeDirs[0].Y:F2})");
+            Assert.InRange(ridgeDists[1], 3.99f, 4.01f);
+
+            // 3. Cached query within 15s TTL reuses the distance field and returns identical results
+            bool blkCached = TacticalAdjutantManager.ComputeBldgPathDetour(
+                bPos, units, N, IsPassable, 5000L, cache,
+                out float[] cachedDists, out PointF[] cachedDirs, out _);
+            Assert.True(blkCached);
+            Assert.Equal(ridgeDists[0], cachedDists[0]);
+            Assert.Equal(ridgeDirs[0], cachedDirs[0]);
+        }
+
+        [Fact]
+        public void ComputeBuildingHpRatio_SupportsBothLegacyAndVanillaDeffensesLife()
+        {
+            // Legacy 52-dim (v9b/v10g): plain hp / maxHp
+            Assert.InRange(TacticalAdjutantManager.ComputeBuildingHpRatio("TentHouse", 45, 60f, false), 0.749f, 0.751f);
+            Assert.InRange(TacticalAdjutantManager.ComputeBuildingHpRatio("CommandCenter", 2500, 5000f, false), 0.499f, 0.501f);
+
+            // Pure-vanilla 55-dim (v11+): exact DeffensesLife remaining ratio (1.0 full -> 0.0 at infection threshold!)
+            Assert.InRange(TacticalAdjutantManager.ComputeBuildingHpRatio("TentHouse", 60, 60f, true), 0.999f, 1.001f);
+            Assert.InRange(TacticalAdjutantManager.ComputeBuildingHpRatio("TentHouse", 52, 60f, true), 0.46f, 0.47f); // (52-45)/15
+            Assert.Equal(0f, TacticalAdjutantManager.ComputeBuildingHpRatio("TentHouse", 45, 60f, true));             // 15 dmg = infected!
+            Assert.InRange(TacticalAdjutantManager.ComputeBuildingHpRatio("CommandCenter", 3750, 5000f, true), 0.499f, 0.501f);
+            Assert.Equal(0f, TacticalAdjutantManager.ComputeBuildingHpRatio("CommandCenter", 2500, 5000f, true));     // 2500 dmg = infected!
         }
 
         [Fact]
