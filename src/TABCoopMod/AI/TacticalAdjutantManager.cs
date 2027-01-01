@@ -53,7 +53,7 @@ namespace TABCoopMod.AI
     }
 
     /// <summary>
-    /// Client-local Tactical Adjutant squad &amp; neural combat micro-operation controller (Micro v10g marginal-CQB,
+    /// Client-local Tactical Adjutant squad &amp; neural combat micro-operation controller (Micro v10f sense-pure,
     /// forward-compatible with 55-dim v11+ weights) supporting Singleplayer, Co-op Archon, and Co-op Multi-Faction modes.
     ///
     /// Architecture &amp; Iron-Law Compliance:
@@ -323,6 +323,13 @@ namespace TABCoopMod.AI
             public float X;
             public float Y;
             public float RadiusSq;
+        }
+
+        internal struct HaloSleeperItem
+        {
+            public float X;
+            public float Y;
+            public int EType; // 0..7 (5=Mutant, 6=Giant[deaf], 7=DoomVillage)
         }
 
         public static bool MasterPaused { get; private set; }
@@ -1615,6 +1622,8 @@ namespace TABCoopMod.AI
             HashSet<ulong> playerBuildingIds;
             List<EnemyObsItem> allVisibleEnemies;
             List<PointF> doomBuildings;
+            Dictionary<ulong, float> bldgApproachDist;
+            List<HaloSleeperItem> haloUnexpSleepers;
             DXEntity primaryCc = null;
             float noiseMul;
 
@@ -1657,7 +1666,38 @@ namespace TABCoopMod.AI
                 playerBuildingIds = new HashSet<ulong>();
                 allVisibleEnemies = new List<EnemyObsItem>(128);
                 doomBuildings = new List<PointF>(8);
+                bldgApproachDist = new Dictionary<ulong, float>(16);
+                haloUnexpSleepers = new List<HaloSleeperItem>(64);
                 var observedHazardIds = new HashSet<ulong>();
+
+                // Narrow-blurred senseHalo AABB over active managed combat units (<= 26c acoustic hearing boundary;
+                // strictly aggregated scalar wake deltas & building approach distance — ZERO hidden enemy tokens!)
+                float unitMinX = float.MaxValue, unitMaxX = float.MinValue;
+                float unitMinY = float.MaxValue, unitMaxY = float.MinValue;
+                bool hasUnitAabb = false;
+                for (int s = 0; s < _squads.Count; s++)
+                {
+                    AdjutantSquad sqAabb = _squads[s];
+                    if (sqAabb.Mode == AdjutantSquadMode.Paused || sqAabb.UnitIds.Count == 0) continue;
+                    foreach (ulong uid in sqAabb.UnitIds)
+                    {
+                        DXEntity ue = game.GetEntityByID(uid);
+                        if (ue == null || ue.Disposed || !ue.InScene) continue;
+                        PointF up = ue.Position;
+                        if (up.X < unitMinX) unitMinX = up.X;
+                        if (up.X > unitMaxX) unitMaxX = up.X;
+                        if (up.Y < unitMinY) unitMinY = up.Y;
+                        if (up.Y > unitMaxY) unitMaxY = up.Y;
+                        hasUnitAabb = true;
+                    }
+                }
+
+                var vulnBldgIds = new List<ulong>(48);
+                var vulnBldgX = new List<float>(48);
+                var vulnBldgY = new List<float>(48);
+                float colMinX = float.MaxValue, colMaxX = float.MinValue;
+                float colMinY = float.MaxValue, colMaxY = float.MinValue;
+                bool hasColAabb = false;
 
                 // 1. Indexed Structure scan: player buildings/traps/walls + explored CInfectionNest DoomVillages (EType=7)
                 Type tStruct = _typeStructure ?? GameBridge.TypeStructure;
@@ -1709,6 +1749,14 @@ namespace TABCoopMod.AI
                             if (tn == "CommandCenter")
                             {
                                 if (primaryCc == null) primaryCc = e;
+                                vulnBldgIds.Add(e.ID);
+                                vulnBldgX.Add(e.Position.X);
+                                vulnBldgY.Add(e.Position.Y);
+                                if (e.Position.X < colMinX) colMinX = e.Position.X;
+                                if (e.Position.X > colMaxX) colMaxX = e.Position.X;
+                                if (e.Position.Y < colMinY) colMinY = e.Position.Y;
+                                if (e.Position.Y > colMaxY) colMaxY = e.Position.Y;
+                                hasColAabb = true;
                                 continue;
                             }
 
@@ -1734,6 +1782,17 @@ namespace TABCoopMod.AI
                             float kindCode = ((tn == "Ballista" || tn == "ShockingTower" || tn == "Executor") && GameBridge.IsEntityEnabled(e))
                                 ? 0.5f
                                 : 0.0f;
+                            if (kindCode <= 0.25f && !VisionTowerTypes.Contains(tn))
+                            {
+                                vulnBldgIds.Add(e.ID);
+                                vulnBldgX.Add(e.Position.X);
+                                vulnBldgY.Add(e.Position.Y);
+                                if (e.Position.X < colMinX) colMinX = e.Position.X;
+                                if (e.Position.X > colMaxX) colMaxX = e.Position.X;
+                                if (e.Position.Y < colMinY) colMinY = e.Position.Y;
+                                if (e.Position.Y > colMaxY) colMaxY = e.Position.Y;
+                                hasColAabb = true;
+                            }
                             _buildingUnderAttack.TryGetValue(e.ID, out float ua);
                             ownBuildings.Add(new BldgObsItem
                             {
@@ -1753,7 +1812,10 @@ namespace TABCoopMod.AI
                         int ey = Math.Max(0, Math.Min(nCells - 1, e.CellY));
                         int cellIdx = ey * nCells + ex;
                         bool isExplored = fullReveal || (exploredArr != null && cellIdx >= 0 && cellIdx < exploredArr.Length && exploredArr[cellIdx] != UnexploredArgb);
-                        if (!isExplored) continue;
+                        bool inNestHaloAabb = !isExplored && hasUnitAabb
+                            && e.Position.X >= unitMinX - 26.5f && e.Position.X <= unitMaxX + 26.5f
+                            && e.Position.Y >= unitMinY - 26.5f && e.Position.Y <= unitMaxY + 26.5f;
+                        if (!isExplored && !inNestHaloAabb) continue;
 
                         if (_typeInfectionNest != null && e.Components != null)
                         {
@@ -1770,6 +1832,17 @@ namespace TABCoopMod.AI
                             {
                                 int nHp = GameBridge.GetLifeValue(e);
                                 if (nHp <= 0) continue;
+                                if (!isExplored)
+                                {
+                                    // Unexplored DoomVillage acoustic intuition only (<= 26c; never added to enemy tokens!)
+                                    haloUnexpSleepers.Add(new HaloSleeperItem
+                                    {
+                                        X = e.Position.X,
+                                        Y = e.Position.Y,
+                                        EType = 7
+                                    });
+                                    continue;
+                                }
                                 doomBuildings.Add(e.Position);
                                 bool isWatched = fullReveal || (visibleArr != null && cellIdx >= 0 && cellIdx < visibleArr.Length && visibleArr[cellIdx] != ShadowUnwatchedArgb);
                                 float nMaxHp = ReadEntityMaxHp(e, nHp, 1000f);
@@ -1803,13 +1876,79 @@ namespace TABCoopMod.AI
                         int ey = Math.Max(0, Math.Min(nCells - 1, e.CellY));
                         int cellIdx = ey * nCells + ex;
                         bool isExplored = fullReveal || (exploredArr != null && cellIdx >= 0 && cellIdx < exploredArr.Length && exploredArr[cellIdx] != UnexploredArgb);
-                        if (!isExplored) continue;
+                        bool isWatched = isExplored && (fullReveal || (visibleArr != null && cellIdx >= 0 && cellIdx < visibleArr.Length && visibleArr[cellIdx] != ShadowUnwatchedArgb));
 
-                        bool isWatched = fullReveal || (visibleArr != null && cellIdx >= 0 && cellIdx < visibleArr.Length && visibleArr[cellIdx] != ShadowUnwatchedArgb);
                         if (!isWatched)
                         {
-                            // Strictly zero live gray-fog position tracking! Only previously spotted Mutant/Giant
-                            // stay remembered at their FROZEN last-watched coordinates until that cell is re-watched.
+                            // Strictly zero live gray/black-fog enemy tokens! Only compute approved narrow-blurred
+                            // senseHalo scalars (1:1 with ControlServer.cs):
+                            //   A) Unexplored sleeping zombie within 26.5c of managed units -> marginal wake delta (sf[51])
+                            //   B) Unwatched approaching zombie within 8.5c of a fragile building -> bldgApproachDist
+                            PointF zp = e.Position;
+                            bool checkAcoustic = !isExplored && hasUnitAabb
+                                && zp.X >= unitMinX - 26.5f && zp.X <= unitMaxX + 26.5f
+                                && zp.Y >= unitMinY - 26.5f && zp.Y <= unitMaxY + 26.5f;
+                            bool checkApproach = hasColAabb
+                                && zp.X >= colMinX - 8.6f && zp.X <= colMaxX + 8.6f
+                                && zp.Y >= colMinY - 8.6f && zp.Y <= colMaxY + 8.6f;
+                            if (!checkAcoustic && !checkApproach)
+                                continue;
+
+                            int nearBi = -1;
+                            float nearDSq = 72.25f; // 8.5^2
+                            if (checkApproach)
+                            {
+                                for (int bi = 0; bi < vulnBldgIds.Count; bi++)
+                                {
+                                    float dxB = vulnBldgX[bi] - zp.X;
+                                    float dyB = vulnBldgY[bi] - zp.Y;
+                                    float dsq = dxB * dxB + dyB * dyB;
+                                    if (dsq < nearDSq)
+                                    {
+                                        nearDSq = dsq;
+                                        nearBi = bi;
+                                    }
+                                }
+                            }
+                            if (!checkAcoustic && nearBi < 0)
+                                continue;
+
+                            if (GameBridge.GetLifeValue(e) <= 0)
+                                continue;
+
+                            GameBridge.GetEntityCombatAndMoveTargets(e, out ulong haloTgtId, out float haloMoveX, out float haloMoveY);
+                            bool haloMoving = !float.IsNaN(haloMoveX) && !float.IsNaN(haloMoveY)
+                                && ((haloMoveX - zp.X) * (haloMoveX - zp.X) + (haloMoveY - zp.Y) * (haloMoveY - zp.Y)) > 0.0625f;
+
+                            if (checkAcoustic && haloTgtId == 0UL && !haloMoving)
+                            {
+                                haloUnexpSleepers.Add(new HaloSleeperItem
+                                {
+                                    X = zp.X,
+                                    Y = zp.Y,
+                                    EType = GetCachedZombieEType(e.GetType())
+                                });
+                            }
+
+                            if (nearBi >= 0)
+                            {
+                                bool approaching = haloTgtId > 0UL;
+                                if (!approaching && haloMoving)
+                                {
+                                    float mvDx = haloMoveX - zp.X;
+                                    float mvDy = haloMoveY - zp.Y;
+                                    float bDx = vulnBldgX[nearBi] - zp.X;
+                                    float bDy = vulnBldgY[nearBi] - zp.Y;
+                                    approaching = (mvDx * bDx + mvDy * bDy) > 0f;
+                                }
+                                if (approaching)
+                                {
+                                    ulong bid = vulnBldgIds[nearBi];
+                                    float dist = (float)Math.Sqrt(nearDSq);
+                                    if (!bldgApproachDist.TryGetValue(bid, out float prevD) || dist < prevD)
+                                        bldgApproachDist[bid] = dist;
+                                }
+                            }
                             continue;
                         }
 
@@ -2008,6 +2147,7 @@ namespace TABCoopMod.AI
             }
 
             PointF defaultHome = primaryCc != null ? primaryCc.Position : new PointF(nCells * 0.5f, nCells * 0.5f);
+            ulong primaryCcId = primaryCc != null ? primaryCc.ID : 0UL;
             float ccHpRatio = primaryCc != null
                 ? ComputeBuildingHpRatio("CommandCenter", GameBridge.GetLifeValue(primaryCc), 5000f, useDefLifeRatio)
                 : 1.0f;
@@ -2022,8 +2162,9 @@ namespace TABCoopMod.AI
 
                 EvaluateAndDispatchSquad(
                     sq, policy, game, nCells, nowGameMs, dtSec, noiseMul,
-                    defaultHome, ccHpRatio, ccUnderAtk,
+                    defaultHome, primaryCcId, ccHpRatio, ccUnderAtk,
                     ownBuildings, ownTraps, ownWalls, solidObstacles, playerBuildingIds, allVisibleEnemies, doomBuildings,
+                    bldgApproachDist, haloUnexpSleepers,
                     fullReveal, exploredArr, visibleArr, activityGrid, layerTerrain, layerObjects);
             }
         }
@@ -2037,6 +2178,7 @@ namespace TABCoopMod.AI
             float dtSec,
             float noiseMul,
             PointF ccHome,
+            ulong primaryCcId,
             float ccHpRatio,
             float ccUnderAtk,
             List<BldgObsItem> ownBuildings,
@@ -2046,6 +2188,8 @@ namespace TABCoopMod.AI
             HashSet<ulong> playerBuildingIds,
             List<EnemyObsItem> allVisibleEnemies,
             List<PointF> doomBuildings,
+            Dictionary<ulong, float> bldgApproachDist,
+            List<HaloSleeperItem> haloUnexpSleepers,
             bool fullReveal,
             int[] exploredArr,
             int[] visibleArr,
@@ -2336,8 +2480,8 @@ namespace TABCoopMod.AI
                     // Exact 1:1 honest TAB aggro detection matching live_neural_micro.py (_build_tensors_v7)
                     eo.Awake = hasTgtVis
                             || (isWat && spd >= 0.85f)
-                            || (isWat && minBD <= 13.5f && bAppSpd >= 0.30f)
-                            || (isWat && minUD <= 7.5f && uAppSpd >= 0.32f)
+                            || (isWat && minBD <= 13.5f && bAppSpd >= 0.18f)
+                            || (isWat && minUD <= 7.5f && uAppSpd >= 0.22f)
                             || eo.HpRatio < 0.99f
                             || (isWat && minUD <= 5.0f)
                             || (isWat && minBD <= 5.0f)
@@ -2363,7 +2507,9 @@ namespace TABCoopMod.AI
             SelectTopBuildingsV7(
                 bOrigin, ccHpRatio, scopedCcUAtk,
                 scopeBldgs, scopeTraps, enemies, activeBldgEnemyMask,
-                bPos, bHpR, bUAtk, bKindCode, bMask, bMinED);
+                bPos, bHpR, bUAtk, bKindCode, bMask, bMinED,
+                bldgApproachDist,
+                (ccInScope && !isCustomSector) ? primaryCcId : 0UL);
 
             // Hoist per-squad terrain/fog predicates once (shared with 2D detour BFS & 16-ray passability)
             Func<int, int, bool> isTerrainPassable = (px, py) => IsCellPassableLive(layerTerrain, layerObjects, nCells, px, py);
@@ -2661,7 +2807,7 @@ namespace TABCoopMod.AI
                 _sfBuf[sfOff + 48] = useWaveCues ? _cachedWaveHasDir : 0f;
                 _sfBuf[sfOff + 49] = useWaveCues ? _cachedWaveCountdown : 1.0f;
                 _sfBuf[sfOff + 50] = Clamp(mobileSleepCount / 35f, 0f, 1.5f);
-                _sfBuf[sfOff + 51] = ComputeNextShotWakeRisk(u.X, u.Y, u.Noise, u.ShotActivity, noiseMul, enemies);
+                _sfBuf[sfOff + 51] = ComputeNextShotWakeRisk(u.X, u.Y, u.Noise, u.ShotActivity, noiseMul, enemies, haloUnexpSleepers);
 
                 // Top-16 enemies: slots 0..7 nearest self; in SemiAuto slots 8..13 base-threatening + 14..15 reserved hazards (EType >= 5)
                 if (mE > 0)
@@ -2868,7 +3014,7 @@ namespace TABCoopMod.AI
                 if (TryComputeLateralUnstickStep(u, enemies, _sfBuf, sfOff, nowGameMs, out PointF unstickRaw, out byte unstickKind))
                 {
                     _unitFocusTargetId.Remove(u.Id);
-                    PointF safeDetour = ClampTargetWithGuardrails(sq, u, unstickRaw, anchorHome, nCells, exploredArr, doomBuildings, solidObstacles);
+                    PointF safeDetour = ClampTargetWithGuardrails(sq, u, unstickRaw, nCells, exploredArr, doomBuildings, solidObstacles);
                     _unitV9CmdKind[u.Id] = unstickKind;
                     _unitV9CmdTarget[u.Id] = safeDetour;
                     AddToSpatialBatch(unstickKind == 1 ? movBatches : atkBatches, safeDetour, u.Id);
@@ -2908,7 +3054,7 @@ namespace TABCoopMod.AI
                 if (cmd == TacticalMicroPolicyNet.CmdMoveTo)
                 {
                     PointF rawPt = new PointF(u.X + cmdDx[i], u.Y + cmdDy[i]);
-                    PointF safePt = ClampTargetWithGuardrails(sq, u, rawPt, anchorHome, nCells, exploredArr, doomBuildings, solidObstacles);
+                    PointF safePt = ClampTargetWithGuardrails(sq, u, rawPt, nCells, exploredArr, doomBuildings, solidObstacles);
                     _unitV9CmdKind[u.Id] = 1;
                     _unitV9CmdTarget[u.Id] = safePt;
                     _unitFocusTargetId.Remove(u.Id);
@@ -2923,7 +3069,7 @@ namespace TABCoopMod.AI
                 if (cmd == TacticalMicroPolicyNet.CmdAttackMove)
                 {
                     PointF rawPt = new PointF(u.X + cmdDx[i], u.Y + cmdDy[i]);
-                    PointF safePt = ClampTargetWithGuardrails(sq, u, rawPt, anchorHome, nCells, exploredArr, doomBuildings, solidObstacles);
+                    PointF safePt = ClampTargetWithGuardrails(sq, u, rawPt, nCells, exploredArr, doomBuildings, solidObstacles);
                     _unitV9CmdKind[u.Id] = 2;
                     _unitV9CmdTarget[u.Id] = safePt;
                     _unitFocusTargetId.Remove(u.Id);
@@ -2942,8 +3088,8 @@ namespace TABCoopMod.AI
                             break;
                         }
                     }
-                    long atkCdMs = inFireRng ? 2000L : 1150L;
-                    float atkTol = inFireRng ? 5.0f : 2.5f;
+                    long atkCdMs = inFireRng ? 2000L : 750L;
+                    float atkTol = inFireRng ? 5.0f : 1.5f;
                     if (CanIssueUnitCmd(u.Id, 2, safePt.X, safePt.Y, nowGameMs, atkCdMs, atkTol))
                         AddToSpatialBatch(atkBatches, safePt, u.Id);
                     continue;
@@ -2983,7 +3129,7 @@ namespace TABCoopMod.AI
                     else
                     {
                         _unitFocusTargetId.Remove(u.Id);
-                        PointF safePt = ClampTargetWithGuardrails(sq, u, ep, anchorHome, nCells, exploredArr, doomBuildings, solidObstacles);
+                        PointF safePt = ClampTargetWithGuardrails(sq, u, ep, nCells, exploredArr, doomBuildings, solidObstacles);
                         if (CanIssueUnitCmd(u.Id, 2, safePt.X, safePt.Y, nowGameMs, 500L, 1.5f))
                             AddToSpatialBatch(atkBatches, safePt, u.Id);
                     }
@@ -3085,7 +3231,9 @@ namespace TABCoopMod.AI
             float[] bUAtk,
             float[] bKindCode,
             bool[] bMask,
-            float[] bMinED)
+            float[] bMinED,
+            IReadOnlyDictionary<ulong, float> bldgApproachDist = null,
+            ulong originId = 0UL)
         {
             for (int b = 0; b < TacticalMicroPolicyNet.KBldg; b++)
             {
@@ -3102,7 +3250,10 @@ namespace TABCoopMod.AI
             bUAtk[0] = originUnderAtk;
             bKindCode[0] = 1.0f;
             bMask[0] = true;
-            bMinED[0] = ComputeMinActiveEnemyDist(origin.X, origin.Y, enemies, activeBldgEnemyMask);
+            float origEd = ComputeMinActiveEnemyDist(origin.X, origin.Y, enemies, activeBldgEnemyMask);
+            if (originId != 0UL && bldgApproachDist != null && bldgApproachDist.TryGetValue(originId, out float origApp) && origApp < origEd)
+                origEd = origApp;
+            bMinED[0] = origEd;
 
             int estCap = (buildings != null ? buildings.Count : 0) + (traps != null ? traps.Count : 0);
             if (estCap == 0)
@@ -3121,6 +3272,8 @@ namespace TABCoopMod.AI
 
                     float dOrig = Hypot(b.X - origin.X, b.Y - origin.Y);
                     float ed = ComputeMinActiveEnemyDist(b.X, b.Y, enemies, activeBldgEnemyMask);
+                    if (isCiv && bldgApproachDist != null && bldgApproachDist.TryGetValue(b.Id, out float bApp) && bApp < ed)
+                        ed = bApp;
                     float score = b.UnderAtk * 100f
                                 + (1f - b.HpRatio) * 40f
                                 + Math.Max(0f, 20f - ed) * 2f
@@ -3503,9 +3656,12 @@ namespace TABCoopMod.AI
             float unitCellNoise,
             float unitShotActivity,
             float noiseMul,
-            IReadOnlyList<EnemyObsItem> enemies)
+            IReadOnlyList<EnemyObsItem> enemies,
+            IReadOnlyList<HaloSleeperItem> haloUnexpSleepers = null)
         {
-            if (enemies == null || enemies.Count == 0)
+            bool hasVis = enemies != null && enemies.Count > 0;
+            bool hasHalo = haloUnexpSleepers != null && haloUnexpSleepers.Count > 0;
+            if (!hasVis && !hasHalo)
                 return 0f;
 
             float visMul = noiseMul >= 1.25f ? 1.10f : 1.0f;
@@ -3513,30 +3669,61 @@ namespace TABCoopMod.AI
             float laNext = laCur + Math.Max(0f, unitShotActivity);
             float expWakes = 0f;
 
-            for (int ei = 0; ei < enemies.Count; ei++)
+            if (hasVis)
             {
-                EnemyObsItem eo = enemies[ei];
-                if (eo.Awake) continue; // Sleeping mobile zombies & undamaged DoomVillages only
-                int et = eo.EType;
-                if (et < 0 || et >= EnemyAggroRange.Length) continue;
+                for (int ei = 0; ei < enemies.Count; ei++)
+                {
+                    EnemyObsItem eo = enemies[ei];
+                    if (eo.Awake) continue; // Sleeping mobile zombies & undamaged DoomVillages only
+                    int et = eo.EType;
+                    if (et < 0 || et >= EnemyAggroRange.Length) continue;
 
-                float alpha = EnemyActivityAwareness[et];
-                if (alpha <= 0f) continue; // Giant (EType=6) is deaf
+                    float alpha = EnemyActivityAwareness[et];
+                    if (alpha <= 0f) continue; // Giant (EType=6) is deaf
 
-                float hearR = EnemyAggroRange[et] * visMul * 4.0f;
-                float dx = eo.X - ux;
-                float dy = eo.Y - uy;
-                float d2Raw = dx * dx + dy * dy;
-                if (d2Raw > hearR * hearR) continue;
+                    float hearR = EnemyAggroRange[et] * visMul * 4.0f;
+                    float dx = eo.X - ux;
+                    float dy = eo.Y - uy;
+                    float d2Raw = dx * dx + dy * dy;
+                    if (d2Raw > hearR * hearR) continue;
 
-                float effNm = et == 7 ? 1.0f : noiseMul;
-                float riskW = (et == 5 || et == 7) ? 5.0f : (et == 0 ? 1.0f : 1.5f);
-                float d2 = d2Raw < 1.0f ? 1.0f : d2Raw;
-                float coef = (20.0f * alpha * effNm) / (100.0f * d2);
-                float pCur = Clamp(laCur * coef, 0f, 1f);
-                float pNext = Clamp(laNext * coef, 0f, 1f);
-                float dpWake = pNext > pCur ? (pNext - pCur) : 0f;
-                expWakes += dpWake * riskW;
+                    float effNm = et == 7 ? 1.0f : noiseMul;
+                    float riskW = (et == 5 || et == 7) ? 5.0f : (et == 0 ? 1.0f : 1.5f);
+                    float d2 = d2Raw < 1.0f ? 1.0f : d2Raw;
+                    float coef = (20.0f * alpha * effNm) / (100.0f * d2);
+                    float pCur = Clamp(laCur * coef, 0f, 1f);
+                    float pNext = Clamp(laNext * coef, 0f, 1f);
+                    float dpWake = pNext > pCur ? (pNext - pCur) : 0f;
+                    expWakes += dpWake * riskW;
+                }
+            }
+
+            if (hasHalo)
+            {
+                for (int hi = 0; hi < haloUnexpSleepers.Count; hi++)
+                {
+                    HaloSleeperItem hs = haloUnexpSleepers[hi];
+                    int et = hs.EType;
+                    if (et < 0 || et >= EnemyAggroRange.Length) continue;
+
+                    float alpha = EnemyActivityAwareness[et];
+                    if (alpha <= 0f) continue; // Giant (EType=6) is deaf
+
+                    float hearR = Math.Min(26.0f, EnemyAggroRange[et] * visMul * 4.0f);
+                    float dx = hs.X - ux;
+                    float dy = hs.Y - uy;
+                    float d2Raw = dx * dx + dy * dy;
+                    if (d2Raw > hearR * hearR) continue;
+
+                    float effNm = et == 7 ? 1.0f : noiseMul;
+                    float riskW = (et == 5 || et == 7) ? 5.0f : (et == 0 ? 1.0f : 1.5f);
+                    float d2 = d2Raw < 1.0f ? 1.0f : d2Raw;
+                    float coef = (20.0f * alpha * effNm) / (100.0f * d2);
+                    float pCur = Clamp(laCur * coef, 0f, 1f);
+                    float pNext = Clamp(laNext * coef, 0f, 1f);
+                    float dpWake = pNext > pCur ? (pNext - pCur) : 0f;
+                    expWakes += dpWake * riskW;
+                }
             }
 
             return expWakes > 0f
@@ -4052,17 +4239,41 @@ namespace TABCoopMod.AI
             AdjutantSquad sq,
             in UnitObsItem u,
             PointF target,
-            PointF anchorHome,
             int nCells,
             int[] exploredArr,
             List<PointF> doomBuildings,
+            IReadOnlyList<SolidBldgObstacle> solidObstacles = null)
+        {
+            return ClampTargetWithGuardrailsCore(
+                sq,
+                new PointF(u.X, u.Y),
+                target,
+                nCells,
+                exploredArr,
+                doomBuildings,
+                solidObstacles);
+        }
+
+        /// <summary>
+        /// Clamps a neural target coordinate against player-configured guardrails (LocalAssist Hold leash,
+        /// SemiAuto custom sector radius, DoomVillage safety exclusion, unexplored black-fog ray truncation,
+        /// and solid-building nudge). Preserves the intended travel ray direction and NEVER reverses a
+        /// long-ray move/attack-move back toward CommandCenter when its endpoint overshoots into black fog.
+        /// </summary>
+        internal static PointF ClampTargetWithGuardrailsCore(
+            AdjutantSquad sq,
+            PointF unitPos,
+            PointF target,
+            int nCells,
+            int[] exploredArr,
+            IReadOnlyList<PointF> doomBuildings,
             IReadOnlyList<SolidBldgObstacle> solidObstacles = null)
         {
             float tx = Clamp(target.X, 4f, nCells - 4f);
             float ty = Clamp(target.Y, 4f, nCells - 4f);
 
             // 1. LocalAssist Hold 6-cell hard leash
-            if (sq.Mode == AdjutantSquadMode.LocalAssist && sq.HasLocalAnchor && sq.LocalAnchorIsHold)
+            if (sq != null && sq.Mode == AdjutantSquadMode.LocalAssist && sq.HasLocalAnchor && sq.LocalAnchorIsHold)
             {
                 float dx = tx - sq.LocalAnchor.X;
                 float dy = ty - sq.LocalAnchor.Y;
@@ -4075,7 +4286,7 @@ namespace TABCoopMod.AI
             }
 
             // 2. SemiAuto custom circular defense sector clamp (12..36 cells)
-            if (sq.Mode == AdjutantSquadMode.SemiAuto && sq.HasCustomSector)
+            if (sq != null && sq.Mode == AdjutantSquadMode.SemiAuto && sq.HasCustomSector)
             {
                 float dx = tx - sq.SectorCenter.X;
                 float dy = ty - sq.SectorCenter.Y;
@@ -4088,37 +4299,91 @@ namespace TABCoopMod.AI
             }
 
             // 3. Doom Village 13-cell safety exclusion in SemiAuto (or noise-controlled LocalAssist)
-            if ((sq.Mode == AdjutantSquadMode.SemiAuto || !sq.WeaponsFree) && doomBuildings.Count > 0)
+            //    When a long ray overshoots past a DoomVillage onto its far side, push back onto the unit's near side.
+            if (sq != null && (sq.Mode == AdjutantSquadMode.SemiAuto || !sq.WeaponsFree)
+                && doomBuildings != null && doomBuildings.Count > 0)
             {
                 for (int i = 0; i < doomBuildings.Count; i++)
                 {
-                    float dx = tx - doomBuildings[i].X;
-                    float dy = ty - doomBuildings[i].Y;
+                    PointF dv = doomBuildings[i];
+                    float dx = tx - dv.X;
+                    float dy = ty - dv.Y;
                     float d2 = dx * dx + dy * dy;
                     if (d2 < 169f)
                     {
+                        float uxDv = unitPos.X - dv.X;
+                        float uyDv = unitPos.Y - dv.Y;
+                        if (dx * uxDv + dy * uyDv < 0f && (uxDv * uxDv + uyDv * uyDv) > 0.25f)
+                        {
+                            dx = uxDv;
+                            dy = uyDv;
+                            d2 = dx * dx + dy * dy;
+                        }
                         float d = Math.Max(0.5f, (float)Math.Sqrt(d2));
-                        tx = doomBuildings[i].X + dx / d * 13.5f;
-                        ty = doomBuildings[i].Y + dy / d * 13.5f;
+                        tx = dv.X + dx / d * 13.5f;
+                        ty = dv.Y + dy / d * 13.5f;
                     }
                 }
             }
 
-            // 4. Unexplored black-fog no-entry guardrail (pull back toward anchorHome if target falls in black fog)
-            if (exploredArr != null)
+            // 4. Unexplored black-fog ray truncation: walk forward along (unitPos -> target)
+            //    and stop at the furthest explored cell before black fog (never pull back toward CC!).
+            PointF clamped = ClampTargetToExploredRay(
+                unitPos,
+                new PointF(Clamp(tx, 4f, nCells - 4f), Clamp(ty, 4f, nCells - 4f)),
+                nCells,
+                exploredArr);
+
+            clamped = new PointF(Clamp(clamped.X, 4f, nCells - 4f), Clamp(clamped.Y, 4f, nCells - 4f));
+            return NudgeOffSolidBuilding(clamped, unitPos, nCells, solidObstacles);
+        }
+
+        internal static PointF ClampTargetToExploredRay(
+            PointF unitPos,
+            PointF target,
+            int nCells,
+            int[] exploredArr)
+        {
+            const int UnexploredArgb = -16777216;
+            if (exploredArr == null || nCells <= 0)
+                return target;
+
+            int endX = Math.Max(0, Math.Min(nCells - 1, (int)Math.Round(target.X)));
+            int endY = Math.Max(0, Math.Min(nCells - 1, (int)Math.Round(target.Y)));
+            int endIdx = endY * nCells + endX;
+            if (endIdx >= 0 && endIdx < exploredArr.Length && exploredArr[endIdx] != UnexploredArgb)
+                return target;
+
+            float dx = target.X - unitPos.X;
+            float dy = target.Y - unitPos.Y;
+            float dist = Hypot(dx, dy);
+            if (dist < 0.25f)
+                return unitPos;
+
+            float invD = 1f / dist;
+            float uxDir = dx * invD;
+            float uyDir = dy * invD;
+            const float Step = 0.5f;
+            int steps = (int)Math.Floor(dist / Step);
+
+            PointF lastExplored = unitPos;
+            bool foundForward = false;
+            for (int s = 1; s <= steps; s++)
             {
-                int ix = Math.Max(0, Math.Min(nCells - 1, (int)Math.Round(tx)));
-                int iy = Math.Max(0, Math.Min(nCells - 1, (int)Math.Round(ty)));
+                float d = s * Step;
+                float px = unitPos.X + uxDir * d;
+                float py = unitPos.Y + uyDir * d;
+                int ix = Math.Max(0, Math.Min(nCells - 1, (int)Math.Round(px)));
+                int iy = Math.Max(0, Math.Min(nCells - 1, (int)Math.Round(py)));
                 int cIdx = iy * nCells + ix;
-                if (cIdx >= 0 && cIdx < exploredArr.Length && exploredArr[cIdx] == -16777216)
-                {
-                    tx = u.X + (anchorHome.X - u.X) * 0.35f;
-                    ty = u.Y + (anchorHome.Y - u.Y) * 0.35f;
-                }
+                if (cIdx < 0 || cIdx >= exploredArr.Length || exploredArr[cIdx] == UnexploredArgb)
+                    break;
+
+                lastExplored = new PointF(px, py);
+                foundForward = true;
             }
 
-            PointF clamped = new PointF(Clamp(tx, 4f, nCells - 4f), Clamp(ty, 4f, nCells - 4f));
-            return NudgeOffSolidBuilding(clamped, new PointF(u.X, u.Y), nCells, solidObstacles);
+            return foundForward ? lastExplored : unitPos;
         }
 
         private static void FillEnemyToken(

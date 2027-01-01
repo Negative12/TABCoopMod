@@ -18,17 +18,17 @@ namespace TABCoopMod.Tests
             string dir = AppDomain.CurrentDomain.BaseDirectory;
             for (int depth = 0; depth < 7 && !string.IsNullOrEmpty(dir); depth++)
             {
-                string cand = Path.Combine(dir, "tests", "TABCoopMod.Tests", "Fixtures", "micro_v10g_golden.bin");
+                string cand = Path.Combine(dir, "tests", "TABCoopMod.Tests", "Fixtures", "micro_v10f_golden.bin");
                 if (File.Exists(cand)) return cand;
-                string candLocal = Path.Combine(dir, "Fixtures", "micro_v10g_golden.bin");
+                string candLocal = Path.Combine(dir, "Fixtures", "micro_v10f_golden.bin");
                 if (File.Exists(candLocal)) return candLocal;
                 dir = Path.GetDirectoryName(dir);
             }
-            throw new FileNotFoundException("Could not locate Fixtures/micro_v10g_golden.bin");
+            throw new FileNotFoundException("Could not locate Fixtures/micro_v10f_golden.bin");
         }
 
         [Fact]
-        public void TacticalMicroPolicyNet_V10gMarginalCqbWeights_MatchOnnxRuntimeGoldenOutputs()
+        public void TacticalMicroPolicyNet_V10fSensePureWeights_MatchOnnxRuntimeGoldenOutputs()
         {
             TacticalMicroPolicyNet net = TacticalMicroPolicyNet.Default;
             Assert.NotNull(net);
@@ -337,6 +337,30 @@ namespace TABCoopMod.Tests
             Assert.NotEqual(new PointF(86f, 64f), bPos[1]);
             Assert.NotEqual(new PointF(86f, 64f), bPos[2]);
             Assert.NotEqual(new PointF(86f, 64f), bPos[3]);
+
+            // Narrow-blurred senseHalo bldgApproachDist tightens bMinED on civil buildings & CC (ignores vision towers!)
+            var appMap = new Dictionary<ulong, float>
+            {
+                [999UL] = 6.2f, // CC approach
+                [500UL] = 4.5f, // West Sawmill approach
+                [300UL] = 2.0f  // RadarTower (vision tower) must NOT tighten via civil bldgApproach!
+            };
+            TacticalAdjutantManager.SelectTopBuildingsV7(
+                origin, 1.0f, 0.0f, bldgs, null, null, null,
+                bPos, bHpR, bUAtk, bKind, bMask, bMinEd, appMap, originId: 999UL);
+            Assert.InRange(bMinEd[0], 6.19f, 6.21f);
+            bool sawWestWithApproach = false;
+            for (int b = 1; b < TacticalMicroPolicyNet.KBldg; b++)
+            {
+                if (bPos[b] == new PointF(48f, 64f))
+                {
+                    Assert.InRange(bMinEd[b], 4.49f, 4.51f);
+                    sawWestWithApproach = true;
+                }
+                if (bPos[b] == new PointF(86f, 64f))
+                    Assert.True(bMinEd[b] > 900f);
+            }
+            Assert.True(sawWestWithApproach);
         }
 
         [Fact]
@@ -381,6 +405,22 @@ namespace TABCoopMod.Tests
             float doomRisk = TacticalAdjutantManager.ComputeNextShotWakeRisk(50f, 50f, 0f, 10f, 1.3f, doomOnly);
             float expectedDoom = (float)(Math.Log(1.0 + 0.50 * 4.0) / 2.5);
             Assert.InRange(doomRisk, expectedDoom - 1e-4f, expectedDoom + 1e-4f);
+
+            // 5. Narrow-blurred unexplored acoustic halo (<= 26c cap): hidden sleeping Mutant at 20c raises marginal wake risk,
+            //    while a hidden Giant (deaf) or a Mutant beyond 26c produces zero wake risk!
+            var haloNearMutant = new List<TacticalAdjutantManager.HaloSleeperItem>
+            {
+                new TacticalAdjutantManager.HaloSleeperItem { X = 70f, Y = 50f, EType = 5 }, // 20c <= 26c
+                new TacticalAdjutantManager.HaloSleeperItem { X = 60f, Y = 50f, EType = 6 }  // Giant (deaf)
+            };
+            var haloTooFar = new List<TacticalAdjutantManager.HaloSleeperItem>
+            {
+                new TacticalAdjutantManager.HaloSleeperItem { X = 78f, Y = 50f, EType = 5 }  // 28c > 26c cap
+            };
+            float haloRiskNear = TacticalAdjutantManager.ComputeNextShotWakeRisk(50f, 50f, 0f, 10f, 1.0f, null, haloNearMutant);
+            float haloRiskFar = TacticalAdjutantManager.ComputeNextShotWakeRisk(50f, 50f, 0f, 10f, 1.0f, null, haloTooFar);
+            Assert.True(haloRiskNear > 0.25f, $"Expected unexplored halo Mutant at 20c to raise sf[51], got {haloRiskNear:F4}");
+            Assert.Equal(0f, haloRiskFar);
         }
 
         [Fact]
@@ -557,6 +597,73 @@ namespace TABCoopMod.Tests
             };
             PointF nudged = TacticalAdjutantManager.NudgeOffSolidBuilding(new PointF(60.5f, 60f), new PointF(55f, 60f), 128, obs);
             Assert.True(Math.Abs(nudged.X - 60f) >= 1.50f);
+        }
+
+        [Fact]
+        public void ClampTargetWithGuardrailsCore_LongRayOvershootingBlackFog_TruncatesAlongRayInsteadOfPullingHome()
+        {
+            const int N = 128;
+            const int UnexploredArgb = -16777216;
+            const int ExploredArgb = 0;
+
+            // Explored circle of radius 20c around CC=(64, 64)
+            int[] explored = new int[N * N];
+            for (int y = 0; y < N; y++)
+            {
+                for (int x = 0; x < N; x++)
+                {
+                    float dx = x - 64f;
+                    float dy = y - 64f;
+                    explored[y * N + x] = (dx * dx + dy * dy <= 400f) ? ExploredArgb : UnexploredArgb;
+                }
+            }
+
+            var sqFull = new AdjutantSquad { Id = 1, Mode = AdjutantSquadMode.SemiAuto, HasCustomSector = false };
+
+            // 1. Regression for v10g 25.3c rescue ray overshooting past East bitten Tent (78, 64) into black fog (92.3, 63.7):
+            //    Must truncate along the forward ray near the 84c explored frontier, NEVER reverse back toward CC (64, 64)!
+            var unitPos = new PointF(67f, 64f);
+            var rawRescueTarget = new PointF(92.3f, 63.7f);
+            PointF clamped = TacticalAdjutantManager.ClampTargetWithGuardrailsCore(
+                sqFull, unitPos, rawRescueTarget, N, explored, null, null);
+
+            Assert.True(clamped.X > 82f && clamped.X <= 84.5f,
+                $"Expected ray-truncated target near explored frontier x~84 (past bitten Tent at x=78), got ({clamped.X:F2}, {clamped.Y:F2})");
+            Assert.InRange(clamped.Y, 63.4f, 64.2f);
+            int cx = (int)Math.Round(clamped.X);
+            int cy = (int)Math.Round(clamped.Y);
+            Assert.NotEqual(UnexploredArgb, explored[cy * N + cx]);
+
+            // 2. Diagonal 25.2c ray overshooting NE into black fog preserves ray heading and stays inside explored circle
+            var diagUnit = new PointF(64f, 67f);
+            var diagTarget = new PointF(64f + 21.7f, 67f - 12.8f);
+            PointF diagClamped = TacticalAdjutantManager.ClampTargetWithGuardrailsCore(
+                sqFull, diagUnit, diagTarget, N, explored, null, null);
+            Assert.True(diagClamped.X > 78f && diagClamped.Y < 60f,
+                $"Expected NE diagonal truncation in explored zone, got ({diagClamped.X:F2}, {diagClamped.Y:F2})");
+            Assert.NotEqual(UnexploredArgb, explored[(int)Math.Round(diagClamped.Y) * N + (int)Math.Round(diagClamped.X)]);
+
+            // 3. Target already inside explored zone passes through unchanged
+            var shortTarget = new PointF(74f, 64f);
+            PointF shortClamped = TacticalAdjutantManager.ClampTargetWithGuardrailsCore(
+                sqFull, unitPos, shortTarget, N, explored, null, null);
+            Assert.Equal(shortTarget, shortClamped);
+
+            // 4. Unit standing right on the black-fog edge targeting directly into black fog holds edge (never pulls back toward CC!)
+            var edgeUnit = new PointF(84.2f, 64f);
+            PointF edgeClamped = TacticalAdjutantManager.ClampTargetWithGuardrailsCore(
+                sqFull, edgeUnit, new PointF(100f, 64f), N, explored, null, null);
+            Assert.InRange(edgeClamped.X, 84.1f, 84.3f);
+            Assert.InRange(edgeClamped.Y, 63.9f, 64.1f);
+            Assert.NotEqual(UnexploredArgb, explored[(int)Math.Round(edgeClamped.Y) * N + (int)Math.Round(edgeClamped.X)]);
+
+            // 5. Long ray overshooting just past a DoomVillage center pushes back onto the UNIT'S near side (13.5c short),
+            //    never teleporting onto the far side across the DoomVillage!
+            var doomList = new List<PointF> { new PointF(75f, 64f) };
+            PointF dvClamped = TacticalAdjutantManager.ClampTargetWithGuardrailsCore(
+                sqFull, new PointF(50f, 64f), new PointF(76f, 64f), N, null, doomList, null);
+            Assert.InRange(dvClamped.X, 61.4f, 61.6f); // 75 - 13.5 = 61.5 (near side!)
+            Assert.InRange(dvClamped.Y, 63.9f, 64.1f);
         }
 
         [Fact]
