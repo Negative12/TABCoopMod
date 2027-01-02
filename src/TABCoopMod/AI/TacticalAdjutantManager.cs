@@ -53,8 +53,9 @@ namespace TABCoopMod.AI
     }
 
     /// <summary>
-    /// Client-local Tactical Adjutant squad &amp; neural combat micro-operation controller (Micro v10f sense-pure,
-    /// forward-compatible with 55-dim v11+ weights) supporting Singleplayer, Co-op Archon, and Co-op Multi-Faction modes.
+    /// Client-local Tactical Adjutant squad &amp; neural combat micro-operation controller (Micro v11f 55-dim pure-vanilla,
+    /// with Lucifer/Titan/Veteran channels, <c>DeffensesLife</c> scaling, and fog-honest narrow <c>senseHalo</c>)
+    /// supporting Singleplayer, Co-op Archon, and Co-op Multi-Faction modes.
     ///
     /// Architecture &amp; Iron-Law Compliance:
     /// - Strictly local UI/observation state (never touches synced RNG or DXGuid counters).
@@ -4608,7 +4609,7 @@ namespace TABCoopMod.AI
                 unitTypeIdx = 3;
                 unitTypeIdx6 = 4;
                 noKiteTank = true;
-                speedCellsPerSec = 2.20f;
+                speedCellsPerSec = 1.80f;
                 exactRange = 3.5f;
                 fallbackMaxHp = 500f;
                 windupSec = 0.05f;

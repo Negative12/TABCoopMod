@@ -23,9 +23,9 @@
   </ItemGroup>
 
   <ItemGroup>
-    <None Remove="Resources\tab_exp_micro_v10f.tbm" />
-    <EmbeddedResource Include="Resources\tab_exp_micro_v10f.tbm" WithCulture="false">
-      <LogicalName>TABCoopMod.Resources.tab_exp_micro_v10f.tbm</LogicalName>
+    <None Remove="Resources\tab_exp_micro_v11f.tbm" />
+    <EmbeddedResource Include="Resources\tab_exp_micro_v11f.tbm" WithCulture="false">
+      <LogicalName>TABCoopMod.Resources.tab_exp_micro_v11f.tbm</LogicalName>
     </EmbeddedResource>
   </ItemGroup>
 

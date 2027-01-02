@@ -10,12 +10,12 @@ using TABCoopMod.Core;
 namespace TABCoopMod.AI
 {
     /// <summary>
-    /// Zero-dependency pure C# float32 inference engine for Micro v10f (<c>MicroV7PolicyNet</c> sense-pure
-    /// architecture, <c>triage_head</c> stripped for Tactical Adjutant unit-micro assist;
-    /// forward-compatible with 55-dim v11+ weights).
+    /// Zero-dependency pure C# float32 inference engine for Micro v11f (55-dim <c>MicroV7PolicyNet</c>
+    /// pure-vanilla architecture with Lucifer/Titan/Veteran channels &amp; <c>DeffensesLife</c> scaling,
+    /// <c>triage_head</c> stripped for Tactical Adjutant unit-micro assist; backward-compatible with 52-dim weights).
     ///
     /// Evaluates dynamic-N decentralized unit observations:
-    ///   - <c>self_feat [52]</c> (16-ray passability, per-unit deconflicted alert, UI-honest wave cues, next-shot wake risk)
+    ///   - <c>self_feat [55]</c> (16-ray passability, per-unit deconflicted alert, UI-honest wave cues, next-shot wake risk, Lucifer/Titan/Veteran)
     ///   - <c>enemy_tokens [16, 14]</c> (watched aggro-target channels ch12/ch13)
     ///   - <c>ally_tokens [8, 12]</c> (parallel teammate order intent &amp; combat status)
     ///   - <c>bldg_tokens [16, 8]</c> (objective top-16 structures with 360-deg octant coverage)
@@ -88,7 +88,7 @@ namespace TABCoopMod.AI
             0.35f, 0.40f, 0.55f, 0.70f, 0.90f, 1.10f, 1.35f, 1.60f, 1.85f, 2.10f, 2.35f, 2.50f
         };
 
-        public const string EmbeddedResourceName = "TABCoopMod.Resources.tab_exp_micro_v10f.tbm";
+        public const string EmbeddedResourceName = "TABCoopMod.Resources.tab_exp_micro_v11f.tbm";
 
         static TacticalMicroPolicyNet()
         {
@@ -432,7 +432,7 @@ namespace TABCoopMod.AI
                 }
 
                 var net = new TacticalMicroPolicyNet(dict, totalParams, version);
-                ModLogger.Info($"[TacticalMicroPolicyNet] Loaded Micro v10f neural policy (fmt=TBM4 v{version}, d={dModel}, sf={net.SelfFeatureDim}, {count} tensors, {totalParams} params).");
+                ModLogger.Info($"[TacticalMicroPolicyNet] Loaded Micro v11f neural policy (fmt=TBM4 v{version}, d={dModel}, sf={net.SelfFeatureDim}, {count} tensors, {totalParams} params).");
                 return net;
             }
         }

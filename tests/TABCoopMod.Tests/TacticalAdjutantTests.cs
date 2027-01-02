@@ -18,24 +18,24 @@ namespace TABCoopMod.Tests
             string dir = AppDomain.CurrentDomain.BaseDirectory;
             for (int depth = 0; depth < 7 && !string.IsNullOrEmpty(dir); depth++)
             {
-                string cand = Path.Combine(dir, "tests", "TABCoopMod.Tests", "Fixtures", "micro_v10f_golden.bin");
+                string cand = Path.Combine(dir, "tests", "TABCoopMod.Tests", "Fixtures", "micro_v11f_golden.bin");
                 if (File.Exists(cand)) return cand;
-                string candLocal = Path.Combine(dir, "Fixtures", "micro_v10f_golden.bin");
+                string candLocal = Path.Combine(dir, "Fixtures", "micro_v11f_golden.bin");
                 if (File.Exists(candLocal)) return candLocal;
                 dir = Path.GetDirectoryName(dir);
             }
-            throw new FileNotFoundException("Could not locate Fixtures/micro_v10f_golden.bin");
+            throw new FileNotFoundException("Could not locate Fixtures/micro_v11f_golden.bin");
         }
 
         [Fact]
-        public void TacticalMicroPolicyNet_V10fSensePureWeights_MatchOnnxRuntimeGoldenOutputs()
+        public void TacticalMicroPolicyNet_V11fPureVanillaWeights_MatchOnnxRuntimeGoldenOutputs()
         {
             TacticalMicroPolicyNet net = TacticalMicroPolicyNet.Default;
             Assert.NotNull(net);
             Assert.Equal(4u, net.BinaryFormatVersion);
-            Assert.Equal(52, net.SelfFeatureDim);
-            Assert.False(net.SupportsVanilla55);
-            Assert.Equal(823412, net.ParameterCount);
+            Assert.Equal(55, net.SelfFeatureDim);
+            Assert.True(net.SupportsVanilla55);
+            Assert.Equal(823796, net.ParameterCount);
 
             byte[] raw = File.ReadAllBytes(FindGoldenFixturePath());
             using (var ms = new MemoryStream(raw))
@@ -53,7 +53,7 @@ namespace TABCoopMod.Tests
                 int n = (int)br.ReadUInt32();
                 Assert.Equal(16, n);
 
-                float[] sf = ReadFloats(br, n * TacticalMicroPolicyNet.SelfFeatDim);
+                float[] sf = ReadFloats(br, n * net.SelfFeatureDim);
                 float[] et = ReadFloats(br, n * TacticalMicroPolicyNet.KEnemy * TacticalMicroPolicyNet.EnemyFeatDim);
                 bool[] em = ReadBools(br, n * TacticalMicroPolicyNet.KEnemy);
                 float[] at = ReadFloats(br, n * TacticalMicroPolicyNet.KAlly * TacticalMicroPolicyNet.AllyFeatDim);
@@ -114,7 +114,7 @@ namespace TABCoopMod.Tests
             TacticalMicroPolicyNet net = TacticalMicroPolicyNet.Default;
             var ws = new TacticalMicroPolicyNet.Workspace();
 
-            float[] sf = new float[TacticalMicroPolicyNet.SelfFeatDim];
+            float[] sf = new float[net.SelfFeatureDim];
             sf[0] = 1f;       // Ranger
             sf[4] = 0.60f;    // 60% HP
             sf[7] = 0f;       // Nearest priority active -> SetNearest masked, SetStrongest legal
@@ -184,6 +184,14 @@ namespace TABCoopMod.Tests
             net.EncodeUnit(sf, 0, et, 0, em, 0, at, 0, am, 0, bt, 0, bm, 0, logitsStrong, 0, ws);
             Assert.True(logitsStrong[TacticalMicroPolicyNet.CmdSetStrongest] < -9000f);
             Assert.True(logitsStrong[TacticalMicroPolicyNet.CmdSetNearest] > -1000f);
+
+            // 55-dim vanilla veteran/Titan channels (sf[52..54]) actively influence policy logits
+            sf[7] = 0f;
+            sf[54] = 1f; // Veteran Ranger
+            float[] logitsVet = new float[TacticalMicroPolicyNet.NumCommands];
+            net.EncodeUnit(sf, 0, et, 0, em, 0, at, 0, am, 0, bt, 0, bm, 0, logitsVet, 0, ws);
+            Assert.True(MaxAbsDiff(logitsBiteBldg, logitsVet) > 1e-4f,
+                "Expected 55-dim Micro v11f policy to respond to Veteran channel sf[54].");
         }
 
         [Fact]
