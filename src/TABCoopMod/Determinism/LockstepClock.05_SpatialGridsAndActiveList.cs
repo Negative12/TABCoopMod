@@ -501,7 +501,7 @@ namespace TABCoopMod.Determinism
         [HarmonyPrefix]
         public static bool Prefix(object __instance)
         {
-            if (!LockstepClock.IsDeterministicModeActive || LockstepClock.LoadingLevel || _fastCheck == null)
+            if (!LockstepClock.IsDeterministicModeActive || LockstepClock.LoadingLevel || LockstepClock.InInitLevel || _fastCheck == null)
                 return true;
             if (!ZombieWatcherCoarseGrid.IsReadyForCurrentTick())
                 return true;

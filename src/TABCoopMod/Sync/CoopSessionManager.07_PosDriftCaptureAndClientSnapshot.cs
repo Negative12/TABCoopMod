@@ -2485,8 +2485,9 @@ namespace TABCoopMod.Sync
             }
 
             [HarmonyPrefix]
-            public static void Prefix()
+            public static void Prefix(out bool __state)
             {
+                __state = false;
                 if (CoopSessionManager.IsSessionActive)
                 {
                     bool isSnapshotLoad = (!CoopSessionManager.Transport.IsHost && CoopSessionManager.IsClientAwaitingSnapshotLoad)
@@ -2498,7 +2499,18 @@ namespace TABCoopMod.Sync
                         CoopSessionManager.ClearInSyncedLevelForNewLoad();
                 }
                 if (Determinism.LockstepClock.IsDeterministicModeActive)
+                {
+                    Determinism.LockstepClock.EnterInitLevel();
+                    __state = true;
                     Determinism.LockstepClock.ResetSyncedRandomStreamsForInitLevel();
+                }
+            }
+
+            [HarmonyFinalizer]
+            public static void Finalizer(bool __state)
+            {
+                if (__state)
+                    Determinism.LockstepClock.ExitInitLevel();
             }
 
             [HarmonyPostfix]

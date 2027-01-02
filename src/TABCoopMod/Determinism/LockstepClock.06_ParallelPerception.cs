@@ -1093,7 +1093,19 @@ namespace TABCoopMod.Determinism
         [HarmonyPriority(Priority.Low)]
         public static bool Prefix(object __instance, bool __0, out long __state)
         {
-            bool detActive = LockstepClock.IsDeterministicModeActive && !LockstepClock.LoadingLevel;
+            // During level loading / InitLevel / ShowScene, DXObject.AddObjectToChildrenList orders scene
+            // children with an unstable BinarySearch(_Z) only. Purely decorative Grass_* objects share
+            // parent=GRID and shift equal-_Z pivot indices, so Scene.Init -> SetSceneRecursive ->
+            // CEntityWatcher.OnSceneAdded() -> UpdateWatch(false) queries a half-populated DXWorldGrid
+            // and overwrites _NearestEntityEnemy with load-order garbage that shadows the saved
+            // _IDNearestEntityEnemy. Skip UpdateWatch until InitLevel/ShowScene finishes.
+            if (LockstepClock.IsDeterministicModeActive && (LockstepClock.LoadingLevel || LockstepClock.InInitLevel))
+            {
+                __state = 0L;
+                return false;
+            }
+
+            bool detActive = LockstepClock.IsDeterministicModeActive;
             if (detActive)
                 PrecomputedPerceptionManager.RecordNonSkippedWatchCall(__instance);
 

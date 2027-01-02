@@ -4,7 +4,7 @@
 
 param(
     [string]$WorkspaceDir = "",
-    [string]$Version = "v0.3.19"
+    [string]$Version = "v0.3.20"
 )
 
 $ErrorActionPreference = "Stop"
@@ -44,7 +44,7 @@ Copy-Item $workshopLevelPath (Join-Path $stageDir "CustomLevel.TABLevel") -Force
 
 [System.IO.File]::WriteAllText((Join-Path $stageDir "steam_appid.txt"), "644930")
 
-$asmVersion = "0.3.19.0"
+$asmVersion = "0.3.20.0"
 if ($Version -match '(\d+)\.(\d+)\.(\d+)') {
     $asmVersion = "$($Matches[1]).$($Matches[2]).$($Matches[3]).0"
 }

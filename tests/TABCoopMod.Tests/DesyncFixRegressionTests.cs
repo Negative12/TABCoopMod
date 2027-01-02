@@ -1788,6 +1788,64 @@ namespace TABCoopMod.Tests
             Assert.False(string.IsNullOrEmpty(rCoreDiff.FullDetailText));
         }
 
+        [Fact]
+        public void PrecomputedWatcherPatch_SuppressesUpdateWatchDuringLoadingOrInitLevel()
+        {
+            var setDet = AccessTools.Property(typeof(LockstepClock), nameof(LockstepClock.IsDeterministicModeActive)).GetSetMethod(true);
+            bool prevDet = LockstepClock.IsDeterministicModeActive;
+            bool prevIaDet = DXGame.IsIADeterministic;
+            bool prevLoading = LockstepClock.LoadingLevel;
+            try
+            {
+                setDet.Invoke(null, new object[] { false });
+                LockstepClock.LoadingLevel = true;
+                Assert.True(PrecomputedWatcherPatch.Prefix(null, false, out long stateOff));
+                Assert.Equal(0L, stateOff);
+
+                setDet.Invoke(null, new object[] { true });
+                bool allowDuringLoad = PrecomputedWatcherPatch.Prefix(null, false, out long stateLoad);
+                Assert.False(allowDuringLoad);
+                Assert.Equal(0L, stateLoad);
+                PrecomputedWatcherPatch.Postfix(stateLoad); // Must be a safe no-op
+
+                LockstepClock.LoadingLevel = false;
+                LockstepClock.EnterInitLevel();
+                LockstepClock.EnterInitLevel(); // Nested depth == 2
+                Assert.True(LockstepClock.InInitLevel);
+                Assert.True(ZombieWatcherFastPathPatch.Prefix(null));
+                bool allowDuringInit = PrecomputedWatcherPatch.Prefix(null, false, out long stateInit);
+                Assert.False(allowDuringInit);
+                Assert.Equal(0L, stateInit);
+
+                LockstepClock.ExitInitLevel();
+                Assert.True(LockstepClock.InInitLevel); // Still depth == 1
+                LockstepClock.ExitInitLevel();
+                Assert.False(LockstepClock.InInitLevel);
+                LockstepClock.ExitInitLevel(); // Must clamp cleanly to 0, never underflow
+                Assert.False(LockstepClock.InInitLevel);
+
+                // Verify ShowScene Prefix -> Postfix / Finalizer exception-safe pairing
+                LevelLoadCompletePatch.Prefix(out bool showState);
+                Assert.True(showState);
+                Assert.True(LockstepClock.InInitLevel);
+                LevelLoadCompletePatch.Finalizer(new InvalidOperationException("simulated"), showState);
+                Assert.False(LockstepClock.InInitLevel);
+
+                LockstepClock.EnterInitLevel();
+                LockstepClock.DisableDeterministicSandbox();
+                Assert.False(LockstepClock.InInitLevel);
+                Assert.False(LockstepClock.LoadingLevel);
+            }
+            finally
+            {
+                setDet.Invoke(null, new object[] { prevDet });
+                DXGame.IsIADeterministic = prevIaDet;
+                LockstepClock.LoadingLevel = prevLoading;
+                while (LockstepClock.InInitLevel)
+                    LockstepClock.ExitInitLevel();
+            }
+        }
+
         private static void SetEntityIdAndCell(DXEntity entity, ulong id, int cellX, int cellY)
         {
             var fId = AccessTools.Field(typeof(DXEntity), "_ID") ?? AccessTools.Field(typeof(DXEntity), "ID");

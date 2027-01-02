@@ -1428,8 +1428,6 @@ namespace TABCoopMod.Sync
 
             if (Transport != null && Transport.IsHost)
                 PrepareHostSessionStartConfig();
-            if (SyncedPhysicsPosQuantScale > 0)
-                LockstepClock.QuantizeAllDynamicBodiesBaseline(SyncedPhysicsPosQuantScale);
 
             int cur = DXGame.Current?.IAIterationInt ?? 0;
             int initialDelay = Math.Max(MinInputDelayTicks, Math.Min(MaxInputDelayTicks, InputDelayTicks));
@@ -1467,6 +1465,9 @@ namespace TABCoopMod.Sync
                 BroadcastLobbyRoster();
             }
             Determinism.DeterministicPhysics.DeterministicPhysicsWorld.EnsureBackendMatchesPolicy();
+            int baselineQuantScale = LockstepClock.EffectivePhysicsPosQuantScale;
+            if (baselineQuantScale > 0 && !Determinism.DeterministicPhysics.DeterministicPhysicsWorld.IsActive)
+                LockstepClock.QuantizeAllDynamicBodiesBaseline(baselineQuantScale);
             LobbyStateChanged?.Invoke();
 
             // The save loader leaves DXGame.Paused/GameSpeed at 0; clear it so engine animations and

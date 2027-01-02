@@ -121,6 +121,20 @@ namespace TABCoopMod.Determinism
             return pt != 0 && Thread.CurrentThread.ManagedThreadId == pt;
         }
 
+        private static int _initLevelDepth;
+        internal static bool InInitLevel => Volatile.Read(ref _initLevelDepth) > 0;
+        internal static void EnterInitLevel() => Interlocked.Increment(ref _initLevelDepth);
+        internal static void ExitInitLevel()
+        {
+            while (true)
+            {
+                int cur = Volatile.Read(ref _initLevelDepth);
+                if (cur <= 0) return;
+                if (Interlocked.CompareExchange(ref _initLevelDepth, cur - 1, cur) == cur)
+                    return;
+            }
+        }
+
         /// <summary>
         /// True whenever the calling thread is currently executing deterministic simulation work
         /// (sync/replay MainThread context, async _TaskLogic worker thread, or physics step thread).
@@ -509,6 +523,7 @@ namespace TABCoopMod.Determinism
             DeterministicSandboxPatches.ResetAsyncTickState();
             Patches.MiniMapTextureReloadQueue.Clear();
             LoadingLevel = false;
+            Interlocked.Exchange(ref _initLevelDepth, 0);
             HasPendingPostLoadCalibration = false;
             PendingSnapshotEntityIdCounter = 0;
             PausedBySession = false;

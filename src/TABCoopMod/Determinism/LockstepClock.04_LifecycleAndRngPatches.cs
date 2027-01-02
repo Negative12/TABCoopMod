@@ -27,9 +27,25 @@ namespace TABCoopMod.Determinism
             return AccessTools.Method(GameBridge.TypeZXSystemGameLevel, ObfuscatedSymbols.Method_LevelSys_OnLevelLoadComplete, Type.EmptyTypes);
         }
 
-        [HarmonyPostfix]
-        public static void Postfix()
+        [HarmonyPrefix]
+        public static void Prefix(out bool __state)
         {
+            __state = false;
+            if (LockstepClock.IsDeterministicModeActive)
+            {
+                LockstepClock.EnterInitLevel();
+                __state = true;
+            }
+        }
+
+        [HarmonyPostfix]
+        public static void Postfix(ref bool __state)
+        {
+            if (__state)
+            {
+                LockstepClock.ExitInitLevel();
+                __state = false;
+            }
             DeterministicSandboxPatches.ResetPerfWindowCounters(
                 Testing.TestHarnessConfig.Enabled || Testing.TestHarnessConfig.ForcePerfDiag);
             Testing.CommandCenterInvulnerability.OnNewLevelLoaded();
@@ -56,8 +72,10 @@ namespace TABCoopMod.Determinism
         }
 
         [HarmonyFinalizer]
-        public static Exception Finalizer(Exception __exception)
+        public static Exception Finalizer(Exception __exception, bool __state)
         {
+            if (__state)
+                LockstepClock.ExitInitLevel();
             if (__exception != null)
                 ModLogger.Error("[LevelLoadCompletePatch] ShowScene failed before completion", __exception);
             return __exception;
