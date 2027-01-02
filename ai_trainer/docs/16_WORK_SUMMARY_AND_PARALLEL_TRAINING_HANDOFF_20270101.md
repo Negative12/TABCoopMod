@@ -1,6 +1,6 @@
 # TABCoopMod AI 队友训练：当前工作总结与并行协作交接文档（2027-01-02 更新）
 
-> **用途**：汇总截至 `2027-01-02` 的纯原版零规则（Pure-Vanilla Zero-Rule）AI 栈进展、最新实机五图突破（**Plan B 原生精确地形联合决策将五图均值从 `10.54d` 暴力拉升至 `15.54d` (+4.66d)，并在 `live_run209` 达成史上首个 5/5 全员双位数零早死大满贯，单项五图天花板已达 `24.55d`：`BR16 35.62d / FA21 27.83d / BR17 27.50d / DS22 19.75d / VO19 12.00d`！**），以及 **Track B `Macro v48m`（`90-dim` + `10× global_skip LR` + Day 16 `midgame_fork`）** 突破与供协作者直接上手并行训练的环境、门禁与任务分工清单。
+> **用途**：汇总截至 `2027-01-02` 的纯原版零规则（Pure-Vanilla Zero-Rule）AI 栈进展、最新实机五图突破（**Plan B 原生精确地形联合决策将五图均值从 `10.54d` 暴力拉升至 `15.54d` (+4.66d)，并在 `live_run209` 达成史上首个 5/5 全员双位数零早死大满贯，单项五图天花板已达 `24.58d`：`BR16 35.62d / FA21 27.83d / BR17 27.50d / DS22 19.75d / VO19 12.17d`！**），以及 **Track B `Macro v48m`（`90-dim` + `10× global_skip LR` + Day 16 `midgame_fork`，16 轮完整收敛）** 突破与供协作者直接上手并行训练的环境、门禁与任务分工清单。
 
 ---
 
@@ -38,8 +38,8 @@
 ### 2.2 中后期接力脑（Day 16–80）：Macro × Placement 融合网络
 1. **Macro 战略脑（`VanillaCoopGraphPolicy`, `model_gat.py` + `surrogate_env.py` + `train_pipeline.py`）**：
    - `90`-dim 全局特征（含 `g[88..89]` 电网空间/食物饱和观测）+ `36×34` 区域图 + `64×21` 隘口边 + `12×32×32` 粗网格 CNN；
-   - **最新升级 `Macro v48m`（`--global-skip-lr-mul 10.0` + Day 16 `midgame_fork=0.35`）**：仅 8 轮即实现 `comp 0.2002 → 0.2511 (+25.4%)`、**S2(D50) 胜率 6 倍跃升（`1% → 6%`）**、FullMatch 扩张区域 `+67%`（`1.00 → 1.67`）、`g[88..89]` 权重激活速度较 `v48k` 快 **3.4 倍**；首次实机接力（`live_run215`）即在 `DS22 800%` 创下 **`19.75d` 全史新高（`37R+1S`）**！
-   - 融合 ONNX：`ai_trainer/models/tab_teammate_fused_v48g_v51b_pure.onnx`（基线）与新晋 `ai_trainer/models/tab_teammate_fused_v48m_u8_v51b_pure.onnx` / `tab_teammate_fused_v48m_v51b_pure.onnx`。
+   - **最新升级 `Macro v48m`（`--global-skip-lr-mul 10.0` + Day 16 `midgame_fork=0.35`，16 轮 / `1.05M` 步完整完成）**：第 8 轮即实现 `comp 0.2002 → 0.2511 (+25.4%)`、**S2(D50) 胜率 6 倍跃升（`1% → 6%`）**；第 15 轮训练胜率在 `diff=1.0` 冲高至 **`40.52%`**，16 轮终版评估 **`S1 wr=59.02% / S2 wr=4.55% (winners_col=474.0, winners_heavy_aoe=0.25) / d10_col=214.5, d10_g8h=480.0, d10_ww=0.69`**，`g[88..89]` 权重范数 `0.0592`（较 `v48k` 24 轮快 **3.1 倍**）；首次实机接力（`live_run215` / `live_run216`）连续在 `DS22 800%` 打出 **`19.75d` / `19.58d`**、在 `FA21 800%` 打出 **`19.92d` / `19.58d`**，并在 `live_run216` 创下 **`VO19 900% = 12.17d`** 全史新高与 `14.50d` 五图均值！
+   - 融合 ONNX：`ai_trainer/models/tab_teammate_fused_v48g_v51b_pure.onnx`（基线）、`ai_trainer/models/tab_teammate_fused_v48m_u8_v51b_pure.onnx`（Upd 8）与终版 **`ai_trainer/models/tab_teammate_fused_v48m_v51b_pure.onnx`**（`4.394 MB`，`2.15ms` CPU）。
 2. **Spatial Placement 选址脑（`SpatialPlacementUNet`, `placement_policy.py`）**：
    - `48×48×31` 纯原版零蓝图（`ch23..27=0`）+ 层次化 `2305` 维尺度不变 `SKIP` 否决头（`v51b`，Stage B `ret=70.94*`）。
 
@@ -67,7 +67,8 @@
 | `live_run213` | Plan B `v5e (T=0.50) + v11f` | **`12.00d`** | `4.92d` | `5.71d` | `12.08d` *(33R)* | `11.88d` | `9.32d` | **`VO19 900%` 史上首次摸到整 `12.00d`（`325/0` 零失败）** |
 | `live_run214` | Plan B `v4b_sharp (T=0.50) + v10f` | `3.46d` | `11.58d` | `27.42d` | `21.17d` *(5 Bal)* | `4.71d` | `13.67d` | `FA21 27.42d` + `BR16 21.17d` 双前 11.4d 零破口 |
 | `live_run215` | Plan B `v4b` → **`Macro v48m_u8`** + `v11f` | `2.67d` | **`19.75d`** *(37R)* | `19.92d` *(4 Bal)* | `11.67d` *(34R)* | `12.71d` | `13.34d` *(800% 4图 `16.01d`)* | **`DS22` 创 `19.75d` 全史新高！`v48m` 交接提效显著** |
-| **五图单项天花板** | **Plan B + Macro 接力体系** | **`12.00d`** | **`19.75d`** | **`27.83d`** | **`35.62d`** | **`27.50d`** | **`24.55d`** | **较旧两段式均值 `10.88d` 翻倍以上！** |
+| **`live_run216`** | **Plan B `v4b` → `Macro v48m_u8` + `v10f`** | **`12.17d`** | `19.58d` *(5 Bal)* | `19.58d` *(4 Bal)* | `11.75d` *(25R)* | `9.42d` | **`14.50d`** | **`VO19 900%` 刷新 `12.17d` 纪录！全五图均 `>=9.42d` 零早崩** |
+| **五图单项天花板** | **Plan B + Macro 接力体系** | **`12.17d`** | **`19.75d`** | **`27.83d`** | **`35.62d`** | **`27.50d`** | **`24.58d`** | **较旧两段式均值 `10.88d` 翻倍以上！** |
 
 ---
 
@@ -102,3 +103,9 @@ python ai_trainer/scripts/audit_vanilla_ledger.py        # golden_max_err=0, tab
 | **轨道 2（高优先级）：Plan B `v6`（Day 0 拾取箱 + 联合兵种 + 噪声感知）** | 解决 `Plan B` 两大遗留：① 用从零或重置 `action_head` 训练配合 `--no-inner-tree-aug 0.30 --pickup-stone-prob 0.30` 学会 `BR17` 无内树 `Tesla → Sawmill → WoodWorkshop`；② 在 `native_early_sandbox.py` 加入真实锯木厂噪音牵引物理以保护 `VO19 900%` Day 1；③ 引入低熵蒸馏/模仿学习把 `v5b` 采石爆兵与 `v4b` 弩车融合 | `train_native_early.py --train-npz ai_trainer/data/native_early_v4_train.npz --test-npz ai_trainer/data/native_early_v4_test.npz --use-flow-prior --pickup-stone-prob 0.30 --no-inner-tree-aug 0.30 --batch-size 64 --horizon 192 --gamma 0.996` | `NO_INNER_SAW 40W` 探针 `P(Tesla) > 80%`、`102` 测试图 `surv16 >= 85%`, `S8 >= 3.0`, `R >= 15`, `Bal >= 2.5` |
 | **轨道 3（中优先级）：Micro `v12` 消除 `v11f` 900% 首日贴脸阵亡** | 合并 `v10f`（`live_run209` **5/5 全双位数零早死**）与 `v11f`（`15.54d` / `BR16 35.62d` 强波次团战），专门补强 900% `aw>=25, d<1.5c` 时的 `MoveTo` 风筝概率 | `train_micro_v7.py --init-checkpoint ai_trainer/runs/exp_micro_v10f_sense_pure/tab_micro_v7_best.pt --use-flat-focus --train-triage --cmd-kl-coef 0.025` | 900% `VO19` 首日零团灭（5/5 连跑 ≥10d）且 `BR16/FA21/BR17` 稳过第 1~3 波 |
 | **轨道 4（远期架构）：Day 15+ Core-Frontier 多方向滑动原生前线窗** | 将已大获成功的方案 B `48×48` 原生联合决策通过 `K×48×48` 滑动前线窗延伸至 Day 16–80 全图扩张 | 基于 `native_early_flow.py` + `live_native_early_controller.py` 扩展多窗路由 | 全程零规则原生精确地形打穿 80 天 |
+
+### 5.3 Google Drive 增量协作包说明（`2027-01-02`）
+Google Drive 共享目录中除既有基线包外，已新增增量压缩包 **`TABCoopMod_PlanB_v4b_v5_Macro_v48m_Update_20270102.tar.gz`**，解压覆盖至仓库根目录即可直接复现全部最新结果或接力微调：
+- **最新代码与测试**：全部 `2027-01-02` 更新后的 `ai_trainer/tab_ai_prep/`、`ai_trainer/scripts/`、`ai_trainer/tests/test_native_early.py` 与本交接文档；
+- **Plan B v4/v5 语料与主力权重**：`ai_trainer/data/native_early_v4_{train,test}.npz`（`1.53 MB`）、`tab_exp_native_early_{v4b_truephysics,v4b_sharp,v5d_s2,v5e_p2_sharp}.onnx` 以及 `exp_native_early_{v4b_truephysics,v5e_p2_sharp}/best_native_early.pt`；
+- **Macro v48m 16 轮终版权重**：`tab_teammate_fused_v48m_v51b_pure.onnx`（`4.39 MB`）、`prod_vanilla_v48m_90dim_midgame_pure/{tab_teammate_vanilla.pt,train_summary.json}`。
