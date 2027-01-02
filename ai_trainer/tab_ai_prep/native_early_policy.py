@@ -72,8 +72,9 @@ class NativeEarlyJointUNet(nn.Module):
         self.up1 = _UpBlock(c1, c1, c1, c_emb)
 
         # Multi-channel spatial pointer head (all 13 building heatmaps in one pass!)
-        # Reads decoded `u1` + raw `[defended_ctrl(14), zh_vis(15), choke(16), yields(18..23)]` = 9 raw channels
-        head_in = c1 + 9
+        # Reads decoded `u1` + raw `[defended_ctrl(14), zh_vis(15), choke(16), yields(18..23)]` (+ extra flow channels if v4)
+        extra_ch = max(0, self.in_channels - NATIVE_GRID_CHANNELS)
+        head_in = c1 + 9 + extra_ch
         self.spatial_head = nn.Sequential(
             nn.Conv2d(head_in, 32, kernel_size=1),
             nn.GELU(),
@@ -122,6 +123,8 @@ class NativeEarlyJointUNet(nn.Module):
         u1 = self.up1(u2, s1, c)
 
         raw_cue = torch.cat([grid[:, 14:17], grid[:, 18:24]], dim=1)  # 9 exact local cue channels
+        if self.in_channels > NATIVE_GRID_CHANNELS:
+            raw_cue = torch.cat([raw_cue, grid[:, NATIVE_GRID_CHANNELS : self.in_channels]], dim=1)
         hf = torch.cat([u1, raw_cue], dim=1)
         raw_tiles = self.spatial_head(hf).reshape(B, NUM_SPATIAL_ACTIONS, PATCH_SIZE * PATCH_SIZE).float()
 
@@ -147,6 +150,32 @@ class NativeEarlyJointUNet(nn.Module):
         action_logits = torch.where(action_mask, raw_act, torch.full_like(raw_act, NEG_INF_MASK))
         value = self.value_head(joint_feat).squeeze(-1).float()
         return action_logits, masked_tiles, value
+
+    def warm_start_expand(self, old_sd: dict, init_scale: float = 0.02) -> Tuple[int, int]:
+        """Loads matching tensors from a narrower checkpoint (e.g. v3 24ch/32d -> v4 28ch/64d).
+
+        Existing input columns keep exact pretrained weights; newly added columns receive tiny
+        orthogonal/normal initialization (`init_scale`) so gradients flow immediately on step 1.
+        Returns `(exact_loaded, expanded_loaded)`.
+        """
+        cur_sd = self.state_dict()
+        exact_n, exp_n = 0, 0
+        with torch.no_grad():
+            for k, old_v in old_sd.items():
+                if k not in cur_sd:
+                    continue
+                cur_v = cur_sd[k]
+                if cur_v.shape == old_v.shape:
+                    cur_v.copy_(old_v.to(cur_v.device, dtype=cur_v.dtype))
+                    exact_n += 1
+                elif cur_v.ndim == old_v.ndim and all(c >= o for c, o in zip(cur_v.shape, old_v.shape)):
+                    # Expand along input-channel axis (dim=1 for Conv2d / Linear weights)
+                    cur_v.normal_(0.0, init_scale)
+                    slices = tuple(slice(0, o) for o in old_v.shape)
+                    cur_v[slices].copy_(old_v.to(cur_v.device, dtype=cur_v.dtype))
+                    exp_n += 1
+        self.load_state_dict(cur_sd, strict=True)
+        return exact_n, exp_n
 
     @torch.no_grad()
     def sample_action(

@@ -11,6 +11,8 @@ param(
     [string]$PlacementOnnxPath = "",
     [string]$FusedOnnxPath = "",
     [string]$MicroOnnxPath = "",
+    [string]$NativeEarlyOnnxPath = "",
+    [double]$NativeEarlyTemp = 0.0,
     [string]$DumpRulesOut = "",
     [string]$RecordVideo = "",
     [switch]$Deterministic,
@@ -117,6 +119,8 @@ try {
     if (-not [string]::IsNullOrWhiteSpace($PlacementOnnxPath)) { $pyArgs += @("--placement-onnx", $PlacementOnnxPath) }
     if (-not [string]::IsNullOrWhiteSpace($FusedOnnxPath)) { $pyArgs += @("--fused-onnx", $FusedOnnxPath) }
     if (-not [string]::IsNullOrWhiteSpace($MicroOnnxPath)) { $pyArgs += @("--micro-onnx", $MicroOnnxPath) }
+    if (-not [string]::IsNullOrWhiteSpace($NativeEarlyOnnxPath)) { $pyArgs += @("--native-early-onnx", $NativeEarlyOnnxPath) }
+    if ($NativeEarlyTemp -gt 0.0) { $pyArgs += @("--native-early-temp", "$NativeEarlyTemp") }
     if (-not [string]::IsNullOrWhiteSpace($DumpRulesOut)) { $pyArgs += @("--dump-rules-out", $DumpRulesOut) }
     if (-not [string]::IsNullOrWhiteSpace($RecordVideo)) { $pyArgs += @("--record-video", $RecordVideo) }
     & python @pyArgs

@@ -220,6 +220,8 @@ class LiveOnnxAiController:
         placement_onnx_path: Optional[Path] = None,
         fused_onnx_path: Optional[Path] = None,
         micro_onnx_path: Optional[Path] = None,
+        native_early_onnx_path: Optional[Path] = None,
+        native_early_temp: float = 0.0,
         blueprint: Optional[Any] = None,
         record_video_path: Optional[Path] = None,
         no_shots: bool = False,
@@ -415,6 +417,25 @@ class LiveOnnxAiController:
             self.placer.noise_mul = self.noise_mul
             if self.blueprint is not None:
                 self.placer.set_blueprint(self.blueprint)
+
+        # Optional Plan B Native Exact-Terrain Early-Game Controller (Days 0..16, seamless handoff to Macro at Day 16)
+        self.native_early: Optional[Any] = None
+        if native_early_onnx_path is not None and Path(native_early_onnx_path).exists() and map_snap is not None:
+            from tab_ai_prep.live_native_early_controller import NativeEarlyLiveController
+            w1_h = self.wave_hours[0] if self.wave_hours else 264.0
+            self.native_early = NativeEarlyLiveController(
+                onnx_path=native_early_onnx_path,
+                snap=map_snap,
+                cc_xy=self.home_xy,
+                wave1_hour=w1_h,
+                handoff_day=16.0,
+                action_temp=float(native_early_temp),
+                seed=int(getattr(map_snap, "seed", 20270105)),
+            )
+            print(
+                f"[LiveAI] Plan B NativeEarlyJointUNet ACTIVE (Days 0..16, temp={float(native_early_temp):.2f}) -> {Path(native_early_onnx_path).name}",
+                flush=True,
+            )
 
         # Standalone unlimited dynamic task-group micro (neural ONNX v2 when provided, else rule-based)
         if micro_onnx_path is not None and Path(micro_onnx_path).exists():
@@ -4207,8 +4228,181 @@ class LiveOnnxAiController:
             )
             ev_wave_or_breach = (dt_since_macro >= 1.0) and (wave_urg_now or self._recent_breach_alert >= 0.75)
             ev_burst_cont = self._hit_burst_cap and (dt_since_macro >= 1.0)
+            use_native_early = bool(
+                self.native_early is not None
+                and (not self.native_early.should_handoff(cur_h / 24.0))
+                and (not mayor_trigger)
+            )
+            if use_native_early and dt_since_macro >= 2.0:
+                ev_max_wait = True
 
-            if mayor_trigger or ev_max_wait or ev_econ_tick or ev_bldg_or_tech or ev_wave_or_breach or ev_burst_cont:
+            if use_native_early and (ev_max_wait or ev_econ_tick or ev_bldg_or_tech or ev_wave_or_breach or ev_burst_cont):
+                self.last_macro_h = cur_h
+                self._hit_burst_cap = False
+                cc_obj = parsed.get("cc")
+                cc_id = int(cc_obj["id"]) if cc_obj is not None else 0
+                w_dir_idx = None
+                if self._last_wave_ang is not None:
+                    ca, sa = math.cos(self._last_wave_ang), math.sin(self._last_wave_ang)
+                    w_dir_idx = (0 if sa < 0 else 1) if abs(sa) >= abs(ca) else (2 if ca < 0 else 3)
+                probe_ne = self.client.try_call(
+                    "ai_local_grid_48",
+                    {"buildingType": "ZX.Entities.TentHouse", "cx": float(self.native_early.cx), "cy": float(self.native_early.cy), "maxRadius": 24},
+                    timeout=6.0,
+                )
+                act_name, val, dt_ms = "Wait", 0.0, 0.0
+                ok_ne = 0
+                for chain_ne in range(6):
+                    if chain_ne > 0:
+                        time.sleep(max(0.015, min(0.08, 0.30 / max(1.0, self.sim_speed))))
+                        obs_ref = self.client.try_call("ai_live_obs", {}, timeout=8.0)
+                        if obs_ref and obs_ref.get("ok"):
+                            obs = obs_ref
+                            last_obs = obs
+                            if obs.get("levelEnded"):
+                                break
+                            parsed = self._parse_entities(obs)
+                            self._last_obs = obs
+                            self._last_parsed = parsed
+                            eco = obs["economy"]
+                            day = int(obs["colonyDay"])
+                            hr = int(obs["colonyHour"])
+                            b_dict = parsed["buildings"]
+                            cur_h = _cur_colony_hours(obs)
+                    res_ne = self.native_early.decide(
+                        obs, parsed, probe=probe_ne, wave_dir_idx=w_dir_idx, wave_warn=wave_urg_now, top_k=8
+                    )
+                    a_logits_ne = res_ne["a_logits"]
+                    t_logits_ne = res_ne["t_logits"]
+                    val = float(res_ne["value"])
+                    dt_ms = float(res_ne["infer_ms"])
+                    self.infer_ms_list.append(dt_ms)
+                    step_idx += 1
+
+                    # Resolve action with exact live C# `CanBuildAt` verification for spatial builds;
+                    # if C# reports zero legal tiles for the top building type in the 48x48 window,
+                    # cache `empty_action_cache` and re-run `decide()` (~1.5ms) so the U-Net sees
+                    # `legal_frac[ca_i] == 0` (enabling it to pick Tesla/other builds cleanly instead of Wait!).
+                    from tab_ai_prep.live_native_early_controller import NA_TO_LIVE_BUILDING, NA_TO_LIVE_TECH
+                    from tab_ai_prep.native_early_sandbox import NA_FOOTPRINT, NATIVE_ACTION_NAMES, NUM_SPATIAL_ACTIONS
+
+                    cur_n_tes_ne = len(b_dict.get("EnergyWoodTower") or [])
+                    chosen_act = int(res_ne["action_id"])
+                    act_name = f"NE:{NATIVE_ACTION_NAMES[chosen_act]}"
+                    ok = False
+                    did_wait = False
+                    for _re_try in range(4):
+                        ca_i = int(res_ne["action_id"])
+                        ca_name = NATIVE_ACTION_NAMES[ca_i]
+                        chosen_act = ca_i
+                        act_name = f"NE:{ca_name}"
+                        if ca_name == "Wait":
+                            did_wait = True
+                            break
+                        if ca_i < NUM_SPATIAL_ACTIONS and cc_id:
+                            bt_ne = NA_TO_LIVE_BUILDING[ca_i]
+                            sz_ne = int(NA_FOOTPRINT[ca_i])
+                            bt_probe = self.client.try_call(
+                                "ai_local_grid_48",
+                                {"buildingType": bt_ne, "cx": float(self.native_early.cx), "cy": float(self.native_early.cy), "maxRadius": 24},
+                                timeout=6.0,
+                            )
+                            picked = self.native_early.pick_engine_verified_tile(ca_i, res_ne["t_logits"], bt_probe, cur_h)
+                            if picked is None:
+                                # Engine confirmed zero legal tiles for `ca_i` -> update mask & re-evaluate policy!
+                                self.native_early.mark_action_empty_grid(ca_i, cur_n_tes_ne, cur_h, ttl_h=8.0)
+                                res_ne = self.native_early.decide(
+                                    obs, parsed, probe=probe_ne, wave_dir_idx=w_dir_idx, wave_warn=wave_urg_now, top_k=8
+                                )
+                                val = float(res_ne["value"])
+                                dt_ms = float(res_ne["infer_ms"])
+                                continue
+                            wx, wy, ly, lx = picked
+                            r_pl = self.client.try_call(
+                                "place_building",
+                                {
+                                    "builderId": cc_id,
+                                    "buildingType": bt_ne,
+                                    "x": float(wx),
+                                    "y": float(wy),
+                                    "sizeW": sz_ne,
+                                    "sizeH": sz_ne,
+                                },
+                                timeout=6.0,
+                            )
+                            if r_pl and r_pl.get("dispatched"):
+                                ok = True
+                                short_tn = bt_ne.split(".")[-1]
+                                parsed["buildings"].setdefault(short_tn, []).append(
+                                    {"id": -1, "type": short_tn, "x": float(wx), "y": float(wy), "hp": 1, "enabled": False}
+                                )
+                                if hasattr(self.micro, "notify_new_building_placed"):
+                                    self.micro.notify_new_building_placed(short_tn, float(wx), float(wy))
+                            else:
+                                self.native_early.mark_tile_failed(ca_i, ly, lx, cur_h, ttl_h=8.0)
+                            break
+                        elif ca_name == "Upg_Cottage":
+                            for h_u in (obs.get("upgradeableHouses") or []):
+                                if str(h_u.get("type", "")).endswith("TentHouse"):
+                                    r_up = self.client.try_call(
+                                        "batch_upgrade_probe",
+                                        {"action": "batch_upgrade", "ids": [int(h_u["id"])]},
+                                        timeout=6.0,
+                                    )
+                                    ok = bool(r_up and int(r_up.get("attempted", 0)) > 0)
+                                    break
+                            break
+                        elif ca_i in NA_TO_LIVE_TECH:
+                            tcmd_ne = NA_TO_LIVE_TECH[ca_i]
+                            for tc_i in (obs.get("techCmds") or []):
+                                if str(tc_i.get("cmdName", "")) == tcmd_ne and bool(tc_i.get("canExecute", False)):
+                                    r_tc = self.client.try_call(
+                                        "issue_command",
+                                        {"type": 1, "commandName": str(tc_i["cmdName"]), "ids": [int(tc_i["buildingId"])]},
+                                        timeout=5.0,
+                                    )
+                                    ok = bool(r_tc and r_tc.get("dispatched"))
+                                    if ok:
+                                        self.techs_researched.append(f"D{day}:{str(tc_i['cmdName']).split('.')[-1]}")
+                                    break
+                            break
+                        elif ca_name == "Train_Ranger":
+                            bars = [b for b in (b_dict.get("SoldiersCenter") or []) if b.get("enabled", True)]
+                            if bars:
+                                b_t = bars[self._train_rr_idx % len(bars)]
+                                self._train_rr_idx += 1
+                                r_tr = self.client.try_call(
+                                    "train_unit", {"barracksId": int(b_t["id"]), "unitType": "ZX.Entities.Ranger"}, timeout=5.0
+                                )
+                                ok = bool(r_tr and r_tr.get("dispatched"))
+                            break
+
+                    self.action_counts[act_name] += 1
+                    if did_wait:
+                        self.exec_success[act_name] += 1
+                        break
+                    self.decision_log.append(
+                        f"D{day:02d}H{hr:02d} {act_name}(ok={int(ok)}) G={int(eco['gold'])} W={int(eco['wood'])} S={int(eco['stone'])} F={int(eco['foodFree'])} E={int(eco['energyFree'])} Wk={int(eco['workersFree'])}"
+                    )
+                    if ok:
+                        self.exec_success[act_name] += 1
+                        ok_ne += 1
+                        if ok_ne >= 3:
+                            self._hit_burst_cap = True
+                            break
+                    else:
+                        self.exec_fail[act_name] += 1
+                        break
+                self._last_enabled_bldg_cnt = sum(
+                    len([b for b in (b_dict.get(k_m) or []) if b.get("enabled")])
+                    for k_m in (
+                        "WoodWorkshop", "StoneWorkshop", "Foundry", "Market", "WareHouse", "Bank",
+                        "SoldiersCenter", "AdvancedUnitCenter", "EnergyWoodTower",
+                    )
+                )
+                self._last_tech_done_cnt = sum(1 for v in (obs.get("buildCmdsReady") or {}).values() if v)
+                self._last_train_q_obs = int(obs.get("trainQueueCount", 0))
+            elif mayor_trigger or ev_max_wait or ev_econ_tick or ev_bldg_or_tech or ev_wave_or_breach or ev_burst_cont:
                 self.last_macro_h = cur_h
                 self._hit_burst_cap = False
                 turn_failed_pairs: Set[Tuple[int, int]] = set()
@@ -4567,6 +4761,7 @@ class LiveOnnxAiController:
             "exec_fail": dict(self.exec_fail),
             "micro_summary": self.micro.get_summary(),
             "placement_summary": self.placer.get_summary() if self.placer is not None else None,
+            "native_early_summary": self.native_early.summary() if self.native_early is not None else None,
             "live_bp_trace": self._summarize_bp_trace(),
             "shots_taken": self.shots_taken,
             "video": video_info,
@@ -4602,6 +4797,8 @@ def main() -> None:
     parser.add_argument("--placement-onnx", type=str, default="", help="Optional SpatialPlacementUNet ONNX replacing FindBuildSpot")
     parser.add_argument("--fused-onnx", type=str, default="", help="Optional single unified macro+placement ONNX (overrides --onnx & --placement-onnx)")
     parser.add_argument("--micro-onnx", type=str, default="", help="Optional Neural Tactical Micro v2 ONNX replacing rule-based patrol/intercept")
+    parser.add_argument("--native-early-onnx", type=str, default="", help="Optional Plan B NativeEarlyJointUNet ONNX driving Days 0..16 exact-terrain joint decisions")
+    parser.add_argument("--native-early-temp", type=float, default=0.0, help="Optional seeded temperature for Plan B action sampling (0.0 = greedy argmax; e.g. 0.65)")
     parser.add_argument("--theme", type=str, default="BR")
     parser.add_argument("--seed", type=int, default=20261216)
     parser.add_argument("--factor-pop", type=float, default=1.0)
@@ -4759,6 +4956,8 @@ def main() -> None:
         placement_onnx_path=Path(args.placement_onnx) if args.placement_onnx else None,
         fused_onnx_path=Path(args.fused_onnx) if args.fused_onnx else None,
         micro_onnx_path=Path(args.micro_onnx) if args.micro_onnx else None,
+        native_early_onnx_path=Path(args.native_early_onnx) if args.native_early_onnx else None,
+        native_early_temp=float(args.native_early_temp),
         blueprint=live_bp,
         record_video_path=Path(args.record_video).resolve() if args.record_video else None,
         no_shots=bool(args.no_shots),

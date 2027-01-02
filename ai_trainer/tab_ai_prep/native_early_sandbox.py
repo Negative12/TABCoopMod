@@ -41,6 +41,7 @@ from .map_schema import (
     TERRAIN_SKY,
     TERRAIN_WATER,
 )
+from .native_early_flow import D4_DIR_PERM, D4_SEC_PERM, FLOW_CHANNELS, OUTER_PRIOR_DIM
 from .placement_dataset import PATCH_SIZE
 from .placement_sandbox import (
     B_MARKET,
@@ -161,13 +162,16 @@ NA_IGNORE_MARGIN: Tuple[bool, ...] = (
 # Observation layout
 NATIVE_GRID_CHANNELS = 24
 NATIVE_ECON_DIM = 32
+NATIVE_V4_GRID_CHANNELS = NATIVE_GRID_CHANNELS + FLOW_CHANNELS     # 28
+NATIVE_V4_ECON_DIM = NATIVE_ECON_DIM + OUTER_PRIOR_DIM             # 64
 STEP_HOURS = 2.0
 MAX_HOURS = 384.0          # Exact 16 full days (192 steps @ 2h/step)
 MAX_STEPS = int(MAX_HOURS / STEP_HOURS)  # 192
 MAX_BUILD_QUEUE = 16       # Max concurrent under-construction sites tracked per arena
 
-# Exact Vanilla Ranger train cost (`vanilla_zxrules_full.json`: 120G, 0W, 1Wk, 0F, 1G upkeep)
+# Exact Vanilla Ranger train cost (`vanilla_zxrules_full.json`: 120G, 2W, 1Wk, 0F, 1G upkeep)
 RANGER_GOLD_COST = 120.0
+RANGER_WOOD_COST = 2.0
 RANGER_WORKERS = 1.0
 RANGER_GOLD_UPKEEP = 1.0
 SOLDIER_GOLD_UPKEEP = 3.0
@@ -186,6 +190,9 @@ class BatchNativeEarlySandbox:
         augment_d4: bool = True,
         sequential_eval: bool = False,
         difficulty_range: Tuple[float, float] = (0.80, 1.00),
+        use_flow_prior: bool = False,
+        pickup_stone_prob: float = 0.0,
+        no_inner_tree_aug_prob: float = 0.0,
     ) -> None:
         self.B = int(batch_size)
         self.device = torch.device(device if (device == "cuda" and torch.cuda.is_available()) else "cpu")
@@ -193,6 +200,9 @@ class BatchNativeEarlySandbox:
         self.sequential_eval = bool(sequential_eval)
         self.diff_lo = float(difficulty_range[0])
         self.diff_hi = float(difficulty_range[1])
+        self.use_flow_prior = bool(use_flow_prior)
+        self.pickup_stone_prob = max(0.0, min(1.0, float(pickup_stone_prob)))
+        self.no_inner_tree_aug_prob = max(0.0, min(1.0, float(no_inner_tree_aug_prob)))
         self._eval_cursor = 0
 
         self.rng = torch.Generator(device=self.device)
@@ -211,6 +221,21 @@ class BatchNativeEarlySandbox:
         self.pool_zheat = torch.from_numpy(data["zombie_heat"][cc_ids].astype(np.float32)).to(self.device)
         self.pool_choke = torch.from_numpy(data["choke_band"][cc_ids].astype(np.float32)).to(self.device)
         self.pool_theme_id = torch.from_numpy(data["theme_id"][cc_ids]).long().to(self.device)
+        self.has_pool_flow = ("flow_funnel" in data) and ("outer_prior" in data)
+        if self.use_flow_prior:
+            if not self.has_pool_flow:
+                raise ValueError(f"use_flow_prior=True requires `flow_funnel` and `outer_prior` in {patches_npz}")
+            self.pool_flow = torch.from_numpy(data["flow_funnel"][cc_ids].astype(np.float32)).to(self.device)
+            self.pool_outer_prior = torch.from_numpy(data["outer_prior"][cc_ids].astype(np.float32)).to(self.device)
+            self.d4_dir_perm = torch.from_numpy(D4_DIR_PERM).long().to(self.device)
+            self.d4_sec_perm = torch.from_numpy(D4_SEC_PERM).long().to(self.device)
+        else:
+            self.pool_flow = None
+            self.pool_outer_prior = None
+            self.d4_dir_perm = None
+            self.d4_sec_perm = None
+        self.grid_channels = NATIVE_V4_GRID_CHANNELS if self.use_flow_prior else NATIVE_GRID_CHANNELS
+        self.econ_dim = NATIVE_V4_ECON_DIM if self.use_flow_prior else NATIVE_ECON_DIM
 
         # Precompute exact vanilla convolution kernels on device
         self.fp_ker = {s: _make_footprint_kernel(s)[0].to(self.device) for s in (1, 2, 3, 4)}
@@ -295,6 +320,8 @@ class BatchNativeEarlySandbox:
         self.playable = torch.zeros((B, S, S), dtype=torch.bool, device=dev)
         self.zombie_heat = torch.zeros((B, S, S), dtype=torch.float32, device=dev)
         self.choke_band = torch.zeros((B, S, S), dtype=torch.float32, device=dev)
+        self.flow_funnel = torch.zeros((B, FLOW_CHANNELS, S, S), dtype=torch.float32, device=dev)
+        self.outer_prior = torch.zeros((B, OUTER_PRIOR_DIM), dtype=torch.float32, device=dev)
         self.theme_id = torch.ones(B, dtype=torch.long, device=dev)
         self.energy_mul = torch.ones(B, dtype=torch.float32, device=dev)
         self.difficulty = torch.ones(B, dtype=torch.float32, device=dev)
@@ -320,6 +347,7 @@ class BatchNativeEarlySandbox:
         self.b_prod = torch.zeros((B, S, S), dtype=torch.bool, device=dev)
         self.b_wall = torch.zeros((B, S, S), dtype=torch.bool, device=dev)
         self.b_wall_done = torch.zeros((B, S, S), dtype=torch.bool, device=dev)
+        self.bal_centers = torch.zeros((B, S, S), dtype=torch.bool, device=dev)
         self.tower_cov = torch.zeros((B, S, S), dtype=torch.float32, device=dev)
         self.market_aura = torch.zeros((B, S, S), dtype=torch.bool, device=dev)
         self.claimed_farm = torch.zeros((B, S, S), dtype=torch.bool, device=dev)
@@ -396,11 +424,15 @@ class BatchNativeEarlySandbox:
         self.train_rem_h = torch.zeros(B, dtype=torch.float32, device=dev)
         self.train_queued = torch.zeros(B, dtype=torch.long, device=dev)
 
-        # Wave 1 state (exact vanilla 800/900% Day 10.5..12.0 cardinal wave)
+        # Wave 1 & Day 14.5 Cross-Flank Raid state (exact vanilla 800/900% multi-flank pressure)
         self.wave1_hour = torch.zeros(B, dtype=torch.float32, device=dev)
         self.wave1_dir = torch.zeros(B, dtype=torch.long, device=dev)
         self.wave1_done = torch.zeros(B, dtype=torch.bool, device=dev)
         self.wave1_survived = torch.zeros(B, dtype=torch.bool, device=dev)
+        self.raid2_hour = torch.zeros(B, dtype=torch.float32, device=dev)
+        self.raid2_dir = torch.zeros(B, dtype=torch.long, device=dev)
+        self.raid2_done = torch.zeros(B, dtype=torch.bool, device=dev)
+        self.raid2_survived = torch.zeros(B, dtype=torch.bool, device=dev)
         self.cc_dead = torch.zeros(B, dtype=torch.bool, device=dev)
         self.outbreak_count = torch.zeros(B, dtype=torch.float32, device=dev)
         self.prev_colonists = torch.zeros(B, dtype=torch.float32, device=dev)
@@ -465,10 +497,40 @@ class BatchNativeEarlySandbox:
             diff = self.diff_lo + torch.rand(n, generator=self.rng, device=dev) * max(0.0, self.diff_hi - self.diff_lo)
 
         self.terrain[idx] = self._d4_transform_2d(self.pool_terrain[pids], d4)
-        self.objects[idx] = self._d4_transform_2d(self.pool_objects[pids], d4)
+        objs_tr = self._d4_transform_2d(self.pool_objects[pids], d4)
+        if (not self.sequential_eval) and self.no_inner_tree_aug_prob > 0.0:
+            # Pure data-sampling balance for rare (~3.9%) `BR17/VO19`-style openings where all forests sit
+            # outside CC's Day-0 energy circle (`r >= 12`), requiring a 10W Tesla bridge before Sawmill!
+            aug_m = torch.rand(n, generator=self.rng, device=dev) < self.no_inner_tree_aug_prob
+            if aug_m.any():
+                inner_tree = (objs_tr[aug_m] == OBJ_TREE) & (self.rr_center.unsqueeze(0) <= 13.0)
+                objs_tr[aug_m] = torch.where(inner_tree, torch.zeros_like(objs_tr[aug_m]), objs_tr[aug_m])
+        self.objects[idx] = objs_tr
         self.playable[idx] = self._d4_transform_2d(self.pool_playable[pids] > 0, d4)
         self.zombie_heat[idx] = self._d4_transform_2d(self.pool_zheat[pids], d4)
         self.choke_band[idx] = self._d4_transform_2d(self.pool_choke[pids], d4)
+        if self.use_flow_prior and self.pool_flow is not None and self.pool_outer_prior is not None:
+            ff_raw = self.pool_flow[pids]          # [n, 4, 48, 48]
+            op_raw = self.pool_outer_prior[pids]   # [n, 32]
+            ff_out = ff_raw.clone()
+            op_out = op_raw.clone()
+            for k in range(1, 8):
+                m = d4 == k
+                if not m.any():
+                    continue
+                sub_f = ff_raw[m]
+                rot = k % 4
+                if k >= 4:
+                    sub_f = torch.flip(sub_f, dims=(-1,))
+                if rot > 0:
+                    sub_f = torch.rot90(sub_f, k=rot, dims=(-2, -1))
+                # Permute cardinal channels (N,S,W,E) equivariantly under D4
+                ff_out[m] = sub_f[:, self.d4_dir_perm[k]]
+                # Permute all 4 groups of 8 radial sectors equivariantly under D4
+                sub_op = op_raw[m].view(-1, 4, 8)
+                op_out[m] = sub_op[:, :, self.d4_sec_perm[k]].reshape(-1, OUTER_PRIOR_DIM)
+            self.flow_funnel[idx] = ff_out
+            self.outer_prior[idx] = op_out
         self.theme_id[idx] = self.pool_theme_id[pids].clamp(0, 6)
         # Exact AL theme 1.3x energy multiplier (`theme_id == 3`)
         self.energy_mul[idx] = torch.where(self.theme_id[idx] == 3, torch.full((n,), 1.3, device=dev), torch.ones(n, device=dev))
@@ -490,7 +552,7 @@ class BatchNativeEarlySandbox:
         # Clear dynamic spatial grids & place exact 5x5 CC + CC energy disk (<11)
         for grid_t in (
             self.occ, self.occ_non_ign, self.occ_margin1, self.under_const_grid, self.b_house, self.house_centers,
-            self.cottage_centers, self.b_prod, self.b_wall, self.b_wall_done, self.market_aura,
+            self.cottage_centers, self.b_prod, self.b_wall, self.b_wall_done, self.bal_centers, self.market_aura,
             self.claimed_farm, self.claimed_wood, self.claimed_hunter, self.tesla_centers,
             self.mill_centers, self.mkt_centers,
         ):
@@ -516,7 +578,34 @@ class BatchNativeEarlySandbox:
         self.step_idx[idx] = 0
         self.gold[idx] = CC_INIT_GOLD
         self.wood[idx] = CC_INIT_WOOD
-        self.stone[idx] = 0.0
+        if (not self.sequential_eval) and self.pickup_stone_prob > 0.0:
+            # Exact vanilla Day-0 starting ground pickup crates (`VO19/DS22/BR17/BR16` live parity):
+            # - ~50% starts pick up +20W..+30W (so agent learns NOT to blow Day-0 40W on WoodWorkshop before Sawmill!)
+            # - ~40% starts pick up +200G..+400G
+            # - `pickup_stone_prob` starts pick up +10S/+20S (`DS22=10S`, `BR16=20S`, eval always exact 0S/20W/100G!)
+            u_st = torch.rand(n, generator=self.rng, device=dev)
+            st_init = torch.where(
+                u_st < 0.40 * self.pickup_stone_prob,
+                torch.full((n,), 20.0, device=dev),
+                torch.where(u_st < self.pickup_stone_prob, torch.full((n,), 10.0, device=dev), torch.zeros(n, device=dev)),
+            )
+            self.stone[idx] = st_init
+            u_wd = torch.rand(n, generator=self.rng, device=dev)
+            wd_add = torch.where(
+                u_wd < 0.25,
+                torch.full((n,), 30.0, device=dev),
+                torch.where(u_wd < 0.55, torch.full((n,), 20.0, device=dev), torch.zeros(n, device=dev)),
+            )
+            self.wood[idx] = (CC_INIT_WOOD + wd_add).clamp(0.0, CC_BASE_STORAGE)
+            u_gd = torch.rand(n, generator=self.rng, device=dev)
+            gd_add = torch.where(
+                u_gd < 0.20,
+                torch.full((n,), 400.0, device=dev),
+                torch.where(u_gd < 0.45, torch.full((n,), 200.0, device=dev), torch.zeros(n, device=dev)),
+            )
+            self.gold[idx] = CC_INIT_GOLD + gd_add
+        else:
+            self.stone[idx] = 0.0
         self.iron[idx] = 0.0
         self.colonists[idx] = CC_INIT_COLONISTS
         self.prev_colonists[idx] = CC_INIT_COLONISTS
@@ -550,15 +639,22 @@ class BatchNativeEarlySandbox:
         self.train_rem_h[idx] = 0.0
         self.train_queued[idx] = 0
 
-        # Wave 1 arrival: exact vanilla 800/900% Day 10.5..12.0 (`252..288h`) from random cardinal direction
+        # Wave 1 arrival (`Day 10.5..12.0`) + unannounced Day 14.0..15.0 cross-flank raid (different direction!)
         if self.sequential_eval:
             self.wave1_hour[idx] = 264.0  # Fixed Day 11.0 for deterministic apples-to-apples eval
             self.wave1_dir[idx] = (pids % 4).long()
+            self.raid2_hour[idx] = 348.0  # Fixed Day 14.5 cross-flank pressure check
+            self.raid2_dir[idx] = ((pids % 4) + 1).long() % 4
         else:
             self.wave1_hour[idx] = 252.0 + torch.randint(0, 19, (n,), generator=self.rng, device=dev).float() * 2.0
             self.wave1_dir[idx] = torch.randint(0, 4, (n,), generator=self.rng, device=dev)
+            self.raid2_hour[idx] = 336.0 + torch.randint(0, 13, (n,), generator=self.rng, device=dev).float() * 2.0
+            r2_off = torch.randint(1, 4, (n,), generator=self.rng, device=dev)
+            self.raid2_dir[idx] = (self.wave1_dir[idx] + r2_off) % 4
         self.wave1_done[idx] = False
         self.wave1_survived[idx] = False
+        self.raid2_done[idx] = False
+        self.raid2_survived[idx] = False
         self.cc_dead[idx] = False
         self.outbreak_count[idx] = 0.0
 
@@ -768,7 +864,7 @@ class BatchNativeEarlySandbox:
         am[:, NA_TECH_MARKET] = res_idle & (~self.tech_market) & (self.gold >= TECH_MARKET_GOLD)
         am[:, NA_TRAIN_RANGER] = (
             (self.n_barracks >= 1.0) & (self.train_queued < 5)
-            & (self.gold >= RANGER_GOLD_COST) & (self.workers_free >= RANGER_WORKERS)
+            & (self.gold >= RANGER_GOLD_COST) & (self.wood >= RANGER_WOOD_COST) & (self.workers_free >= RANGER_WORKERS)
         )
         am[:, NA_WAIT] = True
         self._cached_action_mask = am
@@ -869,6 +965,9 @@ class BatchNativeEarlySandbox:
             ],
             dim=1,
         )  # [B, 32]
+        if self.use_flow_prior:
+            grid = torch.cat([grid, self.flow_funnel], dim=1)          # [B, 28, 48, 48]
+            econ = torch.cat([econ, self.outer_prior], dim=1)          # [B, 64]
         return grid, econ, self._cached_action_mask.clone(), sm.clone()
 
     def _stamp_building_start(
@@ -896,12 +995,20 @@ class BatchNativeEarlySandbox:
         in_twr = self.tower_cov[bi, ay, ax] > 0.5
         is_civ = (act == NA_TENT) | (act == NA_HUNTER) | (act == NA_FISHER)
         is_econ = (act != NA_WALL) & (act != NA_BALLISTA) & (act != NA_TESLA)
-        is_prot = (ok_ctrl >= 0.45) | in_twr
-        bitten = is_econ & (~in_twr) & (
-            (z_near_2 >= 0.35)
-            | (is_civ & (z_near_5 >= 0.45))
-            | (is_civ & (bf_z7 >= 0.45))
-            | ((~is_prot) & (bf_z7 >= 0.40))
+        is_scaff = act != NA_WALL
+        # Defended inner territory (`ok_ctrl >= 0.55`, behind patrolling Rangers) or Ballista coverage
+        # is only vulnerable to direct close-range enemies (`z_near_2`), never sleeping zombies 7c away
+        # in black fog beyond the guard ring. However:
+        # - Placing ANY non-wall building (including Tesla/Ballista scaffolding) on uncleared close zombies
+        #   (`z_near_2 >= 0.45`, or `>= 0.55` even under a Ballista's 2.6s reload) gets bitten!
+        # - Exposed frontier builds (`~is_prot`) trigger full black-fog/straggler cascade!
+        is_prot = (ok_ctrl >= 0.55) | in_twr
+        bitten = (
+            ((~in_twr) & (z_near_2 >= 0.45))
+            | (is_scaff & in_twr & (z_near_2 >= 0.55))
+            | (is_scaff & (~is_prot) & (z_near_5 >= 0.65))
+            | (is_econ & (~is_prot) & is_civ & (z_near_5 >= 0.45))
+            | (is_econ & (~is_prot) & (bf_z7 >= 0.45))
         )
         if bitten.any():
             bit_idx = bi[bitten]
@@ -930,10 +1037,51 @@ class BatchNativeEarlySandbox:
             )
             # Army defense resistance scales naturally with real trained Rangers + Soldier + Ballistas
             army_res = self.rangers[bit_idx] * 1.0 + self.soldiers[bit_idx] * 2.2 + self.n_ballistas[bit_idx] * 6.0
-            cc_reached = (flood_m & self.cc_core_mask.unsqueeze(0) & (self.tower_cov[bit_idx] == 0)).any(dim=(-2, -1))
-            # Unarmed / small-army CC collapses under dense siren wave or house chain infection!
+            # Uncovered CC OR uncovered housing block reached by Runner flood triggers colony cascade
+            vuln_core = (self.cc_core_mask.unsqueeze(0) | self.b_house[bit_idx]) & (self.tower_cov[bit_idx] == 0)
+            cc_reached = (flood_m & vuln_core).any(dim=(-2, -1))
+            # Unarmed / small-army colony collapses under dense siren wave or house chain infection!
             overwhelmed = cc_reached & ((siren_mass >= (8.0 + 0.8 * army_res)) | ((self.n_tents[bit_idx] >= 3.0) & (army_res < 11.0)))
             self.cc_dead[bit_idx[overwhelmed]] = True
+
+            # Exact vanilla upfront resource loss: player already paid upfront Gold/Wood/Stone on placement
+            # before zombies ate the construction scaffolding (workers/energy free up upon destruction).
+            bit_act = act[bitten]
+            for a_t, gc, wc, sc in (
+                (NA_TENT, TENT_GOLD_COST, 0.0, 0.0),
+                (NA_HUNTER, HUNTER_COST[0], 0.0, 0.0),
+                (NA_FISHER, HUNTER_COST[0], 0.0, 0.0),
+                (NA_FARM, FARM_COST[0], FARM_COST[1], 0.0),
+                (NA_SAWMILL, SAWMILL_COST[0], 0.0, 0.0),
+                (NA_QUARRY, QUARRY_STONE_COST[0], QUARRY_STONE_COST[1], 0.0),
+                (NA_TESLA, TESLA_TOWER_COST[0], TESLA_TOWER_COST[1], 0.0),
+                (NA_MILL, MILL_COST[0], MILL_COST[1], 0.0),
+                (NA_WORKSHOP, WOOD_WORKSHOP_SPEC[0], WOOD_WORKSHOP_SPEC[1], 0.0),
+                (NA_BARRACKS, BARRACKS_SPEC[0], BARRACKS_SPEC[1], BARRACKS_SPEC[2]),
+                (NA_MARKET, MARKET_SPEC[0], MARKET_SPEC[1], MARKET_SPEC[2]),
+                (NA_WALL, WALL_WOOD_TILE_COST[0], WALL_WOOD_TILE_COST[1], 0.0),
+                (NA_BALLISTA, BALLISTA_SPEC[0], BALLISTA_SPEC[1], 0.0),
+            ):
+                mb = bit_act == a_t
+                if mb.any():
+                    sb = bit_idx[mb]
+                    if gc > 0.0:
+                        self.gold[sb] = (self.gold[sb] - gc).clamp(min=0.0)
+                    if wc > 0.0:
+                        self.wood[sb] = (self.wood[sb] - wc).clamp(min=0.0)
+                    if sc > 0.0:
+                        self.stone[sb] = (self.stone[sb] - sc).clamp(min=0.0)
+
+        # Destroyed/bitten construction sites are lost to zombies (do NOT award completed building/colonists!)
+        surv_b = ~bitten
+        if not surv_b.any():
+            return
+        bi = bi[surv_b]
+        act = act[surv_b]
+        ay = ay[surv_b]
+        ax = ax[surv_b]
+        em = em[surv_b]
+        ar = torch.arange(bi.numel(), device=dev)
 
         # Deduct upfront costs, stamp footprint, claim exclusive activity areas, enqueue completion
         imp = torch.zeros((bi.numel(), S, S), dtype=torch.float32, device=dev)
@@ -1177,6 +1325,7 @@ class BatchNativeEarlySandbox:
                 elif a_type == NA_BALLISTA:
                     self.n_ballistas.index_add_(0, sb, ones)
                     self.gold_upkeep_8h.index_add_(0, sb, ones * BALLISTA_SPEC[7])
+                    self.bal_centers[sb, sy, sx] = True
                     cov = self._conv2d_same(simp, self.k_tower_stamp) > 0.5
                     for k_i in range(sb.numel()):
                         self.tower_cov[sb[k_i]] += cov[k_i].float()
@@ -1213,10 +1362,43 @@ class BatchNativeEarlySandbox:
             self.rr_center.unsqueeze(0) <= (self.clear_radius.view(-1, 1, 1) + 4.0)
         )
         ring_z = (self.zombie_heat * ring_m.float()).sum(dim=(-2, -1)) / ring_m.float().sum(dim=(-2, -1)).clamp(min=1.0)
-        # Harder difficulty & denser carpet slow clearing proportionally; training Rangers directly speeds it up!
+        # Harder difficulty & denser carpet slow clearing proportionally; equilibrium clearing radius
+        # is governed purely by MOBILE army firepower (stationary Ballistas defend locally but cannot
+        # march into black fog to clear territory — expanding outward requires training Rangers!).
+        army_cap_r = (
+            12.2
+            + 0.60 * (self.rangers - 4.0).clamp(min=0.0)
+            - 1.00 * self.difficulty
+        ).clamp(10.8, 25.0)
         d_clr = (0.012 * army_dps * dt_h) / (0.35 + 1.8 * ring_z * self.difficulty)
-        self.clear_radius = (self.clear_radius + d_clr).clamp(10.5, 25.0)
+        self.clear_radius = torch.minimum(self.clear_radius + d_clr, army_cap_r).clamp(10.5, 25.0)
         self.explored_radius = torch.maximum(self.explored_radius, (self.clear_radius + 5.5).clamp(16.0, 29.0))
+
+    def _eval_corridor_defense(self, env_idx: torch.Tensor, dirs: torch.Tensor) -> torch.Tensor:
+        """Pure-physics corridor defense power for a cardinal attack direction.
+
+        - Counts exact completed Ballistas whose `r=9` firing range covers the approach corridor
+          (fixing the prior `area/90` triple-counting bug where 1 Ballista disk = 254 cells -> 2.8x!).
+        - Walls amplify real defender firing time (`1 + 0.045 * min(walls_q, 10)` up to `1.45x`)
+          instead of dealing phantom DPS with zero defenders!
+        """
+        q_masks = self.quad_dir_mask[dirs]  # [K, 48, 48]
+        if self.use_flow_prior:
+            f_corridor = self.flow_funnel[env_idx, dirs] >= 0.25  # [K, 48, 48]
+            has_f = f_corridor.sum(dim=(-2, -1)) >= 16
+            q_masks = torch.where(has_f.view(-1, 1, 1), f_corridor, q_masks)
+        walls_q = (self.b_wall_done[env_idx] & q_masks).float().sum(dim=(-2, -1))
+        bal_reach_q = self._conv2d_same(q_masks.float(), self.k_tower_rng) > 0.5
+        exact_bal_q = (self.bal_centers[env_idx] & bal_reach_q).float().sum(dim=(-2, -1))
+        cov_bal_q = ((self.tower_cov[env_idx] > 0.5) & q_masks).float().sum(dim=(-2, -1)) / 254.0
+        n_bal_q = torch.maximum(exact_bal_q, cov_bal_q).clamp(0.0, 3.0)
+        # Truthful vanilla 400 HP WoodWall stall multiplier (up to 1.16x with 8 walls; prevents 80-wall wood drain!)
+        wall_mult = 1.0 + 0.020 * walls_q.clamp(0.0, 8.0)
+        return (
+            self.rangers[env_idx] * 1.15
+            + self.soldiers[env_idx] * 2.5
+            + n_bal_q * 10.5
+        ) * wall_mult
 
     def step(
         self,
@@ -1283,6 +1465,7 @@ class BatchNativeEarlySandbox:
         tr_m = eff_act == NA_TRAIN_RANGER
         if tr_m.any():
             self.gold[tr_m] -= RANGER_GOLD_COST
+            self.wood[tr_m] = (self.wood[tr_m] - RANGER_WOOD_COST).clamp(min=0.0)
             self.workers_free[tr_m] -= RANGER_WORKERS
             was_idle = tr_m & (self.train_queued == 0)
             self.train_queued[tr_m] += 1
@@ -1318,57 +1501,69 @@ class BatchNativeEarlySandbox:
             self.iron[et] = new_i.clamp(0.0, cap_r)
             self.gold[et] = (self.gold[et] + net_g + sell_g).clamp(-1000.0, cap_g)
 
-        # 5. Wave 1 Resolution (`Day 10.5..12.0`, cardinal direction N/S/W/E)
+        # 5. Wave 1 Resolution (`Day 10.5..12.0`, announced 24h early) + Day 14.0..15.0 Cross-Flank Raid
         w1_trig = (~self.wave1_done) & (~self.cc_dead) & (self.hour >= self.wave1_hour)
         w1_just_won = torch.zeros(B, dtype=torch.bool, device=dev)
         if w1_trig.any():
             wi = torch.nonzero(w1_trig, as_tuple=False).squeeze(-1)
             self.wave1_done[wi] = True
-            q_masks = self.quad_dir_mask[self.wave1_dir[wi]]  # [K, 48, 48]
-            walls_q = (self.b_wall_done[wi] & q_masks).float().sum(dim=(-2, -1))
-            bal_q = ((self.tower_cov[wi] > 0.5) & q_masks).float().sum(dim=(-2, -1)) / 90.0
             # Vanilla Wave 1 power scaled across difficulty slider [0.0..1.0]:
-            # diff=0.10 (curriculum start): req=8.4 (4R+1S + 2 walls/Rangers holds, enabling rich Day-16 discovery!)
-            # diff=0.90 (800% eval):        req=27.6 (~18 Rangers OR 1 Ballista + walls + 8 Rangers)
-            # diff=1.00 (900% eval):        req=30.0 (~20 Rangers OR 1 Ballista + walls + 10 Rangers)
+            # diff=0.90 (800% eval): req=27.6 (~18R+walls OR 1 Ballista + 6-8R + walls OR 2 Ballistas + walls)
+            # diff=1.00 (900% eval): req=30.0 (~20R+walls OR 1 Ballista + 10R + walls OR 2 Ballistas + walls)
             wave_req = 6.0 + 24.0 * self.difficulty[wi]
-            def_pow = (
-                self.rangers[wi] * 1.15
-                + self.soldiers[wi] * 2.5
-                + bal_q.clamp(0.0, 3.0) * 14.0
-                + walls_q.clamp(0.0, 12.0) * 0.85
-            )
+            def_pow = self._eval_corridor_defense(wi, self.wave1_dir[wi])
             held = def_pow >= wave_req
             self.wave1_survived[wi[held]] = True
             w1_just_won[wi[held]] = True
             self.cc_dead[wi[~held]] = True
 
-        # 6. 100% Pure-Outcome Reward (telescoping colonist growth + Wave 1 hold + Day-16 prosperity - CC death)
+        # Unannounced Day 14.0..15.0 cross-flank assault from a DIFFERENT cardinal direction (`raid2_dir != wave1_dir`):
+        # mirrors real 800/900% post-Wave-1 multi-flank Runner/Executive pressure (mobile Rangers defend ALL flanks!).
+        r2_trig = (~self.raid2_done) & (~self.cc_dead) & (self.hour >= self.raid2_hour)
+        r2_just_won = torch.zeros(B, dtype=torch.bool, device=dev)
+        if r2_trig.any():
+            ri = torch.nonzero(r2_trig, as_tuple=False).squeeze(-1)
+            self.raid2_done[ri] = True
+            raid2_req = 5.0 + 18.0 * self.difficulty[ri]
+            def_pow2 = self._eval_corridor_defense(ri, self.raid2_dir[ri])
+            held2 = def_pow2 >= raid2_req
+            self.raid2_survived[ri[held2]] = True
+            r2_just_won[ri[held2]] = True
+            self.cc_dead[ri[~held2]] = True
+
+        # 6. 100% Pure-Outcome Reward (telescoping colonist growth + Wave 1 / Raid 2 hold + Day-16 prosperity - CC death)
         time_up = self.hour >= MAX_HOURS - 1e-4
         dones = self.cc_dead | time_up
 
         delta_pop = (self.colonists - self.prev_colonists).clamp(-50.0, 50.0)
         self.prev_colonists = self.colonists.clone()
-        rewards = 0.02 * delta_pop + torch.where(w1_just_won, torch.full((B,), 8.0, device=dev), torch.zeros(B, device=dev))
+        rewards = (
+            0.02 * delta_pop
+            + torch.where(w1_just_won, torch.full((B,), 8.0, device=dev), torch.zeros(B, device=dev))
+            + torch.where(r2_just_won, torch.full((B,), 4.0, device=dev), torch.zeros(B, device=dev))
+        )
 
         if dones.any():
             surv_frac = (self.hour / MAX_HOURS).clamp(0.0, 1.0)
             # Early CC collapse terminal penalty
             death_pen = torch.where(self.cc_dead, -10.0 * (1.0 - 0.5 * surv_frac), torch.zeros(B, device=dev))
-            # Day-16 surviving colony pure macroeconomic outcome
+            # Day-16 surviving colony pure macroeconomic & combined-arms outcome
             alive_end = time_up & (~self.cc_dead)
             net_g_end = (self.gold_income_8h - self.gold_upkeep_8h).clamp(min=0.0)
             end_score = (
-                15.0 * torch.log1p(self.colonists / 100.0)
+                14.0 * torch.log1p(self.colonists / 100.0)
                 + 6.0 * torch.log1p(net_g_end / 300.0)
-                + 5.0 * torch.log1p(self.wood_prod_8h / 20.0 + self.stone_prod_8h / 10.0)
-                + 6.0 * torch.log1p((self.rangers + 2.0 * self.soldiers + 5.0 * self.n_ballistas) / 15.0)
+                + 3.5 * torch.log1p(self.wood_prod_8h / 20.0)
+                + 4.5 * torch.log1p(self.stone_prod_8h / 8.0)
+                + 7.0 * torch.log1p((self.rangers + 2.0 * self.soldiers) / 15.0)
+                + 3.0 * torch.log1p(self.n_ballistas / 3.0)
             )
             rewards = rewards + death_pen + torch.where(alive_end, end_score, torch.zeros(B, device=dev))
 
         info = {
             "survived_day16": (time_up & (~self.cc_dead)).float(),
             "wave1_survived": self.wave1_survived.float(),
+            "raid2_survived": self.raid2_survived.float(),
             "final_day": self.hour / 24.0,
             "colonists": self.colonists.clone(),
             "net_gold_8h": (self.gold_income_8h - self.gold_upkeep_8h).clone(),

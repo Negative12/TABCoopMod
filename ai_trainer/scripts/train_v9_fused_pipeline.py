@@ -735,6 +735,7 @@ def main() -> None:
     parser.add_argument("--macro-minibatch", type=int, default=2048)
     parser.add_argument("--macro-target-kl", type=float, default=0.0, help="Early-stop PPO epochs when mean approx_kl exceeds this threshold (0 = off)")
     parser.add_argument("--macro-lr", type=float, default=4.5e-5)
+    parser.add_argument("--global-skip-lr-mul", type=float, default=1.0, help="Dedicated LR multiplier on global_action_skip & global_proj.0 (e.g. 10.0 for newly expanded g[88..89])")
     parser.add_argument("--macro-ent", type=float, default=0.006)
     parser.add_argument("--macro-kl-coef", type=float, default=0.0, help="Masked forward-KL anchor KL(pi_ref||pi_new) vs init macro policy (annealed to 15%%)")
     parser.add_argument("--kl-anchor-after-wakeup", action="store_true", help="Freeze KL reference AFTER upd-0 wakeup and anchor full basin (except a9 Power)")
@@ -853,6 +854,7 @@ def main() -> None:
             ppo_minibatch_size=int(args.macro_minibatch),
             target_kl=float(args.macro_target_kl),
             ppo_lr=args.macro_lr,
+            global_skip_lr_mul=float(args.global_skip_lr_mul),
             gamma=float(args.gamma),
             gae_lambda=float(args.gae_lambda),
             ent_coef=args.macro_ent,

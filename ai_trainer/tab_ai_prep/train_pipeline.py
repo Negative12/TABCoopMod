@@ -112,6 +112,7 @@ class TrainConfig:
     wood_tesla_aug_prob: float = 0.0       # Pure data-sampling balance for 0-Sawmill needs-Tesla opening exposure
     aux_risk_coef: float = 0.0             # Training-only BCE weight for 12h breach-risk prediction head
     aux_feas_coef: float = 0.0             # Training-only BCE weight for privileged per-region expansion feasibility head
+    global_skip_lr_mul: float = 1.0        # Optional LR multiplier on global_action_skip & global_proj.0 (e.g. 10x for newly expanded g[88..89])
     micro_surrogate_path: str = ""         # Optional distilled MicroCombatSurrogateV2 checkpoint for empirical perimeter defense
 
 
@@ -466,15 +467,37 @@ def run_training_pipeline(cfg: TrainConfig) -> Dict[str, object]:
         )
     else:
         critic_id_set = {id(p) for p in critic_params}
-        actor_params = [p for p in policy.parameters() if id(p) not in critic_id_set]
         critic_track_lr = max(float(cfg.ppo_lr), min(2.0e-4, float(cfg.ppo_lr) * 4.0))
-        ppo_opt = torch.optim.AdamW(
-            [
-                {"params": actor_params, "lr": cfg.ppo_lr},
-                {"params": critic_params, "lr": critic_track_lr},
-            ],
-            eps=1e-5,
-        )
+        if float(cfg.global_skip_lr_mul) > 1.0:
+            gskip_params = [
+                p for n, p in policy.named_parameters()
+                if (id(p) not in critic_id_set) and (n.startswith("global_action_skip.") or n.startswith("global_proj.0."))
+            ]
+            gskip_id_set = {id(p) for p in gskip_params}
+            actor_params = [p for p in policy.parameters() if (id(p) not in critic_id_set) and (id(p) not in gskip_id_set)]
+            gskip_lr = float(cfg.ppo_lr) * float(cfg.global_skip_lr_mul)
+            ppo_opt = torch.optim.AdamW(
+                [
+                    {"params": actor_params, "lr": cfg.ppo_lr},
+                    {"params": gskip_params, "lr": gskip_lr},
+                    {"params": critic_params, "lr": critic_track_lr},
+                ],
+                eps=1e-5,
+            )
+            print(
+                f"[GlobalSkipLR] Dedicated {float(cfg.global_skip_lr_mul):.1f}x LR on global_action_skip & global_proj.0 "
+                f"({len(gskip_params)} tensors, lr={gskip_lr:.2e}, base={cfg.ppo_lr:.2e})",
+                flush=True,
+            )
+        else:
+            actor_params = [p for p in policy.parameters() if id(p) not in critic_id_set]
+            ppo_opt = torch.optim.AdamW(
+                [
+                    {"params": actor_params, "lr": cfg.ppo_lr},
+                    {"params": critic_params, "lr": critic_track_lr},
+                ],
+                eps=1e-5,
+            )
         ppo_grad_params = list(policy.parameters())
     critic_opt = (
         torch.optim.AdamW(critic_params, lr=float(cfg.critic_warmup_lr), eps=1e-5, weight_decay=0.0 if cfg.freeze_base_macro_actions else 1e-2)
